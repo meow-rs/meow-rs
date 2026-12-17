@@ -235,24 +235,55 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 ## Benchmarks
 
-Side-by-side against upstream Go mihomo v1.19.31 on the same host (Apple M4 Pro arm64, macOS 27.0.1, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. The table below reports the median of three successful runs from commit `095912e7` (`meow-rs` 0.21.2). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
+Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm64, macOS 15.8.3, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. Direct and proxied tables report the median of three runs from commit `fc409e84` (`meow-rs` 0.32.0); the server-inbound table reports three alternating rounds (`meow→mihomo` / `mihomo→meow`, 1,500 latency iterations per row). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
 
-| Metric | mihomo (Go) v1.19.31 | meow-rs v0.21.2 | Delta |
-|--------|-------------|--------------------|-------|
-| Binary size (stripped) | 54.0 MB | **7.8 MB** | **−86%** |
-| RSS idle | 31.3 MB | **9.7 MB** | **−69%** |
-| RSS under load (peak) | 42.4 MB | **12.2 MB** | **−71%** |
-| TCP throughput, 64 MB×1 | 14.40 Gbps | **14.91 Gbps** | **+4%** |
-| TCP throughput, 1 MB×10 | 17.19 Gbps | 16.76 Gbps | −2% |
-| TCP throughput, 4 KB×10000 | 1.25 Gbps | 1.24 Gbps | −1% |
-| Latency p50 (connect + 1 B echo) | 217 µs | **199 µs** | **−8%** |
-| Latency p95 | 323 µs | **250 µs** | **−23%** |
-| Latency p99 | 415 µs | **293 µs** | **−29%** |
-| Connections/sec (10 s, concurrency 64) | 588 /s | **724 /s** | **+23%** |
-| DNS QPS (50% cache hit) | 21,491 | **30,795** | **+43%** |
-| DNS p99 latency | 89 µs | **60 µs** | **−32%** |
+### Direct (`mode: direct`) and DNS
 
-The table covers the direct and DNS legs. The optional proxied-outbound leg requires `sing-box`; the idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. Numbers vary with host load, and the p99 latency spread was higher than the 10% acceptance band in this sample, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
+| Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
+|--------|----------------------|-----------------|-------|
+| Binary size (stripped) | 54.1 MB | **12.3 MB** | **−77%** |
+| RSS idle | 30.7 MB | **12.0 MB** | **−61%** |
+| RSS under load (peak) | 41.6 MB | **23.4 MB** | **−44%** |
+| TCP throughput, 64 MB×1 | 59.75 Gbps | **65.20 Gbps** | **+9%** |
+| TCP throughput, 1 MB×10 | 43.93 Gbps | **45.44 Gbps** | **+3%** |
+| TCP throughput, 4 KB×10000 | 1.89 Gbps | **1.93 Gbps** | **+2%** |
+| Latency p50 (connect + 1 B echo) | 140 µs | **133 µs** | **−5%** |
+| Latency p95 | 160 µs | **149 µs** | **−7%** |
+| Latency p99 | 182 µs | **161 µs** | **−11%** |
+| Connections/sec (10 s, concurrency 64) | 590 /s | **731 /s** | **+24%** |
+| DNS QPS (50% cache hit) | 35,145 | **43,886** | **+25%** |
+| DNS p99 latency | 47 µs | **41 µs** | **−13%** |
+
+### Proxied outbound (`SOCKS5 → VLESS → sing-box 1.13.13`)
+
+| Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
+|--------|----------------------|-----------------|-------|
+| RSS idle | 30.0 MB | **12.3 MB** | **−59%** |
+| RSS under load (peak) | 44.5 MB | **24.1 MB** | **−46%** |
+| TCP throughput, 64 MB×1 | 45.72 Gbps | **48.26 Gbps** | **+6%** |
+| TCP throughput, 1 MB×10 | 31.84 Gbps | 30.02 Gbps | −6% |
+| TCP throughput, 4 KB×10000 | 1.27 Gbps | 1.22 Gbps | −4% |
+| Latency p50 (connect + 1 B echo) | 202 µs | 203 µs | +1% |
+| Latency p95 | 224 µs | 224 µs | 0% |
+| Latency p99 | 248 µs | **237 µs** | **−4%** |
+| Connections/sec (10 s, concurrency 64) | 312 /s | **502 /s** | **+61%** |
+
+### Server inbound (`meow→meow` vs `mihomo→mihomo`)
+
+| Protocol | Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
+|----------|--------|----------------------|-----------------|-------|
+| AnyTLS | Throughput (64 MB×1) | 21.66 Gbps | **27.76 Gbps** | **+28%** |
+| AnyTLS | Latency p50 / p99 | 199 µs / 355 µs | **199 µs / 241 µs** | 0% / **−32%** |
+| VLESS Vision + TLS | Throughput (64 MB×1) | 24.92 Gbps | **30.10 Gbps** | **+21%** |
+| VLESS Vision + TLS | Latency p50 / p99 | 554 µs / 797 µs | **479 µs / 535 µs** | **−14%** / **−33%** |
+| VLESS Vision + REALITY | Throughput (64 MB×1) | 26.24 Gbps | **37.49 Gbps** | **+43%** |
+| VLESS Vision + REALITY | Latency p50 / p99 | 717 µs / 1,023 µs | **568 µs / 635 µs** | **−21%** / **−38%** |
+| SS over AnyTLS | Throughput (64 MB×1) | 12.55 Gbps | **23.12 Gbps** | **+84%** |
+| SS over AnyTLS | Latency p50 / p99 | 269 µs / 447 µs | 276 µs / **310 µs** | +2% / **−31%** |
+| SS over VLESS Vision + REALITY | Throughput (64 MB×1) | 13.78 Gbps | **24.05 Gbps** | **+75%** |
+| SS over VLESS Vision + REALITY | Latency p50 / p99 | 852 µs / 1,244 µs | **696 µs / 773 µs** | **−18%** / **−38%** |
+
+The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
 The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes transport stalls in the benchmark endpoints and records repeated, interleaved comparisons of the two short-transfer workloads.
 
