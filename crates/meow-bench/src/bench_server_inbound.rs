@@ -809,6 +809,13 @@ pub(crate) async fn run_suite(
     let impls = [(rust_binary, "rust"), (go_binary, "go")];
 
     for (leg_index, leg) in LEGS.iter().enumerate() {
+        #[cfg(target_os = "macos")]
+        if leg_index > 0 {
+            // macOS allocates ephemeral ports per local IP (16,383 ports, 2*MSL = 30 s);
+            // fast Apple Silicon hosts finish back-to-back legs within one MSL window.
+            eprintln!("[server-inbound] waiting 35s for macOS ephemeral ports to recycle...");
+            tokio::time::sleep(Duration::from_secs(35)).await;
+        }
         let mut throughputs = [
             Vec::with_capacity(SERVER_INBOUND_ROUNDS),
             Vec::with_capacity(SERVER_INBOUND_ROUNDS),

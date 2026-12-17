@@ -908,10 +908,14 @@ async fn main() -> anyhow::Result<()> {
         Some(benchmark_target(&args.rust_binary, &args.config, "rust", &args, only, dns).await?)
     };
 
-    // No TIME_WAIT cooldown between the direct and proxied legs: the
-    // residual sockets are client-side on loopback ephemeral ports and
-    // the same asymmetry applies to the go legs below, so the rust-vs-go
-    // proxied comparison stays symmetric.
+    // On macOS, the direct leg's conn-rate workload can fill most of the
+    // 16,383-port loopback ephemeral range (2*MSL = 30 s) before proxied
+    // begins; drain TIME_WAIT symmetrically before both Rust and Go proxied.
+    #[cfg(target_os = "macos")]
+    if want_proxied && only != Some("proxied") {
+        eprintln!("[*] waiting 35s for macOS ephemeral ports to recycle before proxied...");
+        tokio::time::sleep(Duration::from_secs(35)).await;
+    }
     let rust_proxied = if want_proxied {
         Some(
             benchmark_target(
@@ -940,6 +944,11 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(benchmark_target(go_binary, &args.config, "go", &args, only, dns).await?)
         };
+        #[cfg(target_os = "macos")]
+        if want_proxied && only != Some("proxied") {
+            eprintln!("[*] waiting 35s for macOS ephemeral ports to recycle before go-proxied...");
+            tokio::time::sleep(Duration::from_secs(35)).await;
+        }
         let proxied = if want_proxied {
             Some(
                 benchmark_target(
