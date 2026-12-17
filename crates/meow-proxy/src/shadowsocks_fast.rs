@@ -660,11 +660,23 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
+    poll_encrypt_inner::<S, true>(enc, inner, wb_view, cx, buf)
+}
+
+fn poll_encrypt_inner<S: AsyncWrite + Unpin, const PARK_WAKER: bool>(
+    enc: &mut EncState,
+    inner: &mut S,
+    wb_view: Option<InnerWriteBytesView<S>>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
     match flush_write_side(enc, inner, wb_view, cx) {
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
         Poll::Pending => {
-            park_write_waker(enc, cx);
+            if PARK_WAKER {
+                park_write_waker(enc, cx);
+            }
             return Poll::Pending;
         }
     }
@@ -1049,11 +1061,161 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
     }
 }
 
+fn can_split_transport<S: 'static>(inner: &S) -> bool {
+    let any: &dyn std::any::Any = inner;
+    if any.is::<tokio::net::TcpStream>() {
+        return true;
+    }
+    if let Some(stream) = any.downcast_ref::<Box<dyn meow_transport::Stream>>() {
+        return crate::dialer::can_split_dialed_stream(&**stream);
+    }
+    false
+}
+
+fn try_split_transport<S: 'static>(inner: S) -> Option<meow_common::SplitConn> {
+    let mut slot = Some(inner);
+    let any: &mut dyn std::any::Any = &mut slot;
+    if let Some(tcp) = any.downcast_mut::<Option<tokio::net::TcpStream>>() {
+        let (r, w) = tcp.take()?.into_split();
+        return Some((Box::new(r), Box::new(w)));
+    }
+    if let Some(stream) = any.downcast_mut::<Option<Box<dyn meow_transport::Stream>>>() {
+        return crate::dialer::try_split_dialed_stream(stream.take()?);
+    }
+    None
+}
+
+/// Independent decrypt half returned when splitting [`SsFastStream`] or
+/// [`SsFastServerStream`]. Never touches write state (each direction owns its
+/// own driving task).
+pub(crate) struct SsFastReadHalf<R> {
+    inner: R,
+    dec: DecState,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for SsFastReadHalf<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        poll_decrypt(&mut this.dec, &mut this.inner, cx, buf)
+    }
+}
+
+/// Independent encrypt half returned when splitting [`SsFastStream`] or
+/// [`SsFastServerStream`]. Preserves downstream [`meow_common::WriteBytes`]
+/// slab recycling and 4-record bulk sizing across the split.
+pub(crate) struct SsFastWriteHalf<W> {
+    inner: W,
+    wb_view: Option<InnerWriteBytesView<W>>,
+    enc: EncState,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for SsFastWriteHalf<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        poll_encrypt_inner::<_, false>(&mut this.enc, &mut this.inner, this.wb_view, cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(flush_write_side(
+            &mut this.enc,
+            &mut this.inner,
+            this.wb_view,
+            cx
+        ))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(flush_write_side(
+            &mut this.enc,
+            &mut this.inner,
+            this.wb_view,
+            cx
+        ))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl<W: AsyncWrite + Unpin + Send> meow_common::ConnWriteHalf for SsFastWriteHalf<W> {
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        Some(SS_PREFERRED_BULK_WRITE)
+    }
+}
+
+impl<S: 'static> SsFastStream<S> {
+    pub(crate) fn can_split(&self) -> bool {
+        can_split_transport(&self.inner)
+    }
+
+    pub(crate) fn into_split(mut self) -> Option<meow_common::SplitConn> {
+        let (r, mut w) = try_split_transport(self.inner)?;
+        self.enc.parked_write_waker = None;
+        let wb_view: Option<InnerWriteBytesView<Box<dyn meow_common::ConnWriteHalf>>> =
+            if self.enc.wb_headroom.is_some() {
+                debug_assert!(
+                    w.write_bytes().is_some(),
+                    "splittable WriteBytes transport must preserve WriteBytes on its write half"
+                );
+                if w.write_bytes().is_some() {
+                    Some(|w: &mut Box<dyn meow_common::ConnWriteHalf>| w.write_bytes())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        Some((
+            Box::new(SsFastReadHalf {
+                inner: r,
+                dec: self.dec,
+            }),
+            Box::new(SsFastWriteHalf {
+                inner: w,
+                wb_view,
+                enc: self.enc,
+            }),
+        ))
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> meow_common::ProxyConn
     for SsFastServerStream<S>
 {
     fn preferred_bulk_write_size(&self) -> Option<usize> {
         Some(SS_PREFERRED_BULK_WRITE)
+    }
+
+    fn can_split(&self) -> bool {
+        self.handshaked && can_split_transport(&self.inner)
+    }
+
+    fn into_split(mut self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !self.handshaked {
+            return None;
+        }
+        let (r, w) = try_split_transport(self.inner)?;
+        self.enc.parked_write_waker = None;
+        Some((
+            Box::new(SsFastReadHalf {
+                inner: r,
+                dec: self.dec,
+            }),
+            Box::new(SsFastWriteHalf {
+                inner: w,
+                wb_view: None,
+                enc: self.enc,
+            }),
+        ))
     }
 }
 
@@ -3912,5 +4074,231 @@ mod tests {
         expected.extend_from_slice(small);
         expected.extend_from_slice(small);
         assert_eq!(decoded.concat(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ss_fast_client_and_server_split_full_duplex_over_tcp() {
+        use meow_common::ProxyConn as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cli_tcp, srv_tcp) = tokio::try_join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })
+        .unwrap();
+
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let dst = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx_c.generate_nonce(kind, &mut salt, true);
+
+        let mut cli = SsFastStream::new_with_write_bytes(
+            Box::new(cli_tcp) as Box<dyn meow_transport::Stream>,
+            kind,
+            KEY,
+            &salt,
+            ctx_c,
+            &dst,
+            None,
+        );
+        let mut srv = SsFastServerStream::new(srv_tcp, kind, KEY, ctx_s);
+
+        assert!(!srv.can_split(), "server cannot split before handshake");
+        assert!(cli.can_split(), "client over TcpStream is splittable");
+
+        cli.write_all(b"hello-before-split").await.unwrap();
+        cli.flush().await.unwrap();
+        assert_eq!(srv.handshake().await.unwrap(), dst);
+        let mut first = [0u8; 18];
+        srv.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"hello-before-split");
+        assert!(srv.can_split(), "server splittable after handshake");
+
+        let (mut cli_r, mut cli_w) = cli.into_split().expect("client split");
+        let (mut srv_r, mut srv_w) = Box::new(srv).into_split().expect("server split");
+        assert_eq!(
+            cli_w.preferred_bulk_write_size(),
+            Some(SS_PREFERRED_BULK_WRITE)
+        );
+        assert_eq!(
+            srv_w.preferred_bulk_write_size(),
+            Some(SS_PREFERRED_BULK_WRITE)
+        );
+
+        let up: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let dn: Vec<u8> = (0..256 * 1024).map(|i| ((i * 3) % 251) as u8).collect();
+        let up_exp = up.clone();
+        let dn_exp = dn.clone();
+
+        let t_cw = tokio::spawn(async move {
+            cli_w.write_all(&up).await.unwrap();
+            cli_w.shutdown().await.unwrap();
+        });
+        let t_sw = tokio::spawn(async move {
+            srv_w.write_all(&dn).await.unwrap();
+            srv_w.shutdown().await.unwrap();
+        });
+        let t_sr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            srv_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let t_cr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            cli_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        t_cw.await.unwrap();
+        t_sw.await.unwrap();
+        assert_eq!(t_sr.await.unwrap(), up_exp);
+        assert_eq!(t_cr.await.unwrap(), dn_exp);
+    }
+
+    #[tokio::test]
+    async fn ss_fast_stream_split_preserves_write_bytes_and_slab_pool_through_conn_stream() {
+        use std::sync::Mutex;
+
+        struct MockWbInner {
+            wire: Arc<Mutex<Vec<u8>>>,
+            pool: Arc<Mutex<Vec<BytesMut>>>,
+            wb_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl AsyncRead for MockWbInner {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for MockWbInner {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                panic!("split WriteBytes path must not fall back to poll_write");
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl meow_common::WriteBytes for MockWbInner {
+            fn poll_write_bytes(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                bytes: &mut Option<BytesMut>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(mut bm) = bytes.take() {
+                    assert_eq!(&bm[..7], &[0u8; 7]);
+                    self.wire.lock().unwrap().extend_from_slice(&bm[7..]);
+                    self.wb_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if bm.capacity() >= SS_WB_SLAB_CAP {
+                        bm.clear();
+                        self.pool.lock().unwrap().push(bm);
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            fn want_write_headroom(&self) -> usize {
+                7
+            }
+            fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+                let mut p = self.pool.lock().unwrap();
+                let idx = p.iter().rposition(|b| b.capacity() >= min_cap)?;
+                Some(p.swap_remove(idx))
+            }
+            fn recycles_write_bufs(&self) -> bool {
+                true
+            }
+        }
+        impl meow_common::ConnWriteHalf for MockWbInner {
+            fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+                Some(self)
+            }
+        }
+        impl meow_common::ProxyConn for MockWbInner {
+            fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+                Some(self)
+            }
+            fn can_split(&self) -> bool {
+                true
+            }
+            fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+                let rd = MockWbInner {
+                    wire: Arc::clone(&self.wire),
+                    pool: Arc::clone(&self.pool),
+                    wb_calls: Arc::clone(&self.wb_calls),
+                };
+                Some((Box::new(rd), self))
+            }
+        }
+
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let wb_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner_conn: Box<dyn meow_common::ProxyConn> = Box::new(MockWbInner {
+            wire: Arc::clone(&wire),
+            pool: Arc::clone(&pool),
+            wb_calls: Arc::clone(&wb_calls),
+        });
+        let dialed: Box<dyn meow_transport::Stream> =
+            Box::new(crate::dialer::ConnStream(inner_conn));
+
+        let kind = CipherKind::AES_128_GCM;
+        let ctx = Context::new_shared(ServerType::Local);
+        let dst = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx.generate_nonce(kind, &mut salt, true);
+
+        let stream = SsFastStream::new_with_write_bytes(
+            dialed,
+            kind,
+            KEY,
+            &salt,
+            ctx,
+            &dst,
+            Some(|s: &mut Box<dyn meow_transport::Stream>| {
+                crate::dialer::stream_write_bytes(&mut **s)
+            }),
+        );
+        assert!(stream.can_split());
+        let (_rd, mut wr) = stream.into_split().expect("must split");
+        assert_eq!(
+            wr.preferred_bulk_write_size(),
+            Some(SS_PREFERRED_BULK_WRITE)
+        );
+
+        let bulk = vec![0x5Au8; SS_PREFERRED_BULK_WRITE];
+        wr.write_all(&bulk).await.unwrap();
+        wr.write_all(&bulk).await.unwrap();
+        wr.shutdown().await.unwrap();
+
+        assert!(wb_calls.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        assert!(
+            !pool.lock().unwrap().is_empty(),
+            "recycled 64 KiB slab must return to pool across split WriteBytes"
+        );
+        let decoded = decode_wire(kind, KEY, &wire.lock().unwrap());
+        let mut expected = BytesMut::new();
+        dst.write_to_buf(&mut expected);
+        let mut want = expected.to_vec();
+        want.extend_from_slice(&bulk);
+        want.extend_from_slice(&bulk);
+        assert_eq!(decoded.concat(), want);
     }
 }

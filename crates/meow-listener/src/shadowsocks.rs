@@ -2,7 +2,7 @@
 //!
 //! Terminates SS encryption on an inbound TCP (and, with `udp: true`, UDP)
 //! flow, reads the SOCKS target address from the decrypted header, and hands
-//! the decrypted stream to the tunnel via [`route_inbound_tcp`]. Mirrors
+//! the decrypted stream to the tunnel via [`route_inbound_tcp`] / [`route_inbound_tcp_conn`]. Mirrors
 //! upstream mihomo's `type: shadowsocks` listener.
 //!
 //! The cipher codec is chosen per listener by the configured cipher:
@@ -32,7 +32,7 @@
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network, TcpKeepaliveConfig};
 use meow_proxy::shadowsocks_fast::{is_aead_v1, SsFastServerStream};
 use meow_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
-use meow_tunnel::{route_inbound_tcp, ResolvedTarget, Tunnel};
+use meow_tunnel::{route_inbound_tcp, route_inbound_tcp_conn, ResolvedTarget, Tunnel};
 use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::crypto::CipherKind;
@@ -481,8 +481,8 @@ impl ShadowsocksListener {
                         )
                         .await
                         {
-                            let mut conn: Box<dyn meow_common::ProxyConn> = Box::new(ss);
-                            route_inbound_tcp(tunnel.inner(), &mut conn, metadata, &[]).await;
+                            let conn: Box<dyn meow_common::ProxyConn> = Box::new(ss);
+                            route_inbound_tcp_conn(tunnel.inner(), conn, metadata, &[]).await;
                         }
                     }
                 }

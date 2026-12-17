@@ -513,12 +513,9 @@ const REALITY_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
 const REALITY_BULK_READ_AHEAD: usize = 68 * 1024;
 const REALITY_MAX_USELESS_RECORDS: u8 = 32;
 
-pub(crate) struct RealityTlsStream {
-    inner: Box<dyn Stream>,
+struct RealityReadState {
     read_key: RecordKey,
-    write_key: RecordKey,
     read_raw_passthrough: bool,
-    write_raw_passthrough: bool,
     bulk_read: bool,
     eof_alert: bool,
     read_failed: bool,
@@ -535,24 +532,13 @@ pub(crate) struct RealityTlsStream {
     grow_wire_buf: bool,
     plain_pos: usize,
     plain_end: usize,
-    /// Sealed ciphertext of the in-flight write batch; the bytes not yet
-    /// handed to the inner transport are `write_frame[write_pos..]`.
-    /// The buffer survives a completed drain — it is cleared in place and
-    /// its capacity reused by the next batch — so after the first write
-    /// the steady state seals without allocating.  Invariant: the buffer
-    /// is empty exactly when no write is pending.
-    write_frame: Vec<u8>,
-    write_pos: usize,
 }
 
-impl RealityTlsStream {
-    pub(crate) fn new(inner: Box<dyn Stream>, read_key: RecordKey, write_key: RecordKey) -> Self {
+impl RealityReadState {
+    fn new(read_key: RecordKey) -> Self {
         Self {
-            inner,
             read_key,
-            write_key,
             read_raw_passthrough: false,
-            write_raw_passthrough: false,
             bulk_read: false,
             eof_alert: false,
             read_failed: false,
@@ -564,12 +550,10 @@ impl RealityTlsStream {
             grow_wire_buf: false,
             plain_pos: 0,
             plain_end: 0,
-            write_frame: Vec::new(),
-            write_pos: 0,
         }
     }
 
-    pub(crate) fn enable_bulk_read(&mut self) -> bool {
+    fn enable_bulk_read(&mut self) -> bool {
         if self.read_raw_passthrough {
             return false;
         }
@@ -577,7 +561,7 @@ impl RealityTlsStream {
         true
     }
 
-    pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
+    fn enable_raw_read_passthrough(&mut self) -> bool {
         if self.bulk_read || self.read_failed {
             tracing::warn!(
                 "Reality TLS raw read switch refused: bulk read enabled or read stream poisoned"
@@ -587,25 +571,6 @@ impl RealityTlsStream {
         self.read_raw_passthrough = true;
         self.release_drained_wire_buf_for_raw();
         tracing::debug!("Reality TLS raw read passthrough enabled");
-        true
-    }
-
-    pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
-        // Undrained ciphertext does not block the switch: poll_write,
-        // poll_flush and poll_shutdown all drain the pending frame before
-        // any further byte reaches the transport, and the pending bytes
-        // are already-sealed records, so the wire order — the final TLS
-        // ciphertext first, the raw bytes after it — holds structurally
-        // (issue #974).
-        self.write_raw_passthrough = true;
-        if self.write_frame.is_empty() && self.write_frame.capacity() > 0 {
-            // Nothing left to drain: no drain will ever run again, so the
-            // scratch release in `drain_pending_write` cannot fire — drop
-            // the capacity here instead.  With ciphertext still pending
-            // the release happens when that drain completes.
-            self.write_frame = Vec::new();
-        }
-        tracing::debug!("Reality TLS raw write passthrough enabled");
         true
     }
 
@@ -685,8 +650,9 @@ impl RealityTlsStream {
         })
     }
 
-    fn poll_fill_wire(
+    fn poll_fill_wire<R: AsyncRead + Unpin>(
         &mut self,
+        inner: &mut R,
         cx: &mut Context<'_>,
         min_total: usize,
     ) -> Poll<io::Result<usize>> {
@@ -716,7 +682,7 @@ impl RealityTlsStream {
         }
 
         let mut rb = ReadBuf::new(&mut self.wire_buf[self.wire_end..]);
-        ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rb))?;
+        ready!(Pin::new(inner).poll_read(cx, &mut rb))?;
         let n = rb.filled().len();
         self.wire_end += n;
         if self.wire_end == self.wire_buf.len() && self.wire_buf.len() < REALITY_BULK_READ_AHEAD {
@@ -725,13 +691,251 @@ impl RealityTlsStream {
         Poll::Ready(Ok(n))
     }
 
-    fn drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_read<R: AsyncRead + Unpin>(
+        &mut self,
+        inner: &mut R,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let filled_before = buf.filled().len();
+        if self.drain_read_plain(buf)
+            && (!self.bulk_read || self.read_raw_passthrough || buf.remaining() == 0)
+        {
+            return Poll::Ready(Ok(()));
+        }
+        if buf.filled().len() > filled_before {
+            if self.pending_read_err.is_some() || self.read_failed || self.eof_alert {
+                return Poll::Ready(Ok(()));
+            }
+        } else {
+            if let Some(err) = self.pending_read_err.take() {
+                return Poll::Ready(Err(err));
+            }
+            if self.read_failed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Reality TLS: read stream poisoned by prior fatal error",
+                )));
+            }
+            if self.eof_alert {
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_raw_passthrough {
+                if self.drain_wire_raw(buf) {
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(inner).poll_read(cx, buf);
+            }
+        }
+
+        loop {
+            let have_plain = buf.filled().len() > filled_before;
+            let avail = self.wire_end - self.wire_pos;
+            if avail < 5 {
+                if have_plain {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = ready!(self.poll_fill_wire(inner, cx, 5))?;
+                if n == 0 {
+                    if self.wire_pos == self.wire_end {
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.poison_read();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Reality TLS: EOF mid record header",
+                    )));
+                }
+                continue;
+            }
+
+            let header = [
+                self.wire_buf[self.wire_pos],
+                self.wire_buf[self.wire_pos + 1],
+                self.wire_buf[self.wire_pos + 2],
+                self.wire_buf[self.wire_pos + 3],
+                self.wire_buf[self.wire_pos + 4],
+            ];
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            if len > 18 * 1024 {
+                return self.finish_or_stash_read_err(
+                    have_plain,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("TLS record too large: {len}"),
+                    ),
+                );
+            }
+            let record_total = 5 + len;
+            if avail < record_total {
+                if have_plain {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = ready!(self.poll_fill_wire(inner, cx, record_total))?;
+                if n == 0 {
+                    self.poison_read();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Reality TLS: EOF mid record body",
+                    )));
+                }
+                continue;
+            }
+
+            let body_start = self.wire_pos + 5;
+            let body_end = self.wire_pos + record_total;
+            self.wire_pos = body_end;
+            if header[0] == TLS_RECORD_CHANGE_CIPHER_SPEC {
+                if len != 1 || self.wire_buf[body_start] != 1 {
+                    return self.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Reality TLS: malformed post-handshake CCS record",
+                        ),
+                    );
+                }
+                if let Some(err) = self.tick_useless_record() {
+                    return self.finish_or_stash_read_err(have_plain, err);
+                }
+                continue;
+            }
+            if header[0] != TLS_RECORD_APPLICATION_DATA {
+                return self.finish_or_stash_read_err(
+                    have_plain,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Reality TLS: unexpected post-handshake record type {}",
+                            header[0]
+                        ),
+                    ),
+                );
+            }
+
+            let (inner_type, plain_len) = match self
+                .read_key
+                .open_in_place(&header, &mut self.wire_buf[body_start..body_end])
+            {
+                Ok(opened) => opened,
+                Err(e) => return self.finish_or_stash_read_err(have_plain, transport_io_error(e)),
+            };
+            match inner_type {
+                TLS_RECORD_APPLICATION_DATA => {
+                    if plain_len == 0 {
+                        if let Some(err) = self.tick_useless_record() {
+                            return self.finish_or_stash_read_err(have_plain, err);
+                        }
+                        continue;
+                    }
+                    self.useless_records = 0;
+                    let plain = &self.wire_buf[body_start..body_start + plain_len];
+                    let direct = plain_len.min(buf.remaining());
+                    buf.put_slice(&plain[..direct]);
+                    if direct < plain_len {
+                        self.plain_pos = body_start + direct;
+                        self.plain_end = body_start + plain_len;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if !self.bulk_read || buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                TLS_RECORD_ALERT => {
+                    let alert = &self.wire_buf[body_start..body_start + plain_len];
+                    if alert.len() == 2 && alert[1] == 0 {
+                        self.eof_alert = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if alert.len() == 2 && alert[1] == 90 {
+                        if let Some(err) = self.tick_useless_record() {
+                            return self.finish_or_stash_read_err(have_plain, err);
+                        }
+                        continue;
+                    }
+                    return self.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("Reality TLS: peer alert {alert:?}"),
+                        ),
+                    );
+                }
+                TLS_RECORD_HANDSHAKE => {
+                    if let Some(err) = self.tick_useless_record() {
+                        return self.finish_or_stash_read_err(have_plain, err);
+                    }
+                }
+                other => {
+                    return self.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Reality TLS: unexpected inner record type {other}"),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct RealityWriteState {
+    write_key: RecordKey,
+    write_raw_passthrough: bool,
+    /// Sealed ciphertext of the in-flight write batch; the bytes not yet
+    /// handed to the inner transport are `write_frame[write_pos..]`.
+    /// The buffer survives a completed drain — it is cleared in place and
+    /// its capacity reused by the next batch — so after the first write
+    /// the steady state seals without allocating. Invariant: the buffer
+    /// is empty exactly when no write is pending.
+    write_frame: Vec<u8>,
+    write_pos: usize,
+}
+
+impl RealityWriteState {
+    fn new(write_key: RecordKey) -> Self {
+        Self {
+            write_key,
+            write_raw_passthrough: false,
+            write_frame: Vec::new(),
+            write_pos: 0,
+        }
+    }
+
+    fn enable_raw_write_passthrough(&mut self) -> bool {
+        // Undrained ciphertext does not block the switch: poll_write,
+        // poll_flush and poll_shutdown all drain the pending frame before
+        // any further byte reaches the transport, and the pending bytes
+        // are already-sealed records, so the wire order — the final TLS
+        // ciphertext first, the raw bytes after it — holds structurally
+        // (issue #974).
+        self.write_raw_passthrough = true;
+        if self.write_frame.is_empty() && self.write_frame.capacity() > 0 {
+            // Nothing left to drain: no drain will ever run again, so the
+            // scratch release in `drain_pending_write` cannot fire — drop
+            // the capacity here instead. With ciphertext still pending
+            // the release happens when that drain completes.
+            self.write_frame = Vec::new();
+        }
+        tracing::debug!("Reality TLS raw write passthrough enabled");
+        true
+    }
+
+    fn drain_pending_write<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         if self.write_frame.is_empty() {
             return Poll::Ready(Ok(()));
         }
 
         while self.write_pos < self.write_frame.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_frame[self.write_pos..])? {
+            match Pin::new(&mut *inner).poll_write(cx, &self.write_frame[self.write_pos..])? {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(0) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -757,6 +961,184 @@ impl RealityTlsStream {
         }
         Poll::Ready(Ok(()))
     }
+
+    fn poll_write<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // Drain any in-flight record first. If the drain is still
+        // Pending, nothing from the incoming `buf` has been consumed —
+        // return Pending so the caller retries with the same buffer.
+        // If the drain completes, fall through to seal the new buffer
+        // rather than reporting the *old* record's length against the
+        // new buffer (AsyncWrite does not guarantee the same buffer is
+        // presented after a Pending).
+        if !self.write_frame.is_empty() {
+            match self.drain_pending_write(inner, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        if self.write_raw_passthrough {
+            return Pin::new(inner).poll_write(cx, buf);
+        }
+
+        // TLS records carry a u16 length: chunk large writes into
+        // standard 16 KiB records instead of letting the length field
+        // wrap (which would desynchronise the peer's TLS reader). Up to
+        // `MAX_WRITE_BATCH` of plaintext is sealed into one buffer.
+        let chunk_len = buf.len().min(MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(MAX_RECORD_PLAINTEXT);
+        // The frame is empty here (drained above), so this reserve only
+        // grows the scratch when a batch is the largest seen so far;
+        // same-size-or-smaller later writes seal into the existing
+        // capacity without allocating.
+        self.write_frame
+            .reserve(chunk_len + records * RECORD_OVERHEAD);
+        for record in buf[..chunk_len].chunks(MAX_RECORD_PLAINTEXT) {
+            self.write_key
+                .seal_into(&mut self.write_frame, TLS_RECORD_APPLICATION_DATA, record)
+                .map_err(transport_io_error)?;
+        }
+        debug_assert_eq!(self.write_pos, 0, "drained frame restarts at zero");
+        // The records are buffered; report chunk_len immediately whether
+        // or not the drain completes now. The next poll_write /
+        // poll_flush / poll_shutdown drains them. Returning Pending here
+        // would be unsafe: the sealed plaintext length would be reported
+        // against whatever buffer arrives on the next poll.
+        match self.drain_pending_write(inner, cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(chunk_len)),
+        }
+    }
+
+    fn poll_flush<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Poll::Ready(done) = self.drain_pending_write(inner, cx) {
+            done?;
+        } else {
+            return Poll::Pending;
+        }
+        Pin::new(inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Poll::Ready(done) = self.drain_pending_write(inner, cx) {
+            done?;
+        } else {
+            return Poll::Pending;
+        }
+        Pin::new(inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) struct RealityTlsStream {
+    inner: Box<dyn Stream>,
+    read: RealityReadState,
+    write: RealityWriteState,
+}
+
+pub(crate) struct RealityTlsReadHalf<R> {
+    inner: R,
+    state: RealityReadState,
+}
+
+pub(crate) struct RealityTlsWriteHalf<W> {
+    inner: W,
+    state: RealityWriteState,
+}
+
+impl RealityTlsStream {
+    pub(crate) fn new(inner: Box<dyn Stream>, read_key: RecordKey, write_key: RecordKey) -> Self {
+        Self {
+            inner,
+            read: RealityReadState::new(read_key),
+            write: RealityWriteState::new(write_key),
+        }
+    }
+
+    pub(crate) fn enable_bulk_read(&mut self) -> bool {
+        self.read.enable_bulk_read()
+    }
+
+    pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
+        self.read.enable_raw_read_passthrough()
+    }
+
+    pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
+        self.write.enable_raw_write_passthrough()
+    }
+
+    pub(crate) fn can_split(&self) -> bool {
+        crate::can_split_stream(&*self.inner)
+    }
+
+    pub(crate) fn into_split(self) -> std::result::Result<crate::SplitStream, Box<dyn Stream>> {
+        match crate::try_split_stream(self.inner) {
+            Ok((r, w)) => Ok((
+                Box::new(RealityTlsReadHalf {
+                    inner: r,
+                    state: self.read,
+                }),
+                Box::new(RealityTlsWriteHalf {
+                    inner: w,
+                    state: self.write,
+                }),
+            )),
+            Err(inner) => Err(Box::new(Self {
+                inner,
+                read: self.read,
+                write: self.write,
+            })),
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for RealityTlsReadHalf<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_read(&mut this.inner, cx, buf)
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for RealityTlsWriteHalf<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.state.poll_write(&mut this.inner, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_flush(&mut this.inner, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_shutdown(&mut this.inner, cx)
+    }
 }
 
 impl AsyncRead for RealityTlsStream {
@@ -766,267 +1148,28 @@ impl AsyncRead for RealityTlsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let filled_before = buf.filled().len();
-        if this.drain_read_plain(buf)
-            && (!this.bulk_read || this.read_raw_passthrough || buf.remaining() == 0)
-        {
-            return Poll::Ready(Ok(()));
-        }
-        if buf.filled().len() > filled_before {
-            if this.pending_read_err.is_some() || this.read_failed || this.eof_alert {
-                return Poll::Ready(Ok(()));
-            }
-        } else {
-            if let Some(err) = this.pending_read_err.take() {
-                return Poll::Ready(Err(err));
-            }
-            if this.read_failed {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Reality TLS: read stream poisoned by prior fatal error",
-                )));
-            }
-            if this.eof_alert {
-                return Poll::Ready(Ok(()));
-            }
-            if this.read_raw_passthrough {
-                if this.drain_wire_raw(buf) {
-                    return Poll::Ready(Ok(()));
-                }
-                return Pin::new(&mut this.inner).poll_read(cx, buf);
-            }
-        }
-
-        loop {
-            let have_plain = buf.filled().len() > filled_before;
-            let avail = this.wire_end - this.wire_pos;
-            if avail < 5 {
-                if have_plain {
-                    return Poll::Ready(Ok(()));
-                }
-                let n = ready!(this.poll_fill_wire(cx, 5))?;
-                if n == 0 {
-                    if this.wire_pos == this.wire_end {
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.poison_read();
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Reality TLS: EOF mid record header",
-                    )));
-                }
-                continue;
-            }
-
-            let header = [
-                this.wire_buf[this.wire_pos],
-                this.wire_buf[this.wire_pos + 1],
-                this.wire_buf[this.wire_pos + 2],
-                this.wire_buf[this.wire_pos + 3],
-                this.wire_buf[this.wire_pos + 4],
-            ];
-            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-            if len > 18 * 1024 {
-                return this.finish_or_stash_read_err(
-                    have_plain,
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("TLS record too large: {len}"),
-                    ),
-                );
-            }
-            let record_total = 5 + len;
-            if avail < record_total {
-                if have_plain {
-                    return Poll::Ready(Ok(()));
-                }
-                let n = ready!(this.poll_fill_wire(cx, record_total))?;
-                if n == 0 {
-                    this.poison_read();
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Reality TLS: EOF mid record body",
-                    )));
-                }
-                continue;
-            }
-
-            let body_start = this.wire_pos + 5;
-            let body_end = this.wire_pos + record_total;
-            this.wire_pos = body_end;
-            if header[0] == TLS_RECORD_CHANGE_CIPHER_SPEC {
-                if len != 1 || this.wire_buf[body_start] != 1 {
-                    return this.finish_or_stash_read_err(
-                        have_plain,
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Reality TLS: malformed post-handshake CCS record",
-                        ),
-                    );
-                }
-                if let Some(err) = this.tick_useless_record() {
-                    return this.finish_or_stash_read_err(have_plain, err);
-                }
-                continue;
-            }
-            if header[0] != TLS_RECORD_APPLICATION_DATA {
-                return this.finish_or_stash_read_err(
-                    have_plain,
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Reality TLS: unexpected post-handshake record type {}",
-                            header[0]
-                        ),
-                    ),
-                );
-            }
-
-            let (inner_type, plain_len) = match this
-                .read_key
-                .open_in_place(&header, &mut this.wire_buf[body_start..body_end])
-            {
-                Ok(opened) => opened,
-                Err(e) => return this.finish_or_stash_read_err(have_plain, transport_io_error(e)),
-            };
-            match inner_type {
-                TLS_RECORD_APPLICATION_DATA => {
-                    if plain_len == 0 {
-                        if let Some(err) = this.tick_useless_record() {
-                            return this.finish_or_stash_read_err(have_plain, err);
-                        }
-                        continue;
-                    }
-                    this.useless_records = 0;
-                    let plain = &this.wire_buf[body_start..body_start + plain_len];
-                    let direct = plain_len.min(buf.remaining());
-                    buf.put_slice(&plain[..direct]);
-                    if direct < plain_len {
-                        this.plain_pos = body_start + direct;
-                        this.plain_end = body_start + plain_len;
-                        return Poll::Ready(Ok(()));
-                    }
-                    if !this.bulk_read || buf.remaining() == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                TLS_RECORD_ALERT => {
-                    let alert = &this.wire_buf[body_start..body_start + plain_len];
-                    if alert.len() == 2 && alert[1] == 0 {
-                        this.eof_alert = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    if alert.len() == 2 && alert[1] == 90 {
-                        if let Some(err) = this.tick_useless_record() {
-                            return this.finish_or_stash_read_err(have_plain, err);
-                        }
-                        continue;
-                    }
-                    return this.finish_or_stash_read_err(
-                        have_plain,
-                        io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            format!("Reality TLS: peer alert {alert:?}"),
-                        ),
-                    );
-                }
-                TLS_RECORD_HANDSHAKE => {
-                    if let Some(err) = this.tick_useless_record() {
-                        return this.finish_or_stash_read_err(have_plain, err);
-                    }
-                }
-                other => {
-                    return this.finish_or_stash_read_err(
-                        have_plain,
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Reality TLS: unexpected inner record type {other}"),
-                        ),
-                    );
-                }
-            }
-        }
+        this.read.poll_read(&mut this.inner, cx, buf)
     }
 }
 
 impl AsyncWrite for RealityTlsStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        // Drain any in-flight record first.  If the drain is still
-        // Pending, nothing from the incoming `buf` has been consumed —
-        // return Pending so the caller retries with the same buffer.
-        // If the drain completes, fall through to seal the new buffer
-        // rather than reporting the *old* record's length against the
-        // new buffer (AsyncWrite does not guarantee the same buffer is
-        // presented after a Pending).
-        if !self.write_frame.is_empty() {
-            match self.drain_pending_write(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {} // drained — fall through
-            }
-        }
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        if self.write_raw_passthrough {
-            return Pin::new(&mut self.inner).poll_write(cx, buf);
-        }
-
-        // TLS records carry a u16 length: chunk large writes into
-        // standard 16 KiB records instead of letting the length field
-        // wrap (which would desynchronise the peer's TLS reader).  Up to
-        // `MAX_WRITE_BATCH` of plaintext is sealed into one buffer.
-        let chunk_len = buf.len().min(MAX_WRITE_BATCH);
-        let records = chunk_len.div_ceil(MAX_RECORD_PLAINTEXT);
-        // The frame is empty here (drained above), so this reserve only
-        // grows the scratch when a batch is the largest seen so far;
-        // same-size-or-smaller later writes seal into the existing
-        // capacity without allocating.
-        let this = self.as_mut().get_mut();
-        this.write_frame
-            .reserve(chunk_len + records * RECORD_OVERHEAD);
-        for record in buf[..chunk_len].chunks(MAX_RECORD_PLAINTEXT) {
-            this.write_key
-                .seal_into(&mut this.write_frame, TLS_RECORD_APPLICATION_DATA, record)
-                .map_err(transport_io_error)?;
-        }
-        debug_assert_eq!(self.write_pos, 0, "drained frame restarts at zero");
-        // The records are buffered; report chunk_len immediately whether
-        // or not the drain completes now.  The next poll_write /
-        // poll_flush / poll_shutdown drains them.  Returning Pending here
-        // would be unsafe: the sealed plaintext length would be reported
-        // against whatever buffer arrives on the next poll.
-        match self.drain_pending_write(cx) {
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            _ => Poll::Ready(Ok(chunk_len)),
-        }
+        let this = self.get_mut();
+        this.write.poll_write(&mut this.inner, cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if let Poll::Ready(done) = self.drain_pending_write(cx) {
-            done?;
-        } else {
-            return Poll::Pending;
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.write.poll_flush(&mut this.inner, cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if let Poll::Ready(done) = self.drain_pending_write(cx) {
-            done?;
-        } else {
-            return Poll::Pending;
-        }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.write.poll_shutdown(&mut this.inner, cx)
     }
 }
 
@@ -2966,7 +3109,7 @@ mod tests {
 
         // The pending record is buffered (not fully drained).
         assert!(
-            !stream.write_frame.is_empty(),
+            !stream.write.write_frame.is_empty(),
             "record buffered after Pending drain"
         );
 
@@ -2981,7 +3124,7 @@ mod tests {
         // The pending record from the second write should also be
         // drainable (inner accepts everything now).
         assert!(
-            stream.write_frame.is_empty(),
+            stream.write.write_frame.is_empty(),
             "second record drained on this call"
         );
     }
@@ -3078,7 +3221,7 @@ mod tests {
             assert_eq!(n, tls_plaintext.len());
         });
         assert!(
-            !stream.write_frame.is_empty(),
+            !stream.write.write_frame.is_empty(),
             "ciphertext must still be pending after the partial drain"
         );
         assert_eq!(
@@ -3162,9 +3305,12 @@ mod tests {
             stream.write_all(&[0xAA; 1000]).await.unwrap();
             stream.flush().await.unwrap();
         });
-        assert!(stream.write_frame.is_empty(), "drain clears the frame");
-        let capacity = stream.write_frame.capacity();
-        let ptr = stream.write_frame.as_ptr();
+        assert!(
+            stream.write.write_frame.is_empty(),
+            "drain clears the frame"
+        );
+        let capacity = stream.write.write_frame.capacity();
+        let ptr = stream.write.write_frame.as_ptr();
         assert!(
             capacity >= 1000 + RECORD_OVERHEAD,
             "scratch keeps batch capacity"
@@ -3177,11 +3323,15 @@ mod tests {
             stream.flush().await.unwrap();
         });
         assert_eq!(
-            stream.write_frame.capacity(),
+            stream.write.write_frame.capacity(),
             capacity,
             "capacity unchanged"
         );
-        assert_eq!(stream.write_frame.as_ptr(), ptr, "same allocation reused");
+        assert_eq!(
+            stream.write.write_frame.as_ptr(),
+            ptr,
+            "same allocation reused"
+        );
 
         // After the DIRECT switch and the final drain the scratch is
         // released — a raw stream must not pin batch-sized capacity.
@@ -3191,7 +3341,7 @@ mod tests {
             stream.flush().await.unwrap();
         });
         assert_eq!(
-            stream.write_frame.capacity(),
+            stream.write.write_frame.capacity(),
             0,
             "DIRECT releases the write scratch"
         );
@@ -3225,7 +3375,7 @@ mod tests {
         stream.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"ab");
         assert!(
-            stream.wire_buf.capacity() > 0,
+            stream.read.wire_buf.capacity() > 0,
             "the opened record must keep leftover plaintext in wire_buf"
         );
 
@@ -3238,7 +3388,7 @@ mod tests {
         stream.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, raw_bytes);
         assert_eq!(
-            stream.wire_buf.capacity(),
+            stream.read.wire_buf.capacity(),
             0,
             "raw read mode must release wire_buf once plaintext and raw bytes drain"
         );
@@ -4624,7 +4774,7 @@ mod tests {
             got.extend_from_slice(&buf[..n]);
         }
         assert_eq!(got, expected);
-        assert_eq!(stream.wire_buf.len(), REALITY_BULK_READ_AHEAD);
+        assert_eq!(stream.read.wire_buf.len(), REALITY_BULK_READ_AHEAD);
     }
 
     #[tokio::test]
@@ -4802,10 +4952,133 @@ mod tests {
         assert!(Pin::new(&mut stream)
             .poll_read(&mut cx, &mut rb)
             .is_pending());
-        assert_eq!(stream.wire_pos, small_len);
-        assert_eq!(stream.wire_end, small_len + split);
+        assert_eq!(stream.read.wire_pos, small_len);
+        assert_eq!(stream.read.wire_end, small_len + split);
 
         assert!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb).is_ready());
         assert_eq!(rb.filled(), big_plain.as_slice());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reality_tls_stream_split_full_duplex_and_partial_handoff() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cli_tcp, srv_tcp) = tokio::try_join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })
+        .unwrap();
+
+        let c2s = [0x61u8; 32];
+        let s2c = [0x62u8; 32];
+        let mut cli = RealityTlsStream::new(
+            Box::new(cli_tcp),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &s2c),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &c2s),
+        );
+        let mut srv = RealityTlsStream::new(
+            Box::new(srv_tcp),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &c2s),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &s2c),
+        );
+        cli.enable_bulk_read();
+        srv.enable_bulk_read();
+
+        // Prime a partial-plaintext handoff on `cli`: server seals 16 bytes,
+        // client reads only 4 so 12 bytes remain inside `cli.read.wire_buf`.
+        srv.write_all(b"0123456789abcdef").await.unwrap();
+        srv.flush().await.unwrap();
+        let mut head = [0u8; 4];
+        cli.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"0123");
+        assert!(cli.read.plain_pos < cli.read.plain_end);
+
+        let cli_box: Box<dyn Stream> = Box::new(cli);
+        let srv_box: Box<dyn Stream> = Box::new(srv);
+        assert!(crate::can_split_stream(&*cli_box));
+        assert!(crate::can_split_stream(&*srv_box));
+
+        let (mut cli_r, mut cli_w) = crate::try_split_stream(cli_box).ok().unwrap();
+        let (mut srv_r, mut srv_w) = crate::try_split_stream(srv_box).ok().unwrap();
+
+        // Remainder of the pre-split record arrives first on `cli_r`.
+        let mut tail = [0u8; 12];
+        cli_r.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"456789abcdef");
+
+        let up_payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let dn_payload: Vec<u8> = (0..128 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
+        let up_expected = up_payload.clone();
+        let dn_expected = dn_payload.clone();
+
+        let t_cw = tokio::spawn(async move {
+            cli_w.write_all(&up_payload).await.unwrap();
+            cli_w.shutdown().await.unwrap();
+        });
+        let t_sw = tokio::spawn(async move {
+            srv_w.write_all(&dn_payload).await.unwrap();
+            srv_w.shutdown().await.unwrap();
+        });
+        let t_sr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            srv_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let t_cr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            cli_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        t_cw.await.unwrap();
+        t_sw.await.unwrap();
+        assert_eq!(t_sr.await.unwrap(), up_expected);
+        assert_eq!(t_cr.await.unwrap(), dn_expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reality_tls_stream_split_raw_passthrough() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cli_tcp, srv_tcp) = tokio::try_join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })
+        .unwrap();
+
+        let secret = [0x63u8; 32];
+        let mut cli = RealityTlsStream::new(
+            Box::new(cli_tcp),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        let mut srv = RealityTlsStream::new(
+            Box::new(srv_tcp),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        assert!(cli.enable_raw_read_passthrough());
+        assert!(cli.enable_raw_write_passthrough());
+        assert!(srv.enable_raw_read_passthrough());
+        assert!(srv.enable_raw_write_passthrough());
+
+        let (mut cli_r, mut cli_w) = crate::try_split_stream(Box::new(cli)).ok().unwrap();
+        let (mut srv_r, mut srv_w) = crate::try_split_stream(Box::new(srv)).ok().unwrap();
+
+        let msg = vec![0xABu8; 64 * 1024];
+        let msg_clone = msg.clone();
+        let w = tokio::spawn(async move {
+            cli_w.write_all(&msg_clone).await.unwrap();
+            cli_w.shutdown().await.unwrap();
+        });
+        let echo = tokio::spawn(async move {
+            let mut got = Vec::new();
+            srv_r.read_to_end(&mut got).await.unwrap();
+            srv_w.write_all(&got).await.unwrap();
+            srv_w.shutdown().await.unwrap();
+        });
+        let mut back = Vec::new();
+        cli_r.read_to_end(&mut back).await.unwrap();
+        w.await.unwrap();
+        echo.await.unwrap();
+        assert_eq!(back, msg);
     }
 }

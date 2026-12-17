@@ -1050,7 +1050,7 @@ pub(super) fn watch_front_hop(
     let carrier = health.carrier(&target).as_deref() == Some(member.name());
     Box::new(FrontHopConn {
         conn,
-        pending: Some(PendingVerdict {
+        pending: FrontHopVerdict(Some(PendingVerdict {
             group: SmolStr::new(group),
             health: Arc::clone(health),
             target,
@@ -1059,7 +1059,7 @@ pub(super) fn watch_front_hop(
             last_resort: crate::dialer::front_hop_last_resort(),
             wrote: false,
             shut: false,
-        }),
+        })),
     })
 }
 
@@ -1106,9 +1106,12 @@ pub(crate) fn carrier_changed(
 /// ([`note_front_hop_member`]).
 struct FrontHopConn {
     conn: Box<dyn ProxyConn>,
-    /// `None` once the verdict is in.
-    pending: Option<PendingVerdict>,
+    /// `None` once the verdict is in. Held in a separate `Drop` guard so
+    /// [`ProxyConn::into_split`] can move `conn` out once settled.
+    pending: FrontHopVerdict,
 }
+
+struct FrontHopVerdict(Option<PendingVerdict>);
 
 struct PendingVerdict {
     group: SmolStr,
@@ -1124,10 +1127,10 @@ struct PendingVerdict {
     shut: bool,
 }
 
-impl FrontHopConn {
+impl FrontHopVerdict {
     /// Settle the verdict: reached, or failed for the reason given.
     fn settle(&mut self, failure: Option<&'static str>) {
-        let Some(verdict) = self.pending.take() else {
+        let Some(verdict) = self.0.take() else {
             return;
         };
         let member = verdict.member.name();
@@ -1164,10 +1167,35 @@ impl FrontHopConn {
             );
         }
     }
+}
+
+impl Drop for FrontHopVerdict {
+    /// A stream that the dial's deadline drops with the chained request
+    /// unanswered fails like EOF before a reply: a front member that
+    /// black-holes the server's port shows only so while the chained
+    /// protocol's handshake waits. Any other drop before a reply, such as a
+    /// client giving up, says nothing about the member. The deadline is read
+    /// where the stream is dropped: a dial that returned left it behind, so
+    /// the end of a relay never counts.
+    fn drop(&mut self) {
+        let unanswered = self.0.as_ref().is_some_and(|v| v.wrote && !v.shut);
+        if unanswered
+            && meow_common::dial::dial_deadline()
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            self.settle(Some(failure_reason("timed out")));
+        }
+    }
+}
+
+impl FrontHopConn {
+    fn settle(&mut self, failure: Option<&'static str>) {
+        self.pending.settle(failure);
+    }
 
     /// Settle a write: an error before the first byte read is a failure.
     fn on_write(&mut self, poll: &Poll<io::Result<usize>>) {
-        let Some(verdict) = self.pending.as_mut() else {
+        let Some(verdict) = self.pending.0.as_mut() else {
             return;
         };
         match poll {
@@ -1188,7 +1216,7 @@ impl AsyncRead for FrontHopConn {
         let capacity = buf.remaining();
         let before = buf.filled().len();
         let poll = Pin::new(&mut this.conn).poll_read(cx, buf);
-        if let (Some(verdict), Poll::Ready(result)) = (&this.pending, &poll) {
+        if let (Some(verdict), Poll::Ready(result)) = (&this.pending.0, &poll) {
             let read = buf.filled().len() - before;
             let judged = verdict.wrote && !verdict.shut;
             match result {
@@ -1196,7 +1224,7 @@ impl AsyncRead for FrontHopConn {
                 Ok(()) if capacity == 0 => {}
                 Ok(()) if judged => this.settle(Some(CLOSED_BEFORE_REPLY)),
                 Err(e) if judged => this.settle(Some(failure_reason(&e.to_string()))),
-                Ok(()) | Err(_) => this.pending = None,
+                Ok(()) | Err(_) => this.pending.0 = None,
             }
         }
         poll
@@ -1236,35 +1264,27 @@ impl AsyncWrite for FrontHopConn {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some(verdict) = this.pending.as_mut() {
+        if let Some(verdict) = this.pending.0.as_mut() {
             verdict.shut = true;
         }
         Pin::new(&mut this.conn).poll_shutdown(cx)
     }
 }
 
-impl Drop for FrontHopConn {
-    /// A stream that the dial's deadline drops with the chained request
-    /// unanswered fails like EOF before a reply: a front member that
-    /// black-holes the server's port shows only so while the chained
-    /// protocol's handshake waits. Any other drop before a reply, such as a
-    /// client giving up, says nothing about the member. The deadline is read
-    /// where the stream is dropped: a dial that returned left it behind, so
-    /// the end of a relay never counts.
-    fn drop(&mut self) {
-        let unanswered = self.pending.as_ref().is_some_and(|v| v.wrote && !v.shut);
-        if unanswered
-            && meow_common::dial::dial_deadline()
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
-            self.settle(Some(failure_reason("timed out")));
-        }
-    }
-}
-
 impl ProxyConn for FrontHopConn {
     fn remote_destination(&self) -> String {
         self.conn.remote_destination()
+    }
+
+    fn can_split(&self) -> bool {
+        self.pending.0.is_none() && self.conn.can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !self.can_split() {
+            return None;
+        }
+        self.conn.into_split()
     }
 }
 

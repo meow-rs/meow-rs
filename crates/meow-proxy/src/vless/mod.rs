@@ -36,5 +36,5 @@ pub mod inbound {
         read_vless_request, VlessRequest, VlessRequestCommand, VlessRequestError,
         XTLS_RPRX_VISION_FLOW,
     };
-    pub use super::vision::server::{VisionServerConn, VisionServerMode};
+    pub use super::vision::server::{VisionRawSwitchCounters, VisionServerConn, VisionServerMode};
 }

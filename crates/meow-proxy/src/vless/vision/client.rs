@@ -467,7 +467,21 @@ impl AsyncWrite for VisionConn {
 
 impl Unpin for VisionConn {}
 
-impl ProxyConn for VisionConn {}
+impl ProxyConn for VisionConn {
+    fn can_split(&self) -> bool {
+        self.reader.phase() == PaddingReadPhase::Through
+            && !self.write_padding
+            && self.write_pending.is_none()
+            && self.inner.can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !self.can_split() {
+            return None;
+        }
+        Box::new(self.inner).into_split()
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1946,37 +1946,17 @@ impl AsyncRead for Stream {
     }
 }
 
-/// `Arc<Stream>` as a relay-facing conn. `Clone` copies only the stream
-/// reference: every handle owns independent read/write/flush/shutdown
-/// operation state.
-pub struct StreamIo {
-    stream: Arc<Stream>,
-    read: ReadHandleState,
+#[derive(Default)]
+struct WriteHalfState {
     write: WriteHandleState,
     flush: FlushHandleState,
     shutdown: ShutdownHandleState,
 }
 
-impl StreamIo {
-    pub fn new(stream: Arc<Stream>) -> Self {
-        let read = ReadHandleState::new(Arc::clone(&stream.readiness));
-        Self {
-            stream,
-            read,
-            write: WriteHandleState::default(),
-            flush: FlushHandleState::default(),
-            shutdown: ShutdownHandleState::default(),
-        }
-    }
-
-    pub fn stream(&self) -> &Arc<Stream> {
-        &self.stream
-    }
-
-    /// State-handle write poll: registrations belong to this `StreamIo`
-    /// clone, never to the shared stream or to another clone.
-    pub fn poll_write_data(
+impl WriteHalfState {
+    fn poll_write_data(
         &mut self,
+        stream: &Stream,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
@@ -1984,10 +1964,10 @@ impl StreamIo {
             return Poll::Ready(Ok(0));
         }
         let len = buf.len().min(MAX_FRAME_PAYLOAD);
-        let write_state = &self.stream.write_state;
-        let writer = &self.stream.writer;
-        let owner_key = self.stream.write_owner_key();
-        let stream_id = self.stream.id;
+        let write_state = &stream.write_state;
+        let writer = &stream.writer;
+        let owner_key = stream.write_owner_key();
+        let stream_id = stream.id;
         let result = poll_borrowed_write_with(
             write_state,
             writer,
@@ -2013,20 +1993,17 @@ impl StreamIo {
         result
     }
 
-    pub fn poll_write_bytes_data(
+    fn poll_write_bytes_data(
         &mut self,
+        stream: &Stream,
         cx: &mut Context<'_>,
         bytes: &mut Option<BytesMut>,
     ) -> Poll<std::io::Result<()>> {
-        let write_state = &self.stream.write_state;
-        let writer = &self.stream.writer;
-        let owner_key = self.stream.write_owner_key();
-        let stream_id = self.stream.id;
         let result = poll_write_bytes_with_handle(
-            write_state,
-            writer,
-            owner_key,
-            stream_id,
+            &stream.write_state,
+            &stream.writer,
+            stream.write_owner_key(),
+            stream.id,
             cx,
             bytes,
             &mut self.write,
@@ -2037,26 +2014,88 @@ impl StreamIo {
         result
     }
 
-    pub fn poll_flush_data(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush_data(
+        &mut self,
+        stream: &Stream,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
         if self.flush.completion.is_none() {
             self.write.clear();
         }
-        poll_flush_data_core(
-            &self.stream.write_state,
-            &self.stream.writer,
-            cx,
-            &mut self.flush,
+        poll_flush_data_core(&stream.write_state, &stream.writer, cx, &mut self.flush)
+    }
+
+    fn poll_shutdown_data(
+        &mut self,
+        stream: &Stream,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        stream.close();
+        poll_shutdown_data_core(&stream.write_state, &stream.writer, cx, &mut self.shutdown)
+    }
+}
+
+/// `Arc<Stream>` as a relay-facing conn. `Clone` copies only the stream
+/// reference: every handle owns independent read/write/flush/shutdown
+/// operation state.
+pub struct StreamIo {
+    stream: Arc<Stream>,
+    read: ReadHandleState,
+    write: WriteHalfState,
+}
+
+impl StreamIo {
+    pub fn new(stream: Arc<Stream>) -> Self {
+        let read = ReadHandleState::new(Arc::clone(&stream.readiness));
+        Self {
+            stream,
+            read,
+            write: WriteHalfState::default(),
+        }
+    }
+
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+
+    /// State-handle write poll: registrations belong to this `StreamIo`
+    /// clone, never to the shared stream or to another clone.
+    pub fn poll_write_data(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.write.poll_write_data(&self.stream, cx, buf)
+    }
+
+    pub fn poll_write_bytes_data(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<std::io::Result<()>> {
+        self.write.poll_write_bytes_data(&self.stream, cx, bytes)
+    }
+
+    pub fn poll_flush_data(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.write.poll_flush_data(&self.stream, cx)
+    }
+
+    pub fn into_split(self) -> (StreamReadHalf, StreamWriteHalf) {
+        let read_stream = Arc::clone(&self.stream);
+        (
+            StreamReadHalf {
+                stream: read_stream,
+                read: self.read,
+            },
+            StreamWriteHalf {
+                stream: self.stream,
+                state: self.write,
+            },
         )
     }
 
     pub fn poll_shutdown_data(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.stream.close();
-        poll_shutdown_data_core(
-            &self.stream.write_state,
-            &self.stream.writer,
-            cx,
-            &mut self.shutdown,
-        )
+        self.write.poll_shutdown_data(&self.stream, cx)
     }
 }
 
@@ -2106,7 +2145,6 @@ impl AsyncWrite for StreamIo {
     }
 }
 
-/// The owned-`Bytes` write path the tunnel relay probes for.
 impl meow_common::WriteBytes for StreamIo {
     fn poll_write_bytes(
         self: Pin<&mut Self>,
@@ -2130,6 +2168,98 @@ impl meow_common::WriteBytes for StreamIo {
 /// relay must never splice a muxed logical flow), `write_bytes` exposes
 /// the headroom path above so inbound TCP relays batch zero-copy.
 impl meow_common::ProxyConn for StreamIo {
+    fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+        Some(self)
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        let (r, w) = (*self).into_split();
+        Some((Box::new(r), Box::new(w)))
+    }
+}
+
+pub struct StreamReadHalf {
+    stream: Arc<Stream>,
+    read: ReadHandleState,
+}
+
+impl AsyncRead for StreamReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        poll_borrowed_read(
+            &this.stream.reader,
+            &this.stream.readiness,
+            cx,
+            buf,
+            &mut this.read,
+        )
+    }
+}
+
+pub struct StreamWriteHalf {
+    stream: Arc<Stream>,
+    state: WriteHalfState,
+}
+
+impl StreamWriteHalf {
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+}
+
+impl AsyncWrite for StreamWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.state.poll_write_data(&this.stream, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_flush_data(&this.stream, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_shutdown_data(&this.stream, cx)
+    }
+}
+
+impl meow_common::WriteBytes for StreamWriteHalf {
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.state.poll_write_bytes_data(&this.stream, cx, bytes)
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.stream.want_write_headroom()
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.stream.take_write_buf(min_cap)
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
+}
+
+impl meow_common::ConnWriteHalf for StreamWriteHalf {
     fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
         Some(self)
     }
@@ -3465,5 +3595,71 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stream_io_into_split_concurrent_rw_and_write_bytes_slab_pool() {
+        use meow_common::ProxyConn as _;
+
+        let (writer, mut rx) = StreamWriter::channel();
+        let (reader_tx, reader_rx) = mpsc::unbounded_channel();
+        let (stream, _) = Stream::new(1, StreamReader::new(1, reader_rx), writer);
+        let stream = Arc::new(stream);
+        let io = Box::new(StreamIo::new(Arc::clone(&stream)));
+        assert!(io.can_split());
+        let (mut rd, mut wr) = io.into_split().expect("StreamIo must split");
+
+        let headroom = {
+            let wb = wr
+                .write_bytes()
+                .expect("StreamWriteHalf exposes WriteBytes");
+            assert_eq!(wb.want_write_headroom(), HEADER_OVERHEAD_SIZE);
+            assert!(wb.recycles_write_bufs());
+            wb.want_write_headroom()
+        };
+
+        let recycled = BytesMut::with_capacity(64 * 1024);
+        let recycled_ptr = recycled.as_ptr();
+        assert!(stream.writer.recycle_write_bufs(&mut vec![recycled]));
+        let mut slot_buf = wr
+            .write_bytes()
+            .unwrap()
+            .take_write_buf(64 * 1024)
+            .expect("recycled slab returned");
+        assert_eq!(slot_buf.as_ptr(), recycled_ptr);
+
+        slot_buf.resize(headroom, 0);
+        slot_buf.extend_from_slice(b"hello-split-wb");
+        let payload_ptr = slot_buf[headroom..].as_ptr();
+        let mut slot = Some(slot_buf);
+        let write_task = tokio::spawn(async move {
+            std::future::poll_fn(|cx| {
+                let wb = wr.write_bytes().unwrap();
+                Pin::new(wb).poll_write_bytes(cx, &mut slot)
+            })
+            .await
+            .unwrap();
+            assert!(slot.is_none());
+        });
+
+        let read_task = tokio::spawn(async move {
+            let mut got = [0u8; 11];
+            rd.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        reader_tx
+            .send(Bytes::from_static(b"reply-split").into())
+            .unwrap();
+        match rx.recv().await.expect("queued write request") {
+            WriteRequest::Wire { wire, .. } => {
+                assert_eq!(&wire[HEADER_OVERHEAD_SIZE..], b"hello-split-wb");
+                assert_eq!(wire[HEADER_OVERHEAD_SIZE..].as_ptr(), payload_ptr);
+            }
+            _ => panic!("expected contiguous Wire frame"),
+        }
+
+        write_task.await.unwrap();
+        assert_eq!(&read_task.await.unwrap(), b"reply-split");
     }
 }

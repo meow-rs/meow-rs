@@ -1264,9 +1264,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<S> {
+trait SsConnInnerSplit {
+    fn can_split_inner(&self) -> bool {
+        false
+    }
+
+    fn into_split_inner(self) -> Option<meow_common::SplitConn>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+impl<S: 'static> SsConnInnerSplit for crate::shadowsocks_fast::SsFastStream<S> {
+    fn can_split_inner(&self) -> bool {
+        self.can_split()
+    }
+
+    fn into_split_inner(self) -> Option<meow_common::SplitConn> {
+        self.into_split()
+    }
+}
+
+impl<S> SsConnInnerSplit for ProxyClientStream<S> {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + SsConnInnerSplit + 'static> ProxyConn
+    for SsConn<S>
+{
     fn preferred_bulk_write_size(&self) -> Option<usize> {
         self.preferred_bulk_write
+    }
+
+    fn can_split(&self) -> bool {
+        matches!(self.header, HeaderState::Done) && self.inner.can_split_inner()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !matches!(self.header, HeaderState::Done) {
+            return None;
+        }
+        self.inner.into_split_inner()
     }
 }
 

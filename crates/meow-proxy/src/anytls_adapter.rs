@@ -18,7 +18,9 @@ use std::task::{Context, Poll};
 
 use anytls_rs::client::{Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR};
 use anytls_rs::padding::PaddingFactory;
-use anytls_rs::session::{Session, Stream as AnytlsStream, StreamIo};
+use anytls_rs::session::{
+    Session, Stream as AnytlsStream, StreamIo, StreamReadHalf, StreamWriteHalf,
+};
 use anytls_rs::{AsyncStream, SyncStream, TlsConnect, TlsConnectFuture};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -29,8 +31,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
-    Result, WriteBytes,
+    AdapterType, ConnWriteHalf, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
+    ProxyPacketConn, Result, SplitConn, WriteBytes,
 };
 
 use crate::certificate_pin::parse_cert_pin;
@@ -378,14 +380,11 @@ fn anytls_tcp_destination(metadata: &Metadata) -> Result<String> {
         .ok_or_else(|| MeowError::Proxy("anytls dial: missing destination host and IP".to_string()))
 }
 
-/// Bridge a pooled (or unpooled) AnyTLS stream into a `ProxyConn`.
-///
-/// The upstream `Stream` impls `AsyncRead`/`AsyncWrite` on `Pin<&mut Self>`,
-/// but the client hands us an `Arc<Stream>` — we can never obtain `&mut Stream`.
-/// So we re-implement the traits against its public reader and
-/// cancellation-safe writer-channel APIs.
-struct AnytlsConn {
-    stream: StreamIo,
+/// Lifecycle guard for an AnyTLS outbound stream. Stored inline on
+/// [`AnytlsConn`] and promoted to `Arc` on [`ProxyConn::into_split`] so
+/// stream FIN and owned-session teardown run only after both halves drop.
+struct AnytlsConnGuard {
+    stream: Arc<AnytlsStream>,
     /// Owned (unpooled) session only — closed on Drop. The pooled path
     /// must not clone `PooledStream::session()`; that handle would
     /// outlive exclusive checkout (issue #1015).
@@ -400,37 +399,7 @@ struct AnytlsConn {
     session_owned: bool,
 }
 
-impl AnytlsConn {
-    #[cfg(test)]
-    fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
-        Self {
-            stream: StreamIo::new(stream),
-            session: Some(session),
-            pooled: Mutex::new(None),
-            session_owned: false,
-        }
-    }
-
-    fn from_pooled(pooled: PooledStream) -> Self {
-        Self {
-            stream: StreamIo::new(Arc::clone(pooled.stream())),
-            session: None,
-            pooled: Mutex::new(Some(pooled)),
-            session_owned: false,
-        }
-    }
-
-    /// Construct a conn that owns its session outright (relay `connect_over`
-    /// path — the session is deliberately unpooled).
-    fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
-        Self {
-            stream: StreamIo::new(stream),
-            session: Some(session),
-            pooled: Mutex::new(None),
-            session_owned: true,
-        }
-    }
-
+impl AnytlsConnGuard {
     /// Best-effort FIN for just this stream, idempotent across `poll_shutdown`
     /// and `Drop`. Emits a `Fin` control frame so the server releases the
     /// proxied target connection and evicts the per-stream map entry (issue
@@ -444,6 +413,90 @@ impl AnytlsConn {
         // `Stream::close` uses the same FIFO as `send_data`, so all accepted
         // data is written before FIN. It is synchronous and idempotent.
         self.stream.close();
+    }
+
+    fn poll_shutdown_pooled(&self, cx: &mut Context<'_>) -> Option<Poll<io::Result<()>>> {
+        self.pooled.lock().as_mut().map(|p| p.poll_shutdown(cx))
+    }
+}
+
+impl Drop for AnytlsConnGuard {
+    fn drop(&mut self) {
+        // Belt-and-suspenders: the relay path that drops the boxed `ProxyConn`
+        // without first calling `poll_shutdown` (e.g. on a copy error) must
+        // still FIN the stream so the proxied connection and map entry are
+        // released. `fin_stream` is idempotent with `poll_shutdown`.
+        self.fin_stream();
+
+        // An owned (unpooled, relay-created) session holds the whole relay
+        // stream — close it now instead of leaving it to the heartbeat,
+        // which is a liveness probe (not an idle reaper) and would keep a
+        // live-server session alive indefinitely. The queued FIN above may
+        // never reach the wire here — `close` tears down the writer before
+        // draining the frame queue — but that's benign: closing the session
+        // releases every server-side stream anyway. `Session::close` is
+        // idempotent, so a session that already failed is a no-op. Without
+        // a runtime handle (conn dropped off-runtime or mid-shutdown) the
+        // session persists until its transport dies — no other watchdog
+        // exists; acceptable because conns are dropped on runtime tasks.
+        if self.session_owned {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if let Some(session) = self.session.take() {
+                    handle.spawn(async move {
+                        if let Err(e) = session.close().await {
+                            tracing::debug!("anytls: owned session close failed: {e}");
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct AnytlsConn {
+    stream: StreamIo,
+    guard: AnytlsConnGuard,
+}
+
+impl AnytlsConn {
+    #[cfg(test)]
+    fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
+        Self {
+            stream: StreamIo::new(Arc::clone(&stream)),
+            guard: AnytlsConnGuard {
+                stream,
+                session: Some(session),
+                pooled: Mutex::new(None),
+                session_owned: false,
+            },
+        }
+    }
+
+    fn from_pooled(pooled: PooledStream) -> Self {
+        let stream = Arc::clone(pooled.stream());
+        Self {
+            stream: StreamIo::new(Arc::clone(&stream)),
+            guard: AnytlsConnGuard {
+                stream,
+                session: None,
+                pooled: Mutex::new(Some(pooled)),
+                session_owned: false,
+            },
+        }
+    }
+
+    /// Construct a conn that owns its session outright (relay `connect_over`
+    /// path — the session is deliberately unpooled).
+    fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
+        Self {
+            stream: StreamIo::new(Arc::clone(&stream)),
+            guard: AnytlsConnGuard {
+                stream,
+                session: Some(session),
+                pooled: Mutex::new(None),
+                session_owned: true,
+            },
+        }
     }
 }
 
@@ -514,47 +567,108 @@ impl AsyncWrite for AnytlsConn {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(pooled) = self.pooled.lock().as_mut() {
-            return pooled.poll_shutdown(cx);
+        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
+            return poll;
         }
         self.get_mut().stream.poll_shutdown_data(cx)
     }
 }
 
-impl Drop for AnytlsConn {
-    fn drop(&mut self) {
-        // Belt-and-suspenders: the relay path that drops the boxed `ProxyConn`
-        // without first calling `poll_shutdown` (e.g. on a copy error) must
-        // still FIN the stream so the proxied connection and map entry are
-        // released. `fin_stream` is idempotent with `poll_shutdown`.
-        self.fin_stream();
+impl ProxyConn for AnytlsConn {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
 
-        // An owned (unpooled, relay-created) session holds the whole relay
-        // stream — close it now instead of leaving it to the heartbeat,
-        // which is a liveness probe (not an idle reaper) and would keep a
-        // live-server session alive indefinitely. The queued FIN above may
-        // never reach the wire here — `close` tears down the writer before
-        // draining the frame queue — but that's benign: closing the session
-        // releases every server-side stream anyway. `Session::close` is
-        // idempotent, so a session that already failed is a no-op. Without
-        // a runtime handle (conn dropped off-runtime or mid-shutdown) the
-        // session persists until its transport dies — no other watchdog
-        // exists; acceptable because conns are dropped on runtime tasks.
-        if self.session_owned {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                if let Some(session) = self.session.take() {
-                    handle.spawn(async move {
-                        if let Err(e) = session.close().await {
-                            tracing::debug!("anytls: owned session close failed: {e}");
-                        }
-                    });
-                }
-            }
-        }
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let (r, w) = self.stream.into_split();
+        let guard = Arc::new(self.guard);
+        Some((
+            Box::new(AnytlsReadHalf {
+                stream: r,
+                _guard: Arc::clone(&guard),
+            }),
+            Box::new(AnytlsWriteHalf { stream: w, guard }),
+        ))
     }
 }
 
-impl ProxyConn for AnytlsConn {
+struct AnytlsReadHalf {
+    stream: StreamReadHalf,
+    _guard: Arc<AnytlsConnGuard>,
+}
+
+impl AsyncRead for AnytlsReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+struct AnytlsWriteHalf {
+    stream: StreamWriteHalf,
+    guard: Arc<AnytlsConnGuard>,
+}
+
+impl AsyncWrite for AnytlsWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
+            return poll;
+        }
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+impl WriteBytes for AnytlsWriteHalf {
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        let headroom = self.stream.want_write_headroom();
+        debug_assert!(
+            bytes.as_ref().is_none_or(|b| {
+                b.is_empty() || (b.len() >= headroom && b[..headroom].iter().all(|v| *v == 0))
+            }),
+            "WriteBytes slot arrived without the reserved zeroed headroom \
+             prefix — callers must reserve want_write_headroom() bytes; \
+             the stream's Split fallback masks the perf loss"
+        );
+        Pin::new(&mut self.get_mut().stream).poll_write_bytes(cx, bytes)
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.stream.want_write_headroom()
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.stream.take_write_buf(min_cap)
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
+}
+
+impl ConnWriteHalf for AnytlsWriteHalf {
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         Some(self)
     }
@@ -690,7 +804,7 @@ impl AnytlsPacketConn {
         }
     }
 
-    /// Idempotent per-stream FIN, identical in intent to [`AnytlsConn::fin_stream`]:
+    /// Idempotent per-stream FIN, identical in intent to [`AnytlsConnGuard::fin_stream`]:
     /// release the server's UDP socket and the session's stream-map entry
     /// without tearing down the pooled session.
     fn fin_stream(&self) {
@@ -1844,5 +1958,44 @@ mod tests {
             adapter.dial_udp(&meta).await,
             Err(MeowError::UdpNotSupported)
         ));
+    }
+
+    #[tokio::test]
+    async fn anytls_conn_split_owned_session_closes_only_after_both_halves_drop() {
+        for drop_write_first in [true, false] {
+            let (session, _peer) = test_session().await;
+            let (stream, _ack) = session.open_stream().await.unwrap();
+            let conn = Box::new(AnytlsConn::new_owned(stream, Arc::clone(&session)));
+            assert!(conn.can_split());
+
+            let (rd, mut wr) = conn.into_split().expect("AnytlsConn must split");
+            let wb = wr
+                .write_bytes()
+                .expect("AnytlsWriteHalf preserves WriteBytes");
+            assert_eq!(wb.want_write_headroom(), 7);
+            assert!(wb.recycles_write_bufs());
+
+            if drop_write_first {
+                drop(wr);
+                tokio::task::yield_now().await;
+                assert!(
+                    !session.is_closed(),
+                    "owned session must stay open while read half is still live"
+                );
+                drop(rd);
+            } else {
+                drop(rd);
+                tokio::task::yield_now().await;
+                assert!(
+                    !session.is_closed(),
+                    "owned session must stay open while write half is still live"
+                );
+                drop(wr);
+            }
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), session.wait_closed())
+                .await
+                .expect("owned session must close once both split halves drop");
+        }
     }
 }

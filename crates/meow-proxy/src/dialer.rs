@@ -1543,6 +1543,38 @@ pub(crate) fn stream_write_bytes(
     None
 }
 
+#[cfg(feature = "ss")]
+pub(crate) fn can_split_dialed_stream(stream: &dyn meow_transport::Stream) -> bool {
+    let any = stream.as_any();
+    if let Some(conn) = any.downcast_ref::<ConnStream>() {
+        return conn.can_split();
+    }
+    if let Some(conn) = any.downcast_ref::<Box<dyn ProxyConn>>() {
+        return conn.can_split();
+    }
+    meow_transport::can_split_stream(stream)
+}
+
+#[cfg(feature = "ss")]
+pub(crate) fn try_split_dialed_stream(
+    stream: Box<dyn meow_transport::Stream>,
+) -> Option<meow_common::SplitConn> {
+    if (*stream).as_any().is::<ConnStream>() {
+        let conn = <dyn meow_transport::Stream>::into_any(stream)
+            .downcast::<ConnStream>()
+            .expect("checked ConnStream TypeId");
+        return conn.into_split();
+    }
+    if (*stream).as_any().is::<Box<dyn ProxyConn>>() {
+        let conn = <dyn meow_transport::Stream>::into_any(stream)
+            .downcast::<Box<dyn ProxyConn>>()
+            .expect("checked Box<dyn ProxyConn> TypeId");
+        return (*conn).into_split();
+    }
+    let (r, w) = meow_transport::try_split_stream(stream).ok()?;
+    Some((Box::new(r), Box::new(w)))
+}
+
 /// Build the `Metadata` for a chained front-hop dial by `host`/`port`.
 ///
 /// An IP-literal `host` becomes a typed `dst_ip` so the front proxy encodes
@@ -2278,6 +2310,18 @@ impl TcpDialer for NamedProxyDialer {
 /// a `ConnStream`.
 pub struct ConnStream(pub Box<dyn ProxyConn>);
 
+impl ConnStream {
+    #[cfg(feature = "ss")]
+    pub(crate) fn can_split(&self) -> bool {
+        self.0.can_split()
+    }
+
+    #[cfg(feature = "ss")]
+    pub(crate) fn into_split(self) -> Option<meow_common::SplitConn> {
+        self.0.into_split()
+    }
+}
+
 impl tokio::io::AsyncRead for ConnStream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -2459,6 +2503,167 @@ impl ProxyConn for CountedHopConn {
 
     fn preferred_bulk_write_size(&self) -> Option<usize> {
         self.conn.preferred_bulk_write_size()
+    }
+
+    fn can_split(&self) -> bool {
+        self.conn.can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        let (r, w) = self.conn.into_split()?;
+        let read_traffic = Arc::clone(&self.traffic);
+        Some((
+            Box::new(CountedHopReadHalf {
+                inner: r,
+                traffic: read_traffic,
+            }),
+            Box::new(CountedHopWriteHalf::new(w, self.traffic)),
+        ))
+    }
+}
+
+struct CountedHopReadHalf {
+    inner: Box<dyn meow_common::ConnReadHalf>,
+    traffic: Arc<ProxyTraffic>,
+}
+
+impl tokio::io::AsyncRead for CountedHopReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = poll {
+            this.traffic
+                .add_download((buf.filled().len() - before) as Int);
+        }
+        poll
+    }
+}
+
+struct CountedHopWriteHalf {
+    inner: Box<dyn meow_common::ConnWriteHalf>,
+    wb_headroom: Option<usize>,
+    wb_recycles: bool,
+    traffic: Arc<ProxyTraffic>,
+}
+
+impl CountedHopWriteHalf {
+    fn new(mut inner: Box<dyn meow_common::ConnWriteHalf>, traffic: Arc<ProxyTraffic>) -> Self {
+        let (wb_headroom, wb_recycles) = inner.write_bytes().map_or((None, false), |wb| {
+            (Some(wb.want_write_headroom()), wb.recycles_write_bufs())
+        });
+        Self {
+            inner,
+            wb_headroom,
+            wb_recycles,
+            traffic,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for CountedHopWriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = poll {
+            this.traffic.add_upload(n as Int);
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = poll {
+            this.traffic.add_upload(n as Int);
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl meow_common::WriteBytes for CountedHopWriteHalf {
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut Option<bytes::BytesMut>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(wb) = this.inner.write_bytes() else {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "counted hop write half lost WriteBytes path",
+            )));
+        };
+        let headroom = this.wb_headroom.unwrap_or(0);
+        let before = bytes
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_sub(headroom));
+        let poll = std::pin::Pin::new(wb).poll_write_bytes(cx, bytes);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) {
+            let after = bytes
+                .as_ref()
+                .map_or(0, |b| b.len().saturating_sub(headroom));
+            let sent = before.saturating_sub(after);
+            if sent > 0 {
+                this.traffic.add_upload(sent as Int);
+            }
+        }
+        poll
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.wb_headroom.unwrap_or(0)
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<bytes::BytesMut> {
+        self.inner
+            .write_bytes()
+            .and_then(|wb| wb.take_write_buf(min_cap))
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        self.wb_recycles
+    }
+}
+
+impl meow_common::ConnWriteHalf for CountedHopWriteHalf {
+    fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+        self.wb_headroom
+            .map(|_| self as &mut dyn meow_common::WriteBytes)
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        self.inner.preferred_bulk_write_size()
     }
 }
 

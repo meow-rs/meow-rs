@@ -249,7 +249,6 @@ impl Default for DirectAdapter {
     }
 }
 
-// Wrapper for TcpStream that implements ProxyConn
 struct DirectConn(TcpStream);
 
 impl tokio::io::AsyncRead for DirectConn {
@@ -310,6 +309,15 @@ impl ProxyConn for DirectConn {
 
     fn into_tcp_stream(self: Box<Self>) -> Option<Box<TcpStream>> {
         Some(Box::new(self.0))
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        let (r, w) = self.0.into_split();
+        Some((Box::new(r), Box::new(w)))
     }
 }
 

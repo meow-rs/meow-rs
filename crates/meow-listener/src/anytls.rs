@@ -6,7 +6,7 @@
 //! AnyTLS auth preface (`SHA256(password)` + padding) against the multi-user
 //! table → v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
 //! destination: ordinary destinations route through
-//! [`route_inbound_tcp`] like every other inbound; exactly
+//! [`route_inbound_tcp_conn`] like every other inbound; exactly
 //! `sp.v2.udp-over-tcp.arpa:0` opens a UoT v2 association whose packets
 //! route through the tunnel's UDP machinery (`pre_handle_metadata` →
 //! `resolve_udp_dst` → `dial_udp`) — never a direct dial.
@@ -20,7 +20,7 @@ use anytls_rs::session::{Session, StreamIo};
 use anytls_rs::uot;
 use anytls_rs::util::{authenticate_user, AnyTlsError, UserMap};
 use meow_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
-use meow_tunnel::{route_inbound_tcp, Tunnel};
+use meow_tunnel::{route_inbound_tcp_conn, Tunnel};
 use smol_str::SmolStr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -541,11 +541,10 @@ async fn handle_stream_inner(
                 "anytls stream {stream_id}: {peer} -> {}",
                 metadata.remote_address()
             );
-            // `Box<dyn ProxyConn>`: the tunnel's downcast finds the
-            // stream's `WriteBytes` path, so relay bulk moves into a
-            // frame slot without a per-frame copy (F14).
-            let mut conn: Box<dyn meow_common::ProxyConn> = Box::new(io);
-            route_inbound_tcp(&inner, &mut conn, metadata, &[]).await;
+            // `Box<dyn ProxyConn>`: exposes both `WriteBytes` zero-copy framing
+            // and lock-free split for Phase-2 dual-task relay.
+            let conn: Box<dyn meow_common::ProxyConn> = Box::new(io);
+            route_inbound_tcp_conn(&inner, conn, metadata, &[]).await;
         }
         StreamTarget::Uot => {
             crate::anytls_uot::run_uot_stream(io, inner, &ctx).await;
