@@ -1,7 +1,15 @@
 # Spec: Benchmark harness vs Go mihomo (M2)
 
-Status: Draft (2026-04-18, revised with engineer-a prep findings + ADR-0006)
+Status: Implemented (M2.B design record; see `crates/meow-bench/`, `bench/compare.py`, and `.github/workflows/bench-daily.yml` for the live harness)
 Owner: engineer-a
+
+> **Note:** Both M2.B deliverables have shipped and evolved beyond this initial draft:
+> `.github/workflows/bench-daily.yml` runs daily/manual benchmarks (direct, proxied,
+> `server-inbound` 3-round alternating matrix, plus `idle`/`steady`/`reload` sidecars),
+> `bench/compare.py` gates regressions with 5-run rolling medians and VM-normalized
+> Rust/Go SKU drift detection, and crate-level Criterion benchmarks live in
+> `meow-trie`, `meow-rules`, and `meow-tunnel`.
+
 Tracks roadmap item: **M2** (benchmark harness)
 Lane: engineer-a (perf measurement chain)
 ADR: [`docs/adr/0006-m2-benchmark-methodology.md`](../adr/0006-m2-benchmark-methodology.md) — workload definitions, hardware record format, comparison thresholds

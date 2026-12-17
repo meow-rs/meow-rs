@@ -1,7 +1,17 @@
 # Spec: Cargo feature flags + minimal-build size budget (M2)
 
-Status: Draft (2026-04-18, updated with ADR-0007 decisions)
+Status: Implemented (M2.E design record; live feature list is maintained in [`crates/meow-app/Cargo.toml`](../../crates/meow-app/Cargo.toml))
 Owner: engineer-b
+
+> **Note:** Feature-gating (`full` / `minimal` bundles and ADR-0007 CI size caps) has
+> shipped, and `hickory-server` was replaced by in-tree `meow-dns` over `hickory-proto`.
+> For the authoritative list of current protocol, DNS, listener, and storage features
+> (`vless-vision`, `vless-encryption`, `vmess`, `snell`, `hysteria2`, `anytls`, `wireguard`,
+> `masque`, `trusttunnel*`, `mux`, `kcptun`, `ech-tls-tunnel`, `dns-encrypted`, `dns-doh-h2`,
+> `dns-quic`, `listener-tun`, `listener-shadowsocks`, `listener-wireguard`, `listener-anytls`,
+> `listener-vless`, `api-tls`, `logbook`, `traffic-ledger`), see
+> [`crates/meow-app/Cargo.toml`](../../crates/meow-app/Cargo.toml).
+
 Tracks roadmap item: **M2** (Cargo feature flags, minimal-build)
 Lane: engineer-b (footprint + infra chain)
 ADR: [`docs/adr/0007-m2-footprint-budget.md`](../adr/0007-m2-footprint-budget.md)
