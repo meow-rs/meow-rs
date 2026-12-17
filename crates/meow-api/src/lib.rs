@@ -5,6 +5,8 @@
 
 pub mod cors;
 pub mod endpoint;
+pub mod external_ui;
+pub use external_ui::ExternalUiConfig;
 pub mod log_stream;
 mod logbook;
 pub mod routes;
@@ -22,7 +24,6 @@ use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -335,6 +336,7 @@ impl ApiServer {
         >,
         listeners: Vec<NamedListener>,
         external_ui: Option<&std::path::Path>,
+        external_ui_name: Option<&str>,
         dns_server: Arc<RwLock<Option<routes::DnsServerHandle>>>,
         provider_dialer_registry: meow_proxy::dialer::ProxyRegistry,
         ntp_reconcile: Option<routes::NtpReconcile>,
@@ -353,7 +355,7 @@ impl ApiServer {
                 rule_provider_refresh,
                 proxy_provider_refresh,
                 listeners,
-                external_ui: resolve_external_ui(external_ui),
+                external_ui: resolve_external_ui(external_ui, external_ui_name),
                 traffic_feed: Default::default(),
                 dns_server,
                 ui_storage: Default::default(),
@@ -432,14 +434,24 @@ impl ApiServer {
     }
 }
 
-/// Validate the configured external-UI directory. Returns the path only when
-/// it exists as a directory; otherwise logs a warning and falls back to the
-/// built-in panel (issue #223).
-fn resolve_external_ui(dir: Option<&std::path::Path>) -> Option<PathBuf> {
+/// Validate the configured external-UI root directory. Returns an
+/// [`ExternalUiConfig`] only when `dir` exists as a directory; otherwise logs
+/// a warning with the resolved path and falls back to the built-in panel.
+fn resolve_external_ui(
+    dir: Option<&std::path::Path>,
+    default_subdir: Option<&str>,
+) -> Option<ExternalUiConfig> {
     let dir = dir?;
     if dir.is_dir() {
         info!("Serving external Web UI from {}", dir.display());
-        Some(dir.to_path_buf())
+        let default_subdir = default_subdir
+            .filter(|s| !s.is_empty())
+            .filter(|s| meow_config::validate_external_ui_name(Some(s)).is_ok())
+            .map(str::to_owned);
+        Some(ExternalUiConfig {
+            root: dir.to_path_buf(),
+            default_subdir,
+        })
     } else {
         warn!(
             "external-ui directory {} not found; serving the built-in panel instead",

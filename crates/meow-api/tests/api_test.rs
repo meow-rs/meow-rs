@@ -833,31 +833,23 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
 async fn ui_wildcard_serves_same_html() {
     let state = test_state_default();
     let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::get("/ui/some/path")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_string(resp).await;
-    assert!(body.contains("<!DOCTYPE html>"));
+    for path in ["/ui", "/ui/", "/ui/some/path"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let body = body_string(resp).await;
+        assert!(body.contains("<!DOCTYPE html>"), "path={path}");
+    }
 }
 
-// issue #223: when `external-ui` is configured, `/ui` serves the static
-// directory instead of the built-in panel.
-#[tokio::test]
-async fn external_ui_serves_static_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("index.html"),
-        "<html><body>third-party dashboard</body></html>",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("app.js"), "console.log('hi')").unwrap();
-
+fn test_state_with_external_ui(
+    root: std::path::PathBuf,
+    default_subdir: Option<&str>,
+    secret: Option<&str>,
+) -> Arc<AppState> {
     let resolver = Arc::new(Resolver::new(
         vec!["8.8.8.8:53".parse().unwrap()],
         vec![],
@@ -876,9 +868,9 @@ async fn external_ui_serves_static_directory() {
     } = meow_config::rebuild_from_raw(&raw).unwrap();
     tunnel.update_proxies(proxies, Default::default());
     tunnel.update_rules_with_sub_rules(rules, sub_rules);
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         tunnel,
-        secret: None,
+        secret: secret.map(str::to_owned),
         config_path: Some(String::new()),
         raw_config: Arc::new(RwLock::new(raw)),
         disk_baseline: Default::default(),
@@ -890,28 +882,79 @@ async fn external_ui_serves_static_directory() {
         rule_provider_refresh: Default::default(),
         proxy_provider_refresh: Default::default(),
         listeners: vec![],
-        external_ui: Some(dir.path().to_path_buf()),
+        external_ui: Some(meow_api::ExternalUiConfig {
+            root,
+            default_subdir: default_subdir.map(str::to_owned),
+        }),
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-    });
-    let app = create_router(state);
+    })
+}
 
-    // `/ui` resolves index.html in the directory.
+// issue #223 / #1185: flat `external-ui` redirects `/ui` -> `/ui/` (so
+// relative `./_nuxt/...` assets resolve under `/ui/`) and serves files cleanly.
+#[tokio::test]
+async fn external_ui_serves_static_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<html><body>third-party dashboard</body></html>",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("_nuxt")).unwrap();
+    std::fs::write(dir.path().join("_nuxt/app.js"), "console.log('hi')").unwrap();
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        None,
+        None,
+    ));
+
+    // Bare `/ui` redirects to `/ui/` (preserving query string).
     let resp = app
         .clone()
         .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui?hostname=127.0.0.1&port=9090")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/?hostname=127.0.0.1&port=9090"
+    );
+
+    // `/ui/` serves index.html directly.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("third-party dashboard"));
 
-    // A nested asset is served from the directory.
+    // Nested assets resolve relative to `/ui/`.
     let resp = app
+        .clone()
         .oneshot(
-            Request::get("/ui/app.js")
+            Request::get("/ui/_nuxt/app.js")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -919,6 +962,252 @@ async fn external_ui_serves_static_directory() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("console.log"));
+
+    // Path traversal outside `external-ui` is rejected.
+    let resp = app
+        .oneshot(
+            Request::get("/ui/../../etc/passwd")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::BAD_REQUEST,
+        "unexpected status: {}",
+        resp.status()
+    );
+}
+
+#[tokio::test]
+async fn external_ui_named_subdir_and_multi_panel_with_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, label) in [
+        ("metacubexd", "MetaCubeXD"),
+        ("yacd", "YACD"),
+        ("ui", "NestedUiDir"),
+    ] {
+        let sub_dir = dir.path().join(sub);
+        std::fs::create_dir_all(sub_dir.join("_nuxt")).unwrap();
+        std::fs::write(
+            sub_dir.join("index.html"),
+            format!("<html><body>{label}</body></html>"),
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("_nuxt/entry.js"), format!("/* {label} */")).unwrap();
+    }
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        Some("metacubexd"),
+        Some("830125"),
+    ));
+
+    // Unauthenticated `/ui` -> `/ui/` -> `/ui/metacubexd/` (query preserved).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui?secret=830125")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/?secret=830125"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/?secret=830125")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/metacubexd/?secret=830125"
+    );
+
+    // Subdirectory without trailing slash preserves `/ui` mount prefix and query.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd?hostname=127.0.0.1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection(), "status={}", resp.status());
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/metacubexd/?hostname=127.0.0.1"
+    );
+
+    // A subdirectory literally named `ui` still keeps the outer `/ui` prefix.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection(), "status={}", resp.status());
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/ui/");
+
+    // Named panel and coexisting sibling panel both serve index.html + assets.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("MetaCubeXD"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd/_nuxt/entry.js")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("/* MetaCubeXD */"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/yacd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("YACD"));
+
+    // HEAD works on redirects and index without returning a body.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::head("/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/");
+    assert!(body_string(resp).await.is_empty());
+
+    let resp = app
+        .oneshot(
+            Request::head("/ui/metacubexd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.is_empty());
+}
+
+#[tokio::test]
+async fn external_ui_root_index_beats_default_subdir_and_lists_dirs_when_absent() {
+    // 1. Flat index.html wins over default_subdir when both exist.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<html>flat-root</html>").unwrap();
+    std::fs::create_dir_all(dir.path().join("metacubexd")).unwrap();
+    std::fs::write(
+        dir.path().join("metacubexd/index.html"),
+        "<html>subdir</html>",
+    )
+    .unwrap();
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        Some("metacubexd"),
+        None,
+    ));
+    let resp = app
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("flat-root"));
+
+    // 2. Without root index.html or matching default_subdir, `/ui/` renders a
+    //    mihomo-compatible sorted, HTML-escaped directory listing excluding dotfiles.
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir2.path().join("yacd")).unwrap();
+    std::fs::create_dir_all(dir2.path().join("metacubexd")).unwrap();
+    std::fs::create_dir_all(dir2.path().join(".hidden")).unwrap();
+    std::fs::create_dir_all(dir2.path().join("a&b 'c")).unwrap();
+
+    let app2 = create_router(test_state_with_external_ui(
+        dir2.path().to_path_buf(),
+        None,
+        None,
+    ));
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("<a href=\"metacubexd/\">metacubexd/</a>"),
+        "{body}"
+    );
+    assert!(body.contains("<a href=\"yacd/\">yacd/</a>"), "{body}");
+    assert!(
+        body.contains("<a href=\"a%26b%20%27c/\">a&amp;b &#39;c/</a>"),
+        "{body}"
+    );
+    assert!(!body.contains(".hidden"), "{body}");
+    assert!(
+        body.find("metacubexd/").unwrap() < body.find("yacd/").unwrap(),
+        "directory index should be sorted: {body}"
+    );
+
+    // HEAD on the directory listing returns 200 with empty body.
+    let resp = app2
+        .oneshot(
+            Request::head("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.is_empty());
 }
 
 // ── Existing endpoint tests ──────────────────────────────────────

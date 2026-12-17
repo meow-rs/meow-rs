@@ -22,7 +22,7 @@ default = ["full"]
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
-# Off by default — adds the `zip` dependency (ADR-0007 binary-size caps).
+# In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
 external-ui-download = ["meow-config/external-ui-download"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
@@ -149,6 +149,7 @@ full = [
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
     "api-tls",
+    "external-ui-download",
     "logbook",
     "traffic-ledger",
     "public-suffix",

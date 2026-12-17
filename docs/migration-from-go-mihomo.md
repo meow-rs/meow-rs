@@ -1151,10 +1151,11 @@ The following are unsupported or intentionally rejected:
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.
 - **`vless` with `flow: xtls-rprx-direct`** — hard error; use `xtls-rprx-vision`.
-- **External dashboard auto-download** (`external-ui-url`) — opt-in behind the
-  `external-ui-download` Cargo feature (off by default in both `minimal` and
-  `full`). Without the feature, `external-ui` / `external-ui-name` still serve
-  a pre-extracted directory at `/ui` in place of the built-in dashboard.
+- **External dashboard auto-download** (`external-ui-url`) — included in the
+  `full` bundle and release binaries (`external-ui-download` Cargo feature,
+  excluded from `minimal` per ADR-0007 size caps and disabled on iOS/Android).
+  Without the feature, `external-ui` / `external-ui-name` still serve a
+  pre-extracted directory at `/ui/` in place of the built-in dashboard.
 - **`dialer-proxy`** — supported for TCP via an injected `TcpDialer`, so the
   outbound's own TLS/Reality/protocol handshake runs on the tunneled stream
   (mihomo's `proxyDialer` model). Chains through any proxy or group and nests,

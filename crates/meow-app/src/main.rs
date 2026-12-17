@@ -805,7 +805,11 @@ fn run_application_inner(
             &mut config.api,
         );
         if let Some(ref ui) = args.ext_ui {
-            config.api.external_ui = Some(std::path::PathBuf::from(ui));
+            let path = std::path::Path::new(ui);
+            config.api.external_ui = Some(match &args.directory {
+                Some(dir) if !path.is_absolute() => std::path::Path::new(dir).join(path),
+                _ => path.to_path_buf(),
+            });
             info!("External UI overridden by --ext-ui");
         }
 
@@ -892,6 +896,19 @@ fn api_endpoint_servable(api: &meow_config::ApiConfig) -> bool {
         || (cfg!(feature = "api-tls") && api.external_controller_tls.is_some())
         || (cfg!(unix) && api.external_controller_unix.is_some())
         || (cfg!(windows) && api.external_controller_pipe.is_some())
+}
+
+/// True when `dir` does not exist yet or exists as an empty directory, so
+/// `external-ui-url` auto-download should populate it without clobbering
+/// existing files or non-directory paths.
+fn external_ui_needs_download(dir: &std::path::Path) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    if !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Owner of the outbound-interface binding installed ahead of the config
@@ -1954,20 +1971,23 @@ async fn run(
         warn!("external-controller-tls '{tls_addr}' ignored — the HTTPS controller is not compiled into this build (feature 'api-tls')");
     }
     if api_endpoint_servable(&config.api) {
-        // `external-ui-url` auto-download is gated behind the optional
-        // `external-ui-download` feature (it pulls in the `zip` crate, against
-        // the ADR-0007 size caps). Without the feature we just hint the user to
-        // populate the directory manually. See issue #223.
+        // `external-ui-url` auto-download is included in `full` and excluded
+        // from `minimal` (ADR-0007 size caps), and force-disabled on
+        // iOS/Android where the mobile app ships its own UI.
         if let (Some(url), Some(dir)) = (&config.api.external_ui_url, &config.api.external_ui) {
-            if !dir.is_dir() {
-                // Auto-download is gated behind `external-ui-download` AND is
-                // force-disabled on iOS/Android (mobile ships its own UI).
+            let download_dir = match config.api.external_ui_name.as_deref() {
+                Some(name) => dir.join(name),
+                None => dir.clone(),
+            };
+            if external_ui_needs_download(&download_dir) {
                 #[cfg(all(
                     feature = "external-ui-download",
                     not(any(target_os = "ios", target_os = "android"))
                 ))]
                 {
-                    if let Err(e) = meow_config::external_ui::download_external_ui(url, dir).await {
+                    if let Err(e) =
+                        meow_config::external_ui::download_external_ui(url, &download_dir).await
+                    {
                         warn!("failed to download external-ui from {url}: {e:#}");
                     }
                 }
@@ -1979,7 +1999,7 @@ async fn run(
                     warn!(
                         "external-ui-url ({url}) is set but auto-download is unavailable in this \
                          build; download and extract the UI into {} manually",
-                        dir.display()
+                        download_dir.display()
                     );
                 }
             }
@@ -1999,6 +2019,7 @@ async fn run(
             Arc::clone(&proxy_provider_refresh),
             named_listeners.clone(),
             config.api.external_ui.as_deref(),
+            config.api.external_ui_name.as_deref(),
             Arc::clone(&dns_server_handle),
             config.provider_dialer_registry.clone(),
             Some({
