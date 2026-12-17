@@ -67,7 +67,7 @@ routing untouched.
 | `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe; maps each member that passed within `timeout` to its delay, leaving out the rest, and is 504 only when none passed. |
 | `GET /traffic` | Compatible | HTTP newline-delimited JSON and WebSocket, including current and total counters. |
-| `GET /connections` | Partial | HTTP snapshot and WebSocket interval mode are implemented; `metadata.dscp` is always a number (`0` when the inbound saw none); UDP sessions are not tracked. |
+| `GET /connections` | Compatible | HTTP snapshot and WebSocket interval mode track live TCP and UDP flows (with matched rule, committed proxy chain, sniffed/request host, and bidirectional counters); `metadata.dscp` is always a number (`0` when the inbound saw none). |
 | `DELETE /connections[/{id}]` | Compatible | Closes one or all tracked connections. |
 | `GET /logs` | Compatible | HTTP/WebSocket and plain/structured formats are supported. |
 | `GET /memory` | Compatible | HTTP/WebSocket; each client starts with the mihomo-compatible zero frame. |
@@ -105,10 +105,8 @@ provide and are not represented by fake-success stubs:
 | Configurable DoH controller route | No external-controller DoH mount. |
 | `/debug/*` | No Go pprof equivalent. |
 
-UDP connection entries are also intentionally omitted until their
-underlying tracking exists, and rule `missCount`/`missAt` stay zero/epoch
-by design (the compiled matcher short-circuits, so a rule that was never
-reached is not a "miss").
+Rule `missCount`/`missAt` stay zero/epoch by design (the compiled matcher
+short-circuits, so a rule that was never reached is not a "miss").
 
 One per-node dialer-option divergence is worth calling out here since it
 surfaces as a dial error an API client can observe: `mptcp: true` on a

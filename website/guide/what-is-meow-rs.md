@@ -6,8 +6,9 @@ It is a clean-room reimplementation of the [mihomo](https://github.com/MetaCubeX
 Clash / mihomo config will usually run unchanged.
 
 It packs routing, transparent proxying, a DNS resolver with snooping, a REST API, and a
-built-in web dashboard into a single static binary of roughly **6 MiB**. No runtime, no
-sidecar, no telemetry.
+built-in web dashboard into a single static binary (with a `minimal` router profile capped
+under 8.5 MiB on aarch64-musl, and a `full` default build carrying every protocol and server
+inbound). No runtime, no sidecar, no telemetry.
 
 ## What it does
 
@@ -15,11 +16,12 @@ sidecar, no telemetry.
   (domain, IP, GeoIP, process, port, logic compositions, …) and dispatched to a proxy,
   a group, or `DIRECT` / `REJECT`. [→ Rules](./rules)
 - **Speaks many proxy protocols.** Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell,
-  AnyTLS, HTTP and SOCKS5 outbounds, over TCP and UDP. [→ Proxies](./proxies)
+  AnyTLS, WireGuard, MASQUE, HTTP and SOCKS5 outbounds (plus opt-in TrustTunnel), over
+  TCP and UDP. [→ Proxies](./proxies)
 - **Composes transports.** BoringSSL TLS (with ECH and uTLS), REALITY, WebSocket, gRPC,
   HTTP/2, and HTTP Upgrade.
 - **Resolves and snoops DNS.** A caching resolver with FakeIP, redir-host snooping,
-  per-domain nameserver policies, and DoT / DoH upstreams. [→ DNS](./dns)
+  per-domain nameserver policies, local response rules, and DoT / DoH / DoQ / DoH3 upstreams. [→ DNS](./dns)
 - **Acts as a transparent proxy.** Wintun TUN on Windows; nftables (Linux) or pf
   (macOS) tproxy, or the same TUN inbound. [→ Transparent Proxy](./transparent-proxy)
 - **Exposes a REST API.** Runtime control over proxies, rules, connections, DNS, and
@@ -31,7 +33,7 @@ meow-rs is engineered to a quantitative footprint bar that is re-checked every r
 
 | Axis | Target |
 | --- | --- |
-| Stripped binary | ~6 MiB |
+| Stripped binary (`minimal` aarch64-musl) | ≤ 8.5 MiB (hard CI cap) |
 | Idle memory (typical) | ~9 MB RSS |
 | Per active connection | ~35 KB steady state |
 | Allocations on the relay setup path | **0** |

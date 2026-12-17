@@ -69,6 +69,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
+| `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
+| `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
 | `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
@@ -110,7 +112,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
 | `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
 | `global-ua` | ✓ | `User-Agent` override on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""`/unset = `clash.meta/<version>`. A request-supplied `User-Agent` still wins; values with CR/LF/NUL/control bytes are rejected at admission. `PATCH /configs` applies it live. |
-| `proxy-providers:` | ✓ | http/file sources, provider filters, health checks, and group `use:`. |
+| `proxy-providers:` | ✓ | `http`, `file`, and `inline` sources, provider filters, health checks, and group `use:`. |
 | `geodata:` | ✓ | Path overrides, auto-update, interval, and download URL overrides. |
 | `geo-auto-update`, `geo-update-interval` (flat) | ✓ | Aliases of `geodata.auto-update` / `geodata.auto-update-interval`; the nested keys win when both are set. The schedule is a startup snapshot — a committed `PUT /configs` change warns that a restart applies it. `geodata-mode`, `geodata-loader`, `geosite-matcher` are accepted and warned on (unsupported selectors), even under `strict: true`. |
 | `find-process-mode` | ✓ | `always` looks up every eligible new inbound flow's owner before mode dispatch (and shows it in `/connections`); `strict` (the default) runs the lookup once, only when the first reached rule predicate needs it; `off` never looks up — process rules still evaluate whatever identity the inbound supplied. `PATCH /configs` flips it live; `GET` reports the running mode. |
@@ -471,8 +473,11 @@ proxies:
 
 ### SOCKS5 outbound
 
-Supported. SOCKS5 TCP tunnel (CMD `0x01` CONNECT) with optional username/password
-auth. Optional TLS-over-SOCKS5.
+Supported. SOCKS5 TCP tunnel (CMD `0x01` CONNECT) and UDP relay (CMD `0x03`
+UDP ASSOCIATE when `udp: true`) with optional username/password auth and
+optional TLS-over-SOCKS5. Under `dialer-proxy`, UDP ASSOCIATE datagrams ride
+the front proxy's own UDP association (a UDP-less front fails closed at dial
+time).
 
 ```yaml
 proxies:
@@ -484,14 +489,13 @@ proxies:
     password: hunter2
     tls: false                  # SOCKS5-over-TLS (uncommon)
     skip-cert-verify: false
-    udp: false                  # accepted and ignored in M1; warn-once
+    udp: true                   # enables UDP ASSOCIATE (default false)
 ```
 
 **Divergences from Go mihomo:**
 
 | Behaviour | Go mihomo | meow-rs |
 |-----------|-----------|-------------|
-| `udp: true` | UDP ASSOCIATE supported | Accepted; warn-once at parse time. `dial_udp()` returns `UdpNotSupported`. UDP ASSOCIATE deferred to M1.x. |
 | Only `username` set (no `password`) | Undefined | Hard parse error (ADR-0002 Class A). |
 | Server selects no-auth despite credentials offered | Accepted | Proceeds without sub-negotiation — credentials not sent. This matches upstream behaviour. |
 

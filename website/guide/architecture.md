@@ -4,7 +4,7 @@ meow-rs is a tokio-based async application. A packet's journey from a local clie
 remote server passes through a small set of well-defined stages.
 
 ```
-Listeners (HTTP / SOCKS5 / Mixed / TProxy)
+Listeners (HTTP / SOCKS5 / Mixed / TProxy / Redir / TUN / SS / WireGuard / AnyTLS / VLESS)
         │
         ▼
     Tunnel (routing engine)  ◄──►  DNS Resolver (Snooping / Cache / FakeIP)
