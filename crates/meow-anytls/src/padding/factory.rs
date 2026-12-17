@@ -1,8 +1,8 @@
 use crate::padding::CHECK_MARK;
 use crate::util::StringMap;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Default padding scheme
 pub const DEFAULT_PADDING_SCHEME: &str = r#"stop=8
@@ -39,6 +39,11 @@ enum PaddingSize {
 /// per-client `SharedPaddingFactory` cell instead.
 static DEFAULT_FACTORY: std::sync::OnceLock<Arc<PaddingFactory>> = std::sync::OnceLock::new();
 
+struct SharedPaddingCell {
+    factory: RwLock<Arc<PaddingFactory>>,
+    stop: AtomicU32,
+}
+
 /// A padding factory that the peer can replace while a session is running.
 ///
 /// An AnyTLS server answers any session whose advertised `padding-md5` differs
@@ -47,7 +52,36 @@ static DEFAULT_FACTORY: std::sync::OnceLock<Arc<PaddingFactory>> = std::sync::On
 /// live session and to sessions opened later — the same ownership anytls-go
 /// gets from handing its sessions the client's
 /// `atomic.TypedValue[*padding.PaddingFactory]`.
-pub type SharedPaddingFactory = Arc<RwLock<Arc<PaddingFactory>>>;
+#[derive(Clone)]
+pub struct SharedPaddingFactory(Arc<SharedPaddingCell>);
+
+impl SharedPaddingFactory {
+    /// Atomic fast-path read of the active scheme's `stop` threshold.
+    pub fn stop(&self) -> u32 {
+        self.0.stop.load(Ordering::Acquire)
+    }
+
+    pub fn load(&self) -> Arc<PaddingFactory> {
+        Arc::clone(
+            &self
+                .0
+                .factory
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub fn store(&self, factory: Arc<PaddingFactory>) {
+        let stop = factory.stop();
+        let mut guard = self
+            .0
+            .factory
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = factory;
+        self.0.stop.store(stop, Ordering::Release);
+    }
+}
 
 impl PaddingFactory {
     /// Create a new PaddingFactory from raw scheme bytes. The validity
@@ -127,7 +161,11 @@ impl PaddingFactory {
 
     /// Wrap this factory in a cell that a client and its sessions share.
     pub fn into_shared(self: Arc<Self>) -> SharedPaddingFactory {
-        Arc::new(RwLock::new(self))
+        let stop = self.stop;
+        SharedPaddingFactory(Arc::new(SharedPaddingCell {
+            factory: RwLock::new(self),
+            stop: AtomicU32::new(stop),
+        }))
     }
 
     /// Get the stop value
@@ -261,5 +299,15 @@ mod tests {
         let factory2 = PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes()).unwrap();
 
         assert_eq!(factory1.md5(), factory2.md5());
+    }
+
+    #[test]
+    fn shared_padding_factory_updates_atomic_stop_on_store() {
+        let shared = PaddingFactory::default().into_shared();
+        assert_eq!(shared.stop(), 8);
+        let updated = Arc::new(PaddingFactory::new(b"stop=3\n0=10-10\n1=20-20").unwrap());
+        shared.store(Arc::clone(&updated));
+        assert_eq!(shared.stop(), 3);
+        assert_eq!(shared.load().md5(), updated.md5());
     }
 }

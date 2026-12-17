@@ -277,7 +277,7 @@ impl Client {
             .map(|install| install.handoff_state.clone());
         let owner_end_pair = owner_end.map(|install| (install.callback, install.confirm));
 
-        let (stream, synack_rx) = session
+        let stream = session
             .open_stream_with_initial_frames(addr_bytes, payload, owner_end_pair)
             .await?;
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
@@ -300,7 +300,6 @@ impl Client {
         // A refused open closes the stream on the error SynAck so the caller's
         // next read sees EOF and next write fails.
         guard.disarm();
-        drop(synack_rx);
         Ok(stream)
     }
 
@@ -553,10 +552,7 @@ impl Client {
         // Split TLS stream into reader and writer
         let (reader, mut writer) = tokio::io::split(tls_stream);
         tracing::trace!("[Client] Sending authentication");
-        let padding = {
-            let guard = self.padding.read().await;
-            Arc::clone(&guard)
-        };
+        let padding = self.padding.load();
         send_authentication(&mut writer, &self.password_hash, &padding).await?;
         tracing::debug!("[Client] Authentication sent successfully");
 
@@ -568,7 +564,7 @@ impl Client {
         let session = Arc::new(Session::new_client(
             reader,
             writer,
-            Arc::clone(&self.padding),
+            self.padding.clone(),
             Some(heartbeat_config),
         ));
 

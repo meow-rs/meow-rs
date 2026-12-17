@@ -100,6 +100,55 @@ async fn read_exact<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> Res
     Ok(())
 }
 
+/// Parse a SOCKS5-serialized address from a contiguous byte prefix.
+/// Returns `Ok(Some((addr, consumed)))` when the full address is present,
+/// `Ok(None)` when more bytes are needed, or `Err` on a malformed header.
+pub(crate) fn parse_socks_addr_prefix(buf: &[u8]) -> Result<Option<(UotAddr, usize)>> {
+    let Some(&atyp) = buf.first() else {
+        return Ok(None);
+    };
+    match atyp {
+        SOCKS5_ATYP_IPV4 => {
+            if buf.len() < 7 {
+                return Ok(None);
+            }
+            let ip = std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok(Some((UotAddr::Ip(SocketAddr::from((ip, port))), 7)))
+        }
+        SOCKS5_ATYP_IPV6 => {
+            if buf.len() < 19 {
+                return Ok(None);
+            }
+            let ip_bytes: [u8; 16] = buf[1..17].try_into().expect("16-byte ipv6 slice");
+            let ip = std::net::Ipv6Addr::from(ip_bytes);
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok(Some((UotAddr::Ip(SocketAddr::from((ip, port))), 19)))
+        }
+        SOCKS5_ATYP_DOMAIN => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let len = usize::from(buf[1]);
+            if len == 0 {
+                return Err(AnyTlsError::Protocol("invalid domain length".into()));
+            }
+            let total = 2 + len + 2;
+            if buf.len() < total {
+                return Ok(None);
+            }
+            let domain = std::str::from_utf8(&buf[2..2 + len])
+                .map_err(|e| AnyTlsError::Protocol(format!("invalid domain name: {e}")))?
+                .to_owned();
+            let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
+            Ok(Some((UotAddr::Domain(domain, port), total)))
+        }
+        other => Err(AnyTlsError::Protocol(format!(
+            "unknown address type: {other}"
+        ))),
+    }
+}
+
 /// Read a SOCKS5-serialized address — the stream destination and the UoT
 /// request address.
 pub async fn read_socks_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<UotAddr> {
@@ -463,5 +512,38 @@ mod tests {
         let domain = UotAddr::Domain("example.com".into(), 443);
         assert_eq!(domain.host(), "example.com");
         assert_eq!(domain.to_string(), "example.com:443");
+    }
+
+    #[test]
+    fn parse_socks_addr_prefix_handles_complete_partial_trailing_and_invalid() {
+        assert!(parse_socks_addr_prefix(&[]).unwrap().is_none());
+
+        // IPv4 complete + trailing payload bytes preserved past consumed offset.
+        let v4 = [0x01, 127, 0, 0, 1, 0x01, 0xbb, 0x42, 0x43];
+        assert!(parse_socks_addr_prefix(&v4[..6]).unwrap().is_none());
+        let (addr, consumed) = parse_socks_addr_prefix(&v4).unwrap().unwrap();
+        assert_eq!(consumed, 7);
+        assert!(matches!(addr, UotAddr::Ip(sa) if sa == "127.0.0.1:443".parse().unwrap()));
+
+        // IPv6 complete and truncated.
+        let mut v6 = vec![0x04];
+        v6.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        v6.extend_from_slice(&8443u16.to_be_bytes());
+        assert!(parse_socks_addr_prefix(&v6[..18]).unwrap().is_none());
+        let (addr, consumed) = parse_socks_addr_prefix(&v6).unwrap().unwrap();
+        assert_eq!(consumed, 19);
+        assert!(matches!(addr, UotAddr::Ip(sa) if sa == "[::1]:8443".parse().unwrap()));
+
+        // Domain complete, truncated, empty length, invalid UTF-8, and bad ATYP.
+        let dom = [0x03, 4, b't', b'e', b's', b't', 0x00, 0x50, 0x99];
+        assert!(parse_socks_addr_prefix(&dom[..1]).unwrap().is_none());
+        assert!(parse_socks_addr_prefix(&dom[..7]).unwrap().is_none());
+        let (addr, consumed) = parse_socks_addr_prefix(&dom).unwrap().unwrap();
+        assert_eq!(consumed, 8);
+        assert!(matches!(addr, UotAddr::Domain(ref h, 80) if h == "test"));
+
+        assert!(parse_socks_addr_prefix(&[0x03, 0x00, 0x00, 0x50]).is_err());
+        assert!(parse_socks_addr_prefix(&[0x03, 0x02, 0xff, 0xfe, 0x00, 0x50]).is_err());
+        assert!(parse_socks_addr_prefix(&[0x99, 0x01]).is_err());
     }
 }
