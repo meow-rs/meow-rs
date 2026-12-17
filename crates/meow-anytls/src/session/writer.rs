@@ -3,7 +3,7 @@
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
 use crate::session::stream::{FlushCommitToken, LocalFinCommitToken, WriteCompletion};
 use crate::util::{AnyTlsError, Result};
-use bytes::Bytes;
+use bytes::BytesMut;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -22,9 +22,19 @@ pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024 - HEADER_OVERHEAD_SIZE;
 // above is the batching sweet spot beneath it — a relay-sized fill +
 // header fits 64 KiB exactly.
 const _: () = assert!(MAX_FRAME_PAYLOAD <= u16::MAX as usize);
-// At most 64 data/control frames (about 4 MiB of payload) per session.
+// At most 16 data/control frames (about 1 MiB of payload) per session.
 // FIN and flush markers bypass the budget so Drop never needs to spawn a task.
-pub(crate) const QUEUED_FRAMES: usize = 64;
+// Keeping the in-flight queue bounded to 16 frames matches WRITE_BUF_POOL_CAP
+// so every bulk 64 KiB slab recycles through the session pool instead of
+// spilling cross-thread large frees into mimalloc.
+pub(crate) const QUEUED_FRAMES: usize = 16;
+
+/// Minimum capacity of a recycled write slab (one full bulk AnyTLS frame).
+pub(crate) const WIRE_SLAB_MIN_CAP: usize = MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
+/// Upper bound on retained slab capacity so oversized buffers are never pinned.
+pub(crate) const WIRE_SLAB_MAX_CAP: usize = 2 * WIRE_SLAB_MIN_CAP;
+/// Maximum recycled 64 KiB slabs retained per active session.
+pub(crate) const WRITE_BUF_POOL_CAP: usize = QUEUED_FRAMES;
 
 /// Payload cap per command kind: data frames use the batching bound so
 /// a relay-sized fill + header fits 64 KiB; control frames ride the
@@ -407,12 +417,12 @@ pub(crate) enum WriteRequest {
         fin_commit: Option<LocalFinCommitToken>,
     },
     /// A pre-encoded contiguous wire image — `[header | payload]` in ONE
-    /// `Bytes` — produced by `Stream::poll_write_bytes_data` when the
-    /// caller's slot carried the frame's headroom prefix. Skips the
-    /// session's per-frame header+payload reassembly entirely: the batch
-    /// writer moves it to the wire untouched.
+    /// `BytesMut` — produced by `Stream::poll_write_bytes_data` when the
+    /// caller's slot carried the frame's headroom prefix. Keeping `BytesMut`
+    /// lets the session writer reclaim and recycle the 64 KiB slab back to
+    /// producers after writing instead of dropping it cross-thread.
     Wire {
-        wire: Bytes,
+        wire: BytesMut,
         _permit: Option<WritePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
@@ -444,6 +454,19 @@ struct QueueState {
     requests: VecDeque<WriteRequest>,
     ingress_seq: u64,
     flush_barrier: Option<FlushBarrier>,
+    write_buf_pool: Vec<BytesMut>,
+}
+
+pub(crate) struct CloseCleanup {
+    requests: VecDeque<WriteRequest>,
+    pooled_bufs: Vec<BytesMut>,
+}
+
+#[cfg(test)]
+impl CloseCleanup {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
 }
 
 pub(crate) struct FlushBarrier {
@@ -540,19 +563,71 @@ impl StreamWriter {
         (writer, receiver)
     }
 
-    pub(crate) fn prepare_close(&self) -> Option<VecDeque<WriteRequest>> {
+    pub(crate) fn prepare_close(&self) -> Option<CloseCleanup> {
         let mut state = self.queue.state.lock().unwrap();
         if state.closed {
             return None;
         }
         state.closed = true;
-        Some(std::mem::take(&mut state.requests))
+        Some(CloseCleanup {
+            requests: std::mem::take(&mut state.requests),
+            pooled_bufs: std::mem::take(&mut state.write_buf_pool),
+        })
     }
 
-    pub(crate) fn dispatch_close(&self, requests: VecDeque<WriteRequest>) {
+    pub(crate) fn dispatch_close(&self, cleanup: CloseCleanup) {
         self.budget.close();
         self.queue.ready.notify_one();
-        drop(requests);
+        drop(cleanup.requests);
+        drop(cleanup.pooled_bufs);
+    }
+
+    pub(crate) fn take_write_buf(&self, min_cap: usize) -> Option<BytesMut> {
+        let mut state = self.queue.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        // Scan from the tail (LIFO cache-hot slab) without discarding smaller
+        // pooled slabs when a caller requests >64 KiB (e.g. an initial SS batch
+        // with salt + address header).
+        let idx = state
+            .write_buf_pool
+            .iter()
+            .rposition(|buf| buf.capacity() >= min_cap)?;
+        Some(state.write_buf_pool.swap_remove(idx))
+    }
+
+    /// Return reclaimed write slabs to the session pool, dropping any excess
+    /// outside the queue lock. Returns `true` when at least one slab was stored.
+    pub(crate) fn recycle_write_bufs(&self, bufs: &mut Vec<BytesMut>) -> bool {
+        let mut stored = false;
+        {
+            let mut state = self.queue.state.lock().unwrap();
+            if !state.closed {
+                while state.write_buf_pool.len() < WRITE_BUF_POOL_CAP {
+                    let Some(buf) = bufs.pop() else {
+                        break;
+                    };
+                    state.write_buf_pool.push(buf);
+                    stored = true;
+                }
+            }
+        }
+        bufs.clear();
+        stored
+    }
+
+    pub(crate) fn clear_write_buf_pool(&self) {
+        let pooled = {
+            let mut state = self.queue.state.lock().unwrap();
+            std::mem::take(&mut state.write_buf_pool)
+        };
+        drop(pooled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_write_buf_count(&self) -> usize {
+        self.queue.state.lock().unwrap().write_buf_pool.len()
     }
 
     pub(crate) fn has_pending_controls(&self) -> bool {

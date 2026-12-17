@@ -11,7 +11,8 @@ use crate::session::stream_reader::{
     ClientRecvSlot, ClientRxMark, client_receive_channel,
 };
 use crate::session::writer::{
-    ControlTicket, StreamWriter, WritePermit, WriteReceiver, WriteRequest,
+    ControlTicket, StreamWriter, WIRE_SLAB_MAX_CAP, WIRE_SLAB_MIN_CAP, WritePermit, WriteReceiver,
+    WriteRequest,
 };
 use crate::util::net::{is_expected_session_close, is_tls_eof};
 use crate::util::{AnyTlsError, Result, StringMap};
@@ -65,6 +66,7 @@ const ENCODE_SCRATCH_BASELINE: usize =
     crate::session::writer::MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
 const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 4 * ENCODE_SCRATCH_BASELINE;
 const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
+const POOL_RETENTION_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// High bit of the server session-pending word. Byte totals never reach
 /// it; the sole parked receiver uses it to publish that a wake may be
@@ -1242,7 +1244,9 @@ impl Session {
         );
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
-        let mut spare_slab = BytesMut::new();
+        let mut spare_slabs: Vec<BytesMut> = Vec::new();
+        let mut spare_sleep: Option<std::pin::Pin<Box<time::Sleep>>> = None;
+        let mut recv_active = false;
         let mut client_deliveries = VecDeque::new();
         let mut iteration = 0u64;
         let mut total_bytes_in: usize = 0;
@@ -1272,14 +1276,48 @@ impl Session {
             self.wait_client_delivery_window(&mut client_deliveries)
                 .await?;
 
-            prepare_recv_buffer(&mut buffer, &mut spare_slab);
+            prepare_recv_buffer(&mut buffer, &mut spare_slabs);
+
+            if !spare_slabs.is_empty()
+                && spare_sleep.is_none()
+                && self
+                    .time_driver_proven
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                spare_sleep = Some(Box::pin(time::sleep(POOL_RETENTION_COOLDOWN)));
+                recv_active = false;
+            }
 
             // Race the read against session closure: a writer-side fatal
             // (backpressure, control-write deadline) must not leave the
             // read half parked on a peer that never speaks again.
+            // `read_buf` is biased ahead of `spare_sleep` so ready bulk reads
+            // never poll the idle-trim timer.
             let n = match tokio::select! {
-                n = reader.read_buf(&mut buffer) => Some(n),
+                biased;
                 _ = &mut closed => None,
+                n = reader.read_buf(&mut buffer) => Some(n),
+                _ = async {
+                    if let Some(sleep) = spare_sleep.as_mut() {
+                        sleep.as_mut().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if recv_active {
+                        recv_active = false;
+                        if let Some(sleep) = spare_sleep.as_mut() {
+                            sleep
+                                .as_mut()
+                                .reset(Instant::now() + POOL_RETENTION_COOLDOWN);
+                        }
+                    } else {
+                        spare_slabs.clear();
+                        spare_slabs.shrink_to_fit();
+                        spare_sleep = None;
+                    }
+                    continue;
+                }
             } {
                 Some(Ok(n)) => n,
                 None => {
@@ -1327,6 +1365,7 @@ impl Session {
                 let _ = self.close().await;
                 break;
             }
+            recv_active = true;
 
             tracing::trace!(
                 session_id = session_id,
@@ -3038,9 +3077,12 @@ impl Session {
         // non-vectored and padding write paths fill.
         let mut requests: Vec<WriteRequest> = Vec::new();
         let mut frames: Vec<WireFrame> = Vec::new();
+        let mut reclaimed_bufs: Vec<BytesMut> = Vec::new();
         let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
-        let mut scratch_retention_deadline = None;
-        let mut scratch_fallback_deadline = None;
+        let mut scratch_retention_deadline: Option<Instant> = None;
+        let mut scratch_fallback_deadline: Option<Instant> = None;
+        let mut pool_has_bufs = false;
+        let mut pool_retention_deadline: Option<Instant> = None;
         let mut dirty_flush = false;
         loop {
             let closed = self.close_notify.notified();
@@ -3063,7 +3105,22 @@ impl Session {
                 self.report_encode_scratch(&encode_scratch);
                 continue;
             }
-            let retention_deadline = scratch_retention_deadline;
+            // Only arm the pool idle timer once the queue has actually drained
+            // to empty — avoids registering/cancelling a Tokio timer on every
+            // hot bulk batch while still reclaiming pooled slabs after idle.
+            if pool_has_bufs
+                && pool_retention_deadline.is_none()
+                && receiver.is_empty()
+                && self
+                    .time_driver_proven
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                pool_retention_deadline = Some(Instant::now() + POOL_RETENTION_COOLDOWN);
+            }
+            let next_deadline = match (scratch_retention_deadline, pool_retention_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let first = tokio::select! {
                 biased;
                 _ = &mut closed => break,
@@ -3071,16 +3128,28 @@ impl Session {
                 // Once armed it is biased ahead of recv, so continuously
                 // ready small requests cannot starve the trim.
                 _ = async move {
-                    if let Some(deadline) = retention_deadline {
+                    if let Some(deadline) = next_deadline {
                         time::sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    scratch_retention_deadline = None;
-                    encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
-                    #[cfg(test)]
-                    self.report_encode_scratch(&encode_scratch);
+                    let now = Instant::now();
+                    if scratch_retention_deadline
+                        .is_some_and(|d| d <= now || next_deadline == Some(d))
+                    {
+                        scratch_retention_deadline = None;
+                        encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                        #[cfg(test)]
+                        self.report_encode_scratch(&encode_scratch);
+                    }
+                    if pool_retention_deadline
+                        .is_some_and(|d| d <= now || next_deadline == Some(d))
+                    {
+                        pool_retention_deadline = None;
+                        pool_has_bufs = false;
+                        self.stream_data_tx.clear_write_buf_pool();
+                    }
                     continue;
                 },
                 request = receiver.recv() => match request {
@@ -3088,6 +3157,7 @@ impl Session {
                     None => break,
                 },
             };
+            pool_retention_deadline = None;
             let batch_boundary =
                 |request: &WriteRequest| matches!(request, WriteRequest::Flush(Some(_)));
             requests.push(first);
@@ -3099,6 +3169,7 @@ impl Session {
                     }
                 }
             }
+            let mut recycled_any = false;
             let result = tokio::select! {
                 biased;
                 // Partial frames may only be abandoned when this entire
@@ -3108,10 +3179,15 @@ impl Session {
                     &mut requests,
                     &mut frames,
                     &mut encode_scratch,
+                    &mut reclaimed_bufs,
+                    &mut recycled_any,
                     &receiver,
                     &mut dirty_flush,
                 ) => result,
             };
+            if recycled_any {
+                pool_has_bufs = true;
+            }
             requests.clear();
             frames.clear();
             if let Ok(scratch_encoded) = &result {
@@ -3185,11 +3261,14 @@ impl Session {
     ///
     /// On success, returns the accepted byte count encoded through scratch
     /// before padding (zero when scratch was unused) with scratch empty.
+    #[allow(clippy::too_many_arguments)]
     async fn write_batch(
         &self,
         requests: &mut Vec<WriteRequest>,
         frames: &mut Vec<WireFrame>,
         encode_scratch: &mut BytesMut,
+        reclaimed_bufs: &mut Vec<BytesMut>,
+        recycled_any: &mut bool,
         receiver: &WriteReceiver,
         dirty_flush: &mut bool,
     ) -> Result<usize> {
@@ -3490,6 +3569,25 @@ impl Session {
         }
         fire_owner_ends(owner_ends);
 
+        if result.is_ok() {
+            // Reclaim and return owned wire slabs strictly BEFORE `frames.drain(..)`
+            // drops `_permit`s and sends completions, so woken producers immediately
+            // hit the warm pool. Dropping earlier shared slices first lets the final
+            // sibling slice of a slab reach refcount 1 and reclaim the full 64 KiB.
+            for frame in frames.iter_mut() {
+                if let WireFrame::Wire { wire, .. } = frame {
+                    let mut buf = std::mem::take(wire);
+                    buf.clear();
+                    if buf.try_reclaim(WIRE_SLAB_MIN_CAP) && buf.capacity() <= WIRE_SLAB_MAX_CAP {
+                        reclaimed_bufs.push(buf);
+                    }
+                }
+            }
+            if !reclaimed_bufs.is_empty() && self.stream_data_tx.recycle_write_bufs(reclaimed_bufs)
+            {
+                *recycled_any = true;
+            }
+        }
         for mut frame in frames.drain(..) {
             if let Some(completion) = frame.completion().take() {
                 let _ = completion.send(clone_result(&result));
@@ -3766,36 +3864,56 @@ const RECV_MIN_HEADERLESS_WINDOW: usize = 32 * 1024 + HEADER_OVERHEAD_SIZE;
 /// Target `recv_loop` slab capacity: fits two 32 KiB Go `io.Copy` Push frames
 /// or one max-size (`u16::MAX`) frame without tail spillover.
 const RECV_BUF_CHUNK: usize = 2 * RECV_MIN_HEADERLESS_WINDOW;
+/// Bounded spare-slab cache per `recv_loop`: covers `CLIENT_RECV_WINDOW_FRAMES`
+/// (4) and server `MAX_STREAM_PENDING` (256 KiB = 4 × 64 KiB) so full-duplex
+/// backpressure recycles slabs in place instead of churning 128 KiB large pages.
+const RECV_SPARE_SLABS: usize = 6;
+
+fn park_recv_slab(spare_slabs: &mut Vec<BytesMut>, slab: BytesMut) {
+    if spare_slabs.len() < RECV_SPARE_SLABS {
+        spare_slabs.push(slab);
+    } else {
+        spare_slabs.rotate_left(1);
+        *spare_slabs.last_mut().expect("non-empty spare_slabs") = slab;
+    }
+}
 
 /// Reclaim or reserve `recv_loop`'s reassembly buffer ahead of `read_buf`.
 ///
 /// Uniquely-owned slabs reclaim in place (including 64 KiB slabs capped by
-/// `BytesMut`'s inline `original_capacity` representation). When a downstream
-/// consumer still holds a frame on the current slab, `spare_slab` enables
-/// two-slab ping-pong recycling across pipelined bulk frames without repeated
-/// 64 KiB heap allocations.
-fn prepare_recv_buffer(buffer: &mut BytesMut, spare_slab: &mut BytesMut) {
-    debug_assert!(spare_slab.is_empty());
+/// `BytesMut`'s inline `original_capacity` representation). When downstream
+/// queues hold multiple frames on prior slabs, `spare_slabs` recycles up to
+/// `RECV_SPARE_SLABS` slabs across pipelined bulk reads without heap churn.
+fn prepare_recv_buffer(buffer: &mut BytesMut, spare_slabs: &mut Vec<BytesMut>) {
+    debug_assert!(spare_slabs.iter().all(BytesMut::is_empty));
     let len = buffer.len();
     if len < HEADER_OVERHEAD_SIZE {
         let need_full = RECV_BUF_CHUNK.saturating_sub(len);
         let need_min = RECV_MIN_HEADERLESS_WINDOW.saturating_sub(len);
         if !buffer.try_reclaim(need_full) && !buffer.try_reclaim(need_min) {
-            if spare_slab.try_reclaim(RECV_BUF_CHUNK)
-                || spare_slab.try_reclaim(RECV_MIN_HEADERLESS_WINDOW)
-            {
+            let mut reclaimed_idx = None;
+            for (idx, slot) in spare_slabs.iter_mut().enumerate() {
+                if slot.try_reclaim(RECV_BUF_CHUNK) || slot.try_reclaim(RECV_MIN_HEADERLESS_WINDOW)
+                {
+                    reclaimed_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = reclaimed_idx {
+                let slot = &mut spare_slabs[idx];
                 if len > 0 {
-                    spare_slab.extend_from_slice(buffer);
+                    slot.extend_from_slice(buffer);
                     buffer.clear();
                 }
-                std::mem::swap(buffer, spare_slab);
+                std::mem::swap(buffer, slot);
             } else {
                 let mut fresh = BytesMut::with_capacity(RECV_BUF_CHUNK);
                 if len > 0 {
                     fresh.extend_from_slice(buffer);
                     buffer.clear();
                 }
-                *spare_slab = std::mem::replace(buffer, fresh);
+                let old = std::mem::replace(buffer, fresh);
+                park_recv_slab(spare_slabs, old);
                 return;
             }
         }
@@ -3809,6 +3927,17 @@ fn prepare_recv_buffer(buffer: &mut BytesMut, spare_slab: &mut BytesMut) {
     };
     let additional = pre_read_reserve_additional(len, spare, frame_data_len);
     if additional > 0 {
+        let total = len + additional;
+        if total <= RECV_BUF_CHUNK {
+            for slot in spare_slabs.iter_mut() {
+                if slot.try_reclaim(RECV_BUF_CHUNK) {
+                    slot.extend_from_slice(buffer);
+                    buffer.clear();
+                    std::mem::swap(buffer, slot);
+                    return;
+                }
+            }
+        }
         buffer.reserve(additional);
     }
 }
@@ -3857,11 +3986,11 @@ enum WireFrame {
         abandoned: Option<Arc<std::sync::atomic::AtomicBool>>,
         fin_commit: Option<LocalFinCommitToken>,
     },
-    /// `[header | payload]` already contiguous in one `Bytes` — the
-    /// headroom path from `Stream::poll_write_bytes_data`. The wire
-    /// write moves it verbatim: no header reassembly, no payload copy.
+    /// `[header | payload]` already contiguous in one `BytesMut` — the
+    /// headroom path from `Stream::poll_write_bytes_data`. Kept mutable so
+    /// the session writer can reclaim and pool the 64 KiB slab after writing.
     Wire {
-        wire: Bytes,
+        wire: BytesMut,
         _permit: Option<WritePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
@@ -4398,11 +4527,9 @@ mod tests {
         wire2.extend_from_slice(&(payload_len as u16).to_be_bytes());
         wire2.resize(HEADER_OVERHEAD_SIZE + payload_len, 0xbb);
 
-        let w1 = wire1.freeze();
-        let w2 = wire2.freeze();
-        let mut expected = Vec::with_capacity(w1.len() + w2.len());
-        expected.extend_from_slice(&w1);
-        expected.extend_from_slice(&w2);
+        let mut expected = Vec::with_capacity(wire1.len() + wire2.len());
+        expected.extend_from_slice(&wire1);
+        expected.extend_from_slice(&wire2);
 
         let p1 = session.stream_data_tx.budget.acquire_owned().await.unwrap();
         let p2 = session.stream_data_tx.budget.acquire_owned().await.unwrap();
@@ -4410,12 +4537,12 @@ mod tests {
             .stream_data_tx
             .submit_data_batch(|q| {
                 q.push_back(WriteRequest::Wire {
-                    wire: w1,
+                    wire: wire1,
                     _permit: Some(p1),
                     completion: None,
                 });
                 q.push_back(WriteRequest::Wire {
-                    wire: w2,
+                    wire: wire2,
                     _permit: Some(p2),
                     completion: None,
                 });
@@ -4752,7 +4879,7 @@ mod tests {
         let burst = require_scratch_report(&mut scratch_rx).await;
         assert!(
             burst.0 >= FULL_BURST_WIRE,
-            "64 maximum-size frames must grow scratch to the full batch: {burst:?}"
+            "{QUEUED_FRAMES} maximum-size frames must grow scratch to the full batch: {burst:?}"
         );
 
         submit_small_write(&session).await;
@@ -7460,7 +7587,7 @@ mod server_protocol_tests {
         let wake = session
             .stream_data_tx
             .submit(WriteRequest::Wire {
-                wire: wire.freeze(),
+                wire,
                 _permit: None,
                 completion: Some(tx),
             })
@@ -7573,13 +7700,13 @@ mod server_protocol_tests {
         drop(buffer.split_to(RECV_BUF_CHUNK - 7).freeze());
         assert_eq!(buffer.len(), 4);
 
-        let mut spare = BytesMut::new();
+        let mut spare = Vec::new();
         prepare_recv_buffer(&mut buffer, &mut spare);
         assert_eq!(buffer.as_ptr(), base_ptr);
         assert_eq!(buffer.capacity(), base_cap);
 
         let mut small = BytesMut::from(&[1u8, 2, 3, 4][..]);
-        let mut small_spare = BytesMut::new();
+        let mut small_spare = Vec::new();
         prepare_recv_buffer(&mut small, &mut small_spare);
         assert_eq!(small.capacity(), RECV_BUF_CHUNK);
     }
@@ -7587,7 +7714,7 @@ mod server_protocol_tests {
     #[test]
     fn shared_partial_reserve_64k_slab_reclaims_without_doubling_to_128k() {
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
-        let mut spare = BytesMut::new();
+        let mut spare = Vec::new();
         buffer.resize(40_000, 0x11);
         let held = buffer.split_to(35_000).freeze();
         // Partial 32 KiB frame header + body exceeds remaining spare on the shared slab,
@@ -7621,7 +7748,7 @@ mod server_protocol_tests {
     #[test]
     fn shared_slab_packs_two_32k_frames_without_reallocating() {
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
-        let mut spare = BytesMut::new();
+        let mut spare = Vec::new();
         let base_ptr = buffer.as_ptr();
         buffer.resize(RECV_MIN_HEADERLESS_WINDOW, 0x44);
         let held_first = buffer.split_to(RECV_MIN_HEADERLESS_WINDOW).freeze();
@@ -7637,37 +7764,206 @@ mod server_protocol_tests {
     }
 
     #[test]
-    fn pipelined_64k_frames_ping_pong_between_two_slabs() {
+    fn pipelined_64k_frames_recycle_across_four_in_flight_slabs() {
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
-        let mut spare = BytesMut::new();
-        let slab_a = buffer.as_ptr();
+        let mut spare = Vec::new();
+        let mut held = Vec::new();
+        let mut ptrs = Vec::new();
 
-        // Frame 1 consumes slab A and stays held by the downstream relay.
-        buffer.resize(64 * 1024, 0x11);
-        let frame1 = buffer.split_to(64 * 1024).freeze();
+        for i in 0..4u8 {
+            if i > 0 {
+                prepare_recv_buffer(&mut buffer, &mut spare);
+            }
+            ptrs.push(buffer.as_ptr());
+            assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
+            buffer.resize(64 * 1024, i);
+            held.push(buffer.split_to(64 * 1024).freeze());
+        }
 
-        // Frame 2 cannot reclaim slab A; allocates slab B and parks slab A in spare.
+        // Dropping frames 0 and 1 lets the next two frames reclaim slabs 0 and 1
+        // even while frames 2 and 3 remain held in downstream queues.
+        held.remove(0);
         prepare_recv_buffer(&mut buffer, &mut spare);
-        let slab_b = buffer.as_ptr();
-        assert_ne!(slab_b, slab_a);
+        assert_eq!(buffer.as_ptr(), ptrs[0]);
         assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
-        buffer.resize(64 * 1024, 0x22);
-        let frame2 = buffer.split_to(64 * 1024).freeze();
+        buffer.resize(64 * 1024, 4);
+        held.push(buffer.split_to(64 * 1024).freeze());
 
-        // Downstream drops frame 1; frame 3 reclaims slab A via spare with zero alloc.
-        drop(frame1);
+        held.remove(0);
         prepare_recv_buffer(&mut buffer, &mut spare);
-        assert_eq!(buffer.as_ptr(), slab_a);
+        assert_eq!(buffer.as_ptr(), ptrs[1]);
         assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
-        buffer.resize(64 * 1024, 0x33);
-        let frame3 = buffer.split_to(64 * 1024).freeze();
+        drop(held);
+    }
 
-        // Downstream drops frame 2; frame 4 reclaims slab B via spare with zero alloc.
-        drop(frame2);
-        prepare_recv_buffer(&mut buffer, &mut spare);
-        assert_eq!(buffer.as_ptr(), slab_b);
-        assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
-        drop(frame3);
+    #[tokio::test]
+    async fn write_buf_pool_recycles_wire_slabs_and_clears_on_close() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_server(reader, writer, test_padding()));
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+
+        // Whole 64 KiB wire slab recycles back to the session pool with identical pointer.
+        let mut slab_a = BytesMut::with_capacity(WIRE_SLAB_MIN_CAP);
+        let ptr_a = slab_a.as_ptr();
+        let payload_len = WIRE_SLAB_MIN_CAP - HEADER_OVERHEAD_SIZE;
+        slab_a.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 3]);
+        slab_a.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        slab_a.resize(WIRE_SLAB_MIN_CAP, 0x5A);
+
+        let (tx, rx) = oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit(WriteRequest::Wire {
+                wire: slab_a,
+                _permit: None,
+                completion: Some(tx),
+            })
+            .ok()
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        let received = read_frame(&mut peer).await;
+        assert_eq!(received.data.len(), payload_len);
+        rx.await.unwrap().unwrap();
+
+        // Wait until process_stream_data returns the slab to the pool.
+        let mut recycled = None;
+        for _ in 0..100 {
+            if let Some(buf) = session.stream_data_tx.take_write_buf(WIRE_SLAB_MIN_CAP) {
+                recycled = Some(buf);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let mut recycled = recycled.expect("written 64 KiB slab must recycle into pool");
+        assert_eq!(recycled.as_ptr(), ptr_a);
+        assert_eq!(recycled.capacity(), WIRE_SLAB_MIN_CAP);
+
+        // Two sibling slices from one 64 KiB slab reclaim once both finish writing.
+        let half = 20 * 1024;
+        recycled.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 3]);
+        recycled.extend_from_slice(&(half as u16).to_be_bytes());
+        recycled.resize(HEADER_OVERHEAD_SIZE + half, 0x11);
+        let slice1 = recycled.split_to(HEADER_OVERHEAD_SIZE + half);
+        recycled.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 3]);
+        recycled.extend_from_slice(&(half as u16).to_be_bytes());
+        recycled.resize(HEADER_OVERHEAD_SIZE + half, 0x22);
+        let slice2 = recycled;
+
+        let (tx2, rx2) = oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit_data_batch(|q| {
+                q.push_back(WriteRequest::Wire {
+                    wire: slice1,
+                    _permit: None,
+                    completion: None,
+                });
+                q.push_back(WriteRequest::Wire {
+                    wire: slice2,
+                    _permit: None,
+                    completion: Some(tx2),
+                });
+            })
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        let _ = read_frame(&mut peer).await;
+        let _ = read_frame(&mut peer).await;
+        rx2.await.unwrap().unwrap();
+
+        let mut pooled_count = 0;
+        for _ in 0..100 {
+            pooled_count = session.stream_data_tx.pooled_write_buf_count();
+            if pooled_count > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pooled_count, 1,
+            "shared slab must reclaim once final slice writes"
+        );
+
+        // Requesting a larger capacity must not discard smaller warm slabs.
+        assert!(
+            session
+                .stream_data_tx
+                .take_write_buf(WIRE_SLAB_MIN_CAP + 1)
+                .is_none()
+        );
+        assert_eq!(
+            session.stream_data_tx.pooled_write_buf_count(),
+            1,
+            "oversized take_write_buf miss must leave warm 64 KiB slabs intact"
+        );
+
+        // Closing the session drops pooled slabs immediately.
+        session.initiate_close();
+        assert_eq!(session.stream_data_tx.pooled_write_buf_count(), 0);
+        assert!(
+            session
+                .stream_data_tx
+                .take_write_buf(WIRE_SLAB_MIN_CAP)
+                .is_none()
+        );
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_buf_pool_drops_slabs_after_idle_cooldown() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_server(reader, writer, test_padding()));
+        session
+            .time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Release);
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+
+        let mut slab = BytesMut::with_capacity(WIRE_SLAB_MIN_CAP);
+        let payload_len = WIRE_SLAB_MIN_CAP - HEADER_OVERHEAD_SIZE;
+        slab.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 3]);
+        slab.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        slab.resize(WIRE_SLAB_MIN_CAP, 0x5A);
+
+        let (tx, rx) = oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit(WriteRequest::Wire {
+                wire: slab,
+                _permit: None,
+                completion: Some(tx),
+            })
+            .ok()
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        let _ = read_frame(&mut peer).await;
+        rx.await.unwrap().unwrap();
+
+        for _ in 0..100 {
+            if session.stream_data_tx.pooled_write_buf_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.stream_data_tx.pooled_write_buf_count(), 1);
+
+        time::advance(POOL_RETENTION_COOLDOWN + Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            if session.stream_data_tx.pooled_write_buf_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            session.stream_data_tx.pooled_write_buf_count(),
+            0,
+            "idle session must drop pooled write slabs after cooldown"
+        );
+
+        session.initiate_close();
+        let _ = task.await;
     }
 
     #[tokio::test]

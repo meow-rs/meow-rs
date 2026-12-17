@@ -51,6 +51,23 @@ pub trait WriteBytes: Unpin {
     fn want_write_headroom(&self) -> usize {
         0
     }
+
+    /// Optional recycled buffer from the transport's return pool. Callers that
+    /// produce `BytesMut` slabs for `poll_write_bytes` check this before
+    /// allocating so cross-thread consumers can return written slabs instead of
+    /// dropping large allocations into the allocator.
+    fn take_write_buf(&mut self, _min_cap: usize) -> Option<BytesMut> {
+        None
+    }
+
+    /// `true` when this writer recycles uniquely-owned `BytesMut` slabs back
+    /// into [`Self::take_write_buf`]. Callers may then move exhausted slabs
+    /// whole (avoiding `Arc` promotion and stale producer refcounts); writers
+    /// without a pool keep `false` so callers can `split_to` and `try_reclaim`
+    /// in place once the consumer drops its slice.
+    fn recycles_write_bufs(&self) -> bool {
+        false
+    }
 }
 
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {

@@ -924,7 +924,7 @@ mod tests {
     /// relay leg underneath) alive indefinitely.
     ///
     /// The open's SYN/address frames are fire-and-forget now, so the last
-    /// mid-open park is the session writer's 64-permit budget. The test
+    /// mid-open park is the session writer's permit budget. The test
     /// saturates it on a wire the peer never drains, then drops the same
     /// composite `create_proxy_stream_on_tls` builds — an armed guard
     /// around the in-flight `open_proxy_stream` future.

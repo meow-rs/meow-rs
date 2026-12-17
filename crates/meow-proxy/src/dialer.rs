@@ -2321,15 +2321,19 @@ impl Unpin for ConnStream {}
 struct CountedHopConn {
     conn: Box<dyn ProxyConn>,
     wb_headroom: Option<usize>,
+    wb_recycles: bool,
     traffic: Arc<ProxyTraffic>,
 }
 
 impl CountedHopConn {
     fn new(mut conn: Box<dyn ProxyConn>, traffic: Arc<ProxyTraffic>) -> Self {
-        let wb_headroom = conn.write_bytes().map(|wb| wb.want_write_headroom());
+        let (wb_headroom, wb_recycles) = conn.write_bytes().map_or((None, false), |wb| {
+            (Some(wb.want_write_headroom()), wb.recycles_write_bufs())
+        });
         Self {
             conn,
             wb_headroom,
+            wb_recycles,
             traffic,
         }
     }
@@ -2430,6 +2434,16 @@ impl meow_common::WriteBytes for CountedHopConn {
 
     fn want_write_headroom(&self) -> usize {
         self.wb_headroom.unwrap_or(0)
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<bytes::BytesMut> {
+        self.conn
+            .write_bytes()
+            .and_then(|wb| wb.take_write_buf(min_cap))
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        self.wb_recycles
     }
 }
 
@@ -6326,6 +6340,7 @@ mod tests {
             partial_limit: Option<usize>,
             preferred_bulk: Option<usize>,
             received: Vec<Vec<u8>>,
+            pool: Vec<BytesMut>,
         }
 
         impl tokio::io::AsyncRead for FakeWbConn {
@@ -6357,6 +6372,17 @@ mod tests {
         impl WriteBytes for FakeWbConn {
             fn want_write_headroom(&self) -> usize {
                 self.headroom
+            }
+            fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+                while let Some(buf) = self.pool.pop() {
+                    if buf.capacity() >= min_cap {
+                        return Some(buf);
+                    }
+                }
+                None
+            }
+            fn recycles_write_bufs(&self) -> bool {
+                true
             }
             fn poll_write_bytes(
                 self: Pin<&mut Self>,
@@ -6392,6 +6418,8 @@ mod tests {
             }
         }
 
+        let pooled_slab = BytesMut::with_capacity(64 * 1024);
+        let pooled_ptr = pooled_slab.as_ptr();
         let traffic = Arc::new(ProxyTraffic::default());
         let counted: Box<dyn ProxyConn> = count_hop(
             Box::new(FakeWbConn {
@@ -6399,6 +6427,7 @@ mod tests {
                 partial_limit: Some(10),
                 preferred_bulk: Some(65_392),
                 received: Vec::new(),
+                pool: vec![pooled_slab],
             }),
             Some(Arc::clone(&traffic)),
         );
@@ -6407,6 +6436,11 @@ mod tests {
         let mut stream: Box<dyn meow_transport::Stream> = Box::new(ConnStream(counted));
         let wb = stream_write_bytes(&mut *stream).expect("ConnStream exposes WriteBytes");
         assert_eq!(wb.want_write_headroom(), 7);
+        assert!(wb.recycles_write_bufs());
+        let taken = wb
+            .take_write_buf(64 * 1024)
+            .expect("CountedHopConn must forward take_write_buf");
+        assert_eq!(taken.as_ptr(), pooled_ptr);
 
         let mut slot = BytesMut::with_capacity(7 + 25);
         slot.put_bytes(0, 7);

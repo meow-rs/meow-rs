@@ -63,6 +63,11 @@ pub const RELAY_BUF_SIZE: usize = 4 * 1024;
 
 const RELAY_BULK_BUF_SIZE: usize = 64 * 1024;
 const RELAY_BULK_BUF_SIZE_WG: usize = 64 * 1024;
+/// Minimum remaining window to keep slicing a shared `Scratch::BytesMut` slab
+/// before rotating to a fresh/recycled 64 KiB slab. Chosen just below 16 KiB so
+/// four 16 KiB TLS reads (plus 7-byte AnyTLS headroom each) pack into one 64 KiB
+/// slab instead of forcing a new 64 KiB allocation per partial read.
+const RELAY_BYTES_MIN_WINDOW: usize = 16 * 1024 - 128;
 const RELAY_BULK_UPGRADE_BYTES: u64 = 32 * 1024;
 
 /// Idle window granted to the surviving relay direction after the *other*
@@ -167,10 +172,12 @@ enum Scratch<'buf> {
     Owned(Box<[u8]>),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Pipe(splice::Pipe),
-    /// Owned-buffer zero-copy path: `(active_slab, spare_slab, pending_slot,
-    /// headroom)`. Keeping one `spare_slab` lets pipelined bulk writers
-    /// ping-pong between two 64 KiB slabs without per-frame heap alloc/free.
-    BytesMut(BytesMut, BytesMut, Option<BytesMut>, usize),
+    /// Owned-buffer zero-copy path: `(active_slab, pending_slot, headroom,
+    /// writer_recycles)`. When `writer_recycles` is true, exhausted slabs are
+    /// moved whole (zero `Arc` promotion) so the writer can return them via
+    /// `WriteBytes::take_write_buf`; otherwise `split_to` keeps the handle so
+    /// synchronous consumers reclaim in place via `try_reclaim`.
+    BytesMut(BytesMut, Option<BytesMut>, usize, bool),
 }
 
 /// The bulk tier for a direction (#386, perf-7 P7-1): a `BytesMut`
@@ -191,12 +198,11 @@ fn bulk_scratch<'buf, R: ?Sized, W: ?Sized>(
             // `want_write_headroom` is a static property of the impl,
             // so per-fill re-polling would only re-pay the view lookup.
             let headroom = wb.want_write_headroom();
-            return Scratch::BytesMut(
-                BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG),
-                BytesMut::new(),
-                None,
-                headroom,
-            );
+            let recycles = wb.recycles_write_bufs();
+            let initial = wb
+                .take_write_buf(RELAY_BULK_BUF_SIZE_WG)
+                .unwrap_or_else(|| BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG));
+            return Scratch::BytesMut(initial, None, headroom, recycles);
         }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -267,7 +273,7 @@ impl<'buf> HalfCopy<'buf> {
     /// True when no unread/unwritten bytes remain buffered in this direction's
     /// scratch (making a Phase-2 socket handoff lossless).
     fn is_drained(&self) -> bool {
-        self.pos == self.cap && !matches!(&self.buf, Scratch::BytesMut(_, _, Some(_), _))
+        self.pos == self.cap && !matches!(&self.buf, Scratch::BytesMut(_, Some(_), _, _))
     }
 
     fn poll_flush_pending<W: AsyncWrite + Unpin + ?Sized>(
@@ -336,19 +342,18 @@ impl<'buf> HalfCopy<'buf> {
                     Some(src) => pipe.poll_fill(cx, src),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
-                Scratch::BytesMut(bm, spare, _, headroom) => {
+                Scratch::BytesMut(bm, _, headroom, _) => {
                     // `bm` must be cleared before reserving headroom so a prior
                     // `Pending` fill cannot stack duplicate headroom prefixes.
                     bm.clear();
                     if bm.capacity() < RELAY_BULK_BUF_SIZE_WG
                         && !bm.try_reclaim(RELAY_BULK_BUF_SIZE_WG)
+                        && bm.capacity() < RELAY_BYTES_MIN_WINDOW.max(*headroom + 1)
                     {
-                        if spare.try_reclaim(RELAY_BULK_BUF_SIZE_WG) {
-                            std::mem::swap(bm, spare);
-                        } else {
-                            let fresh = BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG);
-                            *spare = std::mem::replace(bm, fresh);
-                        }
+                        *bm = wb_writer
+                            .and_then(|view| view(&mut *writer))
+                            .and_then(|wb| wb.take_write_buf(RELAY_BULK_BUF_SIZE_WG))
+                            .unwrap_or_else(|| BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG));
                     }
                     if *headroom > 0 {
                         bm.put_bytes(0, *headroom);
@@ -391,7 +396,7 @@ impl<'buf> HalfCopy<'buf> {
                     Some(dst) => pipe.poll_drain(cx, dst, self.cap - self.pos),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
-                Scratch::BytesMut(bm, _, pending, headroom) => {
+                Scratch::BytesMut(bm, pending, headroom, writer_recycles) => {
                     // Split this fill — headroom prefix and all — into
                     // the caller-held `BytesMut` slot: an ownership move
                     // on the same allocation, not a copy. `pos` does NOT
@@ -401,7 +406,18 @@ impl<'buf> HalfCopy<'buf> {
                     // later polls while the `pending` slot carries the
                     // item across `Pending`s.
                     if pending.is_none() {
-                        *pending = Some(bm.split_to(*headroom + (self.cap - self.pos)));
+                        let take = *headroom + (self.cap - self.pos);
+                        let min_window = RELAY_BYTES_MIN_WINDOW.max(*headroom + 1);
+                        if *writer_recycles && bm.capacity().saturating_sub(take) < min_window {
+                            // No usable window remains after this slice: move the
+                            // slab whole so refcount stays 1 (zero Arc promotion)
+                            // and the writer can recycle it immediately after send.
+                            let mut whole = std::mem::take(bm);
+                            whole.truncate(take);
+                            *pending = Some(whole);
+                        } else {
+                            *pending = Some(bm.split_to(take));
+                        }
                     }
                     // Progress counts PAYLOAD only — the headroom prefix
                     // is the writer's framing space, not relayed data.
@@ -2121,7 +2137,9 @@ mod tests {
     #[derive(Default)]
     struct BytesSink {
         received: Vec<BytesMut>,
+        pool: Vec<BytesMut>,
         headroom: usize,
+        recycles: bool,
     }
 
     impl AsyncWrite for BytesSink {
@@ -2156,6 +2174,19 @@ mod tests {
 
         fn want_write_headroom(&self) -> usize {
             self.headroom
+        }
+
+        fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+            while let Some(buf) = self.pool.pop() {
+                if buf.capacity() >= min_cap {
+                    return Some(buf);
+                }
+            }
+            None
+        }
+
+        fn recycles_write_bufs(&self) -> bool {
+            self.recycles
         }
     }
 
@@ -2201,7 +2232,7 @@ mod tests {
         let (a_side, _unused) = duplex(64);
         let mut sink = BytesSink::default();
         match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view), None) {
-            Scratch::BytesMut(bm, _, _, headroom) => {
+            Scratch::BytesMut(bm, _, headroom, _) => {
                 assert_eq!(bm.capacity(), RELAY_BULK_BUF_SIZE_WG);
                 assert_eq!(headroom, 0, "a plain Bytes sink asks no headroom");
             }
@@ -2219,7 +2250,7 @@ mod tests {
             ..Default::default()
         };
         match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view), None) {
-            Scratch::BytesMut(_, _, _, headroom) => assert_eq!(headroom, 7),
+            Scratch::BytesMut(_, _, headroom, _) => assert_eq!(headroom, 7),
             _ => panic!("a WriteBytes writer must get the BytesMut scratch"),
         }
     }
@@ -3082,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn bytes_mut_scratch_ping_pongs_two_slabs_when_downstream_holds_previous() {
+    fn bytes_mut_scratch_draws_recycled_slab_from_writer_pool() {
         struct ChunkReader(Vec<Vec<u8>>);
         impl AsyncRead for ChunkReader {
             fn poll_read(
@@ -3104,6 +3135,7 @@ mod tests {
         let mut rd = ChunkReader(vec![fill.clone(), fill.clone(), fill]);
         let mut sink = BytesSink {
             headroom: 7,
+            recycles: true,
             ..Default::default()
         };
         let mut buf = [0u8; RELAY_BUF_SIZE];
@@ -3125,10 +3157,10 @@ mod tests {
             ),
             Ok(Cycle::Progress)
         ));
-        let f1 = sink.received.pop().unwrap();
+        let mut f1 = sink.received.pop().unwrap();
         let ptr_a = f1.as_ptr();
 
-        // Fill 2 while f1 is held -> allocates slab B and parks slab A in spare.
+        // Fill 2 while f1 is held -> pool is empty so fill 2 allocates slab B.
         assert!(matches!(
             hc.poll_cycle(
                 &mut cx,
@@ -3146,8 +3178,11 @@ mod tests {
         let ptr_b = f2.as_ptr();
         assert_ne!(ptr_b, ptr_a);
 
-        // Release f1 while holding f2 -> fill 3 reclaims slab A with zero alloc.
-        drop(f1);
+        // Writer finishes f1, reclaims slab A (refcount 1 because relay dropped its
+        // exhausted handle to A), and returns it to sink's pool -> fill 3 reuses A.
+        f1.clear();
+        assert!(f1.try_reclaim(RELAY_BULK_BUF_SIZE_WG));
+        sink.pool.push(f1);
         assert!(matches!(
             hc.poll_cycle(
                 &mut cx,
@@ -3165,5 +3200,62 @@ mod tests {
         assert_eq!(f3.as_ptr(), ptr_a);
         drop(f2);
         drop(f3);
+    }
+
+    #[test]
+    fn bytes_mut_scratch_packs_four_16k_reads_into_one_slab() {
+        struct ChunkReader(Vec<Vec<u8>>);
+        impl AsyncRead for ChunkReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.0.is_empty() {
+                    return Poll::Pending;
+                }
+                let next = this.0.remove(0);
+                let n = next.len().min(buf.remaining());
+                buf.put_slice(&next[..n]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let chunk = vec![0x33u8; 16 * 1024];
+        let mut rd = ChunkReader(vec![chunk.clone(), chunk.clone(), chunk.clone(), chunk]);
+        let mut sink = BytesSink {
+            headroom: 7,
+            ..Default::default()
+        };
+        let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut hc = HalfCopy::new(&mut buf);
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view), None);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        for _ in 0..4 {
+            assert!(matches!(
+                hc.poll_cycle(
+                    &mut cx,
+                    &mut rd,
+                    &mut sink,
+                    None,
+                    Some(bytes_sink_view),
+                    None,
+                    true,
+                    &mut |_| {}
+                ),
+                Ok(Cycle::Progress)
+            ));
+        }
+        assert_eq!(sink.received.len(), 4);
+        let base = sink.received[0].as_ptr() as usize;
+        for f in &sink.received {
+            let off = f.as_ptr() as usize - base;
+            assert!(
+                off < RELAY_BULK_BUF_SIZE_WG,
+                "all 4 reads share one 64 KiB slab"
+            );
+        }
     }
 }

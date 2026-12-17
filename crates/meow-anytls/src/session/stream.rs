@@ -1205,6 +1205,10 @@ impl Stream {
         HEADER_OVERHEAD_SIZE
     }
 
+    pub fn take_write_buf(&self, min_cap: usize) -> Option<BytesMut> {
+        self.writer.take_write_buf(min_cap)
+    }
+
     fn invalidate_handle_flush(flush: &mut FlushHandleState) {
         flush.clear();
     }
@@ -1692,13 +1696,19 @@ fn poll_write_bytes_with_handle(
                     let one = permit.split(1).expect("one permit per frame");
                     if index == 0 && headroom > 0 {
                         let take = headroom + payload_len.min(MAX_FRAME_PAYLOAD);
-                        let mut image = rest.split_to(take);
+                        let mut image = if take == rest.len() {
+                            // Whole-slab move preserves unique ownership (no Arc
+                            // promotion) so the session writer can recycle the slab.
+                            std::mem::take(&mut rest)
+                        } else {
+                            rest.split_to(take)
+                        };
                         let plen = (take - headroom) as u16;
                         image[0] = u8::from(Command::Push);
                         image[1..5].copy_from_slice(&stream_id.to_be_bytes());
                         image[5..7].copy_from_slice(&plen.to_be_bytes());
                         queue.push_back(WriteRequest::Wire {
-                            wire: image.freeze(),
+                            wire: image,
                             _permit: Some(one),
                             completion: None,
                         });
@@ -2108,6 +2118,12 @@ impl meow_common::WriteBytes for StreamIo {
     fn want_write_headroom(&self) -> usize {
         self.stream.want_write_headroom()
     }
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.stream.take_write_buf(min_cap)
+    }
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
 }
 
 /// `ProxyConn` for the frame-multiplexed stream: NO `tcp_stream` (the
@@ -2226,7 +2242,7 @@ mod tests {
         let (mut stream, mut rx) = stream();
         assert_eq!(stream.write(&[]).await.unwrap(), 0);
         assert!(rx.try_recv().is_err());
-        for _ in 0..64 {
+        for _ in 0..QUEUED_FRAMES {
             stream.write_all(b"data").await.unwrap();
         }
         let mut write = Box::pin(stream.write(b"blocked"));
@@ -2244,7 +2260,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        for _ in 0..64 {
+        for _ in 0..QUEUED_FRAMES {
             assert_eq!(frame(rx.recv().await.unwrap()).data, b"data"[..]);
         }
         assert_eq!(frame(rx.recv().await.unwrap()).cmd, Command::Fin);
@@ -2285,7 +2301,7 @@ mod tests {
     #[tokio::test]
     async fn close_wakes_a_blocked_async_send() {
         let (mut stream, _rx) = stream();
-        for _ in 0..64 {
+        for _ in 0..QUEUED_FRAMES {
             stream.write_all(b"data").await.unwrap();
         }
         let mut send = Box::pin(stream.send_data(Bytes::from_static(b"blocked")));
