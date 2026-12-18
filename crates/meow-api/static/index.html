@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233b82f6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='18' cy='6' r='3'/%3E%3Ccircle cx='12' cy='18' r='3'/%3E%3Cpath d='M8.5 7.5L10.5 15.5M15.5 7.5L13.5 15.5M9 6h6'/%3E%3C/svg%3E">
 <title>meow-rs</title>
@@ -105,6 +105,8 @@ body {
   color: var(--text-primary);
   min-height: 100dvh;
   caret-color: var(--accent);
+  touch-action: manipulation;
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 ::selection {
@@ -123,14 +125,17 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
+}
+
+.header-bar {
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
+  padding: 12px 24px;
 }
 
 header {
-  max-width: 1240px;
+  max-width: 1192px;
   margin: 0 auto;
-  padding: 12px 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -183,14 +188,14 @@ header {
 }
 
 .nav-wrap {
-  border-top: 1px solid var(--border);
   background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 8px 24px;
 }
 
 nav {
-  max-width: 1240px;
+  max-width: 1192px;
   margin: 0 auto;
-  padding: 8px 24px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1090,44 +1095,326 @@ tbody tr:hover {
 .toast-success { background: #15803d; }
 .toast-error { background: #b91c1c; }
 
-/* ── Responsive ─────────────────────────────────────────────────── */
+/* ── Responsive & Mobile Ergonomics ─────────────────────────────── */
 
 @media (max-width: 720px) {
+  :root {
+    --control-h: 42px;
+    --control-h-sm: 36px;
+  }
+
+  /* Let header scroll away on mobile while keeping the tab bar genuinely pinned */
+  .app-chrome {
+    display: contents;
+  }
+
+  .header-bar {
+    padding: calc(10px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 10px calc(14px + env(safe-area-inset-left));
+  }
+
   header {
-    padding: 10px 16px;
     flex-wrap: wrap;
     gap: 10px;
   }
+
+  .nav-wrap {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
+  }
+
   .header-actions {
     width: 100%;
   }
+
   .secret-input {
     flex: 1;
     width: auto;
     min-width: 0;
   }
+
   nav {
-    padding: 8px 16px;
+    gap: 6px;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
   }
+
+  nav button {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13.5px;
+    scroll-snap-align: center;
+  }
+
   main {
-    padding: 16px 16px 32px;
+    padding: 14px calc(12px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
   }
+
+  .tab-panel {
+    gap: 12px;
+  }
+
   .card {
-    padding: 14px 16px;
+    padding: 14px;
+    border-radius: 10px;
   }
+
+  /* Prevent iOS Safari auto-zoom on form focus while keeping exact height */
+  input, select {
+    font-size: 16px;
+  }
+
+  select.control-sm, input.control-sm, .pager-controls input {
+    font-size: 14px;
+  }
+
+  .overview-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .mode-selector {
+    width: 100%;
+  }
+
+  .mode-selector button {
+    flex: 1;
+    padding: 0 8px;
+  }
+
+  .tun-control {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .stat-box {
+    padding: 12px;
+  }
+
+  .stat-box .value {
+    font-size: 20px;
+  }
+
+  .stat-box.listener-tile .value {
+    font-size: 13.5px;
+  }
+
+  .proxy-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+
+  .proxy-item {
+    font-size: 13px;
+  }
+
+  /* Eliminate awkward half-width trailing inputs on mobile forms */
+  .form-row > input,
+  .form-row > select,
+  .form-row > .grow-2,
+  .form-row > .grow-3,
+  .form-row > .shrink-num,
+  .form-row > .shrink-type {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  /* Keep compact paired selects side-by-side in Add Rule */
+  #tab-rules #rule-target,
+  #tab-rules #rule-position {
+    flex: 1 1 calc(50% - 4px);
+  }
+
   .form-row > .btn {
     flex: 1 1 100%;
   }
+
+  .card-header {
+    gap: 10px;
+  }
+
+  .card-header .toolbar {
+    width: 100%;
+  }
+
+  #tab-connections .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  #tab-connections #conn-totals {
+    grid-column: 1 / -1;
+    font-size: 12px;
+  }
+
+  #tab-dns .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  #tab-logs .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 8px;
+  }
+
+  /* Turn wide data tables into zero-horizontal-scroll stacked cards on mobile */
+  .table-wrap {
+    overflow-x: visible;
+    margin: 0;
+    padding: 0;
+  }
+
+  table.responsive-cards,
+  table.responsive-cards tbody {
+    display: block;
+    width: 100%;
+  }
+
+  table.responsive-cards thead {
+    display: none;
+  }
+
+  table.responsive-cards tr {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    margin-bottom: 10px;
+  }
+
+  table.responsive-cards tr:last-child {
+    margin-bottom: 0;
+  }
+
+  table.responsive-cards td {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 0;
+    border: none;
+    font-size: 12.5px;
+    text-align: right;
+    word-break: break-word;
+  }
+
+  table.responsive-cards td::before {
+    content: attr(data-label);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  table.responsive-cards td.cell-primary {
+    order: -1;
+    display: block;
+    text-align: left;
+    font-weight: 600;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 2px;
+  }
+
+  table.responsive-cards td.cell-primary::before {
+    display: none;
+  }
+
+  table.responsive-cards td.cell-url {
+    max-width: none;
+    white-space: normal;
+    word-break: break-all;
+  }
+
+  table.responsive-cards td.cell-action-row {
+    padding-top: 8px;
+    margin-top: 2px;
+    border-top: 1px solid var(--border);
+    justify-content: flex-end;
+  }
+
+  table.responsive-cards td.cell-action-row::before {
+    display: none;
+  }
+
+  table.responsive-cards td.cell-action-row .btn,
+  table.responsive-cards td.cell-action-row .cell-actions {
+    width: 100%;
+  }
+
+  table.responsive-cards td.cell-action-row .cell-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  /* Rules rows on mobile: clean 2-row card with comfortable tap targets */
   .rule-row {
     flex-wrap: wrap;
-    gap: 6px 8px;
+    gap: 8px;
+    padding: 10px 2px;
   }
+
+  .rule-row .grip {
+    display: none;
+  }
+
+  .rule-row .rule-idx {
+    min-width: auto;
+  }
+
   .rule-row .rule-text {
     flex-basis: 100%;
     order: 2;
+    white-space: normal;
+    word-break: break-all;
+    font-size: 13px;
   }
+
   .rule-actions {
     margin-left: auto;
+    gap: 6px;
+  }
+
+  /* Logs rows on mobile: metadata header + full-width message */
+  .log-row {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 9px 10px;
+  }
+
+  .log-msg {
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+
+  .pager {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .pager-controls {
+    justify-content: space-between;
+  }
+
+  .toast {
+    left: 12px;
+    right: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
+    max-width: none;
+    text-align: center;
   }
 }
 
@@ -1142,24 +1429,26 @@ tbody tr:hover {
 <body>
 
 <div class="app-chrome">
-  <header>
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="6" cy="6" r="3"></circle>
-          <circle cx="18" cy="6" r="3"></circle>
-          <circle cx="12" cy="18" r="3"></circle>
-          <path d="M8.5 7.5L10.5 15.5M15.5 7.5L13.5 15.5M9 6h6"></path>
-        </svg>
-      </span>
-      <h1>meow-rs</h1>
-      <span class="brand-sub">Console</span>
-    </div>
-    <div class="header-actions">
-      <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" class="secret-input" />
-      <button class="btn btn-success" onclick="saveConfig()">Save Config</button>
-    </div>
-  </header>
+  <div class="header-bar">
+    <header>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="6" r="3"></circle>
+            <circle cx="18" cy="6" r="3"></circle>
+            <circle cx="12" cy="18" r="3"></circle>
+            <path d="M8.5 7.5L10.5 15.5M15.5 7.5L13.5 15.5M9 6h6"></path>
+          </svg>
+        </span>
+        <h1>meow-rs</h1>
+        <span class="brand-sub">Console</span>
+      </div>
+      <div class="header-actions">
+        <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" class="secret-input" />
+        <button class="btn btn-success" onclick="saveConfig()">Save Config</button>
+      </div>
+    </header>
+  </div>
 
   <div class="nav-wrap">
     <nav aria-label="Console sections">
@@ -1233,7 +1522,7 @@ tbody tr:hover {
         <input id="conn-search" placeholder="Filter by host, IP, rule, chain, process..." oninput="onConnSearchInput()" />
       </div>
       <div class="table-wrap">
-        <table>
+        <table class="responsive-cards">
           <thead>
             <tr>
               <th>Target</th>
@@ -1266,7 +1555,7 @@ tbody tr:hover {
     <div class="card">
       <h2>Subscriptions</h2>
       <div class="table-wrap">
-        <table>
+        <table class="responsive-cards">
           <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
           <tbody id="sub-list"></tbody>
         </table>
@@ -1289,10 +1578,12 @@ tbody tr:hover {
         <input id="grp-url" placeholder="Test URL (optional)" class="grow-2" />
         <input id="grp-interval" placeholder="Interval" type="number" class="shrink-num" />
         <input id="grp-tolerance" placeholder="Tolerance" type="number" class="shrink-num" />
-        <button class="btn btn-primary" onclick="createGroup()">Create</button>
       </div>
       <div class="form-row">
         <select id="grp-proxies" multiple class="select-multi" aria-label="Group member proxies"></select>
+      </div>
+      <div class="form-row">
+        <button class="btn btn-primary" onclick="createGroup()">Create Group</button>
       </div>
     </div>
     <div class="card">
@@ -1433,7 +1724,12 @@ function switchTab(name, btn) {
   document.querySelectorAll('main > .tab-panel').forEach(d => setHidden(d, true));
   setHidden(document.getElementById('tab-' + name), false);
   document.querySelectorAll('nav button').forEach(b => b.classList && b.classList.remove && b.classList.remove('active'));
-  if (btn && btn.classList && btn.classList.add) btn.classList.add('active');
+  if (btn && btn.classList && btn.classList.add) {
+    btn.classList.add('active');
+    if (typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }
   if (name === 'logs') {
     connectLogs();
   } else {
@@ -1697,7 +1993,7 @@ function renderConnectionsPage() {
   tbody.innerHTML = slice.map(c => {
     const sub = c.proc ? `<div class="subline">${esc(c.proc)}</div>` : '';
     const traffic = `↑ ${formatBytes(c.raw.upload)} / ↓ ${formatBytes(c.raw.download)}`;
-    return `<tr><td class="mono">${esc(c.target)}${sub}</td><td class="muted">${esc(c.net)}</td><td class="mono">${esc(c.rule)}</td><td>${esc(c.chains)}</td><td class="mono">${esc(traffic)}</td><td><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">Close</button></td></tr>`;
+    return `<tr><td class="mono cell-primary" data-label="Target">${esc(c.target)}${sub}</td><td class="muted" data-label="Network">${esc(c.net)}</td><td class="mono" data-label="Rule">${esc(c.rule)}</td><td data-label="Chain">${esc(c.chains)}</td><td class="mono" data-label="Traffic">${esc(traffic)}</td><td class="cell-action-row" data-label="Action"><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">Close</button></td></tr>`;
   }).join('');
 
   setHidden(empty, total > 0);
@@ -1741,7 +2037,7 @@ async function loadSubscriptions() {
     setHidden(empty, subs.length > 0);
     for (const s of subs) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>${esc(s.name)}</td><td class="cell-url mono" title="${esc(s.url)}">${esc(s.url)}</td><td class="cell-num">${s.proxy_count}</td><td class="cell-num">${s.group_count}</td><td class="cell-num">${s.rule_count}</td><td class="muted">${formatTime(s.last_updated)}</td><td><span class="cell-actions"><button class="btn btn-muted btn-sm" data-action="refresh">Refresh</button><button class="btn btn-danger btn-sm" data-action="delete">Delete</button></span></td>`;
+      tr.innerHTML = `<td class="cell-primary" data-label="Name">${esc(s.name)}</td><td class="cell-url mono" data-label="URL" title="${esc(s.url)}">${esc(s.url)}</td><td class="cell-num" data-label="Proxies">${s.proxy_count}</td><td class="cell-num" data-label="Groups">${s.group_count}</td><td class="cell-num" data-label="Rules">${s.rule_count}</td><td class="muted" data-label="Updated">${formatTime(s.last_updated)}</td><td class="cell-action-row" data-label="Actions"><span class="cell-actions"><button class="btn btn-muted btn-sm" data-action="refresh">Refresh</button><button class="btn btn-danger btn-sm" data-action="delete">Delete</button></span></td>`;
       tr.querySelector('[data-action="refresh"]').addEventListener('click', () => refreshSub(s.name));
       tr.querySelector('[data-action="delete"]').addEventListener('click', () => deleteSub(s.name));
       tbody.appendChild(tr);
@@ -2158,11 +2454,11 @@ async function queryDns() {
     for (const [sec, items] of sections) {
       for (const r of items) {
         const typeLabel = DNS_TYPES[r.type] || String(r.type);
-        rows.push(`<tr><td>${esc(sec)}</td><td class="mono">${esc(r.name)}</td><td>${esc(typeLabel)}</td><td class="mono">${esc(r.TTL)}</td><td class="mono">${esc(r.data)}</td></tr>`);
+        rows.push(`<tr><td data-label="Section">${esc(sec)}</td><td class="mono cell-primary" data-label="Name">${esc(r.name)}</td><td data-label="Type">${esc(typeLabel)}</td><td class="mono" data-label="TTL">${esc(r.TTL)}</td><td class="mono" data-label="Data">${esc(r.data)}</td></tr>`);
       }
     }
     const table = rows.length
-      ? `<div class="table-wrap"><table><thead><tr><th>Section</th><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+      ? `<div class="table-wrap"><table class="responsive-cards"><thead><tr><th>Section</th><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
       : '<div class="empty">No records returned</div>';
     if (out) {
       out.innerHTML = `<div class="dns-summary">Status: <strong>${esc(statusText)}</strong> · Query: <span class="mono">${esc(name)} (${esc(qtype)})</span></div>${table}`;
