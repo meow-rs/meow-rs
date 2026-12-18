@@ -107,6 +107,7 @@ pub struct ProxyProvider {
     /// tunnel on every DNS install, so a node parsed on any later refresh
     /// resolves the current slot rather than a captured snapshot.
     dns_cell: meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Option<Arc<AtomicBool>>,
     /// Set when a fetch found `download_proxy` unresolvable — the startup
     /// build loads providers *before* the first route map is published, so
     /// the post-publish kick ([`spawn_deferred_initial_fetches`]) fetches
@@ -680,6 +681,7 @@ impl ProxyProvider {
             dialer_registry,
             download_proxy,
             dns_cell: dns_cell.unwrap_or_else(meow_dns::new_dns_outbound_cell),
+            direct_loopback_cell: None,
             deferred_initial: AtomicBool::new(false),
             background_pending: AtomicBool::new(false),
             fetched_remote: AtomicBool::new(false),
@@ -724,6 +726,11 @@ impl ProxyProvider {
     /// Update the strict flag after a committed config rebuild — providers
     /// reused across a `PUT /configs` must follow the new generation's
     /// strictness (issue #533 review).
+    pub fn with_direct_loopback_cell(mut self, cell: Option<Arc<AtomicBool>>) -> Self {
+        self.direct_loopback_cell = cell;
+        self
+    }
+
     pub fn set_strict(&self, strict: bool) {
         self.strict.store(strict, Ordering::Relaxed);
     }
@@ -1631,6 +1638,7 @@ impl ProxyProvider {
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_loopback_cell.as_ref(),
             );
         }
         let node_dialer = match raw_map.get("dialer-proxy") {
@@ -1681,6 +1689,7 @@ impl ProxyProvider {
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_loopback_cell.as_ref(),
             );
         };
         // `override.dialer-proxy: ""` is the upstream "clear the chain"
@@ -1694,6 +1703,7 @@ impl ProxyProvider {
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_loopback_cell.as_ref(),
             );
         }
         // A `dialer-proxy` chain is a transport knob a `type: rematch` or
@@ -1718,6 +1728,7 @@ impl ProxyProvider {
                 &direct,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_loopback_cell.as_ref(),
             );
         }
         if dialer_name == raw_name {
@@ -1736,6 +1747,7 @@ impl ProxyProvider {
             &chained,
             self.global_client_fingerprint.as_deref(),
             Some(&self.dns_cell),
+            self.direct_loopback_cell.as_ref(),
         ) {
             // The `ChainedProxy` marker pins the #969 fail-closed verdict
             // on injected entries, identical to the static `proxies:`
@@ -1755,6 +1767,7 @@ impl ProxyProvider {
                     &direct,
                     self.global_client_fingerprint.as_deref(),
                     Some(&self.dns_cell),
+                    self.direct_loopback_cell.as_ref(),
                 )?;
                 warn!(
                     provider = %self.name,
@@ -1983,6 +1996,38 @@ pub async fn load_proxy_providers_within(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+    load_proxy_providers_within_with_policy(
+        raw_map,
+        cache_dir,
+        ipv6,
+        strict,
+        dialer_registry,
+        global_client_fingerprint,
+        deadline,
+        dns_cell,
+        None,
+        dropped,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent config-build input; bundling \
+              them would only rename the same list"
+)]
+pub(crate) async fn load_proxy_providers_within_with_policy(
+    raw_map: &HashMap<String, RawProxyProvider>,
+    cache_dir: Option<&Path>,
+    ipv6: bool,
+    strict: bool,
+    dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    global_client_fingerprint: Option<&str>,
+    deadline: Option<Duration>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_loopback_cell: Option<&Arc<AtomicBool>>,
+    dropped: &mut DroppedProviders,
+) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
     for (name, raw) in raw_map {
@@ -1996,7 +2041,9 @@ pub async fn load_proxy_providers_within(
             global_client_fingerprint,
             dns_cell.cloned(),
         ) {
-            Ok(provider) => Arc::new(provider),
+            Ok(provider) => {
+                Arc::new(provider.with_direct_loopback_cell(direct_loopback_cell.cloned()))
+            }
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
                     "proxy-provider '{name}' failed to load (strict mode): {e}"

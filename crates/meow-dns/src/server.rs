@@ -10,14 +10,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UdpSocket};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 #[cfg(target_os = "linux")]
 #[path = "udp_reply.rs"]
 mod udp_reply;
 #[cfg(not(target_os = "linux"))]
 mod udp_reply {
-    use std::{io, net::SocketAddr};
+    use std::{
+        io,
+        net::{IpAddr, SocketAddr},
+    };
     use tokio::net::UdpSocket;
     pub(super) struct Reply(SocketAddr);
 
@@ -29,6 +32,14 @@ mod udp_reply {
     }
 
     impl Reply {
+        #[allow(
+            clippy::unnecessary_wraps,
+            reason = "matches Linux udp_reply::Reply::peer_ip signature"
+        )]
+        pub(super) fn peer_ip(&self) -> Option<IpAddr> {
+            Some(self.0.ip())
+        }
+
         pub(super) fn try_send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
             socket.try_send_to(bytes, self.0)
         }
@@ -173,6 +184,7 @@ struct RuleAnswer {
 pub struct DnsServer {
     resolver: ResolverSlot,
     listen_addr: SocketAddr,
+    lan_acl: Option<meow_common::LanAclSlot>,
 }
 
 impl DnsServer {
@@ -180,7 +192,13 @@ impl DnsServer {
         Self {
             resolver: new_resolver_slot(resolver),
             listen_addr,
+            lan_acl: None,
         }
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: meow_common::LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
+        self
     }
 
     /// The slot the bound server reads per query. Store the returned `Arc`
@@ -227,6 +245,7 @@ impl DnsServer {
                         resolver: Arc::clone(&self.resolver),
                         socket,
                         tcp: Some(tcp),
+                        lan_acl: self.lan_acl.clone(),
                         dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     });
                 }
@@ -1321,6 +1340,7 @@ pub struct BoundDnsServer {
     resolver: ResolverSlot,
     socket: Arc<UdpSocket>,
     tcp: Option<TcpListener>,
+    lan_acl: Option<meow_common::LanAclSlot>,
     /// Queries dropped because `MAX_IN_FLIGHT` upstream-bound tasks were
     /// already running. Exposed for stats/observability (issue #515).
     dropped: Arc<std::sync::atomic::AtomicU64>,
@@ -1342,6 +1362,7 @@ impl BoundDnsServer {
             resolver: new_resolver_slot(resolver),
             socket: Arc::new(socket),
             tcp: None,
+            lan_acl: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -1353,8 +1374,14 @@ impl BoundDnsServer {
             resolver,
             socket: Arc::new(socket),
             tcp: None,
+            lan_acl: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: meow_common::LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
+        self
     }
 
     /// Queries dropped at admission since this server started — for want of
@@ -1414,9 +1441,10 @@ impl BoundDnsServer {
         let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
         if let Some(tcp) = self.tcp.take() {
             let resolver = Arc::clone(&self.resolver);
+            let lan_acl = self.lan_acl.clone();
             tokio::select! {
                 result = self.run_udp(Arc::clone(&in_flight)) => result,
-                result = run_tcp_listener(tcp, resolver, in_flight) => result,
+                result = run_tcp_listener(tcp, resolver, in_flight, lan_acl) => result,
             }
         } else {
             self.run_udp(in_flight).await
@@ -1430,6 +1458,7 @@ impl BoundDnsServer {
         let BoundDnsServer {
             resolver,
             socket,
+            lan_acl,
             dropped,
             tcp: _,
         } = self;
@@ -1464,6 +1493,13 @@ impl BoundDnsServer {
                     continue;
                 }
             };
+
+            if let Some(acl) = &lan_acl {
+                if !reply.peer_ip().is_some_and(|ip| acl.read().allows(ip)) {
+                    trace!("DNS UDP query dropped by lan_acl");
+                    continue;
+                }
+            }
 
             // Fast path: answer entirely from local state (hosts, fake-IP,
             // fresh cache) without spending an in-flight permit. The read
@@ -1566,6 +1602,7 @@ async fn run_tcp_listener(
     listener: TcpListener,
     resolver: ResolverSlot,
     budget: Arc<tokio::sync::Semaphore>,
+    lan_acl: Option<meow_common::LanAclSlot>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut clients = tokio::task::JoinSet::new();
     let mut backoff = meow_common::ErrorBackoff::new();
@@ -1578,8 +1615,14 @@ async fn run_tcp_listener(
             }
             accepted = listener.accept(), if clients.len() < MAX_TCP_CONNECTIONS => {
                 match accepted {
-                    Ok((stream, _)) => {
+                    Ok((stream, peer)) => {
                         backoff.succeeded();
+                        if let Some(acl) = &lan_acl {
+                            if !acl.read().allows(peer.ip()) {
+                                trace!("DNS TCP connection from {peer} dropped by lan_acl");
+                                continue;
+                            }
+                        }
                         let resolver = Arc::clone(&resolver);
                         let budget = Arc::clone(&budget);
                         clients.spawn(async move {
@@ -5841,6 +5884,95 @@ mod tests {
         let mut valid = [0u8; 17];
         valid[5] = 1; // QDCOUNT=1
         assert!(declared_records_fit(&valid, None));
+    }
+
+    #[tokio::test]
+    async fn dns_server_lan_acl_drops_udp_and_tcp_and_hot_reloads() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "acl.example.test",
+            vec!["192.0.2.55".parse::<IpAddr>().unwrap()].into(),
+        );
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let deny = Arc::new(meow_common::LanAcl::new(
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec!["127.0.0.0/8".parse().unwrap()],
+        ));
+        let slot = meow_common::new_lan_acl_slot(deny);
+        let bound = DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap())
+            .with_lan_acl_slot(Arc::clone(&slot))
+            .bind()
+            .await
+            .unwrap();
+        let addr = bound.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = bound.run().await;
+        });
+
+        let q = query_named(0x4242, "acl.example.test", 1);
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&q, addr).await.unwrap();
+        let mut ubuf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), udp.recv_from(&mut ubuf))
+                .await
+                .is_err(),
+            "denied UDP DNS client must receive no reply"
+        );
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut framed = Vec::with_capacity(2 + q.len());
+        framed.extend_from_slice(&(u16::try_from(q.len()).unwrap()).to_be_bytes());
+        framed.extend_from_slice(&q);
+        let _ = tcp.write_all(&framed).await;
+        let mut tbuf = [0u8; 32];
+        match tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut tbuf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("denied TCP DNS client received {n} bytes"),
+            Err(_) => panic!("denied TCP DNS connection hung"),
+        }
+
+        *slot.write() = Arc::new(meow_common::LanAcl::allow_all());
+
+        udp.send_to(&q, addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut ubuf))
+            .await
+            .expect("admitted UDP DNS query timed out")
+            .unwrap();
+        let udp_msg = Message::from_vec(&ubuf[..n]).unwrap();
+        assert_eq!(udp_msg.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            udp_msg.answers[0].data,
+            RData::A("192.0.2.55".parse().unwrap())
+        );
+
+        let mut tcp_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_ok.write_all(&framed).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), tcp_ok.read_exact(&mut len_buf))
+            .await
+            .expect("admitted TCP DNS length timed out")
+            .unwrap();
+        let resp_len = usize::from(u16::from_be_bytes(len_buf));
+        let mut resp_buf = vec![0u8; resp_len];
+        tcp_ok.read_exact(&mut resp_buf).await.unwrap();
+        let tcp_msg = Message::from_vec(&resp_buf).unwrap();
+        assert_eq!(
+            tcp_msg.answers[0].data,
+            RData::A("192.0.2.55".parse().unwrap())
+        );
+
+        task.abort();
     }
 }
 

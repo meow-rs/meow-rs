@@ -110,6 +110,7 @@ pub struct WireGuardListener {
     name: String,
     max_connections: usize,
     sniffer: Option<Arc<SnifferRuntime>>,
+    pub(super) lan_acl: Option<meow_common::LanAclSlot>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every inner flow's `Metadata`.
     pub(super) route_override: Option<Arc<meow_common::InboundRouteOverride>>,
@@ -133,6 +134,7 @@ impl WireGuardListener {
             name,
             max_connections: 0,
             sniffer: None,
+            lan_acl: None,
             route_override: None,
         }
     }
@@ -149,6 +151,11 @@ impl WireGuardListener {
     /// flow before rule matching, same as the TUN inbound's TCP tail.
     pub fn with_sniffer(mut self, rt: Arc<SnifferRuntime>) -> Self {
         self.sniffer = Some(rt);
+        self
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: meow_common::LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
         self
     }
 

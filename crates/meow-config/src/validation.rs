@@ -74,6 +74,7 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
         "the top-level config (use 'client-fingerprint' on a proxies: entry)",
     ),
     ("global-ua", "the top-level config"),
+    ("allow-inbound-loopback", "the top-level config"),
     (
         "keep-alive-idle",
         "the top-level config (outbound-dial keepalive)",

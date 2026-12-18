@@ -29,7 +29,9 @@
 //! `HttpObfsServer` / `TlsObfsServer`) rather than type-erased, keeping
 //! the relay hot path dispatch-free.
 
-use meow_common::{metadata_ip_literal, ConnType, Metadata, Network, TcpKeepaliveConfig};
+use meow_common::{
+    metadata_ip_literal, ConnType, LanAclSlot, Metadata, Network, TcpKeepaliveConfig,
+};
 use meow_proxy::shadowsocks_fast::{is_aead_v1, SsFastServerStream};
 use meow_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
 use meow_tunnel::{route_inbound_tcp, route_inbound_tcp_conn, ResolvedTarget, Tunnel};
@@ -45,7 +47,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -86,6 +88,7 @@ pub struct ShadowsocksListener {
     /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
     /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
+    lan_acl: Option<LanAclSlot>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP).
     route_override: Option<meow_common::InboundRouteOverride>,
@@ -158,6 +161,7 @@ impl ShadowsocksListener {
             obfs,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
+            lan_acl: None,
             route_override: None,
             routing_mark: None,
         })
@@ -177,6 +181,18 @@ impl ShadowsocksListener {
     pub fn with_tcp_keepalive(mut self, cfg: TcpKeepaliveConfig) -> Self {
         self.tcp_keepalive = cfg;
         self
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
+        self
+    }
+
+    #[inline]
+    fn allows_peer(&self, ip: std::net::IpAddr) -> bool {
+        self.lan_acl
+            .as_ref()
+            .is_none_or(|acl| acl.read().allows(ip))
     }
 
     /// Install the named listener's `proxy:`/`rule:` route override —
@@ -204,7 +220,7 @@ impl ShadowsocksListener {
         &self,
         bound: SocketAddr,
     ) -> Result<
-        Option<shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>>,
+        Option<shadowsocks::ProxySocket<AclUdpSocket>>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
         if !self.udp {
@@ -219,17 +235,29 @@ impl ShadowsocksListener {
         }
         let udp_cfg = ServerConfig::new(bound, self.password.clone(), self.method)
             .map_err(|e| meow_common::MeowError::Config(format!("udp server config: {e}")))?;
-        let udp_sock = shadowsocks::ProxySocket::bind(Arc::clone(&self.ctx), &udp_cfg)
-            .await
-            .map_err(|e| format!("udp bind failed: {e}"))?;
+        let raw_sock = shadowsocks::net::UdpSocket::listen_with_opts(
+            &bound,
+            shadowsocks::net::AcceptOpts::default(),
+        )
+        .await
+        .map_err(|e| format!("udp bind failed: {e}"))?;
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if let Some(mark) = self.routing_mark {
             use std::os::fd::AsRawFd;
-            meow_common::set_listener_socket_mark(udp_sock.as_raw_fd(), mark)
+            meow_common::set_listener_socket_mark(raw_sock.as_raw_fd(), mark)
                 .map_err(|e| format!("routing-mark {mark}: {e} (SO_MARK needs CAP_NET_ADMIN)"))?;
         }
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         let _ = self.routing_mark;
+        let udp_sock = shadowsocks::ProxySocket::from_socket(
+            shadowsocks::relay::udprelay::proxy_socket::UdpSocketType::Server,
+            Arc::clone(&self.ctx),
+            &udp_cfg,
+            AclUdpSocket {
+                inner: raw_sock,
+                lan_acl: self.lan_acl.clone(),
+            },
+        );
         info!(
             "Shadowsocks listener '{}' UDP on {} (cipher={})",
             self.name, bound, self.method
@@ -257,7 +285,7 @@ impl ShadowsocksListener {
     pub async fn run_on_udp(
         &self,
         listener: TcpListener,
-        udp_sock: Option<shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>>,
+        udp_sock: Option<shadowsocks::ProxySocket<AclUdpSocket>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound = listener.local_addr().unwrap_or(self.listen_addr);
         info!(
@@ -418,39 +446,59 @@ impl ShadowsocksListener {
                 None
             };
 
-            let accepted = match &acceptor {
-                SsAcceptor::Upstream(pl) => pl
-                    .accept_map(map.clone())
-                    .await
-                    .map(|(ss, peer)| (AcceptedStream::Upstream(ss), peer)),
-                SsAcceptor::FastV1(l) => l.accept().await.map(|(t, peer)| {
-                    (
-                        AcceptedStream::FastV1(SsFastServerStream::new(
-                            map(t),
-                            self.method,
-                            self.svr_cfg.key(),
-                            Arc::clone(&self.ctx),
-                        )),
-                        peer,
-                    )
-                }),
-            };
-            let (ss, peer) = match accepted {
-                Ok(v) => {
-                    accept_backoff.succeeded();
-                    v
-                }
-                Err(e) => {
-                    drop(permit);
-                    // Loud only when the backoff engaged — per-connection
-                    // errors are queue progress and stay at debug!.
-                    if accept_backoff.failed(&e).await {
-                        error!("ss listener '{}' accept error: {}", self.name, e);
-                    } else {
-                        debug!("ss listener '{}' accept error: {}", self.name, e);
+            let (ss, peer) = match &acceptor {
+                SsAcceptor::Upstream(pl) => match pl.accept_map(map.clone()).await {
+                    Ok((ss, peer)) => {
+                        accept_backoff.succeeded();
+                        if !self.allows_peer(peer.ip()) {
+                            trace!(
+                                "ss listener '{}' dropped {peer}: denied by lan_acl",
+                                self.name
+                            );
+                            continue;
+                        }
+                        (AcceptedStream::Upstream(ss), peer)
                     }
-                    continue;
-                }
+                    Err(e) => {
+                        drop(permit);
+                        if accept_backoff.failed(&e).await {
+                            error!("ss listener '{}' accept error: {}", self.name, e);
+                        } else {
+                            debug!("ss listener '{}' accept error: {}", self.name, e);
+                        }
+                        continue;
+                    }
+                },
+                SsAcceptor::FastV1(l) => match l.accept().await {
+                    Ok((t, peer)) => {
+                        accept_backoff.succeeded();
+                        if !self.allows_peer(peer.ip()) {
+                            trace!(
+                                "ss listener '{}' dropped {peer}: denied by lan_acl",
+                                self.name
+                            );
+                            continue;
+                        }
+                        (
+                            AcceptedStream::FastV1(SsFastServerStream::new(
+                                map(t),
+                                self.method,
+                                self.svr_cfg.key(),
+                                Arc::clone(&self.ctx),
+                            )),
+                            peer,
+                        )
+                    }
+                    Err(e) => {
+                        drop(permit);
+                        if accept_backoff.failed(&e).await {
+                            error!("ss listener '{}' accept error: {}", self.name, e);
+                        } else {
+                            debug!("ss listener '{}' accept error: {}", self.name, e);
+                        }
+                        continue;
+                    }
+                },
             };
 
             let tunnel = self.tunnel.clone();
@@ -642,7 +690,86 @@ use meow_tunnel::{MatchedRule, TunnelInner, UsingProxy};
 use shadowsocks::context::SharedContext;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
-use shadowsocks::relay::udprelay::{DatagramReceive, DatagramSend};
+use shadowsocks::relay::udprelay::{DatagramReceive, DatagramSend, DatagramSocket};
+
+pub struct AclUdpSocket {
+    inner: shadowsocks::net::UdpSocket,
+    lan_acl: Option<LanAclSlot>,
+}
+
+impl DatagramSocket for AclUdpSocket {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+impl DatagramReceive for AclUdpSocket {
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.poll_recv(cx, buf)
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<SocketAddr>> {
+        let filled_before = buf.filled().len();
+        loop {
+            match self.inner.poll_recv_from(cx, buf) {
+                std::task::Poll::Ready(Ok(peer)) => {
+                    if self
+                        .lan_acl
+                        .as_ref()
+                        .is_some_and(|acl| !acl.read().allows(peer.ip()))
+                    {
+                        trace!("ss udp dropped datagram from {peer}: denied by lan_acl");
+                        buf.set_filled(filled_before);
+                        continue;
+                    }
+                    return std::task::Poll::Ready(Ok(peer));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn poll_recv_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.poll_recv_ready(cx)
+    }
+}
+
+impl DatagramSend for AclUdpSocket {
+    fn poll_send(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.poll_send(cx, buf)
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.poll_send_to(cx, buf, target)
+    }
+
+    fn poll_send_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.poll_send_ready(cx)
+    }
+}
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;

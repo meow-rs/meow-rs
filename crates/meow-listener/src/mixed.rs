@@ -1,7 +1,9 @@
 use crate::http_proxy;
 use crate::sniffer::SnifferRuntime;
 use crate::socks5;
-use meow_common::{AuthConfig, InboundRouteOverride, LanAcl, TcpKeepaliveConfig};
+use meow_common::{
+    new_lan_acl_slot, AuthConfig, InboundRouteOverride, LanAcl, LanAclSlot, TcpKeepaliveConfig,
+};
 use meow_tunnel::Tunnel;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,7 +37,7 @@ pub struct MixedListener {
     /// checked against the remote IP right after `accept` (upstream's
     /// `ipfilter` gate). `None` = no ACL configured (e.g. tests that
     /// build the listener directly).
-    lan_acl: Option<Arc<LanAcl>>,
+    lan_acl: Option<LanAclSlot>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (upstream `BaseOption`
     /// Additions). `None` = plain routing.
@@ -109,7 +111,12 @@ impl MixedListener {
     /// of [`Self::with_auth`]: the check runs whether or not the global
     /// credential store holds any credentials.
     pub fn with_lan_acl(mut self, acl: Arc<LanAcl>) -> Self {
-        self.lan_acl = Some(acl);
+        self.lan_acl = Some(new_lan_acl_slot(acl));
+        self
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
         self
     }
 
@@ -219,7 +226,7 @@ impl MixedListener {
             // peer gets no protocol response; the socket and permit drop
             // with the iteration.
             if let Some(acl) = &self.lan_acl {
-                if !acl.allows(src_addr.ip()) {
+                if !acl.read().allows(src_addr.ip()) {
                     debug!(
                         "Mixed listener '{}' dropped {src_addr}: outside lan-allowed-ips",
                         self.name

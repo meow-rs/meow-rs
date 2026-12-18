@@ -138,6 +138,34 @@ fn receive(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Reply)> {
 }
 
 impl Reply {
+    pub(super) fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match i32::from(self.peer.ss_family) {
+            libc::AF_INET if (self.len as usize) >= size_of::<libc::sockaddr_in>() => {
+                // SAFETY: `ss_family == AF_INET` and `len` covers `sockaddr_in`.
+                let sin = unsafe {
+                    (&self.peer as *const libc::sockaddr_storage)
+                        .cast::<libc::sockaddr_in>()
+                        .read_unaligned()
+                };
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    sin.sin_addr.s_addr.to_ne_bytes(),
+                )))
+            }
+            libc::AF_INET6 if (self.len as usize) >= size_of::<libc::sockaddr_in6>() => {
+                // SAFETY: `ss_family == AF_INET6` and `len` covers `sockaddr_in6`.
+                let sin6 = unsafe {
+                    (&self.peer as *const libc::sockaddr_storage)
+                        .cast::<libc::sockaddr_in6>()
+                        .read_unaligned()
+                };
+                Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    sin6.sin6_addr.s6_addr,
+                )))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn try_send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
         socket.try_io(Interest::WRITABLE, || self.send_once(socket, bytes))
     }

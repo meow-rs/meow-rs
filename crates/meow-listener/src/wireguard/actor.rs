@@ -329,6 +329,7 @@ pub(super) struct WgActor {
 
     inner: Arc<TunnelInner>,
     sniffer: Option<Arc<SnifferRuntime>>,
+    lan_acl: Option<meow_common::LanAclSlot>,
     /// Shared `proxy:`/`rule:` override stamped onto inner TCP/UDP
     /// metadata (Arc bump per flow/task).
     route_override: Option<Arc<meow_common::InboundRouteOverride>>,
@@ -353,6 +354,7 @@ impl WgActor {
             name,
             max_connections,
             sniffer,
+            lan_acl,
             route_override,
         } = listener;
 
@@ -439,6 +441,7 @@ impl WgActor {
             inject_tx,
             inner: Arc::clone(tunnel.inner()),
             sniffer,
+            lan_acl,
             route_override,
             main_rt,
             name,
@@ -837,6 +840,17 @@ impl WgActor {
                     }
                 };
                 got += 1;
+                if self
+                    .lan_acl
+                    .as_ref()
+                    .is_some_and(|acl| !acl.read().allows(src.ip()))
+                {
+                    trace!(
+                        "wireguard {}: dropped outer datagram from {src}: denied by lan_acl",
+                        self.name
+                    );
+                    continue;
+                }
                 let mut pkt = std::mem::take(slot);
                 // Inbound reserved bytes 1..4 zero before parse — the same
                 // scrub `demux_one` documents (WARP peers stamp the field;
@@ -990,6 +1004,17 @@ impl WgActor {
     /// than the last one received (a 32-byte keepalive would cap the
     /// whole session at 32 bytes).
     fn demux_one(&mut self, src: SocketAddr, n: usize) {
+        if self
+            .lan_acl
+            .as_ref()
+            .is_some_and(|acl| !acl.read().allows(src.ip()))
+        {
+            trace!(
+                "wireguard {}: dropped outer datagram from {src}: denied by lan_acl",
+                self.name
+            );
+            return;
+        }
         let mut pkt = std::mem::take(&mut self.recv_buf);
         if n >= 4 {
             pkt[1..4].fill(0);

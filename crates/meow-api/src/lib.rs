@@ -340,6 +340,7 @@ impl ApiServer {
         dns_server: Arc<RwLock<Option<routes::DnsServerHandle>>>,
         provider_dialer_registry: meow_proxy::dialer::ProxyRegistry,
         ntp_reconcile: Option<routes::NtpReconcile>,
+        lan_acl_slot: meow_common::LanAclSlot,
     ) -> Self {
         Self {
             listen_addr,
@@ -361,6 +362,7 @@ impl ApiServer {
                 ui_storage: Default::default(),
                 provider_dialer_registry,
                 ntp_reconcile,
+                lan_acl_slot,
                 listener_gate: None,
                 cors,
             }),

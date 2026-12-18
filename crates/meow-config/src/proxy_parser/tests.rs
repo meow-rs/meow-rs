@@ -1565,7 +1565,7 @@ fn parse_direct_rejects_empty_dns_list() {
 #[test]
 fn parse_direct_with_connect_timeout_wires_adapter() {
     let cfg = direct_config("name: d\ntype: direct\nconnect-timeout: 7\n");
-    let adapter = parse_direct("d", &cfg, true, None).unwrap();
+    let adapter = parse_direct("d", &cfg, true, None, None).unwrap();
     assert_eq!(
         adapter.connect_timeout(),
         Some(std::time::Duration::from_secs(7))
@@ -1601,7 +1601,7 @@ async fn static_direct_proxy_follows_direct_nameserver() {
     let slot = meow_dns::new_resolver_slot(Arc::new(main));
 
     let cfg = direct_config("name: 直连\ntype: direct\n");
-    let proxy = parse_static_proxy(&cfg, true, Some(&slot), None, None).unwrap();
+    let proxy = parse_static_proxy(&cfg, true, Some(&slot), None, None, None).unwrap();
     let meta = Metadata {
         network: meow_common::Network::Udp,
         host: "node.test".into(),
@@ -1628,7 +1628,7 @@ async fn static_direct_proxy_follows_direct_nameserver() {
 #[test]
 fn parse_direct_without_connect_timeout_is_unbounded() {
     let cfg = direct_config("name: d\ntype: direct\n");
-    let adapter = parse_direct("d", &cfg, true, None).unwrap();
+    let adapter = parse_direct("d", &cfg, true, None, None).unwrap();
     assert_eq!(adapter.connect_timeout(), None);
 }
 

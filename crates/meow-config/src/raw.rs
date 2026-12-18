@@ -934,6 +934,8 @@ pub struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_lan: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_inbound_loopback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,

@@ -19,7 +19,7 @@ use anytls_rs::padding::PaddingFactory;
 use anytls_rs::session::{Session, StreamIo};
 use anytls_rs::uot;
 use anytls_rs::util::{authenticate_user, AnyTlsError, UserMap};
-use meow_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
+use meow_common::{ConnType, LanAclSlot, Metadata, Network, TcpKeepaliveConfig};
 use meow_tunnel::{route_inbound_tcp_conn, Tunnel};
 use smol_str::SmolStr;
 use std::net::SocketAddr;
@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -99,6 +99,7 @@ pub struct AnytlsListener {
     /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
     /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
+    lan_acl: Option<LanAclSlot>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UoT).
     route_override: Option<meow_common::InboundRouteOverride>,
@@ -177,6 +178,7 @@ impl AnytlsListener {
                 .then(|| Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS))),
             conn_max: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
+            lan_acl: None,
             route_override: None,
         })
     }
@@ -193,6 +195,11 @@ impl AnytlsListener {
     /// socket (default [`TcpKeepaliveConfig::default`]).
     pub fn with_tcp_keepalive(mut self, cfg: TcpKeepaliveConfig) -> Self {
         self.tcp_keepalive = cfg;
+        self
+    }
+
+    pub fn with_lan_acl_slot(mut self, slot: LanAclSlot) -> Self {
+        self.lan_acl = Some(slot);
         self
     }
 
@@ -241,6 +248,15 @@ impl AnytlsListener {
                     continue;
                 }
             };
+            if let Some(acl) = &self.lan_acl {
+                if !acl.read().allows(peer.ip()) {
+                    trace!(
+                        "anytls listener '{}' dropped {peer}: denied by lan_acl",
+                        self.name
+                    );
+                    continue;
+                }
+            }
             let permit = if let Some(sem) = &self.conn_slots {
                 let sem = Arc::clone(sem);
                 if sem.available_permits() == 0 && !warned_saturated {
@@ -1725,5 +1741,77 @@ mod tests {
         let n = srv_tls.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"first-record");
         assert!(srv_tls.read(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn anytls_listener_lan_acl_drops_before_tls() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tunnel = Tunnel::new(Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        )));
+        let deny = Arc::new(meow_common::LanAcl::new(
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec!["127.0.0.0/8".parse().unwrap()],
+        ));
+        let slot = meow_common::new_lan_acl_slot(deny);
+        let listener = Arc::new(
+            AnytlsListener::new(
+                tunnel,
+                "anytls-acl".into(),
+                AnytlsListenerSpec {
+                    users: vec![],
+                    certificate: Some(cert.cert.pem()),
+                    private_key: Some(cert.key_pair.serialize_pem()),
+                    allow_insecure: false,
+                    padding_scheme: None,
+                },
+            )
+            .unwrap()
+            .with_lan_acl_slot(Arc::clone(&slot))
+            .with_max_connections(1),
+        );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let srv = Arc::clone(&listener);
+        let task = tokio::spawn(async move {
+            let _ = srv.run_on(tcp).await;
+        });
+
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let cfg = connector.configure().unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio_boring::connect(cfg, "localhost", raw),
+            )
+            .await
+            .expect("denied connection must close promptly")
+            .is_err(),
+            "denied peer must be closed before TLS ServerHello"
+        );
+
+        *slot.write() = Arc::new(meow_common::LanAcl::allow_all());
+        let raw_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let cfg_ok = connector.configure().unwrap();
+        let tls = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_boring::connect(cfg_ok, "localhost", raw_ok),
+        )
+        .await
+        .expect("admitted TLS handshake timeout")
+        .expect("admitted peer must complete TLS handshake");
+        drop(tls);
+        task.abort();
     }
 }
