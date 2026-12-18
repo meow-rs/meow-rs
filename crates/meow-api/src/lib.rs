@@ -436,29 +436,30 @@ impl ApiServer {
     }
 }
 
-/// Validate the configured external-UI root directory. Returns an
-/// [`ExternalUiConfig`] only when `dir` exists as a directory; otherwise logs
-/// a warning with the resolved path and falls back to the built-in panel.
+/// Build an [`ExternalUiConfig`] for a configured `external-ui` path.
+///
+/// The config is retained even when `dir` does not exist yet so `/ui/` falls
+/// back to the built-in panel until `POST /upgrade/ui` populates `dir`, then
+/// serves the external dashboard immediately without a restart.
 fn resolve_external_ui(
     dir: Option<&std::path::Path>,
     default_subdir: Option<&str>,
 ) -> Option<ExternalUiConfig> {
     let dir = dir?;
+    let default_subdir = default_subdir
+        .filter(|s| !s.is_empty())
+        .filter(|s| meow_config::validate_external_ui_name(Some(s)).is_ok())
+        .map(str::to_owned);
     if dir.is_dir() {
         info!("Serving external Web UI from {}", dir.display());
-        let default_subdir = default_subdir
-            .filter(|s| !s.is_empty())
-            .filter(|s| meow_config::validate_external_ui_name(Some(s)).is_ok())
-            .map(str::to_owned);
-        Some(ExternalUiConfig {
-            root: dir.to_path_buf(),
-            default_subdir,
-        })
     } else {
         warn!(
             "external-ui directory {} not found; serving the built-in panel instead",
             dir.display()
         );
-        None
     }
+    Some(ExternalUiConfig {
+        root: dir.to_path_buf(),
+        default_subdir,
+    })
 }

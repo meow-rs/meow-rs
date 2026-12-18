@@ -1988,10 +1988,26 @@ async fn run(
                     not(any(target_os = "ios", target_os = "android"))
                 ))]
                 {
-                    if let Err(e) =
-                        meow_config::external_ui::download_external_ui(url, &download_dir).await
-                    {
-                        warn!("failed to download external-ui from {url}: {e:#}");
+                    match meow_api::external_ui::resolve_download_proxy(&tunnel, url).await {
+                        Ok(routed) => {
+                            let (proxy, _route) = match routed {
+                                Some((p, r)) => (Some(p), Some(r)),
+                                None => (None, None),
+                            };
+                            if let Err(e) =
+                                meow_config::external_ui::download_external_ui_with_proxy(
+                                    url,
+                                    &download_dir,
+                                    proxy.as_ref(),
+                                )
+                                .await
+                            {
+                                warn!("failed to download external-ui from {url}: {e:#}");
+                            }
+                        }
+                        Err(e) => {
+                            warn!("failed to route external-ui download from {url}: {e:#}");
+                        }
                     }
                 }
                 #[cfg(not(all(

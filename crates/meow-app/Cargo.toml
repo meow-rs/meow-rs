@@ -24,7 +24,7 @@ boring-tls = []
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
 # In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
-external-ui-download = ["meow-config/external-ui-download"]
+external-ui-download = ["meow-config/external-ui-download", "meow-api/external-ui-download"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
 # `minimal` (ADR-0007 binary-size caps), where `GET /logbook` reports it off.
 logbook = ["meow-common/logbook"]

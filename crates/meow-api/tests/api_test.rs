@@ -15611,3 +15611,607 @@ rules:
     let _ = accept.await.unwrap();
     drop(conn);
 }
+
+#[cfg(not(feature = "external-ui-download"))]
+#[tokio::test]
+async fn upgrade_ui_returns_501_and_enforces_auth_when_feature_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        None,
+        Some("topsecret"),
+    ));
+
+    // Unauthenticated POST /upgrade/ui is rejected with 401.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post("/upgrade/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong HTTP method returns 405 Method Not Allowed.
+    let wrong_method = app
+        .clone()
+        .oneshot(
+            Request::get("/upgrade/ui")
+                .header("authorization", "Bearer topsecret")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Authenticated POST /upgrade/ui reports 501 instead of 404 when the
+    // download feature is compiled out.
+    let resp = app
+        .oneshot(
+            Request::post("/upgrade/ui")
+                .header("authorization", "Bearer topsecret")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let body = body_json(resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not enabled"),
+        "unexpected body: {body}"
+    );
+}
+
+#[cfg(feature = "external-ui-download")]
+mod upgrade_ui_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Minimal stored-method ZIP writer (zero extra dev-dependencies).
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let offset = out.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    struct MockZipServer {
+        url: String,
+        port: u16,
+        payload: Arc<RwLock<Vec<u8>>>,
+        hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockZipServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_mock_zip_server(initial_payload: Vec<u8>) -> MockZipServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = Arc::new(RwLock::new(initial_payload));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let payload_bg = Arc::clone(&payload);
+        let hits_bg = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = payload_bg.read().clone();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        MockZipServer {
+            url: format!("http://127.0.0.1:{port}/dashboard.zip"),
+            port,
+            payload,
+            hits,
+            task,
+        }
+    }
+
+    async fn resp_text(resp: axum::response::Response) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_enforces_auth_method_and_config_validation() {
+        // Without external-ui configured -> 400.
+        let state_no_ui = test_state_with_secret("s3cr3t");
+        let app_no_ui = create_router(state_no_ui);
+        let unauth = app_no_ui
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_method = app_no_ui
+            .clone()
+            .oneshot(
+                Request::get("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let missing_ui = app_no_ui
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_ui.status(), StatusCode::BAD_REQUEST);
+        assert!(body_json(missing_ui).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("external-ui"));
+
+        // Invalid external-ui-url scheme -> 400.
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_external_ui(dir.path().to_path_buf(), None, Some("s3cr3t"));
+        state.raw_config.write().external_ui_url = Some("file:///etc/passwd".to_owned());
+        let app = create_router(state);
+        let bad_url = app
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn test_state_for_upgrade_ui(
+        root: std::path::PathBuf,
+        default_subdir: Option<&str>,
+        secret: Option<&str>,
+        url: &str,
+    ) -> Arc<AppState> {
+        let state = test_state_with_external_ui(root, default_subdir, secret);
+        state.raw_config.write().external_ui_url = Some(url.to_owned());
+        let ctx = meow_rules::ParserContext::default();
+        state
+            .tunnel
+            .update_rules(vec![meow_rules::parse_rule("MATCH,DIRECT", &ctx).unwrap()]);
+        state
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_replaces_existing_nested_panel_and_serves_new_files_live() {
+        let parent = tempfile::tempdir().unwrap();
+        let ui_dir = parent.path().join("ui");
+        std::fs::create_dir_all(ui_dir.join("_nuxt")).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html>v1</html>").unwrap();
+        std::fs::write(ui_dir.join("_nuxt/app-v1.js"), "v1").unwrap();
+        std::fs::write(ui_dir.join("stale.js"), "stale").unwrap();
+
+        let v2_zip = make_stored_zip(&[
+            ("metacubexd-gh-pages/index.html", b"<html>v2</html>"),
+            ("metacubexd-gh-pages/_nuxt/app-v2.js", b"v2"),
+        ]);
+        let server = spawn_mock_zip_server(v2_zip).await;
+
+        let state = test_state_for_upgrade_ui(ui_dir.clone(), None, Some("secret"), &server.url);
+        let app = create_router(state);
+
+        let before = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        assert_eq!(resp_text(before).await, "<html>v1</html>");
+
+        let upgrade = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgrade.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(upgrade).await,
+            serde_json::json!({ "status": "ok" })
+        );
+
+        // Same router serves v2 immediately without restart, and v1 stale files are gone.
+        let after = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(resp_text(after).await, "<html>v2</html>");
+
+        let new_asset = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/_nuxt/app-v2.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_asset.status(), StatusCode::OK);
+        assert_eq!(resp_text(new_asset).await, "v2");
+
+        let old_asset = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/_nuxt/app-v1.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_asset.status(), StatusCode::NOT_FOUND);
+
+        let stale = app
+            .oneshot(
+                Request::get("/ui/stale.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_named_subdir_preserves_siblings_and_retains_old_on_bad_zip() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("metacubexd")).unwrap();
+        std::fs::write(
+            root.path().join("metacubexd/index.html"),
+            "<html>mc-v1</html>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("yacd")).unwrap();
+        std::fs::write(
+            root.path().join("yacd/index.html"),
+            "<html>yacd-keep</html>",
+        )
+        .unwrap();
+
+        let server = spawn_mock_zip_server(b"not a zip archive".to_vec()).await;
+        let state = test_state_for_upgrade_ui(
+            root.path().to_path_buf(),
+            Some("metacubexd"),
+            Some("secret"),
+            &server.url,
+        );
+        let app = create_router(state);
+
+        // Corrupt zip fails with 500 and leaves both panels intact.
+        let fail = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metacubexd/index.html")).unwrap(),
+            "<html>mc-v1</html>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("yacd/index.html")).unwrap(),
+            "<html>yacd-keep</html>"
+        );
+
+        // Valid zip upgrades only `metacubexd` and preserves sibling `yacd`.
+        *server.payload.write() = make_stored_zip(&[("index.html", b"<html>mc-v2</html>")]);
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metacubexd/index.html")).unwrap(),
+            "<html>mc-v2</html>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("yacd/index.html")).unwrap(),
+            "<html>yacd-keep</html>"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_populates_missing_dir_and_switches_from_builtin_panel_live() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing_ui_dir = parent.path().join("not-yet-created-ui");
+        assert!(!missing_ui_dir.exists());
+
+        let zip = make_stored_zip(&[("index.html", b"<html>downloaded-dashboard</html>")]);
+        let server = spawn_mock_zip_server(zip).await;
+
+        let state =
+            test_state_for_upgrade_ui(missing_ui_dir.clone(), None, Some("secret"), &server.url);
+        let app = create_router(state);
+
+        // Before upgrade, missing external-ui falls back to the built-in panel.
+        let before = app
+            .clone()
+            .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        assert!(resp_text(before).await.contains("<title>meow-rs</title>"));
+
+        // Upgrade populates the directory on disk.
+        let upgrade = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgrade.status(), StatusCode::OK);
+        assert!(missing_ui_dir.join("index.html").is_file());
+
+        // Without restarting, `/ui` now redirects to `/ui/` and serves the external dashboard.
+        let redir = app
+            .clone()
+            .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redir.headers().get("location").unwrap(), "/ui/");
+
+        let after = app
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(resp_text(after).await, "<html>downloaded-dashboard</html>");
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_routes_through_tunnel_proxy_and_respects_reject_rule() {
+        use meow_common::adapter::{Proxy, ProxyAdapter, ProxyHealth};
+        use meow_common::conn::{ProxyConn, ProxyPacketConn};
+        use meow_common::{AdapterType, MeowError, Metadata};
+
+        struct CountingLoopbackProxy {
+            dials: Arc<AtomicUsize>,
+            health: ProxyHealth,
+        }
+
+        #[async_trait::async_trait]
+        impl ProxyAdapter for CountingLoopbackProxy {
+            fn name(&self) -> &str {
+                "UIProxy"
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Http
+            }
+            fn addr(&self) -> &str {
+                "127.0.0.1:0"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                let ip = m.dst_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let stream = tokio::net::TcpStream::connect((ip, m.dst_port))
+                    .await
+                    .map_err(MeowError::Io)?;
+                Ok(Box::new(stream))
+            }
+            async fn dial_udp(
+                &self,
+                _m: &Metadata,
+            ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+                unimplemented!("no udp")
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+
+        impl Proxy for CountingLoopbackProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                1
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                1
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let ui_dir = parent.path().join("ui");
+        let zip = make_stored_zip(&[("index.html", b"<html>via-proxy</html>")]);
+        let server = spawn_mock_zip_server(zip).await;
+
+        let state = test_state_with_external_ui(ui_dir.clone(), None, Some("secret"));
+        state.raw_config.write().external_ui_url = Some(server.url.clone());
+
+        // 1. When tunnel rules route the target to REJECT, download is blocked without dialing.
+        let ctx = meow_rules::ParserContext::default();
+        let reject_rules = vec![meow_rules::parse_rule("MATCH,REJECT", &ctx).unwrap()];
+        state.tunnel.update_rules(reject_rules);
+        let app = create_router(Arc::clone(&state));
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+
+        // 2. When tunnel rules route the target to `UIProxy`, the download rides that proxy.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let mut proxies = state.tunnel.route_snapshot().proxies.as_ref().clone();
+        proxies.insert(
+            smol_str::SmolStr::new_static("UIProxy"),
+            Arc::new(CountingLoopbackProxy {
+                dials: Arc::clone(&dials),
+                health: ProxyHealth::new(),
+            }),
+        );
+        state.tunnel.update_proxies(proxies, Default::default());
+        let proxy_rules =
+            vec![
+                meow_rules::parse_rule(&format!("DST-PORT,{},UIProxy", server.port), &ctx).unwrap(),
+            ];
+        state.tunnel.update_rules(proxy_rules);
+
+        let ok = app
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(ui_dir.join("index.html")).unwrap(),
+            "<html>via-proxy</html>"
+        );
+    }
+}

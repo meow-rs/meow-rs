@@ -17,6 +17,9 @@ default = ["api-tls"]
 # startup path warns that it is not compiled into this build.
 api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
 listener-tun = ["meow-listener/listener-tun"]
+# Runtime `POST /upgrade/ui` dashboard download + unzip (forwarded from
+# meow-app `full`; excluded from `minimal` per ADR-0007 size caps).
+external-ui-download = ["meow-config/external-ui-download"]
 
 [dependencies]
 meow-common = { workspace = true }
