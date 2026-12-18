@@ -739,7 +739,9 @@ impl TunListener {
         // the system stack binds and picks its peer addresses.
         let mut tun_net = udp::TunNets {
             v4: Ipv4Net::new_assert(used_addr, prefix),
-            v6: cfg.inet6_address,
+            v6: used_addr6
+                .zip(cfg.inet6_address)
+                .map(|(addr, net)| Ipv6Net::new_assert(addr, net.prefix_len())),
             nat: None,
         };
         // The OS creates connected routes even without RouteManager. A device
@@ -1227,6 +1229,7 @@ impl TunListener {
                                         &name,
                                         sniffer.as_deref(),
                                         route_override.as_ref(),
+                                        udp::is_local_tun_addr(src.ip(), tun_net),
                                     )
                                     .await;
                                 }
@@ -1303,6 +1306,7 @@ impl TunListener {
                                 dst_ip: Some(dst.ip()),
                                 dst_port: dst.port(),
                                 in_name: name.as_str().into(),
+                                local_origin: udp::is_local_tun_addr(src.ip(), tun_net),
                                 ..Default::default()
                             };
                             if let Some(ov) = route_override {
@@ -1690,6 +1694,7 @@ async fn handle_tcp_flow(
     in_name: &str,
     sniffer: Option<&crate::sniffer::SnifferRuntime>,
     route_override: Option<&meow_common::InboundRouteOverride>,
+    local_origin: bool,
 ) {
     let mut metadata = Metadata {
         network: Network::Tcp,
@@ -1699,6 +1704,7 @@ async fn handle_tcp_flow(
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        local_origin,
         ..Default::default()
     };
     // The named entry's `proxy`/`rule` override stamps before sniffing

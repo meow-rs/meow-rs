@@ -4686,6 +4686,7 @@ strict-bogus-key: 1
             socks_port: Some(0),
             mixed_port: Some(0),
             allow_lan: Some(false),
+            allow_inbound_loopback: Some(false),
             bind_address: Some(String::new()),
             mode: Some(String::new()),
             log_level: Some(String::new()),
@@ -4757,6 +4758,7 @@ strict-bogus-key: 1
         let v = serde_json::to_value(populated).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         let expected = [
+            "allow-inbound-loopback",
             "allow-lan",
             "authentication",
             "bind-address",

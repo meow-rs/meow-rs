@@ -128,6 +128,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -172,6 +173,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -223,6 +225,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -889,6 +892,7 @@ fn test_state_with_external_ui(
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -6237,6 +6241,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -6300,6 +6305,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -7690,6 +7696,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -7861,6 +7868,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });
@@ -7970,6 +7978,7 @@ async fn get_dns_query_a_upstream_error_returns_500() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });
@@ -15507,4 +15516,98 @@ async fn append_rule_respects_requested_position() {
         state2.raw_config.read().rules.as_deref().unwrap(),
         &["DOMAIN,only.example,DIRECT", "DOMAIN,tail.example,DIRECT"]
     );
+}
+
+#[tokio::test]
+async fn api_patch_and_put_allow_inbound_loopback_and_lan_acl_hot_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let initial = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(initial["allow-inbound-loopback"], false);
+    assert!(!state.tunnel.allow_inbound_loopback());
+
+    let patch_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"allow-inbound-loopback": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.allow_inbound_loopback());
+    let after_patch = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_patch["allow-inbound-loopback"], true);
+
+    let put_deny_yaml = r#"mode: rule
+allow-inbound-loopback: false
+lan-allowed-ips:
+  - 10.0.0.0/8
+lan-disallowed-ips:
+  - 127.0.0.1/32
+rules:
+  - MATCH,DIRECT
+"#;
+    let resp = put_configs_payload(&state, put_deny_yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!state.tunnel.allow_inbound_loopback());
+    let after_put = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_put["allow-inbound-loopback"], false);
+    assert!(!state
+        .lan_acl_slot
+        .read()
+        .allows("127.0.0.1".parse().unwrap()));
+    assert!(state
+        .lan_acl_slot
+        .read()
+        .allows("10.1.2.3".parse().unwrap()));
+
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let direct = state
+        .tunnel
+        .route_snapshot()
+        .proxies
+        .get("DIRECT")
+        .map(Arc::clone)
+        .expect("DIRECT in route table");
+    let non_local_meta = meow_common::Metadata {
+        src_ip: Some("198.51.100.9".parse().unwrap()),
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        dst_port: echo_port,
+        ..Default::default()
+    };
+    assert!(
+        direct.dial_tcp(&non_local_meta).await.is_err(),
+        "rebuilt DIRECT must share allow_inbound_loopback_cell (false)"
+    );
+
+    let put_allow_yaml = r#"mode: rule
+allow-inbound-loopback: true
+lan-allowed-ips:
+  - 127.0.0.0/8
+rules:
+  - MATCH,DIRECT
+"#;
+    let resp_allow = put_configs_payload(&state, put_allow_yaml, "").await;
+    assert_eq!(resp_allow.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.allow_inbound_loopback());
+    assert!(state
+        .lan_acl_slot
+        .read()
+        .allows("127.0.0.1".parse().unwrap()));
+
+    let accept = tokio::spawn(async move { echo.accept().await.unwrap() });
+    let conn = direct
+        .dial_tcp(&non_local_meta)
+        .await
+        .expect("live cell toggle via PUT must allow DIRECT loopback dial");
+    let _ = accept.await.unwrap();
+    drop(conn);
 }

@@ -794,6 +794,7 @@ mod outbound_flush_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1128,6 +1129,7 @@ mod global_route_binding_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1512,6 +1514,7 @@ mod listener_dead_target_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1736,6 +1739,7 @@ mod anytls_listeners_api_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         })

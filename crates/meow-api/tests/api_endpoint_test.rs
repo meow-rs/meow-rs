@@ -64,6 +64,7 @@ fn test_state(cors: meow_config::ApiCorsConfig, secret: Option<&str>) -> Arc<App
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors,
     })
@@ -1373,6 +1374,7 @@ async fn get_configs_never_echoes_controller_tls_keys() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });

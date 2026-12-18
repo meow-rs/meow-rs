@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{direct_tunnel, spawn_echo_server};
+use common::spawn_echo_server;
 use meow_common::{ConnType, Metadata, Network, ProxyAdapter, ProxyPacketConn};
 use meow_listener::{
     SnifferRuntime, WgListenerSpec, WgPeerSpec, WireGuardListener, WireGuardListenerGuard,
@@ -40,6 +40,12 @@ fn init_logs() {
         .with_max_level(tracing::Level::TRACE)
         .with_test_writer()
         .try_init();
+}
+
+fn direct_tunnel() -> meow_tunnel::Tunnel {
+    let tunnel = common::direct_tunnel();
+    tunnel.set_allow_inbound_loopback(true);
+    tunnel
 }
 
 const CLIENT_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -753,7 +759,8 @@ async fn listener_tcp_sniff_host() {
     let echo = spawn_echo_server().await;
 
     // DOMAIN rule on the sniffed name → REJECT; MATCH → DIRECT.
-    let yaml = "rules:\n  - DOMAIN,blocked.example,REJECT\n  - MATCH,DIRECT\n";
+    let yaml =
+        "allow-inbound-loopback: true\nrules:\n  - DOMAIN,blocked.example,REJECT\n  - MATCH,DIRECT\n";
     let raw = meow_config::parse_raw_yaml(yaml).unwrap();
     let res = meow_config::rebuild_from_raw(&raw).unwrap();
     let tunnel = direct_tunnel();
@@ -889,6 +896,56 @@ fn build_client_hello(hostname: &str) -> Vec<u8> {
     record.extend_from_slice(&(record_len as u16).to_be_bytes());
     record.extend_from_slice(&handshake);
     record
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_blocks_loopback_target_by_default() {
+    let (srv_priv, srv_pub) = server_keypair();
+    let (client_priv, client_pub) = keypair(0xA1);
+    let echo = spawn_echo_server().await;
+    let udp_echo = spawn_udp_echo().await;
+    let tunnel = common::direct_tunnel();
+    let (_guard, listen) = spawn_listener(
+        tunnel,
+        srv_priv,
+        vec![peer_spec(client_pub, &["10.0.0.0/8"])],
+        0,
+        None,
+    );
+    let client = client_adapter(
+        "wg-default-guard",
+        client_priv,
+        srv_pub,
+        listen,
+        Some(CLIENT_V4),
+        None,
+    );
+
+    if let Ok(mut stream) = timeout(OP_TIMEOUT, client.dial_tcp(&tcp_meta(echo)))
+        .await
+        .unwrap()
+    {
+        let _ = stream.write_all(b"probe").await;
+        let mut buf = [0u8; 32];
+        match timeout(OP_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("default guard must not relay {n} bytes to loopback"),
+            Err(_) => panic!("blocked loopback dial must close promptly"),
+        }
+    }
+
+    let pkt_conn = timeout(OP_TIMEOUT, client.dial_udp(&udp_meta(udp_echo)))
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = pkt_conn.write_packet(b"probe", &udp_echo).await;
+    let mut ubuf = [0u8; 64];
+    assert!(
+        timeout(SILENT_WINDOW, pkt_conn.read_packet(&mut ubuf))
+            .await
+            .is_err(),
+        "default guard must block inner UDP to host loopback"
+    );
 }
 
 /// Keep `IpAddr`/`TunnResult` referenced on rust-analyzer-only paths —

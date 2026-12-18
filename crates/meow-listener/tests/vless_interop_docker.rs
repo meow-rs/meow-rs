@@ -1360,9 +1360,14 @@ fn tunnel_with_hosts(hosts: &[(&str, IpAddr)]) -> Tunnel {
         true,
     ));
     let tunnel = Tunnel::new(Arc::clone(&resolver));
+    tunnel.set_allow_inbound_loopback(true);
     let slot = meow_dns::new_resolver_slot(resolver);
+    let raw = meow_config::raw::RawConfig {
+        allow_inbound_loopback: Some(true),
+        ..Default::default()
+    };
     let res = meow_config::rebuild_from_raw_with_resolver(
-        &Default::default(),
+        &raw,
         Some(&slot),
         None,
         &HashMap::new(),

@@ -121,6 +121,7 @@ pub struct Config {
     /// stays empty and bound leaves SERVFAIL rather than guess an
     /// upstream.
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
+    pub direct_loopback_cell: Arc<std::sync::atomic::AtomicBool>,
     pub rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks `listeners[].rule` selects by name —
     /// published into the route table in the same snapshot as `rules` so
@@ -164,6 +165,7 @@ pub struct GeneralConfig {
     pub log_level: String,
     pub ipv6: bool,
     pub allow_lan: bool,
+    pub allow_inbound_loopback: bool,
     pub bind_address: String,
     /// `connection-notes` — see `Tunnel::set_connection_notes`.
     pub connection_notes: bool,
@@ -208,6 +210,10 @@ pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
 /// sequential dialing.
 pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
+}
+
+pub fn effective_allow_inbound_loopback(raw: Option<bool>) -> bool {
+    raw.unwrap_or(false)
 }
 
 pub fn effective_rule_strict(raw_strict: Option<bool>) -> bool {
@@ -2102,12 +2108,8 @@ pub struct ListenerConfig {
     /// [`meow_common::TcpKeepaliveConfig`]). Engine-wide: per-listener
     /// overrides are deliberately not offered.
     pub tcp_keepalive: meow_common::TcpKeepaliveConfig,
-    /// `lan-allowed-ips`/`lan-disallowed-ips` — the shared inbound TCP
-    /// ACL the mixed/HTTP/SOCKS accept loops check the remote IP against
-    /// (upstream's `ipfilter` gate). A startup snapshot, deliberately
-    /// not hot-applied by `PATCH`/`PUT` — same lifecycle as the
-    /// listener auth store it guards alongside.
     pub lan_acl: std::sync::Arc<meow_common::LanAcl>,
+    pub lan_acl_slot: meow_common::LanAclSlot,
     /// All active listeners (shorthand + named), deduplicated and validated.
     pub named: Vec<NamedListener>,
 }
@@ -2764,6 +2766,7 @@ pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::E
         &meow_proxy::dialer::ProxyRegistry::default(),
         &meow_dns::new_dns_outbound_cell(),
         None,
+        None,
         false,
         None,
     )
@@ -2845,6 +2848,7 @@ pub fn rebuild_from_raw_with_resolver(
         &meow_proxy::dialer::ProxyRegistry::default(),
         &meow_proxy::dialer::ProxyRegistry::default(),
         &dns_cell,
+        None,
         shared_rule_providers,
         false,
         None,
@@ -2861,6 +2865,9 @@ pub fn rebuild_from_raw_with_resolver(
 /// See [`rebuild_from_raw_with_resolver`] for why `cache_dir` must be the
 /// startup provider-cache directory rather than `None`, and for the
 /// [`RebuildResult::rule_providers`] commit contract (issue #533 review).
+/// Callers that support live `PATCH /configs` updates to
+/// `allow-inbound-loopback` should use [`rebuild_from_raw_runtime_with_policy`]
+/// and pass `Some(&tunnel.allow_inbound_loopback_cell())`.
 pub fn rebuild_from_raw_runtime(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
@@ -2913,6 +2920,34 @@ pub fn rebuild_from_raw_runtime_with_rule_strict(
     provider_dns_cell: &meow_dns::DnsOutboundCell,
     rule_admission_override: Option<RuleAdmissionOverride>,
 ) -> Result<RebuildResult, anyhow::Error> {
+    rebuild_from_raw_runtime_with_policy(
+        raw,
+        resolver,
+        providers,
+        cache_dir,
+        provider_dialer_registry,
+        selection,
+        provider_dns_cell,
+        None,
+        rule_admission_override,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runtime rebuild wires several independent live-owner slots"
+)]
+pub fn rebuild_from_raw_runtime_with_policy(
+    raw: &raw::RawConfig,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    cache_dir: Option<&Path>,
+    provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    selection: &meow_proxy::SelectionBacking,
+    provider_dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    rule_admission_override: Option<RuleAdmissionOverride>,
+) -> Result<RebuildResult, anyhow::Error> {
     // This lane always runs on a blocking thread (spawn_blocking in the
     // API/subscription callers), so the lazy store open is safe inline.
     let store_selected = resolve_profile(raw).store_selected;
@@ -2929,6 +2964,7 @@ pub fn rebuild_from_raw_runtime_with_rule_strict(
         &meow_proxy::dialer::ProxyRegistry::default(),
         provider_dialer_registry,
         provider_dns_cell,
+        direct_loopback_cell,
         None,
         true,
         rule_admission_override,
@@ -2960,6 +2996,7 @@ pub fn rebuild_from_raw_with_cache_dir(
         &meow_proxy::dialer::ProxyRegistry::default(),
         &meow_proxy::dialer::ProxyRegistry::default(),
         &dns_cell,
+        None,
         None,
         false,
         None,
@@ -3811,6 +3848,7 @@ fn parse_dialered_leaf(
     registry: &meow_proxy::dialer::ProxyRegistry,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ParsedLeaf, anyhow::Error> {
     // Edged blocks always carry `name:` — `collect_dialer_edges` only emits
     // an edge for a block whose name parses.
@@ -3822,13 +3860,16 @@ fn parse_dialered_leaf(
     let target = meow_proxy::dialer::DialerTarget::new(dialer.clone(), registry);
     let proxy_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
         Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(key.clone()));
-    match proxy_parser::parse_proxy_with_dialer_and_fp(
+    match proxy_parser::parse_proxy_with_dialer_and_fp_typed(
         raw_proxy,
         &proxy_dialer,
         ipv6,
         global_client_fingerprint,
         Some(dns_cell),
-    ) {
+        Some(direct_loopback_cell),
+    )
+    .map_err(proxy_parser::StaticProxyError::into_message)
+    {
         // The `ChainedProxy` marker pins the #969 fail-closed verdict on
         // injected entries: unlike the relay-based wrapper below, an
         // injected leaf carries no `DialerProxyAdapter` to report the
@@ -3853,6 +3894,7 @@ fn parse_dialered_leaf(
             resolver,
             global_client_fingerprint,
             Some(dns_cell),
+            Some(direct_loopback_cell),
         ) {
             Ok(inner) => {
                 warn!(
@@ -3948,6 +3990,7 @@ fn insert_parsed_leaves(
     dialer_edges: &HashMap<usize, SmolStr>,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
@@ -3979,6 +4022,7 @@ fn insert_parsed_leaves(
                 registry,
                 global_client_fingerprint,
                 dns_cell,
+                direct_loopback_cell,
             )? {
                 Some(bound) => bound,
                 None => continue,
@@ -3990,6 +4034,7 @@ fn insert_parsed_leaves(
                 resolver,
                 global_client_fingerprint,
                 Some(dns_cell),
+                Some(direct_loopback_cell),
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
@@ -4125,6 +4170,10 @@ fn insert_parsed_leaves(
 /// Providers absent from the candidate's declarations drop out: `use:` of a
 /// removed name then fails loudly (strict) or warns (lenient) instead of
 /// silently resolving to the zombie object.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wires independent live-owner cells into provider materialization"
+)]
 fn materialize_proxy_providers(
     raw: &raw::RawConfig,
     live: &HashMap<String, Arc<ProxyProvider>>,
@@ -4139,6 +4188,7 @@ fn materialize_proxy_providers(
     // from a payload — before DNS exists, or on a refresh long after —
     // resolves the same slot the commit populates.
     provider_dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let Some(raw_map) = raw.proxy_providers.as_ref() else {
@@ -4184,6 +4234,8 @@ fn materialize_proxy_providers(
             Some(Arc::clone(provider_dns_cell)),
         ) {
             Ok(provider) => {
+                let provider =
+                    provider.with_direct_loopback_cell(Some(Arc::clone(direct_loopback_cell)));
                 // A new `file:` provider's payload is local content —
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
@@ -4248,6 +4300,7 @@ type BuiltProxyLayer = (
 /// caller publishes the returned map into it and must keep the cell alive
 /// for as long as the adapters are used. `providers` is the candidate
 /// provider set from [`materialize_proxy_providers`].
+#[allow(clippy::too_many_arguments)]
 fn build_proxy_layer(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
@@ -4258,6 +4311,7 @@ fn build_proxy_layer(
     // (issue #974) — the same handle the provider set carries, so both
     // node origins resolve one slot.
     dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
     strict: bool,
 ) -> Result<BuiltProxyLayer, anyhow::Error> {
     let ipv6 = effective_ipv6(raw.ipv6);
@@ -4282,6 +4336,7 @@ fn build_proxy_layer(
         } else {
             meow_proxy::DirectAdapter::new()
         };
+        direct = direct.with_allow_inbound_loopback(Arc::clone(direct_loopback_cell));
         if let Some(slot) = resolver.cloned() {
             direct = direct.with_resolver_slot(slot);
         }
@@ -4380,6 +4435,7 @@ fn build_proxy_layer(
         &dialer_edges.by_index,
         global_fp.as_deref(),
         dns_cell,
+        direct_loopback_cell,
     )?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
@@ -4841,6 +4897,9 @@ fn prefetch_proxy_map(
     // cycle) hard-fails the real build with the same error; surface it
     // now instead of letting default-proxy provider/geodata fetches
     // egress direct on a config that intends chained egress.
+    let throwaway_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(
+        effective_allow_inbound_loopback(raw.allow_inbound_loopback),
+    ));
     let (map, _) = build_proxy_layer(
         raw,
         None,
@@ -4848,6 +4907,7 @@ fn prefetch_proxy_map(
         selection,
         &registry,
         provider_dns_cell,
+        &throwaway_loopback_cell,
         raw.strict.unwrap_or(false),
     )?;
     registry.publish(Arc::new(map.clone()));
@@ -4924,6 +4984,7 @@ fn rebuild_from_raw_impl(
     // by providers resolve the running slot; a throwaway leaves them
     // unbound (SERVFAIL, never a guessed upstream).
     provider_dns_cell: &meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
     // An already-loaded provider set to bind into this build (startup's
     // two-pass build shares the set it loaded for DNS so rules, DNS
     // `rule-set:` matchers, and `Config.rule_providers` all reference one
@@ -4992,6 +5053,16 @@ fn rebuild_from_raw_impl(
     // provider" (issue #533 review). `strict` also validates newly
     // declared defs here so a bad def can't be committed and then fail the
     // next startup.
+    let fallback_direct_loopback_cell;
+    let direct_loopback_cell = match direct_loopback_cell {
+        Some(cell) => cell,
+        None => {
+            fallback_direct_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(
+                effective_allow_inbound_loopback(raw.allow_inbound_loopback),
+            ));
+            &fallback_direct_loopback_cell
+        }
+    };
     let mut dropped = DroppedProviders::default();
     let candidate_providers = materialize_proxy_providers(
         raw,
@@ -5000,6 +5071,7 @@ fn rebuild_from_raw_impl(
         strict,
         provider_dialer_registry,
         provider_dns_cell,
+        direct_loopback_cell,
         &mut dropped,
     )?;
     let (proxies, placeholder_names) = build_proxy_layer(
@@ -5009,6 +5081,7 @@ fn rebuild_from_raw_impl(
         selection,
         registry,
         provider_dns_cell,
+        direct_loopback_cell,
         strict,
     )?;
     // An enabled `ntp.dialer-proxy` must name a BUILT target — checked
@@ -5355,6 +5428,7 @@ async fn rebuild_from_raw_impl_async(
     // The live-resolver indirection `type: dns` leaves bind (issue #974) —
     // see `rebuild_from_raw_impl`.
     provider_dns_cell: meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<RebuildResult, anyhow::Error> {
     spawn_blocking_with_current_dispatcher(move || {
         rebuild_from_raw_impl(
@@ -5368,6 +5442,7 @@ async fn rebuild_from_raw_impl_async(
             &registry,
             &provider_dialer_registry,
             &provider_dns_cell,
+            Some(&direct_loopback_cell),
             None,
             false,
             None,
@@ -9157,6 +9232,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                     placeholder_names.insert(key.clone());
                 }
             }
+            let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
             match parse_dialered_leaf(
                 block,
                 index,
@@ -9169,6 +9245,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 &registry,
                 fp,
                 &dns_cell,
+                &loopback_cell,
             ) {
                 Ok(Some(b)) => bound = Some(b),
                 // Skipped — the earlier same-name binding stands.
@@ -9177,7 +9254,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
             }
             continue;
         }
-        match proxy_parser::parse_static_proxy(block, ipv6, None, fp, Some(&dns_cell)) {
+        match proxy_parser::parse_static_proxy(block, ipv6, None, fp, Some(&dns_cell), None) {
             Ok(proxy) => bound = Some((proxy, false)),
             Err(e) => {
                 if strict {
@@ -9539,10 +9616,9 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
 /// gated path. The deny list defaults to empty. Errors name the key
 /// and the offending element index.
 ///
-/// `PUT /configs` calls this for validation only — the ACL is a startup
-/// snapshot like `listeners:`, never hot-applied — so a committed
-/// document cannot carry a value the next boot's `build_config` would
-/// hard-error on.
+/// `PUT /configs` calls this for both validation and hot-apply — the
+/// resolved ACL is published into the shared [`meow_common::LanAclSlot`]
+/// at the commit point so boot and reload stay in sync.
 pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyhow::Error> {
     for l in raw.listeners.iter().flatten() {
         check_listener_acl_placement(l)?;
@@ -10323,11 +10399,13 @@ async fn build_config_inner(
         Some(addr) => addr.to_string(),
     };
 
+    let allow_inbound_loopback = effective_allow_inbound_loopback(raw.allow_inbound_loopback);
     let general = GeneralConfig {
         mode,
         log_level,
         ipv6: effective_ipv6(raw.ipv6),
         allow_lan: raw.allow_lan.unwrap_or(false),
+        allow_inbound_loopback,
         bind_address,
         connection_notes: raw.connection_notes.unwrap_or(false),
         logbook: raw::RawLogbook::enabled(raw.logbook.as_ref()),
@@ -10348,6 +10426,7 @@ async fn build_config_inner(
     // slot into it. `Config::provider_dns_cell` retains it like
     // `provider_dialer_registry`.
     let provider_dns_cell = meow_dns::new_dns_outbound_cell();
+    let direct_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(allow_inbound_loopback));
 
     // Load proxy providers (async: may HTTP-fetch provider files). The build
     // passes below leave out the same ones again; this load's are kept.
@@ -10356,7 +10435,7 @@ async fn build_config_inner(
         if raw_pp.is_empty() {
             HashMap::new()
         } else {
-            proxy_provider::load_proxy_providers_within(
+            proxy_provider::load_proxy_providers_within_with_policy(
                 raw_pp,
                 cache_dir,
                 general.ipv6,
@@ -10365,6 +10444,7 @@ async fn build_config_inner(
                 raw.global_client_fingerprint.as_deref(),
                 provider_fetch_deadline(),
                 Some(&provider_dns_cell),
+                Some(&direct_loopback_cell),
                 &mut dropped_providers,
             )
             .await?
@@ -10490,6 +10570,7 @@ async fn build_config_inner(
         dialer_registry.clone(),
         provider_dialer_registry.clone(),
         Arc::clone(&provider_dns_cell),
+        Arc::clone(&direct_loopback_cell),
     )
     .await?;
     dropped_providers.take_rule(&mut res.dropped_providers);
@@ -10540,6 +10621,7 @@ async fn build_config_inner(
         // `FirewallGuard::setup`, which filters again defensively).
         routing_mark: raw.routing_mark.filter(|m| *m != 0),
         tcp_keepalive,
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::clone(&lan_acl)),
         lan_acl,
         named: named_listeners,
     };
@@ -10635,6 +10717,7 @@ async fn build_config_inner(
         proxy_providers,
         provider_dialer_registry,
         provider_dns_cell,
+        direct_loopback_cell,
         rules,
         sub_rules,
         rule_providers,

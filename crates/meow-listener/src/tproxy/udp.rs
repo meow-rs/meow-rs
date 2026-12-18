@@ -170,6 +170,7 @@ pub(super) mod flow {
         pub udp_timeout: Duration,
         pub in_name: String,
         pub in_port: u16,
+        pub local_origin: bool,
         pub route_override: Option<Arc<meow_common::InboundRouteOverride>>,
     }
 
@@ -191,6 +192,7 @@ pub(super) mod flow {
             udp_timeout,
             in_name,
             in_port,
+            local_origin,
             route_override,
         } = ctx;
         // The flow key and metadata dst are the ORIGINAL destination — which
@@ -206,6 +208,7 @@ pub(super) mod flow {
             dst_port: orig_dst.port(),
             in_name: in_name.into(),
             in_port,
+            local_origin,
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before
@@ -434,6 +437,7 @@ mod linux {
         udp_timeout: Duration,
         in_name: String,
         in_port: u16,
+        local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<Arc<meow_common::InboundRouteOverride>>,
         sweep_countdown: u32,
         cap_warned_at: Option<std::time::Instant>,
@@ -445,6 +449,7 @@ mod linux {
             udp_timeout: Duration,
             in_name: String,
             in_port: u16,
+            local_addrs: Option<Arc<HashSet<IpAddr>>>,
             route_override: Option<Arc<meow_common::InboundRouteOverride>>,
         ) -> Self {
             Self {
@@ -453,6 +458,7 @@ mod linux {
                 udp_timeout,
                 in_name,
                 in_port,
+                local_addrs,
                 route_override,
                 sweep_countdown: SWEEP_INTERVAL,
                 cap_warned_at: None,
@@ -574,6 +580,10 @@ mod linux {
                 udp_timeout: self.udp_timeout,
                 in_name: self.in_name.clone(),
                 in_port: self.in_port,
+                local_origin: super::super::is_local_tproxy_source(
+                    key.0.ip(),
+                    self.local_addrs.as_deref(),
+                ),
                 route_override: self.route_override.clone(),
             };
             spawn_flow(tunnel.clone(), rx, queued_bytes, ctx);
@@ -1418,6 +1428,7 @@ mod linux {
             udp_timeout,
             in_name.clone(),
             in_port,
+            local_addrs.clone(),
             route_override.map(Arc::new),
         );
         let mut v4 = ingresses.v4.map(IngressState::new);
@@ -1466,7 +1477,14 @@ mod linux {
         use crate::tproxy::udp::tests::{mk_tunnel, RecordingProxy, CLIENT, ORIG_DST};
 
         fn dispatch_with(max_flows: usize) -> FlowDispatch {
-            FlowDispatch::new(max_flows, Duration::from_secs(60), "t".into(), 7894, None)
+            FlowDispatch::new(
+                max_flows,
+                Duration::from_secs(60),
+                "t".into(),
+                7894,
+                None,
+                None,
+            )
         }
 
         fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
@@ -2356,6 +2374,7 @@ mod tests {
         /// `remote_address()` of every `dial_udp` metadata — lets tests pin
         /// the host the outbound actually saw (fake-IP rewrite check).
         meta_log: Mutex<Vec<String>>,
+        local_origin_log: Mutex<Vec<bool>>,
         health: ProxyHealth,
         fail_dial: bool,
         gates: ConnGates,
@@ -2376,6 +2395,7 @@ mod tests {
                 dials: AtomicUsize::new(0),
                 conns: Mutex::new(Vec::new()),
                 meta_log: Mutex::new(Vec::new()),
+                local_origin_log: Mutex::new(Vec::new()),
                 health: ProxyHealth::new(),
                 fail_dial,
                 gates,
@@ -2411,6 +2431,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(metadata.remote_address().to_string());
+            self.local_origin_log
+                .lock()
+                .unwrap()
+                .push(metadata.local_origin);
             if self.fail_dial {
                 return Err(MeowError::NotSupported("recording: udp".into()));
             }
@@ -2484,6 +2508,7 @@ mod tests {
             udp_timeout: Duration::from_secs(timeout_secs),
             in_name: "tproxy".into(),
             in_port: 7894,
+            local_origin: false,
             route_override: None,
         }
     }
@@ -2670,6 +2695,7 @@ mod tests {
                 udp_timeout: Duration::from_secs(60),
                 in_name: "tproxy-fake".into(),
                 in_port: 7895,
+                local_origin: false,
                 route_override: None,
             },
         ));
@@ -2771,6 +2797,7 @@ mod tests {
                 udp_timeout: Duration::from_secs(60),
                 in_name: "tproxy-fake6".into(),
                 in_port: 7895,
+                local_origin: false,
                 route_override: None,
             },
         ));
@@ -3133,5 +3160,48 @@ mod tests {
             .expect("flow task panicked")
             .expect("flow returned error");
         assert!(conn.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flow_local_origin_stamps_metadata_from_ctx() {
+        for expected in [true, false] {
+            let proxy = RecordingProxy::new(false);
+            let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
+            let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
+            let (reply_tx, _reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let mut flow_ctx = ctx(60);
+            flow_ctx.local_origin = expected;
+            let task = tokio::spawn(flow::relay_udp_flow(
+                tunnel,
+                flow_rx,
+                Arc::clone(&queued),
+                reply_tx,
+                flow_ctx,
+            ));
+
+            queued.fetch_add(4, Ordering::SeqCst);
+            flow_tx.send(b"ping".to_vec()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if !proxy.local_origin_log.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dial_udp never ran");
+            assert_eq!(
+                proxy.local_origin_log.lock().unwrap().as_slice(),
+                &[expected]
+            );
+            drop(flow_tx);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("flow did not exit")
+                .expect("flow task panicked")
+                .expect("flow returned error");
+        }
     }
 }

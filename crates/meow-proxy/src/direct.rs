@@ -1,13 +1,60 @@
 use async_trait::async_trait;
 use meow_common::{
-    AdapterType, MeowError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth,
-    ProxyPacketConn, Result,
+    AdapterType, ConnType, MeowError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn,
+    ProxyHealth, ProxyPacketConn, Result,
 };
 use meow_dns::Resolver;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
+
+#[inline]
+fn is_host_local_target(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified(),
+    }
+}
+
+#[inline]
+fn is_untrusted_inbound_source(metadata: &Metadata) -> bool {
+    if metadata.is_internal() || metadata.local_origin || metadata.conn_type == ConnType::Inner {
+        return false;
+    }
+    if metadata.conn_type == ConnType::WireGuard {
+        return true;
+    }
+    match metadata.src_ip {
+        None => false,
+        Some(src) => !src.to_canonical().is_loopback(),
+    }
+}
+
+#[inline]
+fn requires_inbound_local_guard(metadata: &Metadata, allow_inbound_loopback: bool) -> bool {
+    !allow_inbound_loopback && is_untrusted_inbound_source(metadata)
+}
+
+#[derive(Clone, Default)]
+enum LocalTargetGuard {
+    #[default]
+    Disabled,
+    AlwaysBlock,
+    Live(Arc<AtomicBool>),
+}
+
+impl LocalTargetGuard {
+    #[inline]
+    fn blocks(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::AlwaysBlock => is_host_local_target(ip),
+            Self::Live(allow) => !allow.load(Ordering::Relaxed) && is_host_local_target(ip),
+        }
+    }
+}
 
 pub struct DirectAdapter {
     /// `Direct` normally; `Compatible` for the built-in `COMPATIBLE`
@@ -38,6 +85,7 @@ pub struct DirectAdapter {
     /// SYN retransmit grid). `None` preserves the legacy unbounded
     /// behaviour for downstream consumers that haven't opted in.
     connect_timeout: Option<Duration>,
+    allow_inbound_loopback: Option<Arc<AtomicBool>>,
     health: ProxyHealth,
 }
 
@@ -48,6 +96,7 @@ impl DirectAdapter {
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
+            allow_inbound_loopback: None,
             health: ProxyHealth::new(),
         }
     }
@@ -104,6 +153,31 @@ impl DirectAdapter {
     /// `connect-timeout` wiring without dialing anything.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    pub fn with_allow_inbound_loopback(mut self, cell: Arc<AtomicBool>) -> Self {
+        self.allow_inbound_loopback = Some(cell);
+        self
+    }
+
+    #[inline]
+    fn should_block_local_targets(&self, metadata: &Metadata) -> bool {
+        let allow = self
+            .allow_inbound_loopback
+            .as_ref()
+            .is_some_and(|cell| cell.load(Ordering::Relaxed));
+        requires_inbound_local_guard(metadata, allow)
+    }
+
+    #[inline]
+    fn local_target_guard(&self, metadata: &Metadata) -> LocalTargetGuard {
+        if !is_untrusted_inbound_source(metadata) {
+            return LocalTargetGuard::Disabled;
+        }
+        match &self.allow_inbound_loopback {
+            Some(cell) => LocalTargetGuard::Live(Arc::clone(cell)),
+            None => LocalTargetGuard::AlwaysBlock,
+        }
     }
 
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
@@ -328,6 +402,7 @@ enum DirectPacketConn {
     Single {
         socket: UdpSocket,
         bound: Option<SocketAddr>,
+        local_guard: LocalTargetGuard,
     },
     /// Multi-candidate name-resolved UDP session with first-send fallback
     /// across address families / outbound-binding classes.
@@ -348,6 +423,7 @@ struct MultiCandidateDirectConn {
     /// only one registered waiter, so concurrent writers must queue before
     /// entering the poll loop rather than stealing one another's wakeups.
     write_serializer: tokio::sync::Mutex<()>,
+    local_guard: LocalTargetGuard,
 }
 
 /// Outbound-binding class of a peer: family plus loopback. Interface-bound
@@ -395,6 +471,18 @@ impl MultiCandidateDirectConn {
             let (dest, socket_index) = {
                 let mut state = self.bound.lock().unwrap();
                 let dest = state.current;
+                if self.local_guard.blocks(dest.ip()) {
+                    if !state.proven {
+                        if let Some(next) = state.candidates.pop_front() {
+                            state.current = next;
+                            continue;
+                        }
+                    }
+                    return std::task::Poll::Ready(Err(MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "direct UDP send to loopback/link-local target blocked for non-loopback inbound client",
+                    ))));
+                }
                 if let Some(index) = Self::socket_index_for(&sockets, dest.ip()) {
                     (dest, index)
                 } else {
@@ -459,8 +547,21 @@ impl ProxyPacketConn for DirectPacketConn {
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         match self {
-            Self::Single { socket, bound } => {
-                let dest = bound.unwrap_or_else(|| meow_common::canonical_socket_addr(*addr));
+            Self::Single {
+                socket,
+                bound,
+                local_guard,
+            } => {
+                let dest = match *bound {
+                    Some(pinned) => pinned,
+                    None => meow_common::canonical_socket_addr(*addr),
+                };
+                if local_guard.blocks(dest.ip()) {
+                    return Err(MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "direct UDP send to loopback/link-local target blocked for non-loopback inbound client",
+                    )));
+                }
                 socket.send_to(buf, dest).await.map_err(MeowError::Io)
             }
             Self::MultiCandidate(multi) => {
@@ -532,8 +633,21 @@ impl PollPacketConn for DirectPacketConn {
         addr: &SocketAddr,
     ) -> std::task::Poll<Result<usize>> {
         match self {
-            Self::Single { socket, bound } => {
-                let dest = bound.unwrap_or_else(|| meow_common::canonical_socket_addr(*addr));
+            Self::Single {
+                socket,
+                bound,
+                local_guard,
+            } => {
+                let dest = match *bound {
+                    Some(pinned) => pinned,
+                    None => meow_common::canonical_socket_addr(*addr),
+                };
+                if local_guard.blocks(dest.ip()) {
+                    return std::task::Poll::Ready(Err(MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "direct UDP send to loopback/link-local target blocked for non-loopback inbound client",
+                    ))));
+                }
                 socket
                     .poll_send_to(cx, buf, dest)
                     .map(|r| r.map_err(MeowError::Io))
@@ -593,7 +707,18 @@ impl ProxyAdapter for DirectAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        let dests = self.resolve_targets(metadata).await?;
+        let guard = self.should_block_local_targets(metadata);
+        let mut dests = self.resolve_targets(metadata).await?;
+        if guard {
+            dests.retain(|addr| !is_host_local_target(addr.ip()));
+            if dests.is_empty() {
+                return Err(MeowError::Proxy(format!(
+                    "direct dial to loopback/link-local target {} blocked for non-loopback inbound client {:?} (set allow-inbound-loopback: true to permit)",
+                    metadata.remote_address(),
+                    metadata.src_ip
+                )));
+            }
+        }
         let stream = meow_common::connect_tcp_candidates(dests, |dest| async move {
             apply_connect_timeout(meow_common::connect_tcp(dest), self.connect_timeout, dest)
                 .await
@@ -627,11 +752,25 @@ impl ProxyAdapter for DirectAdapter {
         // nameservers (NAT key), while `resolve_targets` re-resolves the
         // host through the direct resolver, so the socket pins writes there
         // and the caller's main-resolved write address is ignored.
+        let guard = self.should_block_local_targets(metadata);
+        let local_guard = self.local_target_guard(metadata);
         if metadata.domain_udp_target().is_some() || self.direct_resolver_applies(metadata) {
             let mut last_err = None;
-            let candidates: Vec<_> = self
-                .resolve_targets(metadata)
-                .await?
+            let mut resolved = self.resolve_targets(metadata).await?;
+            if guard {
+                resolved.retain(|addr| !is_host_local_target(addr.ip()));
+                if resolved.is_empty() {
+                    return Err(MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "direct UDP dial to loopback/link-local target {} blocked for non-loopback inbound client {:?} (set allow-inbound-loopback: true to permit)",
+                            metadata.remote_address(),
+                            metadata.src_ip
+                        ),
+                    )));
+                }
+            }
+            let candidates: Vec<_> = resolved
                 .into_iter()
                 .map(meow_common::canonical_socket_addr)
                 .collect();
@@ -667,6 +806,7 @@ impl ProxyAdapter for DirectAdapter {
                     return Ok(Box::new(DirectPacketConn::Single {
                         socket,
                         bound: Some(addr),
+                        local_guard,
                     }));
                 }
                 let mut sockets = vec![(udp_socket_key(addr.ip()), socket)];
@@ -702,6 +842,7 @@ impl ProxyAdapter for DirectAdapter {
                     return Ok(Box::new(DirectPacketConn::Single {
                         socket,
                         bound: Some(addr),
+                        local_guard,
                     }));
                 }
                 return Ok(Box::new(DirectPacketConn::MultiCandidate(
@@ -713,6 +854,7 @@ impl ProxyAdapter for DirectAdapter {
                             proven: false,
                         }),
                         write_serializer: tokio::sync::Mutex::new(()),
+                        local_guard,
                     },
                 )));
             }
@@ -731,10 +873,20 @@ impl ProxyAdapter for DirectAdapter {
         // session only ever targets one destination → one address family; we
         // bind the matching family up front. Falls back to IPv4 when the
         // destination family is unknown (preserves the legacy behaviour).
-        let peer = metadata
+        let literal_peer = metadata
             .dst_ip
-            .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
-            .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+            .or_else(|| meow_common::metadata_ip_literal(&metadata.host));
+        if guard && literal_peer.is_some_and(is_host_local_target) {
+            return Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "direct UDP dial to loopback/link-local target {} blocked for non-loopback inbound client {:?} (set allow-inbound-loopback: true to permit)",
+                    metadata.remote_address(),
+                    metadata.src_ip
+                ),
+            )));
+        }
+        let peer = literal_peer.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
         let socket = meow_common::bind_udp_for_peer(peer)
             .await
             .map_err(MeowError::Io)?;
@@ -742,6 +894,7 @@ impl ProxyAdapter for DirectAdapter {
         Ok(Box::new(DirectPacketConn::Single {
             socket,
             bound: None,
+            local_guard,
         }))
     }
 
@@ -1241,6 +1394,7 @@ mod tests {
                 proven: false,
             }),
             write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Disabled,
         }));
         // Park the reply reader before the first write: fallback must leave it
         // registered on the replacement family socket, not stranded on v4.
@@ -1309,6 +1463,7 @@ mod tests {
                     proven: false,
                 }),
                 write_serializer: tokio::sync::Mutex::new(()),
+                local_guard: LocalTargetGuard::Disabled,
             }));
             let barrier = Arc::new(tokio::sync::Barrier::new(9));
             let mut tasks = Vec::new();
@@ -1374,6 +1529,7 @@ mod tests {
                 proven: false,
             }),
             write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Disabled,
         });
         conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
             .await
@@ -1404,6 +1560,7 @@ mod tests {
         let literal_conn = DirectPacketConn::Single {
             socket: s1,
             bound: None,
+            local_guard: LocalTargetGuard::Disabled,
         };
         assert_eq!(
             literal_conn.local_udp_destination(echo_addr),
@@ -1420,6 +1577,7 @@ mod tests {
         let pinned_conn = DirectPacketConn::Single {
             socket: s2,
             bound: Some(echo_addr),
+            local_guard: LocalTargetGuard::Disabled,
         };
         assert_eq!(
             pinned_conn.local_udp_destination("0.0.0.0:0".parse().unwrap()),
@@ -1729,6 +1887,434 @@ mod tests {
         assert!(
             err.is_local_resource_error(),
             "the classifier must see local resource pressure: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_loopback_inbound_blocks_loopback_link_local_and_unspecified_tcp() {
+        let adapter = DirectAdapter::new();
+        let remote_client: IpAddr = "198.51.100.7".parse().unwrap();
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+        ] {
+            let dst_ip: IpAddr = blocked.parse().unwrap();
+            let meta = Metadata {
+                src_ip: Some(remote_client),
+                dst_ip: Some(dst_ip),
+                dst_port: 9090,
+                ..Default::default()
+            };
+            let err =
+                adapter.dial_tcp(&meta).await.err().unwrap_or_else(|| {
+                    panic!("{blocked} must be blocked for remote inbound client")
+                });
+            assert!(
+                matches!(&err, MeowError::Proxy(msg) if msg.contains("allow-inbound-loopback")),
+                "unexpected error for {blocked}: {err:?}"
+            );
+
+            let udp_meta = Metadata {
+                network: meow_common::Network::Udp,
+                ..meta
+            };
+            let udp_err = adapter
+                .dial_udp(&udp_meta)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("UDP {blocked} must be blocked"));
+            assert!(
+                matches!(&udp_err, MeowError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+                "unexpected UDP error for {blocked}: {udp_err:?}"
+            );
+        }
+
+        for rfc1918_or_ula in ["10.0.0.5", "172.16.4.2", "192.168.1.10", "fd00::10"] {
+            let ip: IpAddr = rfc1918_or_ula.parse().unwrap();
+            assert!(!is_host_local_target(ip), "{ip} must remain permitted");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_loopback_inbound_blocks_dns_rebinding_to_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert(
+            "rebind.example.test",
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+        );
+        hosts.insert(
+            "mixed-udp.example.test",
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "198.51.100.20".parse().unwrap(),
+            ]
+            .into(),
+        );
+        let non_local_bind = std::net::UdpSocket::bind("0.0.0.0:0")
+            .ok()
+            .and_then(|probe| {
+                probe.connect("198.51.100.20:80").ok()?;
+                let ip = probe.local_addr().ok()?.ip();
+                (!is_host_local_target(ip)).then_some(ip)
+            });
+        let lan_listener = match non_local_bind {
+            Some(ip) => tokio::net::TcpListener::bind((ip, 0)).await.ok(),
+            None => None,
+        };
+        if let Some(ref lan_srv) = lan_listener {
+            let lan_ip = lan_srv.local_addr().unwrap().ip();
+            hosts.insert(
+                "mixed-tcp.example.test",
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST), lan_ip].into(),
+            );
+        }
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let adapter = DirectAdapter::new().with_resolver(resolver);
+        let meta = Metadata {
+            src_ip: Some("192.168.1.20".parse().unwrap()),
+            host: "rebind.example.test".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let err = adapter
+            .dial_tcp(&meta)
+            .await
+            .err()
+            .expect("rebind to 127.0.0.1 must fail closed");
+        assert!(matches!(err, MeowError::Proxy(_)));
+
+        let udp_meta = Metadata {
+            network: meow_common::Network::Udp,
+            ..meta.clone()
+        };
+        let udp_err = adapter
+            .dial_udp(&udp_meta)
+            .await
+            .err()
+            .expect("UDP domain target resolving to 127.0.0.1 must fail closed");
+        assert!(
+            matches!(&udp_err, MeowError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+
+        let mixed_udp = Metadata {
+            network: meow_common::Network::Udp,
+            host: "mixed-udp.example.test".into(),
+            ..meta.clone()
+        };
+        adapter
+            .dial_udp(&mixed_udp)
+            .await
+            .expect("mixed [127.0.0.1, public] must filter loopback and keep public target");
+
+        if let Some(lan_srv) = lan_listener {
+            let lan_port = lan_srv.local_addr().unwrap().port();
+            let accept = tokio::spawn(async move { lan_srv.accept().await.unwrap() });
+            let mixed_tcp = Metadata {
+                host: "mixed-tcp.example.test".into(),
+                dst_port: lan_port,
+                ..meta
+            };
+            let conn = adapter
+                .dial_tcp(&mixed_tcp)
+                .await
+                .expect("mixed [127.0.0.1, lan_ip] must filter 127.0.0.1 and dial lan_ip");
+            let _ = accept.await.unwrap();
+            drop(conn);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_loopback_inbound_blocks_unpinned_udp_send_to_loopback() {
+        let adapter = DirectAdapter::new();
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            src_ip: Some("192.168.1.50".parse().unwrap()),
+            dst_ip: Some("198.51.100.10".parse().unwrap()),
+            dst_port: 53,
+            ..Default::default()
+        };
+        let conn: Arc<dyn ProxyPacketConn> = Arc::from(adapter.dial_udp(&meta).await.unwrap());
+        for blocked in ["127.0.0.1:9090", "0.0.0.0:9090", "[::ffff:127.0.0.1]:53"] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            let err = conn.write_packet(b"probe", &addr).await.unwrap_err();
+            assert!(
+                matches!(&err, MeowError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+                "write_packet to {blocked} must fail with PermissionDenied: {err:?}"
+            );
+        }
+        let poll_conn = conn.poll_packet_conn().expect("poll_packet_conn");
+        let blocked_addr: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let poll_err =
+            std::future::poll_fn(|cx| poll_conn.poll_write_packet(cx, b"probe", &blocked_addr))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&poll_err, MeowError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_client_and_internal_metadata_exempt_from_local_guard() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let _ = listener.accept().await.unwrap();
+            }
+        });
+
+        let adapter = DirectAdapter::new();
+        let cases = [
+            Metadata {
+                src_ip: Some("127.0.0.1".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                src_ip: Some("::1".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                src_ip: None,
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                src_ip: Some("198.51.100.7".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                internal: true,
+                ..Default::default()
+            },
+            Metadata {
+                conn_type: ConnType::Tunnel,
+                src_ip: Some("198.51.100.7".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                conn_type: ConnType::Inner,
+                src_ip: Some("198.51.100.7".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+        ];
+        for meta in &cases {
+            let conn = adapter.dial_tcp(meta).await.expect("exempt flow must dial");
+            drop(conn);
+        }
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wireguard_conn_type_never_exempt_even_with_loopback_inner_src() {
+        let cell = Arc::new(AtomicBool::new(false));
+        let adapter = DirectAdapter::new().with_allow_inbound_loopback(Arc::clone(&cell));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let meta = Metadata {
+            conn_type: ConnType::WireGuard,
+            src_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            dst_port: port,
+            ..Default::default()
+        };
+        assert!(adapter.dial_tcp(&meta).await.is_err());
+
+        cell.store(true, Ordering::Relaxed);
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let conn = adapter
+            .dial_tcp(&meta)
+            .await
+            .expect("explicit opt-in allows WG loopback dial");
+        let _ = accept.await.unwrap();
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn allow_inbound_loopback_cell_toggles_live() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cell = Arc::new(AtomicBool::new(false));
+        let adapter = DirectAdapter::new().with_allow_inbound_loopback(Arc::clone(&cell));
+        let meta = Metadata {
+            src_ip: Some("192.0.2.42".parse().unwrap()),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            dst_port: port,
+            ..Default::default()
+        };
+
+        assert!(adapter.dial_tcp(&meta).await.is_err());
+
+        cell.store(true, Ordering::Relaxed);
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let conn = adapter.dial_tcp(&meta).await.expect("live toggle true");
+        let _ = accept.await.unwrap();
+        drop(conn);
+
+        cell.store(false, Ordering::Relaxed);
+        assert!(adapter.dial_tcp(&meta).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_origin_exempts_tun_and_tproxy_but_blocks_forwarded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let adapter = DirectAdapter::new();
+
+        for (conn_type, src_ip) in [
+            (ConnType::Tun, "198.18.0.1"),
+            (ConnType::TProxy, "192.168.1.10"),
+        ] {
+            let local = Metadata {
+                conn_type,
+                src_ip: Some(src_ip.parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                local_origin: true,
+                ..Default::default()
+            };
+            let accept = tokio::spawn({
+                let addr = listener.local_addr().unwrap();
+                async move { addr }
+            });
+            let _ = accept.await.unwrap();
+            let (conn, accepted) = tokio::join!(adapter.dial_tcp(&local), listener.accept());
+            let _conn = conn.expect("local_origin flow must reach loopback");
+            let _ = accepted.unwrap();
+
+            let forwarded = Metadata {
+                conn_type,
+                src_ip: Some("192.168.1.50".parse().unwrap()),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                local_origin: false,
+                ..Default::default()
+            };
+            assert!(
+                adapter.dial_tcp(&forwarded).await.is_err(),
+                "forwarded {conn_type:?} flow must remain blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_allow_inbound_loopback_toggle_tightens_existing_udp_session() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let cell = Arc::new(AtomicBool::new(true));
+        let adapter = DirectAdapter::new().with_allow_inbound_loopback(Arc::clone(&cell));
+
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            src_ip: Some("192.0.2.42".parse().unwrap()),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            dst_port: sink_addr.port(),
+            ..Default::default()
+        };
+
+        let conn = adapter
+            .dial_udp(&meta)
+            .await
+            .expect("dial_udp allowed while cell=true");
+        conn.write_packet(b"hi", &sink_addr)
+            .await
+            .expect("write allowed while cell=true");
+
+        cell.store(false, Ordering::Relaxed);
+        let err = conn
+            .write_packet(b"blocked", &sink_addr)
+            .await
+            .expect_err("existing UDP session must block immediately after cell=false");
+        assert!(
+            matches!(err, MeowError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_candidate_udp_tighten_before_proven_falls_back_to_non_local() {
+        let cell = Arc::new(AtomicBool::new(true));
+        let local_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let non_local_sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let blocked_first: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let non_local_fallback: SocketAddr = "198.51.100.20:9".parse().unwrap();
+
+        let multi = MultiCandidateDirectConn {
+            sockets: std::sync::Mutex::new(vec![
+                (udp_socket_key(blocked_first.ip()), local_sock),
+                (udp_socket_key(non_local_fallback.ip()), non_local_sock),
+            ]),
+            bound: std::sync::Mutex::new(DirectUdpBound {
+                current: blocked_first,
+                candidates: std::collections::VecDeque::from([non_local_fallback]),
+                proven: false,
+            }),
+            write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Live(Arc::clone(&cell)),
+        };
+
+        // Tighten allow-inbound-loopback before the first packet proves `current`.
+        cell.store(false, Ordering::Relaxed);
+        let res = std::future::poll_fn(|cx| multi.poll_write_packet(cx, b"probe")).await;
+        // Whether the host/sandbox routes 198.51.100.20 or returns ENETUNREACH,
+        // `current` must advance off the blocked loopback candidate rather than
+        // failing immediately with PermissionDenied.
+        assert_eq!(multi.bound.lock().unwrap().current, non_local_fallback);
+        assert!(
+            !matches!(
+                res,
+                Err(MeowError::Io(ref io)) if io.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "pre-proven multi-candidate conn must fall back to non-local candidate, got {res:?}"
+        );
+
+        // When every remaining candidate is host-local, tightening fails closed.
+        let sock_only_local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let all_local = MultiCandidateDirectConn {
+            sockets: std::sync::Mutex::new(vec![(
+                udp_socket_key(blocked_first.ip()),
+                sock_only_local,
+            )]),
+            bound: std::sync::Mutex::new(DirectUdpBound {
+                current: blocked_first,
+                candidates: std::collections::VecDeque::from(["169.254.169.254:9"
+                    .parse()
+                    .unwrap()]),
+                proven: false,
+            }),
+            write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Live(cell),
+        };
+        let err = std::future::poll_fn(|cx| all_local.poll_write_packet(cx, b"probe"))
+            .await
+            .expect_err("all-local candidates must fail closed with PermissionDenied");
+        assert!(
+            matches!(err, MeowError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
         );
     }
 }

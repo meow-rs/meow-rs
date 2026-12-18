@@ -1238,7 +1238,10 @@ async fn run(
 
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        Arc::clone(&config.direct_loopback_cell),
+    );
     // The config-scoped `profile.store-selected` persistence owner — every
     // rebuild lane (API PUT, subscription/geodata republish) attaches
     // through it so groups share the startup store and enable epoch.
@@ -1543,7 +1546,7 @@ async fn run(
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
-                        .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
+                        .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_route_override(nl.route_override.clone())
@@ -2026,6 +2029,7 @@ async fn run(
                 let supervisor = Arc::clone(&ntp_supervisor);
                 Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
             }),
+            Arc::clone(&config.listeners.lan_acl_slot),
         ));
         // Every configured endpoint attempts its own bind: the plain TCP
         // controller stays startup-fatal (issue #641), while the TLS/unix/

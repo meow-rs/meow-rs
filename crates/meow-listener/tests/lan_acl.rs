@@ -108,3 +108,23 @@ async fn acl_runs_before_skip_auth_prefixes() {
     let bound = start_acl_listener(acl(&[], &[]), Some(auth)).await;
     assert_dropped(bound).await;
 }
+
+#[tokio::test]
+async fn lan_acl_slot_hot_swaps_live() {
+    let slot = meow_common::new_lan_acl_slot(acl(&["0.0.0.0/0"], &["127.0.0.0/8"]));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = socket.local_addr().unwrap();
+    let listener = MixedListener::new(direct_tunnel(), bound, "acl-slot-test".to_string())
+        .with_lan_acl_slot(Arc::clone(&slot));
+    tokio::spawn(async move {
+        let _ = listener.run_on(socket).await;
+    });
+
+    assert_dropped(bound).await;
+
+    *slot.write() = acl(&["127.0.0.0/8"], &[]);
+    assert_socks_admitted(bound).await;
+
+    *slot.write() = acl(&["0.0.0.0/0"], &["127.0.0.0/8"]);
+    assert_dropped(bound).await;
+}

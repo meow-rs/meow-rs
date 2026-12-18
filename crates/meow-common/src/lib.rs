@@ -57,7 +57,7 @@ pub mod vless_reality;
 #[doc(hidden)]
 pub mod yaml;
 
-pub use acl::LanAcl;
+pub use acl::{new_lan_acl_slot, LanAcl, LanAclSlot};
 pub use adapter::{
     reset_sessions_reachable, terminal_is_local, DelayHistory, GroupDisplay, NodeDialerOpts,
     ProviderSlot, Proxy, ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,

@@ -86,6 +86,7 @@ impl Meow {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
             listener_gate: None,
             cors: Default::default(),
         });
@@ -698,6 +699,7 @@ listeners:\n\
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });

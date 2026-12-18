@@ -228,6 +228,7 @@ pub struct AppState {
     /// `external-controller-cors` resolved at startup — every transport
     /// (TCP/TLS/unix/pipe) serves this one policy (issue #974).
     pub cors: meow_config::ApiCorsConfig,
+    pub lan_acl_slot: meow_common::LanAclSlot,
     /// Per-state listener-feature gate override. Production state leaves
     /// this `None` and uses the process-wide gate installed by the
     /// embedder; tests can scope a missing-feature gate to one router
@@ -1282,6 +1283,8 @@ struct ConfigResponse {
     external_controller: Option<String>,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
+    #[serde(rename = "allow-inbound-loopback")]
+    allow_inbound_loopback: bool,
     #[serde(rename = "bind-address")]
     bind_address: String,
     #[serde(rename = "ipv6")]
@@ -1367,6 +1370,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         tproxy_port: raw.tproxy_port.unwrap_or(0),
         external_controller: raw.external_controller.clone(),
         allow_lan: raw.allow_lan.unwrap_or(false),
+        allow_inbound_loopback: state.tunnel.allow_inbound_loopback(),
         bind_address: raw
             .bind_address
             .clone()
@@ -1578,6 +1582,8 @@ struct UpdateConfigRequest {
     keep_alive_interval: Option<serde_json::Value>,
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
+    #[serde(rename = "allow-inbound-loopback")]
+    allow_inbound_loopback: Option<bool>,
     tun: Option<TunFields>,
 }
 
@@ -1744,6 +1750,7 @@ async fn update_configs(
         global_ua: body.global_ua.take(),
         tcp_concurrent: body.tcp_concurrent,
         find_process_mode: body.find_process_mode,
+        allow_inbound_loopback: body.allow_inbound_loopback,
         keepalive,
     };
     // Apply the fallible sides first — committing mode before a failed
@@ -1824,6 +1831,7 @@ struct PatchTail {
     global_ua: Option<String>,
     tcp_concurrent: Option<bool>,
     find_process_mode: Option<meow_common::ProcessLookupMode>,
+    allow_inbound_loopback: Option<bool>,
     keepalive: Option<(RawConfig, meow_common::OutboundTcpKeepalive)>,
 }
 
@@ -1886,6 +1894,11 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
         state.tunnel.set_process_lookup_mode(mode);
         info!("find-process-mode changed to {mode}");
         raw.find_process_mode = Some(mode);
+    }
+    if let Some(allow) = tail.allow_inbound_loopback {
+        state.tunnel.set_allow_inbound_loopback(allow);
+        info!("allow-inbound-loopback changed to {allow}");
+        raw.allow_inbound_loopback = Some(allow);
     }
     if let Some((merged, ka)) = tail.keepalive {
         // Commit point after every fallible step above: install the
@@ -2371,6 +2384,7 @@ async fn apply_raw_to_tunnel(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        state.tunnel.allow_inbound_loopback_cell(),
         None,
     )
     .await
@@ -2457,6 +2471,7 @@ async fn apply_raw_to_tunnel(
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
+            lan_acl: None,
         },
         prior_resolver,
     ))
@@ -3408,6 +3423,7 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Arc<std::sync::atomic::AtomicBool>,
     rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
@@ -3420,7 +3436,7 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime_with_rule_strict(
+            meow_config::rebuild_from_raw_runtime_with_policy(
                 &raw,
                 Some(&resolver_slot),
                 &providers,
@@ -3428,6 +3444,7 @@ async fn rebuild_from_raw_runtime_async(
                 &provider_dialer_registry,
                 &selection,
                 &provider_dns_cell,
+                Some(&direct_loopback_cell),
                 rule_admission_override,
             )
         })
