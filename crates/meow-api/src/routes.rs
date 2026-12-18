@@ -3420,11 +3420,22 @@ pub async fn publish_dns(
     dns_server: &RwLock<Option<DnsServerHandle>>,
     dns: &meow_config::DnsConfig,
 ) {
+    publish_dns_with_acl(tunnel, dns_server, dns, None).await;
+}
+
+/// Same as [`publish_dns`], with an explicit live [`meow_common::LanAclSlot`]
+/// so a rebind after a cleared/dead handle never drops the listener ACL.
+pub async fn publish_dns_with_acl(
+    tunnel: &Tunnel,
+    dns_server: &RwLock<Option<DnsServerHandle>>,
+    dns: &meow_config::DnsConfig,
+    lan_acl: Option<&meow_common::LanAclSlot>,
+) {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
-    let plan = plan_dns_listen(dns_server, dns).await;
+    let plan = plan_dns_listen_with_acl(dns_server, dns, lan_acl).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }
 

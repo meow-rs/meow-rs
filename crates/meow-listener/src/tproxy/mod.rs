@@ -453,7 +453,6 @@ impl TProxyListener {
         let max_connections = self.max_connections;
         let tcp_keepalive = self.tcp_keepalive;
         let transparent = self.transparent;
-        let local_origin = self.firewall;
         let route_override = self.route_override;
         bounded_accept_loop(listener, max_connections, name.clone(), {
             move |stream, src_addr| {
@@ -475,7 +474,6 @@ impl TProxyListener {
                         src_addr,
                         bound_addr,
                         transparent,
-                        local_origin,
                         local_addrs,
                         sniffer,
                         name,
@@ -739,6 +737,21 @@ pub(super) fn is_safe_orig_dst(
         || dst_ip == IpAddr::V4(std::net::Ipv4Addr::BROADCAST))
 }
 
+/// Whether a tproxy flow originated on this host rather than a routed
+/// LAN/external peer. Checked against the host's local interface address
+/// snapshot (`local_addrs`) instead of trusting `self.firewall`: a
+/// wildcard-bound managed listener can still receive redirected LAN/VM
+/// traffic, while an externally managed local OUTPUT listener (`firewall:
+/// false`, including `transparent: true` / `udp: true`) legitimately carries
+/// host-local flows.
+pub(super) fn is_local_tproxy_source(
+    src_ip: IpAddr,
+    local_addrs: Option<&HashSet<IpAddr>>,
+) -> bool {
+    let src_ip = src_ip.to_canonical();
+    src_ip.is_loopback() || local_addrs.is_some_and(|set| set.contains(&src_ip))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "each argument is per-listener state the accept loop snapshots \
@@ -750,7 +763,6 @@ async fn handle_tproxy_conn(
     src_addr: SocketAddr,
     listen_addr: SocketAddr,
     transparent: bool,
-    local_origin: bool,
     local_addrs: Option<Arc<HashSet<IpAddr>>>,
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
@@ -778,6 +790,7 @@ async fn handle_tproxy_conn(
         return Err(format!("original destination {orig_dst} is not routable (loop guard)").into());
     }
 
+    let local_origin = is_local_tproxy_source(src_addr.ip(), local_addrs.as_deref());
     handle_tproxy_flow(
         tunnel,
         stream,
@@ -1607,6 +1620,56 @@ mod tests {
                 && !overridden.iter().any(|((rt, _), _)| *rt == "DOMAIN"),
             "with_sniffer(disabled) must not sniff TLS ClientHello SNI, got {overridden:?}"
         );
+    }
+
+    #[test]
+    fn is_local_tproxy_source_distinguishes_host_addrs_from_remote_peers() {
+        let mut local_addrs = HashSet::new();
+        local_addrs.insert("192.168.1.10".parse().unwrap());
+        local_addrs.insert("fd00::10".parse().unwrap());
+
+        assert!(is_local_tproxy_source(
+            "127.0.0.1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "192.168.1.10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "::ffff:192.168.1.10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(is_local_tproxy_source(
+            "fd00::10".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "192.168.1.50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "::ffff:192.168.1.50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        assert!(!is_local_tproxy_source(
+            "fd00::50".parse().unwrap(),
+            Some(&local_addrs)
+        ));
+        // Enumeration unavailable fails closed for non-loopback sources.
+        assert!(is_local_tproxy_source("127.0.0.1".parse().unwrap(), None));
+        assert!(!is_local_tproxy_source(
+            "192.168.1.10".parse().unwrap(),
+            None
+        ));
     }
 
     #[cfg(target_os = "linux")]

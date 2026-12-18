@@ -60,6 +60,7 @@ pub async fn run_loop(
     // rebind them): their `proxy:`/`rule:` overrides gate every route
     // the loop would publish.
     running_listeners: Vec<meow_config::NamedListener>,
+    lan_acl: Option<meow_common::LanAclSlot>,
 ) {
     // Same provider-cache directory `load_config` used at startup — trusted
     // rebuilds of the daemon's own config must keep resolving relative
@@ -435,8 +436,13 @@ pub async fn run_loop(
                             );
                             *raw_config.write() = candidate.clone();
                             if let Some(dns) = dns {
-                                meow_api::routes::publish_dns(&tunnel, dns_server.as_ref(), &dns)
-                                    .await;
+                                meow_api::routes::publish_dns_with_acl(
+                                    &tunnel,
+                                    dns_server.as_ref(),
+                                    &dns,
+                                    lan_acl.as_ref(),
+                                )
+                                .await;
                             }
                             // Health-check tasks follow the new group set
                             // (issue #514).

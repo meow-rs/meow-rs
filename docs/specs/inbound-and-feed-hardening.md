@@ -315,7 +315,7 @@ Lifecycle invariants of this algorithm:
 
 ### 5. Footprint & Performance Verification (ADR-0006 / -0007 / -0008 / -0011)
 
-- **`Metadata` (`crates/meow-common/src/metadata.rs`)**: untouched (`0 B` delta; remains 224 B).
+- **`Metadata` (`crates/meow-common/src/metadata.rs`)**: adds `#[serde(skip)] pub local_origin: bool` inside existing padding (`0 B` delta; remains 224 B).
 - **`ConnectionInfo` / `UdpSession` / `CacheEntry` / `ReverseEntry`**: untouched (`0 B` delta).
 - **Relay hot path (`relay.rs`, `tcp.rs`)**: zero changes, zero per-relay-setup allocations (HP-1/HP-2/HP-3 unchanged).
 - **`DirectAdapter` & `LanAcl` hot paths**:

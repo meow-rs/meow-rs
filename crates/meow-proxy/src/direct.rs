@@ -472,6 +472,12 @@ impl MultiCandidateDirectConn {
                 let mut state = self.bound.lock().unwrap();
                 let dest = state.current;
                 if self.local_guard.blocks(dest.ip()) {
+                    if !state.proven {
+                        if let Some(next) = state.candidates.pop_front() {
+                            state.current = next;
+                            continue;
+                        }
+                    }
                     return std::task::Poll::Ready(Err(MeowError::Io(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "direct UDP send to loopback/link-local target blocked for non-loopback inbound client",
@@ -2243,6 +2249,69 @@ mod tests {
             .write_packet(b"blocked", &sink_addr)
             .await
             .expect_err("existing UDP session must block immediately after cell=false");
+        assert!(
+            matches!(err, MeowError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_candidate_udp_tighten_before_proven_falls_back_to_non_local() {
+        let cell = Arc::new(AtomicBool::new(true));
+        let local_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let non_local_sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let blocked_first: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let non_local_fallback: SocketAddr = "198.51.100.20:9".parse().unwrap();
+
+        let multi = MultiCandidateDirectConn {
+            sockets: std::sync::Mutex::new(vec![
+                (udp_socket_key(blocked_first.ip()), local_sock),
+                (udp_socket_key(non_local_fallback.ip()), non_local_sock),
+            ]),
+            bound: std::sync::Mutex::new(DirectUdpBound {
+                current: blocked_first,
+                candidates: std::collections::VecDeque::from([non_local_fallback]),
+                proven: false,
+            }),
+            write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Live(Arc::clone(&cell)),
+        };
+
+        // Tighten allow-inbound-loopback before the first packet proves `current`.
+        cell.store(false, Ordering::Relaxed);
+        let res = std::future::poll_fn(|cx| multi.poll_write_packet(cx, b"probe")).await;
+        // Whether the host/sandbox routes 198.51.100.20 or returns ENETUNREACH,
+        // `current` must advance off the blocked loopback candidate rather than
+        // failing immediately with PermissionDenied.
+        assert_eq!(multi.bound.lock().unwrap().current, non_local_fallback);
+        assert!(
+            !matches!(
+                res,
+                Err(MeowError::Io(ref io)) if io.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "pre-proven multi-candidate conn must fall back to non-local candidate, got {res:?}"
+        );
+
+        // When every remaining candidate is host-local, tightening fails closed.
+        let sock_only_local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let all_local = MultiCandidateDirectConn {
+            sockets: std::sync::Mutex::new(vec![(
+                udp_socket_key(blocked_first.ip()),
+                sock_only_local,
+            )]),
+            bound: std::sync::Mutex::new(DirectUdpBound {
+                current: blocked_first,
+                candidates: std::collections::VecDeque::from(["169.254.169.254:9"
+                    .parse()
+                    .unwrap()]),
+                proven: false,
+            }),
+            write_serializer: tokio::sync::Mutex::new(()),
+            local_guard: LocalTargetGuard::Live(cell),
+        };
+        let err = std::future::poll_fn(|cx| all_local.poll_write_packet(cx, b"probe"))
+            .await
+            .expect_err("all-local candidates must fail closed with PermissionDenied");
         assert!(
             matches!(err, MeowError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
             "expected PermissionDenied, got {err:?}"
