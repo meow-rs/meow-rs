@@ -2865,6 +2865,9 @@ pub fn rebuild_from_raw_with_resolver(
 /// See [`rebuild_from_raw_with_resolver`] for why `cache_dir` must be the
 /// startup provider-cache directory rather than `None`, and for the
 /// [`RebuildResult::rule_providers`] commit contract (issue #533 review).
+/// Callers that support live `PATCH /configs` updates to
+/// `allow-inbound-loopback` should use [`rebuild_from_raw_runtime_with_policy`]
+/// and pass `Some(&tunnel.allow_inbound_loopback_cell())`.
 pub fn rebuild_from_raw_runtime(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
@@ -9613,10 +9616,9 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
 /// gated path. The deny list defaults to empty. Errors name the key
 /// and the offending element index.
 ///
-/// `PUT /configs` calls this for validation only — the ACL is a startup
-/// snapshot like `listeners:`, never hot-applied — so a committed
-/// document cannot carry a value the next boot's `build_config` would
-/// hard-error on.
+/// `PUT /configs` calls this for both validation and hot-apply — the
+/// resolved ACL is published into the shared [`meow_common::LanAclSlot`]
+/// at the commit point so boot and reload stay in sync.
 pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyhow::Error> {
     for l in raw.listeners.iter().flatten() {
         check_listener_acl_placement(l)?;

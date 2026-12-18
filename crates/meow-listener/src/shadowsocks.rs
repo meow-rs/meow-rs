@@ -717,7 +717,9 @@ impl DatagramReceive for AclUdpSocket {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<SocketAddr>> {
+        const MAX_DROPPED_PER_POLL: usize = 64;
         let filled_before = buf.filled().len();
+        let mut dropped = 0usize;
         loop {
             match self.inner.poll_recv_from(cx, buf) {
                 std::task::Poll::Ready(Ok(peer)) => {
@@ -728,6 +730,11 @@ impl DatagramReceive for AclUdpSocket {
                     {
                         trace!("ss udp dropped datagram from {peer}: denied by lan_acl");
                         buf.set_filled(filled_before);
+                        dropped += 1;
+                        if dropped >= MAX_DROPPED_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            return std::task::Poll::Pending;
+                        }
                         continue;
                     }
                     return std::task::Poll::Ready(Ok(peer));
@@ -2446,5 +2453,31 @@ mod tests {
         // Once scheduled, each task dials and drains its queue in order.
         flow_conn(&state, &key).await;
         flow_conn(&state, &(peer, FlowKey::Addr(dst2))).await;
+    }
+
+    #[tokio::test]
+    async fn acl_udp_socket_yields_after_drop_budget() {
+        let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = raw.local_addr().unwrap();
+        let acl = meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::new(vec![], vec![])));
+        let wrapped = AclUdpSocket {
+            inner: raw.into(),
+            lan_acl: Some(acl),
+        };
+
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for _ in 0..80 {
+            sender.send_to(b"flood", server_addr).await.unwrap();
+        }
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut storage = [0u8; 64];
+        let mut rb = tokio::io::ReadBuf::new(&mut storage);
+        let poll = wrapped.poll_recv_from(&mut cx, &mut rb);
+        assert!(
+            matches!(poll, std::task::Poll::Pending),
+            "poll_recv_from must yield Pending after hitting drop budget"
+        );
     }
 }

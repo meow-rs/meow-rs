@@ -453,6 +453,7 @@ impl TProxyListener {
         let max_connections = self.max_connections;
         let tcp_keepalive = self.tcp_keepalive;
         let transparent = self.transparent;
+        let local_origin = self.firewall;
         let route_override = self.route_override;
         bounded_accept_loop(listener, max_connections, name.clone(), {
             move |stream, src_addr| {
@@ -474,6 +475,7 @@ impl TProxyListener {
                         src_addr,
                         bound_addr,
                         transparent,
+                        local_origin,
                         local_addrs,
                         sniffer,
                         name,
@@ -748,6 +750,7 @@ async fn handle_tproxy_conn(
     src_addr: SocketAddr,
     listen_addr: SocketAddr,
     transparent: bool,
+    local_origin: bool,
     local_addrs: Option<Arc<HashSet<IpAddr>>>,
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
@@ -781,6 +784,7 @@ async fn handle_tproxy_conn(
         src_addr,
         orig_dst,
         listen_addr,
+        local_origin,
         sniffer,
         name,
         route_override,
@@ -802,6 +806,7 @@ async fn handle_tproxy_flow(
     src_addr: SocketAddr,
     orig_dst: SocketAddr,
     listen_addr: SocketAddr,
+    local_origin: bool,
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     route_override: Option<InboundRouteOverride>,
@@ -816,6 +821,7 @@ async fn handle_tproxy_flow(
         dst_port: orig_dst.port(),
         in_name: name.into(),
         in_port: listen_addr.port(),
+        local_origin,
         ..Default::default()
     };
     // The named listener's `proxy:`/`rule:` override stamps before the
@@ -1421,6 +1427,7 @@ mod tests {
                 peer,
                 orig_dst,
                 listen_addr,
+                true,
                 None,
                 "tproxy".into(),
                 None,
@@ -1567,6 +1574,7 @@ mod tests {
                     peer,
                     orig_dst,
                     listen_addr,
+                    true,
                     tproxy.sniffer.clone(),
                     tproxy.name.clone(),
                     None,

@@ -130,6 +130,8 @@ pub struct Metadata {
     /// claiming it.
     #[serde(skip)]
     pub internal: bool,
+    #[serde(skip)]
+    pub local_origin: bool,
     /// The marker a `type: rematch` control outbound stamped on this flow
     /// (issue #974, upstream `Metadata.RematchName`/`C.Rematch`): the
     /// value `REMATCH-NAME` rules compare against. `None` costs the
@@ -340,6 +342,7 @@ impl Default for Metadata {
             special_route: None,
             rematch_name: None,
             internal: false,
+            local_origin: false,
             flow_lookup: Arc::default(),
         }
     }
@@ -485,6 +488,7 @@ impl Metadata {
             // routing story — `/connections` reports it like mihomo.
             rematch_name: self.rematch_name.clone(),
             internal: self.internal,
+            local_origin: self.local_origin,
             // The tracked copy shares the flow's lookup memo: the ledger
             // reuses an `always` scan (miss included) instead of rescanning.
             flow_lookup: Arc::clone(&self.flow_lookup),
@@ -861,5 +865,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.to_string(), "127.0.0.1:1234 --> example.com:443 (tcp)");
+    }
+
+    #[test]
+    fn metadata_size_stays_at_adr0011_budget() {
+        assert_eq!(std::mem::size_of::<Metadata>(), 224);
     }
 }

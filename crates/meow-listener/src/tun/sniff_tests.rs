@@ -132,7 +132,18 @@ rules:
         let flow = tokio::spawn({
             let tunnel = tunnel.clone();
             async move {
-                handle_tcp_flow(tunnel, stream, prefix, src, dst, "tun", Some(&rt), None).await;
+                handle_tcp_flow(
+                    tunnel,
+                    stream,
+                    prefix,
+                    src,
+                    dst,
+                    "tun",
+                    Some(&rt),
+                    None,
+                    true,
+                )
+                .await;
             }
         });
         if !rest.is_empty() {
