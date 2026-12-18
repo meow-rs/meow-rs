@@ -7,45 +7,60 @@
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f1923; color: #e0e0e0; min-height: 100vh; }
-header { background: #1a2634; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #2a3a4a; }
+header { background: #1a2634; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #2a3a4a; gap: 12px; }
 header h1 { font-size: 18px; color: #64b5f6; }
 .header-actions { display: flex; gap: 8px; align-items: center; }
 nav { display: flex; background: #1a2634; border-bottom: 1px solid #2a3a4a; overflow-x: auto; }
-nav button { background: none; border: none; color: #8899aa; padding: 12px 20px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; transition: all 0.2s; white-space: nowrap; }
+nav button { background: none; border: none; color: #8899aa; padding: 12px 18px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; transition: all 0.2s; white-space: nowrap; }
 nav button:hover { color: #e0e0e0; }
 nav button.active { color: #64b5f6; border-bottom-color: #64b5f6; }
-main { padding: 24px; max-width: 1200px; margin: 0 auto; }
+main { padding: 24px; max-width: 1240px; margin: 0 auto; }
 .card { background: #1a2634; border-radius: 8px; padding: 16px; margin-bottom: 16px; border: 1px solid #2a3a4a; }
 .card h3 { margin-bottom: 12px; color: #64b5f6; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px; }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
+.card-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.card-header h3 { margin-bottom: 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
 .stat-box { text-align: center; }
-.stat-box .value { font-size: 28px; font-weight: bold; color: #64b5f6; }
+.stat-box .value { font-size: 26px; font-weight: bold; color: #64b5f6; }
 .stat-box .label { font-size: 12px; color: #8899aa; margin-top: 4px; }
 table { width: 100%; border-collapse: collapse; }
-th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #2a3a4a; font-size: 13px; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #2a3a4a; font-size: 13px; vertical-align: middle; }
 th { color: #8899aa; font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
 tr:hover { background: rgba(100, 181, 246, 0.05); }
+.table-wrap { overflow-x: auto; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
 .badge-select { background: #1b5e20; color: #81c784; }
 .badge-url-test { background: #e65100; color: #ffb74d; }
 .badge-fallback { background: #4a148c; color: #ce93d8; }
 .badge-direct { background: #263238; color: #90a4ae; }
+.badge-on { background: #1b5e20; color: #81c784; }
+.badge-off { background: #263238; color: #90a4ae; }
+.badge-debug { background: #263238; color: #90a4ae; }
+.badge-info { background: #0d47a1; color: #90caf9; }
+.badge-warn { background: #e65100; color: #ffcc80; }
+.badge-error { background: #b71c1c; color: #ef9a9a; }
 input, select { background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 8px 12px; border-radius: 4px; font-size: 13px; }
 input:focus, select:focus { outline: none; border-color: #64b5f6; }
-.btn { padding: 8px 16px; border: none; border-radius: 4px; cursor: pointer; font-size: 13px; font-weight: 500; transition: all 0.2s; }
+input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn { padding: 8px 14px; border: none; border-radius: 4px; cursor: pointer; font-size: 13px; font-weight: 500; transition: all 0.2s; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-primary { background: #1565c0; color: white; }
-.btn-primary:hover { background: #1976d2; }
+.btn-primary:hover:not(:disabled) { background: #1976d2; }
 .btn-danger { background: #c62828; color: white; }
-.btn-danger:hover { background: #d32f2f; }
+.btn-danger:hover:not(:disabled) { background: #d32f2f; }
 .btn-success { background: #2e7d32; color: white; }
-.btn-success:hover { background: #388e3c; }
-.btn-sm { padding: 4px 10px; font-size: 12px; }
+.btn-success:hover:not(:disabled) { background: #388e3c; }
+.btn-muted { background: #263238; color: #cfd8dc; }
+.btn-muted:hover:not(:disabled) { background: #37474f; }
+.btn-sm { padding: 4px 9px; font-size: 12px; }
 .form-row { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
 .form-row input, .form-row select { flex: 1; min-width: 120px; }
+.overview-controls { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; justify-content: space-between; }
 .mode-selector { display: flex; gap: 4px; }
 .mode-selector button { padding: 6px 16px; border: 1px solid #2a3a4a; background: #0f1923; color: #8899aa; border-radius: 4px; cursor: pointer; font-size: 13px; }
 .mode-selector button.active { background: #1565c0; color: white; border-color: #1565c0; }
-.toast { position: fixed; bottom: 24px; right: 24px; padding: 12px 20px; border-radius: 6px; color: white; font-size: 13px; opacity: 0; transition: opacity 0.3s; z-index: 1000; }
+.tun-control { display: flex; align-items: center; gap: 10px; }
+.toast { position: fixed; bottom: 24px; right: 24px; padding: 12px 20px; border-radius: 6px; color: white; font-size: 13px; opacity: 0; transition: opacity 0.3s; z-index: 1000; max-width: 420px; word-break: break-word; pointer-events: none; }
 .toast.show { opacity: 1; }
 .toast-success { background: #2e7d32; }
 .toast-error { background: #c62828; }
@@ -57,18 +72,31 @@ input:focus, select:focus { outline: none; border-color: #64b5f6; }
 .proxy-item:hover { border-color: #64b5f6; background: rgba(100,181,246,0.1); }
 .proxy-item.selected { border-color: #64b5f6; background: #1565c0; color: white; }
 .proxy-item.non-select { cursor: default; border-color: #2a3a4a; }
-.rule-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #2a3a4a; }
+.rule-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid #2a3a4a; }
+.rule-row.disabled { opacity: 0.5; }
 .rule-row .grip { cursor: grab; color: #556677; padding: 0 4px; user-select: none; }
 .rule-row .grip:active { cursor: grabbing; }
-.rule-row .rule-text { flex: 1; font-family: monospace; font-size: 13px; }
-.rule-row .rule-idx { color: #556677; font-size: 11px; min-width: 30px; }
+.rule-row .rule-text { flex: 1; font-family: monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-row .rule-idx { color: #556677; font-size: 11px; min-width: 46px; font-family: monospace; }
+.rule-row .rule-meta { color: #8899aa; font-size: 11px; white-space: nowrap; }
+.rule-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; font-size: 12px; color: #8899aa; }
+.pager-controls { display: flex; align-items: center; gap: 6px; }
+.pager input { width: 72px; padding: 4px 8px; font-size: 12px; }
 .hidden { display: none; }
 .empty { text-align: center; padding: 32px; color: #556677; }
 select option { background: #1a2634; }
-.inline-select { background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 4px 8px; border-radius: 4px; font-size: 12px; }
-.search-box { margin-bottom: 12px; }
-.search-box input { width: 100%; }
+.search-box { margin-bottom: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.search-box input { flex: 1; min-width: 180px; }
 .secret-input { width: 160px; background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 6px 10px; border-radius: 4px; font-size: 13px; }
+.mono { font-family: monospace; font-size: 12px; }
+.muted { color: #8899aa; font-size: 12px; }
+.log-box { background: #0b131b; border: 1px solid #2a3a4a; border-radius: 6px; max-height: 520px; overflow-y: auto; font-family: monospace; font-size: 12px; }
+.log-row { display: flex; gap: 8px; padding: 6px 10px; border-bottom: 1px solid #18232f; align-items: baseline; }
+.log-time { color: #607d8b; white-space: nowrap; }
+.log-msg { flex: 1; word-break: break-word; white-space: pre-wrap; }
+.dns-summary { margin-bottom: 10px; font-size: 13px; color: #b0bec5; }
+.dns-error { color: #ef9a9a; background: rgba(198,40,40,0.15); border: 1px solid #c62828; border-radius: 6px; padding: 10px 12px; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -76,8 +104,7 @@ select option { background: #1a2634; }
 <header>
   <h1>meow-rs</h1>
   <div class="header-actions">
-    <input type="password" id="api-secret" placeholder="API Secret"
-           class="secret-input" />
+    <input type="password" id="api-secret" placeholder="API Secret" class="secret-input" />
     <button class="btn btn-success" onclick="saveConfig()">Save Config</button>
   </div>
 </header>
@@ -85,20 +112,34 @@ select option { background: #1a2634; }
 <nav>
   <button class="active" onclick="switchTab('overview', this)">Overview</button>
   <button onclick="switchTab('proxies', this)">Proxies</button>
+  <button onclick="switchTab('connections', this)">Connections</button>
+  <button onclick="switchTab('rules', this)">Rules</button>
+  <button onclick="switchTab('logs', this)">Logs</button>
+  <button onclick="switchTab('dns', this)">DNS</button>
   <button onclick="switchTab('subscriptions', this)">Subscriptions</button>
   <button onclick="switchTab('groups', this)">Proxy Groups</button>
-  <button onclick="switchTab('rules', this)">Rules</button>
 </nav>
 
 <main>
   <!-- Overview Tab -->
   <div id="tab-overview">
     <div class="card">
-      <h3>Mode</h3>
-      <div class="mode-selector" id="mode-selector">
-        <button onclick="setMode('rule')">Rule</button>
-        <button onclick="setMode('global')">Global</button>
-        <button onclick="setMode('direct')">Direct</button>
+      <div class="overview-controls">
+        <div>
+          <h3>Mode</h3>
+          <div class="mode-selector" id="mode-selector">
+            <button onclick="setMode('rule')">Rule</button>
+            <button onclick="setMode('global')">Global</button>
+            <button onclick="setMode('direct')">Direct</button>
+          </div>
+        </div>
+        <div>
+          <h3>TUN</h3>
+          <div class="tun-control">
+            <span id="tun-status" class="badge badge-off">Disabled</span>
+            <button id="tun-toggle" class="btn btn-primary btn-sm" onclick="toggleTun()">Enable TUN</button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="card">
@@ -111,6 +152,7 @@ select option { background: #1a2634; }
         <div class="stat-box"><div class="value" id="stat-upload">0 B</div><div class="label">Upload</div></div>
         <div class="stat-box"><div class="value" id="stat-download">0 B</div><div class="label">Download</div></div>
         <div class="stat-box"><div class="value" id="stat-connections">0</div><div class="label">Connections</div></div>
+        <div class="stat-box"><div class="value" id="stat-memory">0 B</div><div class="label">Memory</div></div>
       </div>
     </div>
   </div>
@@ -119,6 +161,40 @@ select option { background: #1a2634; }
   <div id="tab-proxies" class="hidden">
     <div id="proxy-groups-selector"></div>
     <div id="proxy-selector-empty" class="empty">No proxy groups. Add a subscription first.</div>
+  </div>
+
+  <!-- Connections Tab -->
+  <div id="tab-connections" class="hidden">
+    <div class="card">
+      <div class="card-header">
+        <h3>Connections (<span id="conn-count">0</span>)</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span id="conn-totals" class="muted"></span>
+          <button class="btn btn-muted btn-sm" onclick="loadConnections()">Refresh</button>
+          <button class="btn btn-danger btn-sm" onclick="closeAllConnections()">Close All</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <input id="conn-search" placeholder="Filter by host, IP, rule, chain, process..." oninput="onConnSearchInput()" />
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Network</th>
+              <th>Rule</th>
+              <th>Chain</th>
+              <th>Traffic</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="conn-list"></tbody>
+        </table>
+      </div>
+      <div id="conn-empty" class="empty">No active connections</div>
+      <div id="conn-pagination" class="pager hidden"></div>
+    </div>
   </div>
 
   <!-- Subscriptions Tab -->
@@ -134,10 +210,12 @@ select option { background: #1a2634; }
     </div>
     <div class="card">
       <h3>Subscriptions</h3>
-      <table>
-        <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
-        <tbody id="sub-list"></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
+          <tbody id="sub-list"></tbody>
+        </table>
+      </div>
       <div id="sub-empty" class="empty">No subscriptions configured</div>
     </div>
   </div>
@@ -174,29 +252,98 @@ select option { background: #1a2634; }
     <div class="card">
       <h3>Add Rule</h3>
       <div class="form-row">
-        <select id="rule-type">
+        <select id="rule-type" onchange="onRuleTypeChange()">
           <option value="DOMAIN">DOMAIN</option>
           <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
           <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
+          <option value="DOMAIN-REGEX">DOMAIN-REGEX</option>
+          <option value="GEOSITE">GEOSITE</option>
+          <option value="GEOIP">GEOIP</option>
           <option value="IP-CIDR">IP-CIDR</option>
           <option value="IP-CIDR6">IP-CIDR6</option>
-          <option value="GEOIP">GEOIP</option>
           <option value="SRC-IP-CIDR">SRC-IP-CIDR</option>
           <option value="SRC-PORT">SRC-PORT</option>
           <option value="DST-PORT">DST-PORT</option>
           <option value="PROCESS-NAME">PROCESS-NAME</option>
+          <option value="RULE-SET">RULE-SET</option>
           <option value="MATCH">MATCH</option>
         </select>
         <input id="rule-payload" placeholder="Payload (e.g., google.com)" style="flex: 2" />
         <select id="rule-target"></select>
+        <select id="rule-position" onchange="onRulePositionChange()">
+          <option value="before-match" selected>Before MATCH</option>
+          <option value="top">Top (#0)</option>
+          <option value="bottom">Bottom</option>
+        </select>
         <button class="btn btn-primary" onclick="addRule()">Add</button>
       </div>
     </div>
     <div class="card">
-      <h3>Rules (<span id="rules-count">0</span>)</h3>
-      <div class="search-box"><input id="rules-search" placeholder="Filter rules..." oninput="filterRules()" /></div>
+      <div class="card-header">
+        <h3>Rules (<span id="rules-count">0</span>)</h3>
+        <button class="btn btn-muted btn-sm" onclick="loadRules()">Refresh</button>
+      </div>
+      <div class="search-box">
+        <input id="rules-search" placeholder="Filter rules..." oninput="onRulesSearchInput()" />
+      </div>
       <div id="rules-list"></div>
       <div id="rules-empty" class="empty">No rules configured</div>
+      <div id="rules-pagination" class="pager hidden"></div>
+    </div>
+  </div>
+
+  <!-- Logs Tab -->
+  <div id="tab-logs" class="hidden">
+    <div class="card">
+      <div class="card-header">
+        <div style="display:flex;gap:8px;align-items:center">
+          <h3>Logs</h3>
+          <span id="log-status" class="badge badge-off">Disconnected</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="log-level" onchange="onLogLevelChange()">
+            <option value="debug">debug</option>
+            <option value="info" selected>info</option>
+            <option value="warning">warning</option>
+            <option value="error">error</option>
+          </select>
+          <button id="log-pause-btn" class="btn btn-muted btn-sm" onclick="toggleLogPause()">Pause</button>
+          <button class="btn btn-danger btn-sm" onclick="clearLogs()">Clear</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <input id="log-search" placeholder="Filter log messages..." oninput="renderLogs()" />
+      </div>
+      <div id="log-list" class="log-box"></div>
+      <div id="log-empty" class="empty">Waiting for log entries...</div>
+    </div>
+  </div>
+
+  <!-- DNS Diagnostics Tab -->
+  <div id="tab-dns" class="hidden">
+    <div class="card">
+      <div class="card-header">
+        <h3>DNS Query</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-muted btn-sm" onclick="flushDnsCache()">Flush DNS Cache</button>
+          <button class="btn btn-muted btn-sm" onclick="flushFakeIpCache()">Flush FakeIP Cache</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <input id="dns-name" placeholder="Domain (e.g., example.com)" style="flex: 3" onkeydown="if(event.key==='Enter')queryDns()" />
+        <select id="dns-type" style="flex: 0.7">
+          <option value="A" selected>A</option>
+          <option value="AAAA">AAAA</option>
+          <option value="CNAME">CNAME</option>
+          <option value="HTTPS">HTTPS</option>
+          <option value="MX">MX</option>
+          <option value="TXT">TXT</option>
+          <option value="SRV">SRV</option>
+          <option value="NS">NS</option>
+        </select>
+        <button id="dns-query-btn" class="btn btn-primary" onclick="queryDns()">Query</button>
+      </div>
+      <div id="dns-result"></div>
     </div>
   </div>
 </main>
@@ -205,14 +352,38 @@ select option { background: #1a2634; }
 
 <script>
 const API = window.location.origin;
+const PAGE_SIZE = 100;
+const MAX_LOG_ENTRIES = 500;
+const DNS_RCODES = { 0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
+const DNS_TYPES = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 65: 'HTTPS' };
+
+let activeTab = 'overview';
+
+function setHidden(el, hidden) {
+  if (!el || !el.classList) return;
+  if (typeof el.classList.toggle === 'function') {
+    el.classList.toggle('hidden', hidden);
+  } else if (hidden && typeof el.classList.add === 'function') {
+    el.classList.add('hidden');
+  } else if (!hidden && typeof el.classList.remove === 'function') {
+    el.classList.remove('hidden');
+  }
+}
 
 function switchTab(name, btn) {
-  document.querySelectorAll('main > div').forEach(d => d.classList.add('hidden'));
-  document.getElementById('tab-' + name).classList.remove('hidden');
-  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  activeTab = name;
+  document.querySelectorAll('main > div').forEach(d => setHidden(d, true));
+  setHidden(document.getElementById('tab-' + name), false);
+  document.querySelectorAll('nav button').forEach(b => b.classList && b.classList.remove && b.classList.remove('active'));
+  if (btn && btn.classList && btn.classList.add) btn.classList.add('active');
+  if (name === 'logs') {
+    connectLogs();
+  } else {
+    disconnectLogs();
+  }
   if (name === 'overview') loadOverview();
   if (name === 'proxies') loadProxySelector();
+  if (name === 'connections') loadConnections();
   if (name === 'subscriptions') loadSubscriptions();
   if (name === 'groups') loadGroups();
   if (name === 'rules') loadRules();
@@ -220,16 +391,18 @@ function switchTab(name, btn) {
 
 function toast(msg, type) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.className = 'toast toast-' + type + ' show';
-  setTimeout(() => el.classList.remove('show'), 3000);
+  setTimeout(() => { if (el.classList && el.classList.remove) el.classList.remove('show'); }, 3000);
 }
 
 function formatBytes(b) {
-  if (b < 1024) return b + ' B';
-  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
-  return (b / 1073741824).toFixed(2) + ' GB';
+  const n = Number(b) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
 }
 
 function formatTime(ts) {
@@ -244,15 +417,46 @@ async function api(path, opts) {
   const res = await fetch(API + path, { headers, ...opts });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || res.statusText);
+    let msg = text || res.statusText;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.message) msg = parsed.message;
+    } catch (_) {}
+    throw new Error(msg);
   }
   if (res.status === 204) return null;
   return res.json();
 }
 
-function esc(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function esc(s) {
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
 
 // ── Overview ─────────────────────────────────────────────────────
+
+let currentTunEnabled = false;
+
+function readTunEnabled(cfg) {
+  if (!cfg) return false;
+  if (typeof cfg['tun-enable'] === 'boolean') return cfg['tun-enable'];
+  if (cfg.tun && typeof cfg.tun.enable === 'boolean') return cfg.tun.enable;
+  return Boolean(cfg['tun-enabled']);
+}
+
+function renderTunControl(enabled) {
+  currentTunEnabled = enabled;
+  const status = document.getElementById('tun-status');
+  const btn = document.getElementById('tun-toggle');
+  if (status) {
+    status.textContent = enabled ? 'Enabled' : 'Disabled';
+    status.className = 'badge ' + (enabled ? 'badge-on' : 'badge-off');
+  }
+  if (btn) {
+    btn.textContent = enabled ? 'Disable TUN' : 'Enable TUN';
+    btn.className = 'btn btn-sm ' + (enabled ? 'btn-danger' : 'btn-primary');
+  }
+}
 
 async function loadOverview() {
   try {
@@ -260,20 +464,27 @@ async function loadOverview() {
     document.querySelectorAll('#mode-selector button').forEach(b => {
       b.classList.toggle('active', b.textContent.toLowerCase() === cfg.mode);
     });
-    document.getElementById('stat-connections').textContent = conns.connections.length;
-    // Listeners
+    const list = (conns && Array.isArray(conns.connections)) ? conns.connections : [];
+    document.getElementById('stat-connections').textContent = list.length;
+    const memEl = document.getElementById('stat-memory');
+    if (memEl) memEl.textContent = formatBytes((conns && conns.memory) || 0);
+
+    const tunEnabled = readTunEnabled(cfg);
+    renderTunControl(tunEnabled);
+
     const li = document.getElementById('listeners-info');
-    li.innerHTML = '';
     const ports = [];
-    if (cfg['mixed-port']) ports.push({label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port']});
-    if (cfg['socks-port']) ports.push({label: 'SOCKS', value: cfg['socks-port']});
-    if (cfg['port']) ports.push({label: 'HTTP', value: cfg['port']});
-    if (cfg['external-controller']) ports.push({label: 'API', value: cfg['external-controller']});
-    if (cfg['tun-enabled']) ports.push({label: 'TUN', value: 'enabled'});
-    if (ports.length === 0) ports.push({label: 'Listeners', value: 'none'});
-    for (const p of ports) {
-      li.innerHTML += `<div class="stat-box"><div class="value" style="font-size:20px">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`;
-    }
+    if (cfg['mixed-port']) ports.push({ label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port'] });
+    if (cfg['socks-port']) ports.push({ label: 'SOCKS', value: cfg['socks-port'] });
+    if (cfg['port']) ports.push({ label: 'HTTP', value: cfg['port'] });
+    if (cfg['redir-port']) ports.push({ label: 'Redir', value: cfg['redir-port'] });
+    if (cfg['tproxy-port']) ports.push({ label: 'TProxy', value: cfg['tproxy-port'] });
+    if (cfg['external-controller']) ports.push({ label: 'API', value: cfg['external-controller'] });
+    if (tunEnabled) ports.push({ label: 'TUN', value: 'enabled' });
+    if (ports.length === 0) ports.push({ label: 'Listeners', value: 'none' });
+    li.innerHTML = ports.map(p =>
+      `<div class="stat-box"><div class="value" style="font-size:20px">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`
+    ).join('');
   } catch (e) { toast('Failed to load overview: ' + e.message, 'error'); }
 }
 
@@ -284,6 +495,21 @@ async function setMode(mode) {
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
+async function toggleTun() {
+  const btn = document.getElementById('tun-toggle');
+  const next = !currentTunEnabled;
+  if (btn) btn.disabled = true;
+  try {
+    await api('/configs', { method: 'PATCH', body: JSON.stringify({ tun: { enable: next } }) });
+    toast(next ? 'TUN enabled' : 'TUN disabled', 'success');
+  } catch (e) {
+    toast('TUN toggle failed: ' + e.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+    await loadOverview();
+  }
+}
+
 // ── Proxies Tab (selector switching) ─────────────────────────────
 
 async function loadProxySelector() {
@@ -292,7 +518,7 @@ async function loadProxySelector() {
     const container = document.getElementById('proxy-groups-selector');
     const empty = document.getElementById('proxy-selector-empty');
     container.innerHTML = '';
-    empty.classList.toggle('hidden', groups.length > 0);
+    setHidden(empty, groups.length > 0);
 
     for (const g of groups) {
       const card = document.createElement('div');
@@ -301,7 +527,7 @@ async function loadProxySelector() {
       const isSelector = g.type === 'select';
 
       let header = `<div class="group-header"><strong>${esc(g.name)}</strong> <span class="badge badge-${badgeClass}">${esc(g.type)}</span>`;
-      if (isSelector && g.now) header += ` <span style="color:#8899aa;font-size:12px">current: ${esc(g.now)}</span>`;
+      if (isSelector && g.now) header += ` <span class="group-now muted">current: ${esc(g.now)}</span>`;
       header += '</div>';
 
       let grid = '<div class="proxy-grid">';
@@ -327,12 +553,122 @@ async function loadProxySelector() {
 async function selectInGroup(group, proxy, el) {
   try {
     await api(`/api/proxy-groups/${encodeURIComponent(group)}/select`, { method: 'PUT', body: JSON.stringify({ name: proxy }) });
-    // Update UI
     const card = el.closest('.group-card');
     card.querySelectorAll('.proxy-item').forEach(i => i.classList.remove('selected'));
     el.classList.add('selected');
-    const currentSpan = card.querySelector('.group-header span[style]');
+    const currentSpan = card.querySelector('.group-now');
     if (currentSpan) currentSpan.textContent = 'current: ' + proxy;
+  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+// ── Connections Tab ──────────────────────────────────────────────
+
+let currentConnections = [];
+let filteredConnections = [];
+let connPage = 1;
+let connSearchTimer = null;
+
+function formatConnTarget(meta) {
+  if (!meta) return '-';
+  const host = meta.host || meta.destinationIP || '-';
+  const port = meta.destinationPort ? ':' + meta.destinationPort : '';
+  if (port && host.includes(':') && !host.startsWith('[')) {
+    return `[${host}]${port}`;
+  }
+  return host + port;
+}
+
+async function loadConnections(opts = {}) {
+  try {
+    const data = await api('/connections');
+    const list = (data && Array.isArray(data.connections)) ? data.connections : [];
+    currentConnections = list.map(c => {
+      const target = formatConnTarget(c.metadata);
+      const chains = Array.isArray(c.chains) ? c.chains.join(' -> ') : '';
+      const rule = c.rule ? (c.rulePayload ? `${c.rule},${c.rulePayload}` : c.rule) : '-';
+      const net = c.metadata ? [c.metadata.network, c.metadata.type].filter(Boolean).join(' · ') : '-';
+      const proc = (c.metadata && c.metadata.process) || '';
+      const src = (c.metadata && c.metadata.sourceIP) || '';
+      return {
+        raw: c,
+        id: c.id || '',
+        target,
+        chains,
+        rule,
+        net,
+        proc,
+        search: `${target} ${src} ${net} ${rule} ${chains} ${proc}`.toLowerCase(),
+      };
+    });
+    const countEl = document.getElementById('conn-count');
+    if (countEl) countEl.textContent = currentConnections.length;
+    const totalsEl = document.getElementById('conn-totals');
+    if (totalsEl) {
+      totalsEl.textContent = `↑ ${formatBytes((data && data.uploadTotal) || 0)} · ↓ ${formatBytes((data && data.downloadTotal) || 0)} · Mem ${formatBytes((data && data.memory) || 0)}`;
+    }
+    applyConnFilter(false);
+  } catch (e) {
+    if (!opts.silent) toast('Failed to load connections: ' + e.message, 'error');
+  }
+}
+
+function onConnSearchInput() {
+  clearTimeout(connSearchTimer);
+  connSearchTimer = setTimeout(() => applyConnFilter(true), 150);
+}
+
+function applyConnFilter(resetPage) {
+  const searchEl = document.getElementById('conn-search');
+  const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  filteredConnections = q ? currentConnections.filter(c => c.search.includes(q)) : currentConnections;
+  const totalPages = Math.max(1, Math.ceil(filteredConnections.length / PAGE_SIZE));
+  connPage = resetPage ? 1 : Math.min(connPage, totalPages);
+  renderConnectionsPage();
+}
+
+function renderConnectionsPage() {
+  const tbody = document.getElementById('conn-list');
+  const empty = document.getElementById('conn-empty');
+  const pager = document.getElementById('conn-pagination');
+  if (!tbody) return;
+  const total = filteredConnections.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const start = (connPage - 1) * PAGE_SIZE;
+  const slice = filteredConnections.slice(start, start + PAGE_SIZE);
+
+  tbody.innerHTML = slice.map(c => {
+    const sub = c.proc ? `<div class="muted">${esc(c.proc)}</div>` : '';
+    const traffic = `↑ ${formatBytes(c.raw.upload)} / ↓ ${formatBytes(c.raw.download)}`;
+    return `<tr><td class="mono">${esc(c.target)}${sub}</td><td class="muted">${esc(c.net)}</td><td class="mono">${esc(c.rule)}</td><td>${esc(c.chains)}</td><td class="mono">${esc(traffic)}</td><td><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">Close</button></td></tr>`;
+  }).join('');
+
+  setHidden(empty, total > 0);
+  if (pager) {
+    if (total > PAGE_SIZE) {
+      setHidden(pager, false);
+      pager.innerHTML = `<span>Showing ${start + 1}-${start + slice.length} of ${total}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-conn-page="${connPage - 1}"${connPage <= 1 ? ' disabled' : ''}>Prev</button><span>Page ${connPage} / ${totalPages}</span><button class="btn btn-muted btn-sm" data-conn-page="${connPage + 1}"${connPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+    } else {
+      setHidden(pager, true);
+      pager.innerHTML = '';
+    }
+  }
+}
+
+async function closeConnection(id) {
+  if (!id) return;
+  try {
+    await api(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Connection closed', 'success');
+    await loadConnections();
+  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+async function closeAllConnections() {
+  if (typeof confirm === 'function' && !confirm('Close all active connections?')) return;
+  try {
+    await api('/connections', { method: 'DELETE' });
+    toast('All connections closed', 'success');
+    await loadConnections();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
@@ -344,7 +680,7 @@ async function loadSubscriptions() {
     const tbody = document.getElementById('sub-list');
     const empty = document.getElementById('sub-empty');
     tbody.innerHTML = '';
-    empty.classList.toggle('hidden', subs.length > 0);
+    setHidden(empty, subs.length > 0);
     for (const s of subs) {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td>${esc(s.name)}</td><td style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.url)}">${esc(s.url)}</td><td>${s.proxy_count}</td><td>${s.group_count}</td><td>${s.rule_count}</td><td>${formatTime(s.last_updated)}</td><td><button class="btn btn-primary btn-sm" data-action="refresh">Refresh</button> <button class="btn btn-danger btn-sm" data-action="delete">Delete</button></td>`;
@@ -405,7 +741,7 @@ async function loadGroups() {
     const container = document.getElementById('group-list');
     const empty = document.getElementById('group-empty');
     container.innerHTML = '';
-    empty.classList.toggle('hidden', groups.length > 0);
+    setHidden(empty, groups.length > 0);
     for (const g of groups) {
       const div = document.createElement('div');
       div.className = 'card';
@@ -445,70 +781,145 @@ async function deleteGroup(name) {
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
-// ── Rules ────────────────────────────────────────────────────────
+// ── Rules (paginated window + before-match insertion) ────────────
 
 let currentRules = [];
+let filteredRules = [];
+let rulesPage = 1;
+let rulesSearchTimer = null;
+let rulePositionUserPinned = false;
+let dragIdx = null;
 
 function updateRuleTargets() {
   const sel = document.getElementById('rule-target');
+  if (!sel) return;
+  const prev = sel.value;
   sel.innerHTML = '';
-  const targets = ['DIRECT', 'REJECT', 'REJECT-DROP', ...allProxyNames.filter(n => !['DIRECT','REJECT','REJECT-DROP'].includes(n))];
+  const targets = ['DIRECT', 'REJECT', 'REJECT-DROP', ...allProxyNames.filter(n => !['DIRECT', 'REJECT', 'REJECT-DROP'].includes(n))];
   for (const t of targets) {
     const opt = document.createElement('option');
     opt.value = t; opt.textContent = t;
     sel.appendChild(opt);
+  }
+  sel.value = prev && targets.includes(prev) ? prev : targets[0];
+}
+
+function onRulePositionChange() {
+  rulePositionUserPinned = true;
+}
+
+function onRuleTypeChange() {
+  const typeEl = document.getElementById('rule-type');
+  const payloadEl = document.getElementById('rule-payload');
+  const posEl = document.getElementById('rule-position');
+  const isMatch = typeEl && typeEl.value === 'MATCH';
+  if (payloadEl) {
+    payloadEl.disabled = isMatch;
+    if (isMatch) payloadEl.value = '';
+  }
+  if (posEl && !rulePositionUserPinned) {
+    posEl.value = isMatch ? 'bottom' : 'before-match';
   }
 }
 
 async function loadRules() {
   try {
     const data = await api('/rules');
-    currentRules = data.rules;
+    const rawRules = (data && Array.isArray(data.rules)) ? data.rules : [];
+    currentRules = rawRules.map((r, i) => {
+      const idx = typeof r.index === 'number' ? r.index : i;
+      const text = `${r.type},${r.payload}${r.payload ? ',' : ''}${r.proxy}`;
+      const extra = r.extra || {};
+      return {
+        index: idx,
+        text,
+        search: text.toLowerCase(),
+        size: r.size || 0,
+        disabled: Boolean(extra.disabled),
+        hits: extra.hit_count || 0,
+      };
+    });
     document.getElementById('rules-count').textContent = currentRules.length;
-    document.getElementById('rules-search').value = '';
-    renderRules();
+    applyRulesFilter(false);
     if (allProxyNames.length === 0) {
       const proxies = await api('/proxies');
-      allProxyNames = Object.keys(proxies.proxies).sort();
+      allProxyNames = Object.keys((proxies && proxies.proxies) || {}).sort();
       updateRuleTargets();
     }
   } catch (e) { toast('Failed to load rules: ' + e.message, 'error'); }
 }
 
-let dragIdx = null;
-
-function renderRules(filter) {
-  const container = document.getElementById('rules-list');
-  const empty = document.getElementById('rules-empty');
-  container.innerHTML = '';
-  const lf = (filter || '').toLowerCase();
-  let shown = 0;
-  currentRules.forEach((r, i) => {
-    const text = `${r.type},${r.payload}${r.payload ? ',' : ''}${r.proxy}`;
-    if (lf && !text.toLowerCase().includes(lf)) return;
-    shown++;
-    const div = document.createElement('div');
-    div.className = 'rule-row';
-    div.draggable = true;
-    div.dataset.idx = i;
-    div.addEventListener('dragstart', e => { dragIdx = i; e.dataTransfer.effectAllowed = 'move'; div.style.opacity = '0.5'; });
-    div.addEventListener('dragend', () => { div.style.opacity = '1'; });
-    div.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; });
-    div.addEventListener('drop', e => { e.preventDefault(); if (dragIdx !== null && dragIdx !== i) reorderRule(dragIdx, i); dragIdx = null; });
-    div.innerHTML = `<span class="grip">&#x2807;</span><span class="rule-idx">#${i}</span><span class="rule-text">${esc(text)}</span><button class="btn btn-danger btn-sm" onclick="deleteRule(${i})">&#x2715;</button>`;
-    container.appendChild(div);
-  });
-  empty.classList.toggle('hidden', shown > 0);
+function onRulesSearchInput() {
+  clearTimeout(rulesSearchTimer);
+  rulesSearchTimer = setTimeout(() => applyRulesFilter(true), 150);
 }
 
-function filterRules() {
-  renderRules(document.getElementById('rules-search').value);
+function applyRulesFilter(resetPage) {
+  const searchEl = document.getElementById('rules-search');
+  const lf = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  filteredRules = lf ? currentRules.filter(r => r.search.includes(lf)) : currentRules;
+  const totalPages = Math.max(1, Math.ceil(filteredRules.length / PAGE_SIZE));
+  rulesPage = resetPage ? 1 : Math.min(rulesPage, totalPages);
+  renderRulesPage();
+}
+
+function setRulesPage(page) {
+  const totalPages = Math.max(1, Math.ceil(filteredRules.length / PAGE_SIZE));
+  const next = Math.max(1, Math.min(totalPages, parseInt(page, 10) || 1));
+  if (next === rulesPage && document.getElementById('rules-list').innerHTML) {
+    const jump = document.getElementById('rules-page-jump');
+    if (jump) jump.value = String(rulesPage);
+    return;
+  }
+  rulesPage = next;
+  renderRulesPage();
+}
+
+function renderRulesPage() {
+  const container = document.getElementById('rules-list');
+  const empty = document.getElementById('rules-empty');
+  const pager = document.getElementById('rules-pagination');
+  if (!container) return;
+
+  const total = filteredRules.length;
+  const totalRules = currentRules.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const start = (rulesPage - 1) * PAGE_SIZE;
+  const slice = filteredRules.slice(start, start + PAGE_SIZE);
+  const lastIdx = totalRules - 1;
+
+  container.innerHTML = slice.map(r => {
+    const metaParts = [];
+    if (r.hits > 0) metaParts.push(`${r.hits} hits`);
+    if (r.disabled) metaParts.push('disabled');
+    const meta = metaParts.length ? `<span class="rule-meta">${esc(metaParts.join(' · '))}</span>` : '';
+    const disTop = r.index <= 0 ? ' disabled' : '';
+    const disDown = r.index >= lastIdx ? ' disabled' : '';
+    return `<div class="rule-row${r.disabled ? ' disabled' : ''}" draggable="true" data-idx="${r.index}"><span class="grip">&#x2807;</span><span class="rule-idx">#${r.index}</span><span class="rule-text" title="${esc(r.text)}">${esc(r.text)}</span>${meta}<span class="rule-actions"><button class="btn btn-muted btn-sm" data-rule-action="top" data-idx="${r.index}" title="Move to top"${disTop}>Top</button><button class="btn btn-muted btn-sm" data-rule-action="up" data-idx="${r.index}" title="Move up"${disTop}>&#x2191;</button><button class="btn btn-muted btn-sm" data-rule-action="down" data-idx="${r.index}" title="Move down"${disDown}>&#x2193;</button><button class="btn btn-danger btn-sm" data-rule-action="delete" data-idx="${r.index}" title="Delete">&#x2715;</button></span></div>`;
+  }).join('');
+
+  setHidden(empty, total > 0);
+  if (pager) {
+    if (total > PAGE_SIZE) {
+      setHidden(pager, false);
+      const countText = total === totalRules
+        ? `Showing ${start + 1}-${start + slice.length} of ${total}`
+        : `Showing ${start + 1}-${start + slice.length} of ${total} (filtered from ${totalRules})`;
+      pager.innerHTML = `<span>${esc(countText)}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage - 1}"${rulesPage <= 1 ? ' disabled' : ''}>Prev</button><span>Page ${rulesPage} / ${totalPages}</span><input id="rules-page-jump" type="number" min="1" max="${totalPages}" value="${rulesPage}" /><button class="btn btn-muted btn-sm" data-rules-jump="1">Go</button><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage + 1}"${rulesPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+    } else {
+      setHidden(pager, true);
+      pager.innerHTML = '';
+    }
+  }
 }
 
 async function addRule() {
   const type = document.getElementById('rule-type').value;
   const payload = document.getElementById('rule-payload').value.trim();
   const target = document.getElementById('rule-target').value;
+  const posEl = document.getElementById('rule-position');
+  const position = (posEl && posEl.value) || (type === 'MATCH' ? 'bottom' : 'before-match');
+  if (!target) return toast('Target required', 'error');
   let ruleStr;
   if (type === 'MATCH') {
     ruleStr = `MATCH,${target}`;
@@ -517,12 +928,15 @@ async function addRule() {
     ruleStr = `${type},${payload},${target}`;
   }
   try {
-    // Appended to the config's own rule lines: rebuilding them from
-    // GET /rules would lose flags, logic payloads and dropped lines.
-    await api('/rules/append', { method: 'POST', body: JSON.stringify({ rule: ruleStr }) });
-    toast('Rule added', 'success');
+    await api('/rules/append', {
+      method: 'POST',
+      body: JSON.stringify({ rule: ruleStr, position }),
+    });
+    const where = position === 'top' ? 'at top' : position === 'before-match' ? 'before MATCH' : 'at bottom';
+    toast(`Rule added (${where})`, 'success');
     document.getElementById('rule-payload').value = '';
-    loadRules();
+    if (position === 'top') rulesPage = 1;
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
@@ -530,15 +944,191 @@ async function deleteRule(idx) {
   try {
     await api(`/rules/${idx}`, { method: 'DELETE' });
     toast('Rule deleted', 'success');
-    loadRules();
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
 async function reorderRule(from, to) {
+  if (from === to || from < 0 || to < 0 || to >= currentRules.length) return;
   try {
     await api('/rules/reorder', { method: 'POST', body: JSON.stringify({ from, to }) });
-    loadRules();
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+// ── Logs Tab (live WebSocket stream) ─────────────────────────────
+
+let logsSocket = null;
+let logsConnected = false;
+let logsReconnect = null;
+let logEntries = [];
+let logsPaused = false;
+
+function setLogStatus(text, badgeClass) {
+  const el = document.getElementById('log-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'badge ' + badgeClass;
+}
+
+function disconnectLogs() {
+  clearTimeout(logsReconnect);
+  logsReconnect = null;
+  logsConnected = false;
+  if (logsSocket) {
+    logsSocket.onopen = null;
+    logsSocket.onclose = null;
+    logsSocket.onmessage = null;
+    logsSocket.close();
+    logsSocket = null;
+  }
+  setLogStatus('Disconnected', 'badge-off');
+}
+
+function connectLogs() {
+  clearTimeout(logsReconnect);
+  logsReconnect = null;
+  logsConnected = false;
+  if (logsSocket) {
+    logsSocket.onopen = null;
+    logsSocket.onclose = null;
+    logsSocket.onmessage = null;
+    logsSocket.close();
+  }
+  const levelEl = document.getElementById('log-level');
+  const level = (levelEl && levelEl.value) || 'info';
+  const url = new URL('/logs', API);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('level', level);
+  url.searchParams.set('format', 'structured');
+  const secret = localStorage.getItem('meow-secret') || '';
+  if (secret) url.searchParams.set('token', secret);
+  const socket = new WebSocket(url);
+  logsSocket = socket;
+  setLogStatus('Connecting...', 'badge-off');
+  socket.onopen = () => {
+    if (socket !== logsSocket) return;
+    logsConnected = true;
+    setLogStatus(logsPaused ? 'Paused' : 'Live', logsPaused ? 'badge-warn' : 'badge-on');
+  };
+  socket.onmessage = event => {
+    if (socket !== logsSocket || logsPaused) return;
+    try {
+      const entry = JSON.parse(event.data);
+      const lvl = (entry.level || entry.type || 'info').toLowerCase();
+      logEntries.push({
+        time: entry.time || '',
+        level: lvl,
+        message: entry.message !== undefined ? entry.message : (entry.payload || ''),
+      });
+      if (logEntries.length > MAX_LOG_ENTRIES) {
+        logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+      }
+      renderLogs();
+    } catch (e) { console.error('Invalid log entry', e); }
+  };
+  socket.onclose = () => {
+    if (socket !== logsSocket) return;
+    logsConnected = false;
+    setLogStatus('Disconnected', 'badge-off');
+    if (activeTab === 'logs') {
+      logsReconnect = setTimeout(connectLogs, 2000);
+    }
+  };
+}
+
+function logBadgeClass(level) {
+  if (level === 'error') return 'badge-error';
+  if (level === 'warn' || level === 'warning') return 'badge-warn';
+  if (level === 'debug') return 'badge-debug';
+  return 'badge-info';
+}
+
+function renderLogs() {
+  const list = document.getElementById('log-list');
+  const empty = document.getElementById('log-empty');
+  if (!list) return;
+  const searchEl = document.getElementById('log-search');
+  const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  const visible = q
+    ? logEntries.filter(e => e.message.toLowerCase().includes(q) || e.level.includes(q))
+    : logEntries;
+  list.innerHTML = visible.map(e =>
+    `<div class="log-row"><span class="log-time">${esc(e.time)}</span><span class="badge ${logBadgeClass(e.level)}">${esc(e.level)}</span><span class="log-msg">${esc(e.message)}</span></div>`
+  ).join('');
+  setHidden(empty, visible.length > 0);
+}
+
+function onLogLevelChange() {
+  if (activeTab === 'logs') connectLogs();
+}
+
+function toggleLogPause() {
+  logsPaused = !logsPaused;
+  const btn = document.getElementById('log-pause-btn');
+  if (btn) btn.textContent = logsPaused ? 'Resume' : 'Pause';
+  if (logsConnected) {
+    setLogStatus(logsPaused ? 'Paused' : 'Live', logsPaused ? 'badge-warn' : 'badge-on');
+  }
+}
+
+function clearLogs() {
+  logEntries = [];
+  renderLogs();
+}
+
+// ── DNS Diagnostics Tab ──────────────────────────────────────────
+
+async function queryDns() {
+  const nameEl = document.getElementById('dns-name');
+  const typeEl = document.getElementById('dns-type');
+  const out = document.getElementById('dns-result');
+  const btn = document.getElementById('dns-query-btn');
+  const name = ((nameEl && nameEl.value) || '').trim();
+  const qtype = (typeEl && typeEl.value) || 'A';
+  if (!name) return toast('Domain name required', 'error');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(qtype)}`);
+    const statusText = DNS_RCODES[res.Status] || `RCODE ${res.Status}`;
+    const sections = [
+      ['Answer', res.Answer || []],
+      ['Authority', res.Authority || []],
+      ['Additional', res.Additional || []],
+    ];
+    const rows = [];
+    for (const [sec, items] of sections) {
+      for (const r of items) {
+        const typeLabel = DNS_TYPES[r.type] || String(r.type);
+        rows.push(`<tr><td>${esc(sec)}</td><td class="mono">${esc(r.name)}</td><td>${esc(typeLabel)}</td><td class="mono">${esc(r.TTL)}</td><td class="mono">${esc(r.data)}</td></tr>`);
+      }
+    }
+    const table = rows.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Section</th><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+      : '<div class="empty">No records returned</div>';
+    if (out) {
+      out.innerHTML = `<div class="dns-summary">Status: <strong>${esc(statusText)}</strong> · Query: <span class="mono">${esc(name)} (${esc(qtype)})</span></div>${table}`;
+    }
+  } catch (e) {
+    if (out) out.innerHTML = `<div class="dns-error">${esc(e.message)}</div>`;
+    toast('DNS query failed: ' + e.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function flushDnsCache() {
+  try {
+    await api('/cache/dns/flush', { method: 'POST' });
+    toast('DNS cache flushed', 'success');
+  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
+}
+
+async function flushFakeIpCache() {
+  try {
+    await api('/cache/fakeip/flush', { method: 'POST' });
+    toast('FakeIP cache flushed', 'success');
+  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
 }
 
 // ── Save Config ──────────────────────────────────────────────────
@@ -549,6 +1139,92 @@ async function saveConfig() {
     toast('Config saved to disk', 'success');
   } catch (e) { toast('Save failed: ' + e.message, 'error'); }
 }
+
+// ── Event Delegation (Rules & Connections) ───────────────────────
+
+const rulesListEl = document.getElementById('rules-list');
+if (rulesListEl && rulesListEl.addEventListener) {
+  rulesListEl.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-rule-action]') : null;
+    if (!btn || btn.disabled) return;
+    const idx = parseInt(btn.dataset.idx, 10);
+    if (Number.isNaN(idx)) return;
+    const action = btn.dataset.ruleAction;
+    if (action === 'delete') deleteRule(idx);
+    else if (action === 'top') reorderRule(idx, 0);
+    else if (action === 'up') reorderRule(idx, idx - 1);
+    else if (action === 'down') reorderRule(idx, idx + 1);
+  });
+  rulesListEl.addEventListener('dragstart', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (!row) return;
+    dragIdx = parseInt(row.dataset.idx, 10);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    row.style.opacity = '0.5';
+  });
+  rulesListEl.addEventListener('dragend', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (row) row.style.opacity = '1';
+  });
+  rulesListEl.addEventListener('dragover', e => {
+    if (e.target && e.target.closest && e.target.closest('.rule-row')) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    }
+  });
+  rulesListEl.addEventListener('drop', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (!row) return;
+    e.preventDefault();
+    const targetIdx = parseInt(row.dataset.idx, 10);
+    if (dragIdx !== null && !Number.isNaN(targetIdx) && dragIdx !== targetIdx) {
+      reorderRule(dragIdx, targetIdx);
+    }
+    dragIdx = null;
+  });
+}
+
+const rulesPagerEl = document.getElementById('rules-pagination');
+if (rulesPagerEl && rulesPagerEl.addEventListener) {
+  rulesPagerEl.addEventListener('click', e => {
+    const pageBtn = e.target && e.target.closest ? e.target.closest('[data-rules-page]') : null;
+    if (pageBtn && !pageBtn.disabled) {
+      setRulesPage(pageBtn.dataset.rulesPage);
+      return;
+    }
+    const jumpBtn = e.target && e.target.closest ? e.target.closest('[data-rules-jump]') : null;
+    if (jumpBtn) {
+      const input = document.getElementById('rules-page-jump');
+      if (input) setRulesPage(input.value);
+    }
+  });
+  rulesPagerEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'rules-page-jump') {
+      setRulesPage(e.target.value);
+    }
+  });
+}
+
+const connListEl = document.getElementById('conn-list');
+if (connListEl && connListEl.addEventListener) {
+  connListEl.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-close-conn]') : null;
+    if (btn) closeConnection(btn.dataset.closeConn);
+  });
+}
+
+const connPagerEl = document.getElementById('conn-pagination');
+if (connPagerEl && connPagerEl.addEventListener) {
+  connPagerEl.addEventListener('click', e => {
+    const pageBtn = e.target && e.target.closest ? e.target.closest('[data-conn-page]') : null;
+    if (pageBtn && !pageBtn.disabled) {
+      connPage = parseInt(pageBtn.dataset.connPage, 10) || 1;
+      renderConnectionsPage();
+    }
+  });
+}
+
+// ── WebSocket: /traffic ──────────────────────────────────────────
 
 // /traffic is a continuous stream, not a finite JSON response. Keep one
 // WebSocket open and update counters as samples arrive.
@@ -584,8 +1260,12 @@ window.addEventListener('pagehide', () => {
     trafficSocket.onclose = null;
     trafficSocket.close();
   }
+  disconnectLogs();
 });
-window.addEventListener('pageshow', () => connectTraffic());
+window.addEventListener('pageshow', () => {
+  connectTraffic();
+  if (activeTab === 'logs') connectLogs();
+});
 
 // ── Init ─────────────────────────────────────────────────────────
 
@@ -603,16 +1283,28 @@ secretInput.value = localStorage.getItem('meow-secret') || '';
 secretInput.addEventListener('change', e => {
   localStorage.setItem('meow-secret', e.target.value);
   connectTraffic();
-  loadOverview();
+  if (activeTab === 'overview') loadOverview();
+  else if (activeTab === 'proxies') loadProxySelector();
+  else if (activeTab === 'connections') loadConnections();
+  else if (activeTab === 'rules') loadRules();
+  else if (activeTab === 'logs') connectLogs();
+  else if (activeTab === 'subscriptions') loadSubscriptions();
+  else if (activeTab === 'groups') loadGroups();
 });
 
+updateRuleTargets();
 loadOverview();
 setInterval(async () => {
-  if (!document.getElementById('tab-overview').classList.contains('hidden')) {
+  if (activeTab === 'overview') {
     try {
       const conns = await api('/connections');
-      document.getElementById('stat-connections').textContent = conns.connections.length;
+      const list = (conns && Array.isArray(conns.connections)) ? conns.connections : [];
+      document.getElementById('stat-connections').textContent = list.length;
+      const memEl = document.getElementById('stat-memory');
+      if (memEl) memEl.textContent = formatBytes((conns && conns.memory) || 0);
     } catch (e) {}
+  } else if (activeTab === 'connections') {
+    loadConnections({ silent: true });
   }
 }, 2000);
 </script>
