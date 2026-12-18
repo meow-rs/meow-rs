@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233b82f6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='18' cy='6' r='3'/%3E%3Ccircle cx='12' cy='18' r='3'/%3E%3Cpath d='M8.5 7.5L10.5 15.5M15.5 7.5L13.5 15.5M9 6h6'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CclipPath id='c'%3E%3Crect width='64' height='64' rx='15'/%3E%3C/clipPath%3E%3ClinearGradient id='sky' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%2328beff'/%3E%3Cstop offset='1' stop-color='%230088f0'/%3E%3C/linearGradient%3E%3ClinearGradient id='fur' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23ffc43b'/%3E%3Cstop offset='1' stop-color='%23f5820b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg clip-path='url(%23c)'%3E%3Crect width='64' height='42' fill='url(%23sky)'/%3E%3Cpath d='M15.5 23.5L17.5 11.2Q18.5 8.2 21.2 10.2L29.5 17.5Z' fill='%23ffb82e' stroke='%23ffb82e' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M17.8 20.5L19.1 12.8L25.4 17.6Z' fill='%23f45b32'/%3E%3Cpath d='M39.5 18.8L48.6 13.8Q51.4 12.5 51.6 15.6L50.8 27.2Z' fill='%23ffb82e' stroke='%23ffb82e' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M42.8 19.2L49.2 15.8L49.0 23.8Z' fill='%23f45b32'/%3E%3Cpath d='M10.5 41.5C11 24.5 20.5 15.5 32.5 15.5C45 15.5 53.5 24 53.8 41.5Z' fill='url(%23fur)'/%3E%3Cpath d='M27.3 16.0L29.8 15.6L29.5 23.2Q28.8 24.2 28.1 23.1Z' fill='%23e06600'/%3E%3Cpath d='M32.1 15.5L35.4 15.7L33.8 23.8Q33.1 24.8 32.6 23.7Z' fill='%23e06600'/%3E%3Cpath d='M37.9 16.3L40.8 17.2L37.6 23.9Q36.9 24.7 36.8 23.5Z' fill='%23e06600'/%3E%3Cline x1='24.2' y1='25.3' x2='28.1' y2='27.9' stroke='%233d1c06' stroke-width='2.4' stroke-linecap='round'/%3E%3Cline x1='36.8' y1='28.9' x2='41.1' y2='27.3' stroke='%233d1c06' stroke-width='2.4' stroke-linecap='round'/%3E%3Crect y='40' width='64' height='24' fill='%23f4f6f9'/%3E%3Cpath d='M7.5 39.5C7 34.5 11.2 31.8 15.8 32.6C21.2 33.6 25.2 38.2 25.2 43.2C25.2 47.4 22.1 49.6 18.6 49.4C15.1 49.2 13.8 46.2 12.2 42.8C11.1 40.6 9.3 40.2 7.5 39.5Z' fill='url(%23fur)'/%3E%3Crect x='44.8' y='35.8' width='11.2' height='7.4' rx='3.7' fill='url(%23fur)'/%3E%3C/g%3E%3C/svg%3E">
 <title>meow-rs</title>
 <style>
 :root {
@@ -150,15 +150,21 @@ header {
 }
 
 .brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.brand-mark svg {
+  width: 30px;
+  height: 30px;
+  display: block;
 }
 
 .brand h1 {
@@ -1433,11 +1439,34 @@ tbody tr:hover {
     <header>
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="6" cy="6" r="3"></circle>
-            <circle cx="18" cy="6" r="3"></circle>
-            <circle cx="12" cy="18" r="3"></circle>
-            <path d="M8.5 7.5L10.5 15.5M15.5 7.5L13.5 15.5M9 6h6"></path>
+          <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <clipPath id="meow-icon-clip"><rect width="64" height="64" rx="15"/></clipPath>
+              <linearGradient id="meow-sky" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#28beff"/>
+                <stop offset="1" stop-color="#0088f0"/>
+              </linearGradient>
+              <linearGradient id="meow-fur" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#ffc43b"/>
+                <stop offset="1" stop-color="#f5820b"/>
+              </linearGradient>
+            </defs>
+            <g clip-path="url(#meow-icon-clip)">
+              <rect width="64" height="42" fill="url(#meow-sky)"/>
+              <path d="M15.5 23.5L17.5 11.2Q18.5 8.2 21.2 10.2L29.5 17.5Z" fill="#ffb82e" stroke="#ffb82e" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M17.8 20.5L19.1 12.8L25.4 17.6Z" fill="#f45b32"/>
+              <path d="M39.5 18.8L48.6 13.8Q51.4 12.5 51.6 15.6L50.8 27.2Z" fill="#ffb82e" stroke="#ffb82e" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M42.8 19.2L49.2 15.8L49.0 23.8Z" fill="#f45b32"/>
+              <path d="M10.5 41.5C11 24.5 20.5 15.5 32.5 15.5C45 15.5 53.5 24 53.8 41.5Z" fill="url(#meow-fur)"/>
+              <path d="M27.3 16.0L29.8 15.6L29.5 23.2Q28.8 24.2 28.1 23.1Z" fill="#e06600"/>
+              <path d="M32.1 15.5L35.4 15.7L33.8 23.8Q33.1 24.8 32.6 23.7Z" fill="#e06600"/>
+              <path d="M37.9 16.3L40.8 17.2L37.6 23.9Q36.9 24.7 36.8 23.5Z" fill="#e06600"/>
+              <line x1="24.2" y1="25.3" x2="28.1" y2="27.9" stroke="#3d1c06" stroke-width="2.4" stroke-linecap="round"/>
+              <line x1="36.8" y1="28.9" x2="41.1" y2="27.3" stroke="#3d1c06" stroke-width="2.4" stroke-linecap="round"/>
+              <rect y="40" width="64" height="24" fill="#f4f6f9"/>
+              <path d="M7.5 39.5C7 34.5 11.2 31.8 15.8 32.6C21.2 33.6 25.2 38.2 25.2 43.2C25.2 47.4 22.1 49.6 18.6 49.4C15.1 49.2 13.8 46.2 12.2 42.8C11.1 40.6 9.3 40.2 7.5 39.5Z" fill="url(#meow-fur)"/>
+              <rect x="44.8" y="35.8" width="11.2" height="7.4" rx="3.7" fill="url(#meow-fur)"/>
+            </g>
           </svg>
         </span>
         <h1>meow-rs</h1>
