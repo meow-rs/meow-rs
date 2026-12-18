@@ -68,7 +68,13 @@ const test = base.extend({
       } else if (endpoint === '/rules/append' && method === 'POST') {
         const [type, ...parts] = body.rule.split(',');
         const proxy = parts.pop();
-        state.rules.push({ type, payload: parts.join(','), proxy });
+        const entry = { type, payload: parts.join(','), proxy };
+        if (body.position === 'top') state.rules.unshift(entry);
+        else if (body.position === 'before-match') {
+          const idx = state.rules.findIndex(r => r.type.toUpperCase() === 'MATCH');
+          if (idx >= 0) state.rules.splice(idx, 0, entry);
+          else state.rules.push(entry);
+        } else state.rules.push(entry);
       } else if (endpoint === '/rules/reorder') {
         const [rule] = state.rules.splice(body.from, 1);
         state.rules.splice(body.to, 0, rule);
@@ -103,7 +109,7 @@ test('all tabs load their empty states and mode changes reach the controller', a
   for (const [tab, empty] of [['Proxies', '#proxy-selector-empty'], ['Subscriptions', '#sub-empty'], ['Proxy Groups', '#group-empty'], ['Rules', '#rules-empty']]) {
     await d.tab(tab);
     await expect(page.locator(empty)).toBeVisible();
-    await expect(page.locator('main > div:visible')).toHaveCount(1);
+    await expect(page.locator('main > .tab-panel:visible')).toHaveCount(1);
   }
   await d.tab('Overview');
   await page.getByRole('button', { name: 'Global', exact: true }).click();
@@ -177,11 +183,11 @@ test('groups validate members, create, and delete through the UI', async ({ page
   await d.open();
   await d.tab('Proxy Groups');
   await page.locator('#grp-name').fill('Test Group');
-  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByRole('button', { name: 'Create Group', exact: true }).click();
   await expect(page.locator('#toast')).toHaveText('Select at least one proxy');
   expect(d.mutations()).toHaveLength(0);
   await page.locator('#grp-proxies').selectOption(['Node A', 'Node B']);
-  await page.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByRole('button', { name: 'Create Group', exact: true }).click();
   await expect(page.locator('#group-list')).toContainText('Test Group');
   expect(d.mutations()[0].body).toEqual({ name: 'Test Group', type: 'select', proxies: ['Node A', 'Node B'] });
   page.once('dialog', dialog => dialog.accept());
@@ -196,15 +202,15 @@ test('rules add MATCH without payload, filter, reorder, and delete original indi
   await expect(page.locator('#rules-list .rule-row')).toHaveCount(2);
   await page.locator('#rule-type').selectOption('MATCH');
   await page.locator('#rule-target').selectOption('DIRECT');
-  await page.locator('#tab-rules').getByRole('button', { name: 'Add', exact: true }).click();
+  await page.locator('#tab-rules').getByRole('button', { name: 'Add Rule', exact: true }).click();
   await expect(page.locator('#rules-list .rule-row')).toHaveCount(3);
-  expect(d.mutations()[0]).toEqual(expect.objectContaining({ endpoint: '/rules/append', body: { rule: 'MATCH,DIRECT' } }));
+  expect(d.mutations()[0]).toEqual(expect.objectContaining({ endpoint: '/rules/append', body: { rule: 'MATCH,DIRECT', position: 'bottom' } }));
   await page.locator('.rule-row').nth(2).dragTo(page.locator('.rule-row').nth(0));
   await expect(page.locator('.rule-row').first()).toContainText('MATCH,DIRECT');
   expect(d.mutations()).toContainEqual(expect.objectContaining({ endpoint: '/rules/reorder', body: { from: 2, to: 0 } }));
   await page.locator('#rules-search').fill('OTHER.TEST');
   await expect(page.locator('.rule-row')).toHaveCount(1);
-  await page.locator('.rule-row button').click();
+  await page.locator('.rule-row [data-rule-action="delete"]').click();
   await expect(page.locator('#rules-count')).toHaveText('2');
   expect(d.mutations().at(-1).endpoint).toBe('/rules/2');
 });
@@ -218,9 +224,9 @@ test('failed mutations preserve form values and save reports success and failure
   await page.locator('#tab-subscriptions').getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Failed: Controller request rejected');
   await expect(page.locator('#sub-name')).toHaveValue('Retry me');
-  await page.getByRole('button', { name: 'Save Config' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.locator('#toast')).toHaveText('Config saved to disk');
   d.failures.set('/api/config/save', 500);
-  await page.getByRole('button', { name: 'Save Config' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Save failed: Controller request rejected');
 });

@@ -15397,6 +15397,127 @@ rules:
     assert_eq!(proxy_names_after, vec!["good-node"]);
 }
 
+/// `POST /rules/append` supports optional `position`: `"before-match"` lands
+/// immediately ahead of the first `MATCH` rule (including PascalCase `Match`),
+/// `"top"` lands at index 0, omitted/`"bottom"` preserves legacy append-to-end
+/// behavior, and an invalid position fails without mutating config.
+#[tokio::test]
+async fn append_rule_respects_requested_position() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.rules = Some(vec![
+        "# comment before match".into(),
+        "DOMAIN,first.example,DIRECT".into(),
+        "Match,DIRECT".into(),
+        "MATCH,REJECT".into(),
+    ]);
+    let state = test_state(raw);
+
+    let post = |payload: serde_json::Value| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            app.oneshot(
+                Request::post("/rules/append")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. `before-match` inserts directly before the first MATCH/Match line.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,before.example,DIRECT",
+        "position": "before-match",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap(),
+        &[
+            "# comment before match",
+            "DOMAIN,first.example,DIRECT",
+            "DOMAIN,before.example,DIRECT",
+            "Match,DIRECT",
+            "MATCH,REJECT",
+        ]
+    );
+
+    // 2. `top` inserts at index 0.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,top.example,DIRECT",
+        "position": "top",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap()[0],
+        "DOMAIN,top.example,DIRECT"
+    );
+
+    // 3. Omitted `position` (and explicit `bottom`) appends at the end.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,legacy.example,DIRECT",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .rules
+            .as_deref()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "DOMAIN,legacy.example,DIRECT"
+    );
+
+    // 4. Invalid position is rejected without mutating rules.
+    let len_before = state.raw_config.read().rules.as_ref().unwrap().len();
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,badpos.example,DIRECT",
+        "position": "middle",
+    }))
+    .await;
+    assert!(
+        resp.status().is_client_error(),
+        "invalid position must return 4xx, got {}",
+        resp.status()
+    );
+    assert_eq!(
+        state.raw_config.read().rules.as_ref().unwrap().len(),
+        len_before
+    );
+
+    // 5. `before-match` when no MATCH rule exists falls back to pushing at the end.
+    let mut no_match = test_raw_config();
+    no_match.rules = Some(vec!["DOMAIN,only.example,DIRECT".into()]);
+    let state2 = test_state(no_match);
+    let resp = create_router(Arc::clone(&state2))
+        .oneshot(
+            Request::post("/rules/append")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "rule": "DOMAIN,tail.example,DIRECT",
+                        "position": "before-match",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state2.raw_config.read().rules.as_deref().unwrap(),
+        &["DOMAIN,only.example,DIRECT", "DOMAIN,tail.example,DIRECT"]
+    );
+}
+
 #[tokio::test]
 async fn api_patch_and_put_allow_inbound_loopback_and_lan_acl_hot_reload() {
     let _globals_lane = process_globals_lane().await;

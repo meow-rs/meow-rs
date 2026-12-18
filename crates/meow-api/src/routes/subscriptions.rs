@@ -552,12 +552,43 @@ pub(super) async fn update_rule_at_index(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Placement for `POST /rules/append`. Omitted defaults to `Bottom` so legacy
+/// callers keep unchanged append semantics; the built-in UI defaults to
+/// `BeforeMatch` so new rules land ahead of a terminal `MATCH,...` catch-all.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RuleInsertPosition {
+    Top,
+    BeforeMatch,
+    #[default]
+    Bottom,
+}
+
 #[derive(Deserialize)]
 pub(super) struct AppendRuleRequest {
     rule: String,
+    #[serde(default)]
+    position: RuleInsertPosition,
 }
 
-/// `POST /rules/append` (meow): add one line after the config's rules.
+fn is_match_rule_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let Some((head, _)) = trimmed.split_once(',') else {
+        return false;
+    };
+    let head = head.trim();
+    head.eq_ignore_ascii_case("MATCH")
+        || matches!(
+            meow_common::RuleType::from_mihomo_name(head),
+            Some(meow_common::RuleType::Match)
+        )
+}
+
+/// `POST /rules/append` (meow): add one line to the config's rules at the
+/// requested [`RuleInsertPosition`] (default `bottom`).
 pub(super) async fn append_rule(
     State(state): State<Arc<AppState>>,
     Json(body): Json<AppendRuleRequest>,
@@ -580,7 +611,17 @@ pub(super) async fn append_rule(
             }
         }
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        raw.rules.get_or_insert_with(Vec::new).push(body.rule);
+        let rules = raw.rules.get_or_insert_with(Vec::new);
+        match body.position {
+            RuleInsertPosition::Top => rules.insert(0, body.rule),
+            RuleInsertPosition::BeforeMatch => {
+                match rules.iter().position(|r| is_match_rule_line(r)) {
+                    Some(idx) => rules.insert(idx, body.rule),
+                    None => rules.push(body.rule),
+                }
+            }
+            RuleInsertPosition::Bottom => rules.push(body.rule),
+        }
         meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
