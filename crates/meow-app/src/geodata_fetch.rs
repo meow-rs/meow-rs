@@ -70,7 +70,6 @@ async fn republish_dns_for_geo_dbs(
     sub_rules: std::collections::HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
     tunnel: &Tunnel,
     dns_server: &RwLock<Option<meow_api::routes::DnsServerHandle>>,
-    lan_acl: Option<&meow_common::LanAclSlot>,
     label: &str,
 ) -> Result<(), String> {
     debug_assert!(
@@ -124,7 +123,7 @@ async fn republish_dns_for_geo_dbs(
             // Pre-plan any DNS listener socket bind BEFORE mutating rules so
             // cancellation during socket bind cannot split the rules and DNS
             // commits.
-            let plan = meow_api::routes::plan_dns_listen_with_acl(dns_server, &dns, lan_acl).await;
+            let plan = meow_api::routes::plan_dns_listen(dns_server, &dns).await;
             Some((dns, plan))
         }
         Ok(Err(e)) => {
@@ -210,7 +209,6 @@ pub async fn auto_update_loop(
     // rebind inbounds, so this stays the right dependency set).
     running_listeners: Vec<meow_config::NamedListener>,
     dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
-    lan_acl: Option<meow_common::LanAclSlot>,
     cache_dir: Option<std::path::PathBuf>,
 ) {
     let interval = std::time::Duration::from_secs(geo.auto_update_interval as u64 * 3600);
@@ -251,7 +249,6 @@ pub async fn auto_update_loop(
             &proxy_providers,
             &running_listeners,
             &dns_server,
-            lan_acl.as_ref(),
             cache_dir.as_deref(),
             &asn_target,
             &geosite_target,
@@ -291,7 +288,6 @@ pub async fn missing_geosite_retry_loop(
     proxy_providers: Arc<dashmap::DashMap<String, Arc<ProxyProvider>>>,
     running_listeners: Vec<meow_config::NamedListener>,
     dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
-    lan_acl: Option<meow_common::LanAclSlot>,
     cache_dir: Option<std::path::PathBuf>,
 ) {
     let weak = tunnel.weak_inner();
@@ -329,7 +325,6 @@ pub async fn missing_geosite_retry_loop(
             &proxy_providers,
             &running_listeners,
             &dns_server,
-            lan_acl.as_ref(),
             cache_dir.as_deref(),
             &asn_target,
             &geosite_target,
@@ -358,7 +353,6 @@ async fn auto_update_tick(
     proxy_providers: &dashmap::DashMap<String, Arc<ProxyProvider>>,
     running_listeners: &[meow_config::NamedListener],
     dns_server: &RwLock<Option<meow_api::routes::DnsServerHandle>>,
-    lan_acl: Option<&meow_common::LanAclSlot>,
     cache_dir: Option<&std::path::Path>,
     asn_target: &std::path::Path,
     geosite_target: &std::path::Path,
@@ -460,7 +454,6 @@ async fn auto_update_tick(
                 rebuild.sub_rules,
                 tunnel,
                 dns_server,
-                lan_acl,
                 "geodata auto-update",
             )
             .await
@@ -586,7 +579,6 @@ mod tests {
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -654,7 +646,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -744,7 +735,6 @@ rules:
                 task: tokio::spawn(std::future::pending::<()>()),
                 resolver_slot: Arc::clone(&slot),
                 socket: None,
-                lan_acl: None,
             })));
 
         // Production callers hold the lane; the debug_assert in
@@ -760,7 +750,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -866,7 +855,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -931,7 +919,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -999,7 +986,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -1070,7 +1056,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await;
@@ -1164,7 +1149,6 @@ rules:
             rebuild.sub_rules,
             &tunnel,
             &dns_server,
-            None,
             "test",
         )
         .await
@@ -1336,7 +1320,6 @@ rules:
             &dashmap::DashMap::new(),
             &[],
             &dns_server,
-            None,
             Some(dir.path()),
             &asn_target,
             &geosite_path,
@@ -1473,7 +1456,6 @@ rules:
             &dashmap::DashMap::new(),
             &[],
             &dns_server,
-            None,
             Some(dir.path()),
             &asn_target,
             &geosite_path,
@@ -1540,7 +1522,6 @@ rules:
             Arc::new(dashmap::DashMap::new()),
             vec![],
             Arc::new(RwLock::new(None)),
-            None,
             Some(dir.path().to_path_buf()),
         ));
         // Let the loop reach its first sleep before moving the clock.
@@ -1595,7 +1576,6 @@ rules:
             &dashmap::DashMap::new(),
             &[],
             &dns_server,
-            None,
             Some(dir.path()),
             &asn_target,
             &geosite_target,
@@ -1613,130 +1593,5 @@ rules:
             "no rebuild → resolver generation unchanged"
         );
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[tokio::test]
-    async fn republish_dns_for_geo_dbs_rebinds_empty_handle_with_lan_acl() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw: RawConfig = serde_saphyr::from_str(
-            r#"
-dns:
-  enable: true
-  listen: 127.0.0.1:0
-  nameserver:
-    - 127.0.0.1:53
-hosts:
-  acl-rebind.example.test: 192.0.2.77
-rules:
-  - MATCH,DIRECT
-"#,
-        )
-        .unwrap();
-        let resolver = Arc::new(meow_dns::Resolver::new(
-            vec!["127.0.0.1:53".parse().unwrap()],
-            vec![],
-            meow_common::DnsMode::Normal,
-            meow_trie::DomainTrie::new(),
-            true,
-            true,
-        ));
-        let tunnel = Tunnel::new(resolver);
-        let rebuild = meow_config::rebuild_from_raw_with_resolver(
-            &raw,
-            Some(&tunnel.resolver_slot()),
-            Some(dir.path()),
-            &HashMap::new(),
-            None,
-            &tunnel.selection_backing(),
-        )
-        .unwrap();
-        // Empty handle simulates recovery after a cleared/dead DnsServerHandle.
-        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
-            Arc::new(RwLock::new(None));
-        let deny = Arc::new(meow_common::LanAcl::new(
-            vec!["0.0.0.0/0".parse().unwrap()],
-            vec!["127.0.0.0/8".parse().unwrap()],
-        ));
-        let lan_acl = meow_common::new_lan_acl_slot(deny);
-
-        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        republish_dns_for_geo_dbs(
-            &raw,
-            Some(dir.path()),
-            &rebuild.rule_providers,
-            &[],
-            &HashMap::new(),
-            rebuild.rules,
-            rebuild.sub_rules,
-            &tunnel,
-            &dns_server,
-            Some(&lan_acl),
-            "test",
-        )
-        .await
-        .unwrap();
-
-        let (bound_addr, stored_acl) = {
-            let guard = dns_server.read();
-            let handle = guard.as_ref().expect("rebind must install DnsServerHandle");
-            let addr = handle
-                .socket
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                .expect("rebound handle must carry live socket weak ref")
-                .local_addr()
-                .unwrap();
-            (addr, handle.lan_acl.clone())
-        };
-        assert!(
-            stored_acl.is_some(),
-            "rebound DnsServerHandle must retain explicit lan_acl_slot"
-        );
-        assert!(
-            Arc::ptr_eq(stored_acl.as_ref().unwrap(), &lan_acl),
-            "rebound handle must share the live LanAclSlot"
-        );
-
-        let mut query = Vec::new();
-        query.extend_from_slice(&0x5151u16.to_be_bytes());
-        query.extend_from_slice(&0x0100u16.to_be_bytes());
-        query.extend_from_slice(&1u16.to_be_bytes());
-        query.extend_from_slice(&0u16.to_be_bytes());
-        query.extend_from_slice(&0u16.to_be_bytes());
-        query.extend_from_slice(&0u16.to_be_bytes());
-        for label in ["acl-rebind", "example", "test"] {
-            query.push(label.len() as u8);
-            query.extend_from_slice(label.as_bytes());
-        }
-        query.push(0);
-        query.extend_from_slice(&1u16.to_be_bytes());
-        query.extend_from_slice(&1u16.to_be_bytes());
-
-        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sock.send_to(&query, bound_addr).await.unwrap();
-        let mut buf = [0u8; 512];
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                sock.recv_from(&mut buf)
-            )
-            .await
-            .is_err(),
-            "rebound DnsServer must drop queries denied by lan_acl"
-        );
-
-        *lan_acl.write() = Arc::new(meow_common::LanAcl::allow_all());
-        sock.send_to(&query, bound_addr).await.unwrap();
-        let (n, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf))
-                .await
-                .expect("admitted DNS query after live ACL swap timed out")
-                .unwrap();
-        assert!(n >= 12);
-
-        let handle = dns_server.write().take();
-        if let Some(handle) = handle {
-            handle.task.abort();
-        }
     }
 }

@@ -1012,7 +1012,7 @@ mod dns_tun_handoff_tests {
             .await
             .expect("replacement bind");
         let slot = bound.resolver_slot();
-        let bound_plan = Some(DnsListenPlan::Bound(bound, slot, None));
+        let bound_plan = Some(DnsListenPlan::Bound(bound, slot));
 
         assert!(dns_retire_conflicts_with_tun_bind(
             &bound_plan,
@@ -1054,7 +1054,6 @@ mod dns_tun_handoff_tests {
             task,
             resolver_slot: slot,
             socket: Some(socket),
-            lan_acl: None,
         });
         // Baseline: the retiring socket really holds the port.
         assert!(tokio::net::UdpSocket::bind(listen).await.is_err());

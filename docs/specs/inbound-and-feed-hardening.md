@@ -11,7 +11,7 @@ Upstream reference: `adapter/outbound/direct.go`, `listener/inbound/*.go` (`ipfi
 `meow-rs` frequently runs simultaneously as a LAN/OpenWrt gateway (`allow-lan: true`, `tproxy`, `dns.listen: 0.0.0.0:1053`), a multi-protocol server inbound (`shadowsocks`, `anytls`, `vless`, `wireguard`), and a consumer of third-party remote feeds (`subscriptions:` and `type: http` `proxy-providers:`). Four defense-in-depth gaps currently exist at the boundary between network ingress, remote configuration feeds, and host-local services:
 
 1. **Host-loopback & link-local pivot via `DirectAdapter` (F1)**: When an external peer connects to any non-loopback proxy inbound (e.g. `mixed-port` with `allow-lan: true`, `shadowsocks`, `vless`, `anytls`, `wireguard`, or a LAN browser triggering FakeIP/DNS rebinding through `tproxy` or gateway `tun`) and routes to `DIRECT`, `DirectAdapter` dials `127.0.0.0/8`, `::1`, `0.0.0.0`, `::`, `169.254.0.0/16`, and `fe80::/10` from the `meow` process itself. From the kernel's perspective the connection originates from `127.0.0.1`, bypassing loopback-bound management boundaries such as `external-controller: 127.0.0.1:9090` (unauthenticated when `secret` is empty and `Host`/`Origin` is an IP literal or omitted), router admin daemons (OpenWrt `uhttpd`/LuCI on `127.0.0.1:80`), local `dnsmasq`, or cloud instance metadata (`169.254.169.254`).
-2. **Incomplete `LanAcl` enforcement across socket inbounds (F2)**: `lan-allowed-ips` and `lan-disallowed-ips` are parsed into `Config::listeners.lan_acl` (`meow_common::LanAcl`), but only `MixedListener` (`mixed`/`http`/`socks5`) consults it. `ShadowsocksListener` (TCP and UDP), `AnytlsListener`, `VlessListener`, `WireGuardListener` (outer UDP endpoint IP), and standalone `DnsServer` (`dns.listen` UDP and TCP) accept packets from disallowed source IPs. In addition, `lan_acl` is frozen at startup instead of updating live on `PUT /configs`.
+2. **Startup-frozen `LanAcl` on `MixedListener` (F2)**: `lan-allowed-ips` and `lan-disallowed-ips` are parsed into `Config::listeners.lan_acl` (`meow_common::LanAcl`) and enforced on `MixedListener` (`mixed`/`http`/`socks5`), matching upstream mihomo's `adapter/inbound/ipfilter` scope (applied only to HTTP/SOCKS/Mixed LAN proxy listeners — never to WAN-authenticated `shadowsocks`/`anytls`/`vless`/`wireguard` server inbounds or `dns.listen`). However, `lan_acl` is currently frozen at startup instead of updating live on `PUT /configs`.
 3. **Asymmetric external SIP003 plugin policy and OpenWrt template defaults (F3 / F5)**: `subscriptions:` unconditionally strips external SIP003 `plugin:` executables from remote YAML (`crates/meow-config/src/subscription.rs`), whereas `proxy-providers:` currently honors `allow-external-plugin: true` even on `type: http` remote feeds (and under `strict: true`, a single external-plugin node in an `http` feed fails the whole batch rather than dropping only that node). Separately, `openwrt/meow/files/config.yaml` ships `external-controller: 0.0.0.0:9090` with `secret: ""` and omits a default RFC 8375 / local-domain `dns.fake-ip-filter`, exposing manual `/usr/bin/meow -f /etc/meow/config.yaml` invocations on all interfaces without authentication.
 4. **No local-priority rule slot ahead of `subscriptions:` rules (F4)**: `apply_subscription` unconditionally prepends remote `fetched.rules` at index `0` of `raw.rules`. While prepending prevents a local fallback `MATCH,DIRECT` from shadowing remote rules, it gives remote subscription publishers first-match priority over every local rule — allowing a remote feed to hijack LAN subnets (`192.168.0.0/16`, `10.0.0.0/8`) or internal domains (`+.home.arpa`, `+.lan`) through a remote proxy node before local `DIRECT`/`REJECT` guard rules are evaluated.
 
@@ -26,9 +26,9 @@ In scope:
    - Automatic exemption for engine-internal dials (`Metadata::is_internal()` and `ConnType::Inner`), programmatic dials (`src_ip == None`), and host-local socket proxy clients (`src_ip` is loopback on non-`WireGuard` socket inbounds).
    - Non-blocking preservation of RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 ULA (`fc00::/7`) destinations so LAN NAS, printers, and inter-VLAN routing continue working untouched.
    - Top-level `allow-inbound-loopback: bool` config key (default `false`), hot-updatable via `PUT /configs` and `PATCH /configs`, and reported by `GET /configs`.
-2. **Unified `LanAcl` across all socket listeners and `DnsServer` (F2)**:
-   - Shared `LanAclSlot` (`Arc<parking_lot::RwLock<Arc<LanAcl>>>`) wired into `MixedListener`, `ShadowsocksListener` (TCP accept and pre-decrypt UDP socket wrapper), `AnytlsListener`, `VlessListener` (prior to connection-slot acquisition and REALITY `dial-first` cover probes), `WireGuardListener` (outer peer endpoint IP prior to Noise handshake/classify/roaming), and `DnsServer` (UDP `recvmsg`/`recv_from` and TCP accept).
-   - Atomic hot-swap of `LanAclSlot` inside `PUT /configs`'s synchronous commit section (including preservation across `dns.listen` socket rebinds).
+2. **Live `LanAclSlot` hot-reload on `MixedListener` (F2)**:
+   - Shared `LanAclSlot` (`Arc<parking_lot::RwLock<Arc<LanAcl>>>`) wired into `MixedListener` (`mixed`/`http`/`socks5`), matching upstream mihomo's `ipfilter` scope so hybrid deployments combining a LAN-restricted `mixed-port` with WAN-facing `shadowsocks`/`anytls`/`vless`/`wireguard` server inbounds or local `dns.listen` remain 100% compatible.
+   - Atomic hot-swap of `LanAclSlot` inside `PUT /configs`'s synchronous commit section.
 3. **Remote `proxy-provider` plugin convergence and OpenWrt template hardening (F3 / F5)**:
    - Disallow external SIP003 plugins unconditionally on `type: http` `proxy-providers`: pre-filter external-plugin nodes with a warning during `parse_proxy_maps` (matching `subscription.rs`), and warn-ignore `allow-external-plugin: true` when declared on `type: http` (keeping `allow-external-plugin: true` functional for operator-local `type: file` and `type: inline` providers when `--no-external-plugins` is not set).
    - Harden `openwrt/meow/files/config.yaml` to `external-controller: 127.0.0.1:9090` and populate a default `dns.fake-ip-filter` covering RFC 6761 / RFC 8375 local domains (`localhost`, `+.localhost`, `+.local`, `+.lan`, `+.home.arpa`).
@@ -39,7 +39,7 @@ In scope:
 Out of scope:
 
 - Blocking RFC 1918 / ULA destinations in `DirectAdapter` by default (breaks standard LAN split-tunneling and side-router setups; operators wanting LAN isolation use `IP-CIDR,<subnet>,REJECT,no-resolve` local guard rules with `prepend-rules: false` or `sub-rules:` per listener).
-- Applying `LanAcl` to transparent L3/netfilter captures (`TProxyListener` and `TunListener`), which remain governed by OS routing tables and `nftables`/`pf` rulesets (`gateway.sh`).
+- Applying `LanAcl` (`lan-allowed-ips` / `lan-disallowed-ips`) to transparent L3/netfilter captures (`TProxyListener` and `TunListener`), authenticated WAN server inbounds (`Shadowsocks`, `AnyTLS`, `VLESS`, `WireGuard`), or standalone `dns.listen` — matching upstream mihomo's `ipfilter` scope (`http`/`socks`/`mixed` only) so hybrid LAN+WAN configs and local DNS are never broken by `lan-*` rules.
 - Per-listener `lan-allowed-ips` overrides (`lan-*` keys remain top-level engine policy, matching upstream mihomo).
 
 ## User-facing config
@@ -52,11 +52,10 @@ Out of scope:
 # internal health/provider fetches remain unaffected.
 allow-inbound-loopback: false
 
-# Top-level CIDR admission control for all socket inbounds (mixed, http,
-# socks5, shadowsocks TCP/UDP, anytls, vless, wireguard outer endpoint)
-# and standalone dns.listen (UDP/TCP). Hot-applied on PUT /configs.
-# Note: when setting an explicit lan-allowed-ips allowlist, include
-# 127.0.0.0/8 and ::1/128 if local processes also use those listeners.
+# Top-level CIDR admission control for HTTP / SOCKS5 / Mixed listeners
+# (matching upstream mihomo `ipfilter`). Hot-applied on PUT /configs.
+# Does not affect WAN server inbounds (shadowsocks, anytls, vless, wireguard)
+# or standalone dns.listen.
 lan-allowed-ips:
   - 127.0.0.0/8
   - ::1/128
@@ -103,8 +102,8 @@ Field reference:
 | Field | Location | Type | Default | Live Reload | Meaning |
 |-------|----------|------|---------|-------------|---------|
 | `allow-inbound-loopback` | Top-level | `bool` | `false` | `PUT /configs`, `PATCH /configs` | Allow non-loopback inbound flows to dial host loopback, link-local, or unspecified addresses via `DirectAdapter`. |
-| `lan-allowed-ips` | Top-level | `[]string` (CIDR) | `["0.0.0.0/0", "::/0"]` | `PUT /configs` | Source CIDRs admitted by socket listeners and `dns.listen`. |
-| `lan-disallowed-ips` | Top-level | `[]string` (CIDR) | `[]` | `PUT /configs` | Source CIDRs denied by socket listeners and `dns.listen` (wins over `lan-allowed-ips`). |
+| `lan-allowed-ips` | Top-level | `[]string` (CIDR) | `["0.0.0.0/0", "::/0"]` | `PUT /configs` | Source CIDRs admitted by HTTP / SOCKS5 / Mixed listeners (matching upstream mihomo). |
+| `lan-disallowed-ips` | Top-level | `[]string` (CIDR) | `[]` | `PUT /configs` | Source CIDRs denied by HTTP / SOCKS5 / Mixed listeners (wins over `lan-allowed-ips`). |
 | `allow-external-plugin` | `proxy-providers.<name>` | `bool` | `false` | `PUT /configs` | Permitted only on local `type: file` / `type: inline` providers; warn-ignored and forced `false` on `type: http`. |
 | `prepend-rules` | `subscriptions[]` | `bool` | `true` | `PUT /configs`, `POST /api/subscriptions` | `true`: prepend subscription rules at index `0`; `false`: insert subscription rules after local non-`MATCH` rules and before the first local `MATCH` rule. |
 
@@ -113,7 +112,7 @@ Field reference:
 | # | Case | Class | Rationale |
 |---|------|:-----:|-----------|
 | 1 | Non-loopback inbound client dials `127.0.0.0/8`, `::1`, `169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, or `::` via `DIRECT` — upstream mihomo dials host loopback unconditionally | B | Deliberate security hardening (`allow-inbound-loopback: false` by default). Prevents unauthenticated `external-controller` / router WebUI / cloud-IMDS SSRF pivoting from LAN or remote proxy clients while exempting `127.0.0.1`/`::1` local proxy clients and internal engine probes. Operators needing remote-to-loopback tunneling can set `allow-inbound-loopback: true`. |
-| 2 | `lan-allowed-ips` / `lan-disallowed-ips` enforced on `dns.listen` (UDP/TCP) and `wireguard` outer endpoints in addition to proxy listeners, and hot-applied on `PUT /configs` | — | Matches upstream `listener.IsRemoteAddrDisAllowed` intent across server sockets and removes the startup-only staleness window on config reload. |
+| 2 | `lan-allowed-ips` / `lan-disallowed-ips` hot-applied on `PUT /configs` for HTTP / SOCKS5 / Mixed listeners | — | Matches upstream mihomo `adapter/inbound/ipfilter` scope (`http`/`socks`/`mixed` only) and `PUT /configs` live reload, removing the startup-only staleness window without breaking WAN server inbounds or `dns.listen`. |
 | 3 | `proxy-providers.<name>.allow-external-plugin: true` on `type: http` — previously honored | B | Warn-once at provider construction and force `false`; individual external-SIP003 nodes in `type: http` payloads are warn-skipped pre-parse (aligning `http` providers with `subscriptions:`). Remote third-party HTTP feeds must never select arbitrary local binaries for `Command::new`. |
 | 4 | `subscriptions[].prepend-rules` (`bool`, default `true`) | — | `subscriptions:` itself is a `meow-rs` extension (mihomo uses `proxy-providers` + `rule-providers`). Default `true` preserves existing behavior; `false` provides deterministic local-guard-first rule composition. |
 
@@ -184,7 +183,7 @@ Key subtle properties of this predicate:
   - In `DirectAdapter::dial_tcp`: when `guard` is `true`, filter resolved `targets` via `!is_host_local_target(addr.ip())`. If all candidates are filtered out, fail fast with `MeowError::Proxy("direct dial to loopback/link-local target <dst> blocked for non-loopback inbound client <src> (set allow-inbound-loopback: true to permit)")` (`io::ErrorKind::PermissionDenied` on UDP).
   - In `DirectAdapter::dial_udp`: enforce the same check on resolved/pinned targets AND store `block_local_targets: bool` on `DirectPacketConn::Single` and `DirectPacketConn::MultiCandidate`. On unpinned `DirectPacketConn::Single { bound: None, block_local_targets: true, .. }`, check `is_host_local_target(target.ip())` inside `write_packet` and `poll_write_packet` before `send_to`, returning `io::Error::new(io::ErrorKind::PermissionDenied, "direct UDP send to loopback/link-local target blocked for non-loopback inbound client")` so a reused FullCone UDP session (SOCKS5 UDP ASSOCIATE, SS UDP, XUDP, UoT) can never pivot to `127.0.0.1:1053` or `127.0.0.1:53` on subsequent datagrams.
 
-### 2. Unified `LanAcl` Across All Socket Listeners and `DnsServer` (F2)
+### 2. Live `LanAclSlot` Hot-Reload on `MixedListener` (F2)
 
 #### 2.1 Live-reloadable `LanAclSlot`
 
@@ -201,24 +200,8 @@ pub fn new_lan_acl_slot(acl: std::sync::Arc<LanAcl>) -> LanAclSlot {
 - `ListenerConfig` holds `pub lan_acl: Arc<LanAcl>` and `pub lan_acl_slot: meow_common::LanAclSlot` (initialized from `Arc::clone(&lan_acl)`).
 - `AppState` in `meow-api` stores `pub lan_acl_slot: meow_common::LanAclSlot` (passed from `main.rs`; defaulted to `new_lan_acl_slot(Arc::new(LanAcl::allow_all()))` in test harnesses).
 - Inside `PUT /configs` (`put_configs` -> `swap_config_and_reconcile_tun`): `resolve_lan_acl(&raw_config)` is already validated unconditionally ahead of commit (`config_reload.rs:1204`). Pass the resolved `Arc<LanAcl>` in `PendingPublish` and write `*state.lan_acl_slot.write() = new_lan_acl;` inside the synchronous commit section. Even under `?force=true`'s verbatim fallback, `resolve_lan_acl` already succeeded before the rebuild attempt, so `lan_acl_slot` updates consistently with the committed document.
-- Existing builder `.with_lan_acl(acl: Arc<LanAcl>)` on `MixedListener` is preserved for backward compatibility with unit/integration tests (wrapping `new_lan_acl_slot(acl)` internally), alongside `.with_lan_acl_slot(slot: LanAclSlot)` across all socket listeners and `DnsServer`.
-
-#### 2.2 Per-listener pre-handshake enforcement points
-
-Every denied packet or stream is dropped silently (`trace!` only, never `warn!`/`info!` to prevent log-flood DoS) **before** allocating tasks, consuming `max-connections` / handshake permits (or releasing immediately prior to spawn), performing cryptographic handshakes, or dialing cover targets:
-
-| Component | Transport | Exact Enforcement Point | Pre-empted Work |
-|-----------|-----------|-------------------------|-----------------|
-| `MixedListener` | TCP + SOCKS5 UDP | `mixed.rs` right after `listener.accept()` (existing; upgraded to `LanAclSlot`). SOCKS5 UDP (`socks5_udp.rs:188`) already pins `client.ip() == control_src_addr.ip()`. | `tokio::spawn`, auth, protocol sniff |
-| `ShadowsocksListener` | TCP | `shadowsocks.rs::accept_loop`: check `peer.ip()` before `SsFastServerStream::new` / `tokio::spawn` (for `Upstream`, inside `accept_loop` right after `accept_map` returns `(ss, peer)` before `tokio::spawn` and `SsHandshake::handshake()`). Drop stream + permit on deny. | `tokio::spawn`, AEAD/2022 header decrypt |
-| `ShadowsocksListener` | UDP | Wrap `shadowsocks::net::UdpSocket` in `AclUdpSocket { inner, lan_acl: Option<LanAclSlot> }` implementing `DatagramReceive` + `DatagramSend` (looping in `poll_recv_from` when `!acl.read().allows(peer.ip())`). Pass `ProxySocket<AclUdpSocket>` to `run_udp_relay`. | Outer AEAD / AEAD-2022 cipher decrypt, replay window, session & flow tables |
-| `AnytlsListener` | TCP (incl. UoT) | `anytls.rs::run_on` right after `listener.accept().await` returns `(stream, peer)`. | `conn_slots` permit, `tcp_posture::apply`, BoringSSL TLS handshake, `tokio::spawn` |
-| `VlessListener` | TCP (incl. XUDP) | `vless.rs::run_on` right after `listener.accept().await` returns `(stream, peer)`. | `conn_slots` & `reality.handshake_slots` permits, REALITY v2 `dial-first` cover probe, TLS/REALITY handshake, `conns.spawn` |
-| `WireGuardListener` | UDP | `wireguard/actor.rs`: check `lan_acl` against outer `src.ip()` at the top of `demux_one` AND right after `socket.recv_from` in `drain_wire_with`. | `classify_datagram`, Blake2s `mac1`/cookie check, X25519 Noise DH, peer endpoint roaming |
-| `DnsServer` | UDP | `meow-dns/src/server.rs::run_udp`: on Linux (`udp_reply::recv`), add `Reply::peer_ip(&self) -> Option<IpAddr>` reading `AF_INET` / `AF_INET6` from `sockaddr_storage` and drop when `!acl.read().allows(ip)`; on non-Linux (`socket.recv_from`), check `peer.ip()`. | `parse_query_meta`, DNS cache lookup, `inflight` semaphore, `tokio::spawn`, FakeIP allocation |
-| `DnsServer` | TCP | `meow-dns/src/server.rs::run_tcp_listener` right after `tcp.accept().await` returns `(stream, peer)`. | `tcp_posture`, `clients.spawn`, `inflight` semaphore |
-
-When `plan_dns_listen` in `meow-api` rebinds `DnsServer` on a `dns.listen` address change, it attaches `Arc::clone(&lan_acl_slot)` to the new `DnsServer` before calling `.bind().await`, ensuring rebinds never drop the active ACL.
+- Existing builder `.with_lan_acl(acl: Arc<LanAcl>)` on `MixedListener` is preserved for backward compatibility with unit/integration tests (wrapping `new_lan_acl_slot(acl)` internally), alongside `.with_lan_acl_slot(slot: LanAclSlot)`.
+- Scope matches upstream mihomo (`listener/http/server.go`, `listener/socks/tcp.go`, `listener/mixed/mixed.go`): enforced on `MixedListener` (`mixed`/`http`/`socks5`, with SOCKS5 UDP pinned to `client.ip() == control_src_addr.ip()`), and intentionally **not** applied to authenticated WAN server inbounds (`shadowsocks`, `anytls`, `vless`, `wireguard`) or `dns.listen`.
 
 ### 3. Converging `proxy-providers` External Plugin Policy & OpenWrt Defaults (F3 / F5)
 
@@ -332,14 +315,7 @@ Lifecycle invariants of this algorithm:
    - `Metadata::internal == true`, `ConnType::Tunnel`, or `ConnType::Inner` dialing `127.0.0.1:<port>` succeeds regardless of `src_ip`.
    - `src_ip = Some(192.168.1.50)` dialing `192.168.1.10:445` or `10.0.0.5:80` via `DIRECT` succeeds by default.
 5. **F1 — Opt-in & live reload**: Setting `allow-inbound-loopback: true` in `config.yaml`, `PUT /configs`, or `PATCH /configs` permits non-loopback `src_ip` flows to dial `127.0.0.1` via `DIRECT`, and `GET /configs` echoes `"allow-inbound-loopback": true`; flipping back to `false` immediately re-enables blocking on live `DirectAdapter` instances.
-6. **F2 — Unified `LanAcl` enforcement**: Configuring `lan-disallowed-ips: ["127.0.0.1/32"]` (or an allowlist excluding the client IP) silently drops inbound connections/packets on:
-   - `MixedListener` (TCP + SOCKS5 UDP)
-   - `ShadowsocksListener` (TCP and UDP — UDP dropped before cipher decryption/session creation)
-   - `AnytlsListener` (TCP, before TLS handshake)
-   - `VlessListener` (TCP, before TLS/REALITY handshake and before REALITY `dial-first` cover dials)
-   - `WireGuardListener` (outer UDP endpoint IP, before Noise handshake response or endpoint roaming)
-   - `DnsServer` (UDP and TCP, on both Linux `IP_PKTINFO` `recvmsg` and non-Linux `recv_from`)
-7. **F2 — `LanAcl` hot-reload**: Updating `lan-allowed-ips` / `lan-disallowed-ips` via `PUT /configs` immediately updates admission on already-running socket listeners and `DnsServer` (and survives a `dns.listen` rebind).
+6. **F2 — Live `LanAclSlot` hot-reload on `MixedListener`**: Updating `lan-allowed-ips` / `lan-disallowed-ips` via `PUT /configs` immediately updates admission on already-running `MixedListener` (`mixed`/`http`/`socks5`) sockets without restart, while leaving WAN server inbounds (`shadowsocks`/`anytls`/`vless`/`wireguard`) and `dns.listen` unaffected (matching upstream mihomo).
 8. **F3 — Remote `http` `proxy-provider` external plugin rejection**:
    - A `type: http` `proxy-provider` payload containing an `ss` node with `plugin: /usr/bin/arbitrary` (or any non-built-in SIP003 plugin name, before or after `override:`) warn-drops that node while loading all valid sibling nodes in the same payload — even when top-level `strict: true` and `allow-external-plugin: true` are set.
    - Setting `allow-external-plugin: true` on `type: http` emits a startup/reload warning and never enables external plugin execution.
@@ -364,11 +340,7 @@ Lifecycle invariants of this algorithm:
 **Integration (`meow-listener` & `meow-dns`):**
 
 - Note on existing `crates/meow-listener/tests/wireguard_listener.rs`: existing transport tests route inner peer `10.0.0.2` via `DIRECT` to an in-process `127.0.0.1:0` / `[::1]:0` echo mock; opt that test harness's `direct_tunnel` helper into `tunnel.set_allow_inbound_loopback(true)` for transport-echo legs, and add `listener_blocks_loopback_target_by_default` verifying default `false` rejects inner `10.0.0.2 -> 127.0.0.1` / `[::1]` dials.
-- `ss_listener_lan_acl_drops_tcp_and_udp_before_session` — denied peer gets TCP EOF and UDP silence with zero entries in `UdpRelayState::sessions` / `flows`.
-- `anytls_listener_lan_acl_drops_before_tls` — denied peer closed immediately before TLS ServerHello.
-- `vless_listener_lan_acl_drops_before_reality_cover_dial` — denied peer closed with `cover_accepts == 0` under REALITY `mimic.mode: dial-first`.
-- `wireguard_listener_lan_acl_drops_outer_init_and_roam` — denied outer IP gets no handshake response and cannot roam an established peer's endpoint.
-- `dns_server_lan_acl_drops_udp_and_tcp_and_hot_reloads` — denied IP receives no UDP/TCP DNS response (exercising `udp_reply` on Linux and `recv_from` elsewhere) and recovers when `LanAclSlot` swaps to allow-all.
+- `lan_acl_slot_hot_swaps_live` (`crates/meow-listener/tests/lan_acl.rs`) — live `LanAclSlot` update toggles `MixedListener` admission without listener restart.
 
 **Unit & API (`meow-config` & `meow-api`):**
 
@@ -384,10 +356,10 @@ Lifecycle invariants of this algorithm:
   - [x] Add `is_host_local_target` + `requires_inbound_local_guard` to `DirectAdapter` (`crates/meow-proxy/src/direct.rs`), filtering `dial_tcp` / `dial_udp` targets and guarding unpinned `DirectPacketConn` `write_packet` / `poll_write_packet`.
   - [x] Add `allow_inbound_loopback: Option<bool>` to `RawConfig`, wire `Config::direct_loopback_cell` into built-in `DIRECT`/`COMPATIBLE` and `type: direct` parsers, install at startup / `PUT /configs` / `PATCH /configs`, and expose on `GET /configs`.
   - [x] Update `crates/meow-listener/tests/wireguard_listener.rs` localhost echo harness and add `listener_blocks_loopback_target_by_default`.
-- [x] **F2 (`meow-common`, `meow-dns`, `meow-listener`, `meow-app`, `meow-api`)**:
+- [x] **F2 (`meow-common`, `meow-listener`, `meow-app`, `meow-api`)**:
   - [x] Add `LanAclSlot` (`Arc<RwLock<Arc<LanAcl>>>`) in `crates/meow-common/src/acl.rs`.
-  - [x] Wire `LanAclSlot` into `MixedListener`, `ShadowsocksListener` (TCP + `AclUdpSocket`), `AnytlsListener`, `VlessListener`, `WireGuardListener` (`WgActor`), and `DnsServer` (UDP incl. `udp_reply::Reply::peer_ip` on Linux + TCP).
-  - [x] Hot-swap `state.lan_acl_slot` inside `swap_config_and_reconcile_tun` and propagate `lan_acl_slot` into `plan_dns_listen` rebinds.
+  - [x] Wire `LanAclSlot` into `MixedListener` (`mixed`/`http`/`socks5`, matching upstream mihomo `ipfilter` scope).
+  - [x] Hot-swap `state.lan_acl_slot` inside `swap_config_and_reconcile_tun` on `PUT /configs`.
 - [ ] **F3 / F5 (`meow-config`, `openwrt`)**:
   - [ ] Force `allow_external_plugin = false` (with Class-B `warn!`) on `Vehicle::Http` in `crates/meow-config/src/proxy_provider.rs`, and pre-filter `node_selects_external_plugin` (pre- and post-`override:`) with warn-and-skip on `Vehicle::Http`.
   - [ ] Update `openwrt/meow/files/config.yaml` (`external-controller: 127.0.0.1:9090` + default `dns.fake-ip-filter`).

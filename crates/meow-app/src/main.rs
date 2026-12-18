@@ -1315,8 +1315,7 @@ async fn run(
     // hot-swap the resolver or rebind on a `dns.listen` change (issue #514).
     let dns_server_handle = Arc::new(parking_lot::RwLock::new(None));
     if let Some(listen_addr) = config.dns.listen_addr {
-        let dns_server = DnsServer::new(Arc::clone(&config.dns.resolver), listen_addr)
-            .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot));
+        let dns_server = DnsServer::new(Arc::clone(&config.dns.resolver), listen_addr);
         let slot = dns_server.resolver_slot();
         // Bind eagerly: a `dns.listen` failure (EADDRINUSE, sandbox deny)
         // is a hard startup error — there is no prior listener to fall
@@ -1337,7 +1336,6 @@ async fn run(
             task,
             resolver_slot: slot,
             socket: Some(socket),
-            lan_acl: Some(Arc::clone(&config.listeners.lan_acl_slot)),
         });
     }
 
@@ -1385,7 +1383,6 @@ async fn run(
         // Refresh never rebinds listeners, so the startup snapshot is the
         // right dependency set for the prospective-route sweep.
         let running_listeners = config.listeners.named.clone();
-        let lan_acl = Arc::clone(&config.listeners.lan_acl_slot);
         tokio::spawn(async move {
             meow_app::subscription_refresh::run_loop(
                 raw_config,
@@ -1399,7 +1396,6 @@ async fn run(
                 rule_provider_refresh,
                 proxy_provider_refresh,
                 running_listeners,
-                Some(lan_acl),
             )
             .await;
         });
@@ -1428,7 +1424,6 @@ async fn run(
         // Refreshes never rebind listeners — the startup snapshot is the
         // republish sweep's dependency set, as subscription_refresh's.
         let running_listeners = config.listeners.named.clone();
-        let lan_acl = Arc::clone(&config.listeners.lan_acl_slot);
         tokio::spawn(async move {
             meow_app::geodata_fetch::missing_geosite_retry_loop(
                 geodata,
@@ -1438,7 +1433,6 @@ async fn run(
                 proxy_providers,
                 running_listeners,
                 dns_server,
-                Some(lan_acl),
                 cache_dir,
             )
             .await;
@@ -1457,7 +1451,6 @@ async fn run(
         let dns_server = Arc::clone(&dns_server_handle);
         let cache_dir = geodata_cache_dir;
         let running_listeners = config.listeners.named.clone();
-        let lan_acl = Arc::clone(&config.listeners.lan_acl_slot);
         tokio::spawn(async move {
             meow_app::geodata_fetch::auto_update_loop(
                 geodata,
@@ -1468,7 +1461,6 @@ async fn run(
                 proxy_providers,
                 running_listeners,
                 dns_server,
-                Some(lan_acl),
                 cache_dir,
             )
             .await;
@@ -1675,7 +1667,6 @@ async fn run(
                         obfs,
                     ) {
                         Ok(l) => l
-                            .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
                             .with_max_connections(nl.max_connections)
                             .with_tcp_keepalive(config.listeners.tcp_keepalive)
                             .with_route_override(nl.route_override.clone())
@@ -1754,7 +1745,6 @@ async fn run(
                         udp_timeout: cfg.udp_timeout,
                     };
                     let listener = WireGuardListener::new(tunnel.clone(), spec, nl.name.clone())
-                        .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
                         .with_max_connections(nl.max_connections)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_route_override(nl.route_override.clone());
@@ -1794,8 +1784,7 @@ async fn run(
                         spec,
                     ) {
                         Ok(l) => std::sync::Arc::new(
-                            l.with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
-                                .with_max_connections(nl.max_connections)
+                            l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
                                 .with_route_override(nl.route_override.clone()),
                         ),
@@ -1887,8 +1876,7 @@ async fn run(
                         spec,
                     ) {
                         Ok(l) => std::sync::Arc::new(
-                            l.with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
-                                .with_max_connections(nl.max_connections)
+                            l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
                                 .with_route_override(nl.route_override.clone()),
                         ),

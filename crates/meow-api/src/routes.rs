@@ -251,7 +251,6 @@ pub struct DnsServerHandle {
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meow_dns::BoundDnsServer`].
     pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
-    pub lan_acl: Option<meow_common::LanAclSlot>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -3263,11 +3262,7 @@ pub enum DnsListenPlan {
     Keep,
     /// The rebind's socket was bound pre-commit: spawn it and replace
     /// the handle, detaching the old listener's teardown.
-    Bound(
-        meow_dns::BoundDnsServer,
-        meow_dns::ResolverSlot,
-        Option<meow_common::LanAclSlot>,
-    ),
+    Bound(meow_dns::BoundDnsServer, meow_dns::ResolverSlot),
     /// A rebind was wanted (`dns.enabled` + `listen`) but the socket
     /// bind failed. Controller reloads (`PUT /configs`) abort before commit
     /// and return HTTP 503 with the address/error while keeping the active
@@ -3289,14 +3284,6 @@ pub enum DnsListenPlan {
 pub async fn plan_dns_listen(
     dns_server: &RwLock<Option<DnsServerHandle>>,
     dns: &meow_config::DnsConfig,
-) -> DnsListenPlan {
-    plan_dns_listen_with_acl(dns_server, dns, None).await
-}
-
-pub async fn plan_dns_listen_with_acl(
-    dns_server: &RwLock<Option<DnsServerHandle>>,
-    dns: &meow_config::DnsConfig,
-    lan_acl: Option<&meow_common::LanAclSlot>,
 ) -> DnsListenPlan {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
@@ -3322,19 +3309,10 @@ pub async fn plan_dns_listen_with_acl(
     }
     match dns.listen_addr {
         Some(addr) => {
-            let effective_acl = lan_acl.map(Arc::clone).or_else(|| {
-                dns_server
-                    .read()
-                    .as_ref()
-                    .and_then(|h| h.lan_acl.as_ref().map(Arc::clone))
-            });
-            let mut server = meow_dns::DnsServer::new(Arc::clone(&dns.resolver), addr);
-            if let Some(ref acl) = effective_acl {
-                server = server.with_lan_acl_slot(Arc::clone(acl));
-            }
+            let server = meow_dns::DnsServer::new(Arc::clone(&dns.resolver), addr);
             let slot = server.resolver_slot();
             match server.bind().await {
-                Ok(bound) => DnsListenPlan::Bound(bound, slot, effective_acl),
+                Ok(bound) => DnsListenPlan::Bound(bound, slot),
                 Err(e) => {
                     warn!("dns.listen {addr} bind failed after config reload: {e}");
                     DnsListenPlan::BindFailed {
@@ -3388,7 +3366,7 @@ pub fn install_dns_publish(
                 retire_dns_listener(old);
             }
         }
-        DnsListenPlan::Bound(bound, slot, lan_acl) => {
+        DnsListenPlan::Bound(bound, slot) => {
             let socket = bound.socket_weak();
             let task = tokio::spawn(async move {
                 if let Err(e) = bound.run().await {
@@ -3400,7 +3378,6 @@ pub fn install_dns_publish(
                 task,
                 resolver_slot: slot,
                 socket: Some(socket),
-                lan_acl,
             });
             if let Some(old) = old {
                 retire_dns_listener(old);
@@ -3420,22 +3397,11 @@ pub async fn publish_dns(
     dns_server: &RwLock<Option<DnsServerHandle>>,
     dns: &meow_config::DnsConfig,
 ) {
-    publish_dns_with_acl(tunnel, dns_server, dns, None).await;
-}
-
-/// Same as [`publish_dns`], with an explicit live [`meow_common::LanAclSlot`]
-/// so a rebind after a cleared/dead handle never drops the listener ACL.
-pub async fn publish_dns_with_acl(
-    tunnel: &Tunnel,
-    dns_server: &RwLock<Option<DnsServerHandle>>,
-    dns: &meow_config::DnsConfig,
-    lan_acl: Option<&meow_common::LanAclSlot>,
-) {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
-    let plan = plan_dns_listen_with_acl(dns_server, dns, lan_acl).await;
+    let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }
 

@@ -15545,35 +15545,18 @@ async fn api_patch_and_put_allow_inbound_loopback_and_lan_acl_hot_reload() {
     let after_patch = body_json(api_call(&state, "GET", "/configs").await).await;
     assert_eq!(after_patch["allow-inbound-loopback"], true);
 
-    let dns_port = dual_proto_port();
-    let dns_addr: std::net::SocketAddr = format!("127.0.0.1:{dns_port}").parse().unwrap();
-
-    let put_deny_yaml = format!(
-        r#"mode: rule
+    let put_deny_yaml = r#"mode: rule
 allow-inbound-loopback: false
 lan-allowed-ips:
   - 10.0.0.0/8
 lan-disallowed-ips:
   - 127.0.0.1/32
-hosts:
-  hot.example.test: 192.0.2.77
-dns:
-  enable: true
-  listen: {dns_addr}
-  nameserver:
-    - 127.0.0.1:9
 rules:
   - MATCH,DIRECT
-"#
-    );
-    let resp = put_configs_payload(&state, &put_deny_yaml, "").await;
+"#;
+    let resp = put_configs_payload(&state, put_deny_yaml, "").await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert!(!state.tunnel.allow_inbound_loopback());
-    assert!(state
-        .dns_server
-        .read()
-        .as_ref()
-        .is_some_and(|h| h.listen == dns_addr && !h.task.is_finished()));
     let after_put = body_json(api_call(&state, "GET", "/configs").await).await;
     assert_eq!(after_put["allow-inbound-loopback"], false);
     assert!(!state
@@ -15605,45 +15588,14 @@ rules:
         "rebuilt DIRECT must share allow_inbound_loopback_cell (false)"
     );
 
-    let mut dns_query = vec![
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    for label in ["hot", "example", "test"] {
-        dns_query.push(label.len() as u8);
-        dns_query.extend_from_slice(label.as_bytes());
-    }
-    dns_query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
-
-    let dns_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    dns_client.send_to(&dns_query, dns_addr).await.unwrap();
-    let mut dbuf = [0u8; 512];
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            dns_client.recv_from(&mut dbuf),
-        )
-        .await
-        .is_err(),
-        "rebound DnsServer must enforce lan_acl_slot and drop 127.0.0.1"
-    );
-
-    let put_allow_yaml = format!(
-        r#"mode: rule
+    let put_allow_yaml = r#"mode: rule
 allow-inbound-loopback: true
 lan-allowed-ips:
   - 127.0.0.0/8
-hosts:
-  hot.example.test: 192.0.2.77
-dns:
-  enable: true
-  listen: {dns_addr}
-  nameserver:
-    - 127.0.0.1:9
 rules:
   - MATCH,DIRECT
-"#
-    );
-    let resp_allow = put_configs_payload(&state, &put_allow_yaml, "").await;
+"#;
+    let resp_allow = put_configs_payload(&state, put_allow_yaml, "").await;
     assert_eq!(resp_allow.status(), StatusCode::NO_CONTENT);
     assert!(state.tunnel.allow_inbound_loopback());
     assert!(state
@@ -15658,20 +15610,4 @@ rules:
         .expect("live cell toggle via PUT must allow DIRECT loopback dial");
     let _ = accept.await.unwrap();
     drop(conn);
-
-    dns_client.send_to(&dns_query, dns_addr).await.unwrap();
-    let (n, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        dns_client.recv_from(&mut dbuf),
-    )
-    .await
-    .expect("hot-swapped DnsServer must answer 127.0.0.1")
-    .unwrap();
-    assert!(n > 12 && dbuf[0..2] == [0x12, 0x34]);
-
-    let stop_dns = "mode: rule\ndns:\n  enable: false\nrules:\n  - MATCH,DIRECT\n";
-    assert_eq!(
-        put_configs_payload(&state, stop_dns, "").await.status(),
-        StatusCode::NO_CONTENT
-    );
 }

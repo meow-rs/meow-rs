@@ -201,7 +201,6 @@ fn spawn_loop(fx: &Fixture) -> tokio::task::JoinHandle<()> {
         Arc::new(RefreshSupervisor::default()),
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
         Vec::new(),
-        None,
     ))
 }
 
@@ -749,7 +748,6 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
         Arc::new(RefreshSupervisor::default()),
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
         Vec::new(),
-        None,
     ));
 
     wait_group(&fx.tunnel, "node-1").await;
@@ -995,7 +993,6 @@ async fn refresh_auto_save_preserves_out_of_band_disk_listeners() {
         Arc::new(RefreshSupervisor::default()),
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
         Vec::new(),
-        None,
     ));
     wait_group(&fx.tunnel, "node-1").await;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

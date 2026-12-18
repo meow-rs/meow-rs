@@ -481,9 +481,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
     // candidate so the active document, resolver, and old listener stay
     // consistent (issue #1056).
     let dns_plan = match &publish.dns {
-        Some(dns) => {
-            Some(plan_dns_listen_with_acl(&state.dns_server, dns, Some(&state.lan_acl_slot)).await)
-        }
+        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
         None => None,
     };
     if let Some(DnsListenPlan::BindFailed { addr, error }) = dns_plan {

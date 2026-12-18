@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use meow_common::{ConnType, LanAclSlot, Metadata, Network, TcpKeepaliveConfig};
+use meow_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
 use meow_proxy::vless_inbound::{
     read_vless_request, VisionRawSwitchCounters, VisionServerConn, VisionServerMode, VlessAddr,
     VlessRequestCommand,
@@ -32,7 +32,7 @@ use smol_str::SmolStr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -200,7 +200,6 @@ pub struct VlessListener {
     conn_slots: Option<Arc<Semaphore>>,
     conn_max: usize,
     tcp_keepalive: TcpKeepaliveConfig,
-    lan_acl: Option<LanAclSlot>,
     route_override: Option<meow_common::InboundRouteOverride>,
     bound_endpoints: Arc<EndpointSet>,
     vision_raw_switches: Arc<VisionRawSwitchCounters>,
@@ -341,7 +340,6 @@ impl VlessListener {
                 .then(|| Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS))),
             conn_max: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
-            lan_acl: None,
             route_override: None,
             bound_endpoints,
             vision_raw_switches: Arc::new(VisionRawSwitchCounters::default()),
@@ -358,11 +356,6 @@ impl VlessListener {
 
     pub fn with_tcp_keepalive(mut self, cfg: TcpKeepaliveConfig) -> Self {
         self.tcp_keepalive = cfg;
-        self
-    }
-
-    pub fn with_lan_acl_slot(mut self, slot: LanAclSlot) -> Self {
-        self.lan_acl = Some(slot);
         self
     }
 
@@ -478,15 +471,6 @@ impl VlessListener {
                             continue;
                         }
                     };
-                    if let Some(acl) = &self.lan_acl {
-                        if !acl.read().allows(peer.ip()) {
-                            trace!(
-                                "vless listener '{}' dropped {peer}: denied by lan_acl",
-                                self.name
-                            );
-                            continue;
-                        }
-                    }
                     let permit = if let Some(sem) = &self.conn_slots {
                         let sem = Arc::clone(sem);
                         if sem.available_permits() == 0 && !warned_saturated {
