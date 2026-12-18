@@ -2,150 +2,1668 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-2 -2 68 68' width='64' height='64'%3E%3Cstyle%3E.dark-outline%7Bopacity:0%7D@media(prefers-color-scheme:dark)%7B.dark-outline%7Bopacity:1%7D%7D%3C/style%3E%3Cg class='dark-outline' fill='none' stroke='%23E8E4DC' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5' stroke-width='9.5'/%3E%3Cpath d='M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z' stroke-width='4.5'/%3E%3C/g%3E%3Cpath d='M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5' fill='none' stroke='%23141414' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z' fill='%23141414'/%3E%3Cellipse cx='32.4' cy='27.2' rx='4.7' ry='5.0' transform='rotate(-4 32.4 27.2)' fill='%23DCE1CD'/%3E%3Cellipse cx='48.2' cy='27.6' rx='3.9' ry='4.8' transform='rotate(6 48.2 27.6)' fill='%23DCE1CD'/%3E%3C/svg%3E">
 <title>meow-rs</title>
 <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f1923; color: #e0e0e0; min-height: 100vh; }
-header { background: #1a2634; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #2a3a4a; }
-header h1 { font-size: 18px; color: #64b5f6; }
-.header-actions { display: flex; gap: 8px; align-items: center; }
-nav { display: flex; background: #1a2634; border-bottom: 1px solid #2a3a4a; overflow-x: auto; }
-nav button { background: none; border: none; color: #8899aa; padding: 12px 20px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; transition: all 0.2s; white-space: nowrap; }
-nav button:hover { color: #e0e0e0; }
-nav button.active { color: #64b5f6; border-bottom-color: #64b5f6; }
-main { padding: 24px; max-width: 1200px; margin: 0 auto; }
-.card { background: #1a2634; border-radius: 8px; padding: 16px; margin-bottom: 16px; border: 1px solid #2a3a4a; }
-.card h3 { margin-bottom: 12px; color: #64b5f6; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px; }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
-.stat-box { text-align: center; }
-.stat-box .value { font-size: 28px; font-weight: bold; color: #64b5f6; }
-.stat-box .label { font-size: 12px; color: #8899aa; margin-top: 4px; }
-table { width: 100%; border-collapse: collapse; }
-th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #2a3a4a; font-size: 13px; }
-th { color: #8899aa; font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
-tr:hover { background: rgba(100, 181, 246, 0.05); }
-.badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-.badge-select { background: #1b5e20; color: #81c784; }
-.badge-url-test { background: #e65100; color: #ffb74d; }
-.badge-fallback { background: #4a148c; color: #ce93d8; }
-.badge-direct { background: #263238; color: #90a4ae; }
-input, select { background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 8px 12px; border-radius: 4px; font-size: 13px; }
-input:focus, select:focus { outline: none; border-color: #64b5f6; }
-.btn { padding: 8px 16px; border: none; border-radius: 4px; cursor: pointer; font-size: 13px; font-weight: 500; transition: all 0.2s; }
-.btn-primary { background: #1565c0; color: white; }
-.btn-primary:hover { background: #1976d2; }
-.btn-danger { background: #c62828; color: white; }
-.btn-danger:hover { background: #d32f2f; }
-.btn-success { background: #2e7d32; color: white; }
-.btn-success:hover { background: #388e3c; }
-.btn-sm { padding: 4px 10px; font-size: 12px; }
-.form-row { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
-.form-row input, .form-row select { flex: 1; min-width: 120px; }
-.mode-selector { display: flex; gap: 4px; }
-.mode-selector button { padding: 6px 16px; border: 1px solid #2a3a4a; background: #0f1923; color: #8899aa; border-radius: 4px; cursor: pointer; font-size: 13px; }
-.mode-selector button.active { background: #1565c0; color: white; border-color: #1565c0; }
-.toast { position: fixed; bottom: 24px; right: 24px; padding: 12px 20px; border-radius: 6px; color: white; font-size: 13px; opacity: 0; transition: opacity 0.3s; z-index: 1000; }
-.toast.show { opacity: 1; }
-.toast-success { background: #2e7d32; }
-.toast-error { background: #c62828; }
-.group-card { margin-bottom: 12px; }
-.group-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.group-header strong { font-size: 15px; }
-.proxy-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
-.proxy-item { padding: 8px 12px; border: 1px solid #2a3a4a; border-radius: 6px; cursor: pointer; font-size: 12px; transition: all 0.15s; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.proxy-item:hover { border-color: #64b5f6; background: rgba(100,181,246,0.1); }
-.proxy-item.selected { border-color: #64b5f6; background: #1565c0; color: white; }
-.proxy-item.non-select { cursor: default; border-color: #2a3a4a; }
-.rule-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid #2a3a4a; }
-.rule-row .grip { cursor: grab; color: #556677; padding: 0 4px; user-select: none; }
+:root {
+  color-scheme: dark light;
+  --bg-canvas: #0b0e13;
+  --bg-surface: #12161f;
+  --bg-elevated: #181e2a;
+  --bg-input: #0e1219;
+  --bg-hover: rgba(148, 163, 184, 0.08);
+  --border: #232a38;
+  --border-strong: #323c4f;
+  --text-primary: #eef2f7;
+  --text-secondary: #98a4b8;
+  --text-muted: #76839a;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-text: #7db4ff;
+  --ok: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.13);
+  --ok-text: #6ee7a0;
+  --ok-border: rgba(34, 197, 94, 0.28);
+  --warn: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-text: #fcd34d;
+  --danger: #ef4444;
+  --danger-hover: #dc2626;
+  --danger-bg: rgba(239, 68, 68, 0.12);
+  --danger-text: #fca5a5;
+  --danger-border: rgba(239, 68, 68, 0.28);
+  --purple-bg: rgba(168, 85, 247, 0.14);
+  --purple-text: #d8b4fe;
+  --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --shadow-seg: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --radius-lg: 12px;
+  --radius-md: 8px;
+  --radius-sm: 6px;
+  --radius-pill: 999px;
+  --control-h: 36px;
+  --control-h-sm: 30px;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --ease: 160ms cubic-bezier(0.2, 0, 0, 1);
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2398a4b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg-canvas: #f5f7fa;
+    --bg-surface: #ffffff;
+    --bg-elevated: #eef1f6;
+    --bg-input: #f8f9fc;
+    --bg-hover: rgba(15, 23, 42, 0.045);
+    --border: #e2e6ef;
+    --border-strong: #cbd2df;
+    --text-primary: #111827;
+    --text-secondary: #4b5563;
+    --text-muted: #64748b;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --accent-text: #1d4ed8;
+    --ok: #16a34a;
+    --ok-bg: rgba(22, 163, 74, 0.1);
+    --ok-text: #146c35;
+    --ok-border: rgba(22, 163, 74, 0.28);
+    --warn: #d97706;
+    --warn-bg: rgba(217, 119, 6, 0.11);
+    --warn-text: #b45309;
+    --danger: #dc2626;
+    --danger-hover: #b91c1c;
+    --danger-bg: rgba(220, 38, 38, 0.09);
+    --danger-text: #b91c1c;
+    --danger-border: rgba(220, 38, 38, 0.24);
+    --purple-bg: rgba(147, 51, 234, 0.1);
+    --purple-text: #7e22ce;
+    --shadow-float: 0 10px 28px rgba(15, 23, 42, 0.14);
+    --shadow-seg: 0 1px 2px rgba(15, 23, 42, 0.1);
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%234b5563' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  }
+}
+
+*, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+html {
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  min-height: 100dvh;
+  caret-color: var(--accent);
+  touch-action: manipulation;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ── App Shell ──────────────────────────────────────────────────── */
+
+.app-chrome {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.header-bar {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 24px;
+}
+
+header {
+  max-width: 1192px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.brand-mark svg {
+  width: 30px;
+  height: 30px;
+  display: block;
+}
+
+.brand-mark .dark-outline {
+  opacity: 1;
+}
+
+@media (prefers-color-scheme: light) {
+  .brand-mark .dark-outline {
+    opacity: 0;
+  }
+}
+
+.brand h1 {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+  margin-left: 2px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.secret-input {
+  width: 190px;
+  height: var(--control-h);
+}
+
+.nav-wrap {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 8px 24px;
+}
+
+nav {
+  max-width: 1192px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+nav::-webkit-scrollbar { display: none; }
+
+nav button {
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+nav button:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+nav button.active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.24);
+  font-weight: 600;
+}
+
+main {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ── Cards & Layout ─────────────────────────────────────────────── */
+
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+}
+
+.card h2 {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin-bottom: 14px;
+  line-height: 1.3;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  min-height: var(--control-h-sm);
+}
+
+.card-header h2 {
+  margin-bottom: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.count-pill {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+  line-height: 1.3;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.overview-controls {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.control-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: 1.2;
+}
+
+.mode-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: var(--control-h);
+  padding: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.mode-selector button {
+  height: calc(var(--control-h) - 8px);
+  padding: 0 14px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), box-shadow var(--ease);
+}
+
+.mode-selector button:hover:not(.active) {
+  color: var(--text-primary);
+}
+
+.mode-selector button.active {
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: var(--shadow-seg);
+}
+
+.tun-switch {
+  height: var(--control-h);
+  min-width: 176px;
+  padding: 0 10px 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--ease), background var(--ease), opacity var(--ease);
+}
+
+.tun-switch:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.tun-switch:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.tun-switch-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.tun-switch.is-on .tun-switch-state {
+  color: var(--text-primary);
+}
+
+.tun-switch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--ease), box-shadow var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
+}
+
+.tun-switch-track {
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-track {
+  background: var(--ok);
+}
+
+.tun-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  transform: translateX(0);
+  transition: transform var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-thumb {
+  transform: translateX(14px);
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
+}
+
+.stat-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stat-box .label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  order: 1;
+}
+
+.stat-box .value {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  line-height: 1.25;
+  order: 2;
+}
+
+.stat-box.listener-tile .value {
+  font-size: 16px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  word-break: break-all;
+}
+
+/* ── Unified Form Controls & Buttons ────────────────────────────── */
+
+input, select {
+  height: var(--control-h);
+  padding: 0 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.2;
+  vertical-align: middle;
+  transition: border-color var(--ease), background var(--ease), box-shadow var(--ease);
+}
+
+input::placeholder {
+  color: var(--text-muted);
+}
+
+input:hover:not(:disabled), select:hover:not(:disabled) {
+  border-color: var(--text-muted);
+}
+
+input:focus, select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+input:disabled, select:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: var(--chevron);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  cursor: pointer;
+}
+
+select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+select.control-sm, input.control-sm {
+  height: var(--control-h-sm);
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+}
+
+select.control-sm {
+  padding: 0 28px 0 10px;
+  background-position: right 8px center;
+}
+
+input.control-sm {
+  padding: 0 10px;
+}
+
+select.select-multi {
+  width: 100%;
+  height: auto;
+  min-height: 112px;
+  padding: 6px;
+  background-image: none;
+  cursor: default;
+}
+
+select.select-multi option {
+  padding: 5px 8px;
+  border-radius: 4px;
+}
+
+.btn {
+  height: var(--control-h);
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  vertical-align: middle;
+  transition: background var(--ease), color var(--ease), border-color var(--ease), transform 80ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-success {
+  background: var(--bg-elevated);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+}
+
+.btn-success:hover:not(:disabled) {
+  background: var(--ok-bg);
+  border-color: var(--ok);
+}
+
+.btn-danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.btn-muted {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.btn-muted:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--text-muted);
+}
+
+.btn-sm {
+  height: var(--control-h-sm);
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+}
+
+.btn-icon {
+  width: var(--control-h-sm);
+  padding: 0;
+}
+
+.btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+/* ── Forms & Search Bars ────────────────────────────────────────── */
+
+.form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.form-row + .form-row {
+  margin-top: 10px;
+}
+
+.form-row input, .form-row select {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.form-row .grow-2 { flex: 2 1 200px; }
+.form-row .grow-3 { flex: 3 1 240px; }
+.form-row .shrink-num { flex: 0.65 1 96px; min-width: 96px; }
+.form-row .shrink-type { flex: 0.7 1 110px; min-width: 100px; }
+
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.search-box input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+/* ── Badges ─────────────────────────────────────────────────────── */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.badge-select, .badge-on {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.badge-url-test, .badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.badge-fallback {
+  background: var(--purple-bg);
+  color: var(--purple-text);
+}
+
+.badge-direct, .badge-off, .badge-debug {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.badge-info {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.badge-error {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.badge-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* ── Tables ─────────────────────────────────────────────────────── */
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+
+.table-wrap:has(tbody:empty) {
+  display: none;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th, td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  vertical-align: middle;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+th {
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  border-top: 1px solid var(--border);
+}
+
+tbody tr {
+  transition: background var(--ease);
+}
+
+tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+.cell-url {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* ── Proxies & Groups ───────────────────────────────────────────── */
+
+.group-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.group-card {
+  margin-bottom: 0;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.group-title strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.group-now {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.proxy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.proxy-item {
+  height: var(--control-h);
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color var(--ease), background var(--ease), color var(--ease);
+}
+
+.proxy-item:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.proxy-item.selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.proxy-item.non-select {
+  cursor: default;
+  color: var(--text-secondary);
+}
+
+.proxy-item.non-select:hover {
+  border-color: var(--border);
+  background: var(--bg-input);
+}
+
+.group-crud-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+}
+
+.group-crud-row + .group-crud-row {
+  margin-top: 8px;
+}
+
+/* ── Rules ──────────────────────────────────────────────────────── */
+
+.rules-frame {
+  border-top: 1px solid var(--border);
+}
+
+.rules-frame:empty {
+  display: none;
+}
+
+.rule-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border);
+  transition: background var(--ease), opacity var(--ease);
+}
+
+.rule-row:last-child {
+  border-bottom: none;
+}
+
+.rule-row:hover {
+  background: var(--bg-hover);
+}
+
+.rule-row.disabled {
+  opacity: 0.48;
+}
+
+.rule-row .grip {
+  width: 18px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
 .rule-row .grip:active { cursor: grabbing; }
-.rule-row .rule-text { flex: 1; font-family: monospace; font-size: 13px; }
-.rule-row .rule-idx { color: #556677; font-size: 11px; min-width: 30px; }
-.hidden { display: none; }
-.empty { text-align: center; padding: 32px; color: #556677; }
-select option { background: #1a2634; }
-.inline-select { background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 4px 8px; border-radius: 4px; font-size: 12px; }
-.search-box { margin-bottom: 12px; }
-.search-box input { width: 100%; }
-.secret-input { width: 160px; background: #0f1923; border: 1px solid #2a3a4a; color: #e0e0e0; padding: 6px 10px; border-radius: 4px; font-size: 13px; }
+.rule-row .grip svg { width: 14px; height: 14px; }
+
+.rule-row .rule-idx {
+  color: var(--text-muted);
+  font-size: 12px;
+  min-width: 52px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.rule-row .rule-text {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rule-row .rule-meta {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rule-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* ── Pagination ─────────────────────────────────────────────────── */
+
+.pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pager-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pager-controls input {
+  width: 68px;
+  height: var(--control-h-sm);
+  padding: 0 8px;
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-sm);
+}
+
+.pager-label {
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+/* ── Logs ───────────────────────────────────────────────────────── */
+
+.log-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  max-height: 520px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.log-box:empty {
+  display: none;
+}
+
+.log-row {
+  display: flex;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  align-items: baseline;
+}
+
+.log-row:last-child {
+  border-bottom: none;
+}
+
+.log-time {
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-row .badge {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  font-family: var(--font-sans);
+}
+
+.log-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+/* ── DNS ────────────────────────────────────────────────────────── */
+
+.dns-result-wrap {
+  margin-top: 14px;
+}
+
+.dns-result-wrap:empty {
+  margin-top: 0;
+}
+
+.dns-summary {
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dns-summary strong {
+  color: var(--text-primary);
+}
+
+.dns-error {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+/* ── Utilities, Empty States, Toast ─────────────────────────────── */
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.subline {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-family: var(--font-sans);
+}
+
+.empty {
+  text-align: center;
+  padding: 36px 20px;
+  color: var(--text-muted);
+  font-size: 13px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+}
+
+.hidden {
+  display: none !important;
+}
+
+.toast {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 500;
+  color: #ffffff;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 200ms ease, transform 200ms ease;
+  z-index: 100;
+  max-width: 420px;
+  word-break: break-word;
+  pointer-events: none;
+  box-shadow: var(--shadow-float);
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast-success { background: #15803d; }
+.toast-error { background: #b91c1c; }
+
+/* ── Responsive & Mobile Ergonomics ─────────────────────────────── */
+
+@media (max-width: 720px) {
+  :root {
+    --control-h: 42px;
+    --control-h-sm: 36px;
+  }
+
+  /* Let header scroll away on mobile while keeping the tab bar genuinely pinned */
+  .app-chrome {
+    display: contents;
+  }
+
+  .header-bar {
+    padding: calc(10px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 10px calc(14px + env(safe-area-inset-left));
+  }
+
+  header {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .nav-wrap {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
+  }
+
+  .header-actions {
+    width: 100%;
+  }
+
+  .secret-input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  nav {
+    gap: 6px;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
+  }
+
+  nav button {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13.5px;
+    scroll-snap-align: center;
+  }
+
+  main {
+    padding: 14px calc(12px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+  }
+
+  .tab-panel {
+    gap: 12px;
+  }
+
+  .card {
+    padding: 14px;
+    border-radius: 10px;
+  }
+
+  /* Prevent iOS Safari auto-zoom on form focus while keeping exact height */
+  input, select {
+    font-size: 16px;
+  }
+
+  select.control-sm, input.control-sm, .pager-controls input {
+    font-size: 14px;
+  }
+
+  .overview-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .mode-selector {
+    width: 100%;
+  }
+
+  .mode-selector button {
+    flex: 1;
+    padding: 0 8px;
+  }
+
+  .tun-switch {
+    width: 100%;
+    padding: 0 12px 0 14px;
+  }
+
+  .stat-box {
+    padding: 12px;
+  }
+
+  .stat-box .value {
+    font-size: 20px;
+  }
+
+  .stat-box.listener-tile .value {
+    font-size: 13.5px;
+  }
+
+  .proxy-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+
+  .proxy-item {
+    font-size: 13px;
+  }
+
+  /* Eliminate awkward half-width trailing inputs on mobile forms */
+  .form-row > input,
+  .form-row > select,
+  .form-row > .grow-2,
+  .form-row > .grow-3,
+  .form-row > .shrink-num,
+  .form-row > .shrink-type {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  /* Keep compact paired selects side-by-side in Add Rule */
+  #tab-rules #rule-target,
+  #tab-rules #rule-position {
+    flex: 1 1 calc(50% - 4px);
+  }
+
+  .form-row > .btn {
+    flex: 1 1 100%;
+  }
+
+  .card-header {
+    gap: 10px;
+  }
+
+  .card-header .toolbar {
+    width: 100%;
+  }
+
+  #tab-connections .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  #tab-connections #conn-totals {
+    grid-column: 1 / -1;
+    font-size: 12px;
+  }
+
+  #tab-dns .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  #tab-logs .card-header .toolbar {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 8px;
+  }
+
+  /* Turn wide data tables into zero-horizontal-scroll stacked cards on mobile */
+  .table-wrap {
+    overflow-x: visible;
+    margin: 0;
+    padding: 0;
+  }
+
+  table.responsive-cards,
+  table.responsive-cards tbody {
+    display: block;
+    width: 100%;
+  }
+
+  table.responsive-cards thead {
+    display: none;
+  }
+
+  table.responsive-cards tr {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    margin-bottom: 10px;
+  }
+
+  table.responsive-cards tr:last-child {
+    margin-bottom: 0;
+  }
+
+  table.responsive-cards td {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 0;
+    border: none;
+    font-size: 12.5px;
+    text-align: right;
+    word-break: break-word;
+  }
+
+  table.responsive-cards td::before {
+    content: attr(data-label);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  table.responsive-cards td.cell-primary {
+    order: -1;
+    display: block;
+    text-align: left;
+    font-weight: 600;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 2px;
+  }
+
+  table.responsive-cards td.cell-primary::before {
+    display: none;
+  }
+
+  table.responsive-cards td.cell-url {
+    max-width: none;
+    white-space: normal;
+    word-break: break-all;
+  }
+
+  table.responsive-cards td.cell-action-row {
+    padding-top: 8px;
+    margin-top: 2px;
+    border-top: 1px solid var(--border);
+    justify-content: flex-end;
+  }
+
+  table.responsive-cards td.cell-action-row::before {
+    display: none;
+  }
+
+  table.responsive-cards td.cell-action-row .btn,
+  table.responsive-cards td.cell-action-row .cell-actions {
+    width: 100%;
+  }
+
+  table.responsive-cards td.cell-action-row .cell-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  /* Rules rows on mobile: clean 2-row card with comfortable tap targets */
+  .rule-row {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 2px;
+  }
+
+  .rule-row .grip {
+    display: none;
+  }
+
+  .rule-row .rule-idx {
+    min-width: auto;
+  }
+
+  .rule-row .rule-text {
+    flex-basis: 100%;
+    order: 2;
+    white-space: normal;
+    word-break: break-all;
+    font-size: 13px;
+  }
+
+  .rule-actions {
+    margin-left: auto;
+    gap: 6px;
+  }
+
+  /* Logs rows on mobile: metadata header + full-width message */
+  .log-row {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 9px 10px;
+  }
+
+  .log-msg {
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+
+  .pager {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .pager-controls {
+    justify-content: space-between;
+  }
+
+  .toast {
+    left: 12px;
+    right: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
+    max-width: none;
+    text-align: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
 </style>
 </head>
 <body>
 
-<header>
-  <h1>meow-rs</h1>
-  <div class="header-actions">
-    <input type="password" id="api-secret" placeholder="API Secret"
-           class="secret-input" />
-    <button class="btn btn-success" onclick="saveConfig()">Save Config</button>
+<div class="app-chrome">
+  <div class="header-bar">
+    <header>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 68 68" width="64" height="64">
+            <g class="dark-outline" fill="none" stroke="#E8E4DC" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5" stroke-width="9.5" />
+              <path d="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z" stroke-width="4.5" />
+            </g>
+            <path d="M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5" fill="none" stroke="#141414" stroke-width="5" stroke-linecap="round" />
+            <path d="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z" fill="#141414" />
+            <ellipse cx="32.4" cy="27.2" rx="4.7" ry="5.0" transform="rotate(-4 32.4 27.2)" fill="#DCE1CD" />
+            <ellipse cx="48.2" cy="27.6" rx="3.9" ry="4.8" transform="rotate(6 48.2 27.6)" fill="#DCE1CD" />
+          </svg>
+        </span>
+        <h1>meow-rs</h1>
+        <span class="brand-sub">Console</span>
+      </div>
+      <div class="header-actions">
+        <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" class="secret-input" />
+        <button class="btn btn-success" onclick="saveConfig()" title="Save configuration to disk">Save</button>
+      </div>
+    </header>
   </div>
-</header>
 
-<nav>
-  <button class="active" onclick="switchTab('overview', this)">Overview</button>
-  <button onclick="switchTab('proxies', this)">Proxies</button>
-  <button onclick="switchTab('subscriptions', this)">Subscriptions</button>
-  <button onclick="switchTab('groups', this)">Proxy Groups</button>
-  <button onclick="switchTab('rules', this)">Rules</button>
-</nav>
+  <div class="nav-wrap">
+    <nav aria-label="Console sections">
+      <button class="active" onclick="switchTab('overview', this)">Overview</button>
+      <button onclick="switchTab('proxies', this)">Proxies</button>
+      <button onclick="switchTab('connections', this)">Connections</button>
+      <button onclick="switchTab('rules', this)">Rules</button>
+      <button onclick="switchTab('logs', this)">Logs</button>
+      <button onclick="switchTab('dns', this)">DNS</button>
+      <button onclick="switchTab('subscriptions', this)">Subscriptions</button>
+      <button onclick="switchTab('groups', this)">Proxy Groups</button>
+    </nav>
+  </div>
+</div>
 
 <main>
   <!-- Overview Tab -->
-  <div id="tab-overview">
+  <section id="tab-overview" class="tab-panel">
     <div class="card">
-      <h3>Mode</h3>
-      <div class="mode-selector" id="mode-selector">
-        <button onclick="setMode('rule')">Rule</button>
-        <button onclick="setMode('global')">Global</button>
-        <button onclick="setMode('direct')">Direct</button>
+      <div class="overview-controls">
+        <div class="control-group">
+          <span class="control-label">Routing Mode</span>
+          <div class="mode-selector" id="mode-selector" role="group" aria-label="Routing mode">
+            <button onclick="setMode('rule')">Rule</button>
+            <button onclick="setMode('global')">Global</button>
+            <button onclick="setMode('direct')">Direct</button>
+          </div>
+        </div>
+        <div class="control-group">
+          <span class="control-label">TUN Interface</span>
+          <button id="tun-toggle" type="button" role="switch" aria-checked="false" aria-label="Toggle TUN interface" class="tun-switch" onclick="toggleTun()">
+            <span class="tun-switch-state"><span class="tun-switch-dot" aria-hidden="true"></span><span id="tun-status">Disabled</span></span>
+            <span class="tun-switch-track" aria-hidden="true"><span class="tun-switch-thumb"></span></span>
+          </button>
+        </div>
       </div>
     </div>
     <div class="card">
-      <h3>Listeners</h3>
-      <div class="stats" id="listeners-info"></div>
-    </div>
-    <div class="card">
-      <h3>Traffic</h3>
+      <h2>Traffic &amp; Runtime</h2>
       <div class="stats">
         <div class="stat-box"><div class="value" id="stat-upload">0 B</div><div class="label">Upload</div></div>
         <div class="stat-box"><div class="value" id="stat-download">0 B</div><div class="label">Download</div></div>
         <div class="stat-box"><div class="value" id="stat-connections">0</div><div class="label">Connections</div></div>
+        <div class="stat-box"><div class="value" id="stat-memory">0 B</div><div class="label">Memory</div></div>
       </div>
     </div>
-  </div>
+    <div class="card">
+      <h2>Active Listeners</h2>
+      <div class="stats" id="listeners-info"></div>
+    </div>
+  </section>
 
   <!-- Proxies Tab (selector switching) -->
-  <div id="tab-proxies" class="hidden">
-    <div id="proxy-groups-selector"></div>
-    <div id="proxy-selector-empty" class="empty">No proxy groups. Add a subscription first.</div>
-  </div>
+  <section id="tab-proxies" class="tab-panel hidden">
+    <div id="proxy-groups-selector" class="group-stack"></div>
+    <div id="proxy-selector-empty" class="empty">No proxy groups yet. Add a subscription or create a group first.</div>
+  </section>
+
+  <!-- Connections Tab -->
+  <section id="tab-connections" class="tab-panel hidden">
+    <div class="card">
+      <div class="card-header">
+        <h2>Connections <span id="conn-count" class="count-pill">0</span></h2>
+        <div class="toolbar">
+          <span id="conn-totals" class="muted mono"></span>
+          <button class="btn btn-muted btn-sm" onclick="loadConnections()">Refresh</button>
+          <button class="btn btn-danger btn-sm" onclick="closeAllConnections()">Close All</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <input id="conn-search" placeholder="Filter by host, IP, rule, chain, process..." oninput="onConnSearchInput()" />
+      </div>
+      <div class="table-wrap">
+        <table class="responsive-cards">
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Network</th>
+              <th>Rule</th>
+              <th>Chain</th>
+              <th>Traffic</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="conn-list"></tbody>
+        </table>
+      </div>
+      <div id="conn-empty" class="empty">No active connections</div>
+      <div id="conn-pagination" class="pager hidden"></div>
+    </div>
+  </section>
 
   <!-- Subscriptions Tab -->
-  <div id="tab-subscriptions" class="hidden">
+  <section id="tab-subscriptions" class="tab-panel hidden">
     <div class="card">
-      <h3>Add Subscription</h3>
+      <h2>Add Subscription</h2>
       <div class="form-row">
         <input id="sub-name" placeholder="Name" />
-        <input id="sub-url" placeholder="Subscription URL" style="flex: 3" />
-        <input id="sub-interval" placeholder="Interval (sec)" type="number" style="flex: 0.5" />
+        <input id="sub-url" placeholder="Subscription URL" class="grow-3" />
+        <input id="sub-interval" placeholder="Interval (sec)" type="number" class="shrink-num" />
         <button class="btn btn-primary" onclick="addSubscription()">Add</button>
       </div>
     </div>
     <div class="card">
-      <h3>Subscriptions</h3>
-      <table>
-        <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
-        <tbody id="sub-list"></tbody>
-      </table>
+      <h2>Subscriptions</h2>
+      <div class="table-wrap">
+        <table class="responsive-cards">
+          <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
+          <tbody id="sub-list"></tbody>
+        </table>
+      </div>
       <div id="sub-empty" class="empty">No subscriptions configured</div>
     </div>
-  </div>
+  </section>
 
   <!-- Proxy Groups Tab (CRUD) -->
-  <div id="tab-groups" class="hidden">
+  <section id="tab-groups" class="tab-panel hidden">
     <div class="card">
-      <h3>Create Group</h3>
+      <h2>Create Group</h2>
       <div class="form-row">
         <input id="grp-name" placeholder="Group name" />
         <select id="grp-type">
@@ -153,66 +1671,169 @@ select option { background: #1a2634; }
           <option value="url-test">URL Test</option>
           <option value="fallback">Fallback</option>
         </select>
-        <input id="grp-url" placeholder="Test URL (optional)" />
-        <input id="grp-interval" placeholder="Interval" type="number" style="flex: 0.5" />
-        <input id="grp-tolerance" placeholder="Tolerance" type="number" style="flex: 0.5" />
-        <button class="btn btn-primary" onclick="createGroup()">Create</button>
+        <input id="grp-url" placeholder="Test URL (optional)" class="grow-2" />
+        <input id="grp-interval" placeholder="Interval" type="number" class="shrink-num" />
+        <input id="grp-tolerance" placeholder="Tolerance" type="number" class="shrink-num" />
       </div>
       <div class="form-row">
-        <select id="grp-proxies" multiple style="width: 100%; min-height: 60px;"></select>
+        <select id="grp-proxies" multiple class="select-multi" aria-label="Group member proxies"></select>
+      </div>
+      <div class="form-row">
+        <button class="btn btn-primary" onclick="createGroup()">Create Group</button>
       </div>
     </div>
     <div class="card">
-      <h3>Proxy Groups</h3>
+      <h2>Proxy Groups</h2>
       <div id="group-list"></div>
       <div id="group-empty" class="empty">No proxy groups configured</div>
     </div>
-  </div>
+  </section>
 
   <!-- Rules Tab -->
-  <div id="tab-rules" class="hidden">
+  <section id="tab-rules" class="tab-panel hidden">
     <div class="card">
-      <h3>Add Rule</h3>
+      <h2>Add Rule</h2>
       <div class="form-row">
-        <select id="rule-type">
+        <select id="rule-type" onchange="onRuleTypeChange()">
           <option value="DOMAIN">DOMAIN</option>
           <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
           <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
+          <option value="DOMAIN-REGEX">DOMAIN-REGEX</option>
+          <option value="GEOSITE">GEOSITE</option>
+          <option value="GEOIP">GEOIP</option>
           <option value="IP-CIDR">IP-CIDR</option>
           <option value="IP-CIDR6">IP-CIDR6</option>
-          <option value="GEOIP">GEOIP</option>
           <option value="SRC-IP-CIDR">SRC-IP-CIDR</option>
           <option value="SRC-PORT">SRC-PORT</option>
           <option value="DST-PORT">DST-PORT</option>
           <option value="PROCESS-NAME">PROCESS-NAME</option>
+          <option value="RULE-SET">RULE-SET</option>
           <option value="MATCH">MATCH</option>
         </select>
-        <input id="rule-payload" placeholder="Payload (e.g., google.com)" style="flex: 2" />
+        <input id="rule-payload" placeholder="Payload (e.g., google.com)" class="grow-2" onkeydown="if(event.key==='Enter')addRule()" />
         <select id="rule-target"></select>
-        <button class="btn btn-primary" onclick="addRule()">Add</button>
+        <select id="rule-position" onchange="onRulePositionChange()">
+          <option value="before-match" selected>Before MATCH</option>
+          <option value="top">Top (#0)</option>
+          <option value="bottom">Bottom</option>
+        </select>
+        <button class="btn btn-primary" onclick="addRule()">Add Rule</button>
       </div>
     </div>
     <div class="card">
-      <h3>Rules (<span id="rules-count">0</span>)</h3>
-      <div class="search-box"><input id="rules-search" placeholder="Filter rules..." oninput="filterRules()" /></div>
-      <div id="rules-list"></div>
+      <div class="card-header">
+        <h2>Rules <span id="rules-count" class="count-pill">0</span></h2>
+        <div class="toolbar">
+          <button class="btn btn-muted btn-sm" onclick="loadRules()">Refresh</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <input id="rules-search" placeholder="Filter rules by type, payload, or target..." oninput="onRulesSearchInput()" />
+      </div>
+      <div id="rules-list" class="rules-frame"></div>
       <div id="rules-empty" class="empty">No rules configured</div>
+      <div id="rules-pagination" class="pager hidden"></div>
     </div>
-  </div>
+  </section>
+
+  <!-- Logs Tab -->
+  <section id="tab-logs" class="tab-panel hidden">
+    <div class="card">
+      <div class="card-header">
+        <h2>Logs <span id="log-status" class="badge badge-off badge-dot">Disconnected</span></h2>
+        <div class="toolbar">
+          <select id="log-level" class="control-sm" onchange="onLogLevelChange()" aria-label="Log level">
+            <option value="debug">debug</option>
+            <option value="info" selected>info</option>
+            <option value="warning">warning</option>
+            <option value="error">error</option>
+          </select>
+          <button id="log-pause-btn" class="btn btn-muted btn-sm" onclick="toggleLogPause()">Pause</button>
+          <button class="btn btn-danger btn-sm" onclick="clearLogs()">Clear</button>
+        </div>
+      </div>
+      <div class="search-box">
+        <input id="log-search" placeholder="Filter log messages or levels..." oninput="renderLogs()" />
+      </div>
+      <div id="log-list" class="log-box"></div>
+      <div id="log-empty" class="empty">Waiting for log entries...</div>
+    </div>
+  </section>
+
+  <!-- DNS Diagnostics Tab -->
+  <section id="tab-dns" class="tab-panel hidden">
+    <div class="card">
+      <div class="card-header">
+        <h2>DNS Query</h2>
+        <div class="toolbar">
+          <button class="btn btn-muted btn-sm" onclick="flushDnsCache()">Flush DNS Cache</button>
+          <button class="btn btn-muted btn-sm" onclick="flushFakeIpCache()">Flush FakeIP Cache</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <input id="dns-name" placeholder="Domain (e.g., example.com)" class="grow-3" onkeydown="if(event.key==='Enter')queryDns()" />
+        <select id="dns-type" class="shrink-type" aria-label="DNS record type">
+          <option value="A" selected>A</option>
+          <option value="AAAA">AAAA</option>
+          <option value="CNAME">CNAME</option>
+          <option value="HTTPS">HTTPS</option>
+          <option value="MX">MX</option>
+          <option value="TXT">TXT</option>
+          <option value="SRV">SRV</option>
+          <option value="NS">NS</option>
+        </select>
+        <button id="dns-query-btn" class="btn btn-primary" onclick="queryDns()">Query</button>
+      </div>
+      <div id="dns-result" class="dns-result-wrap"></div>
+    </div>
+  </section>
 </main>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const API = window.location.origin;
+const PAGE_SIZE = 100;
+const MAX_LOG_ENTRIES = 500;
+const DNS_RCODES = { 0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
+const DNS_TYPES = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 65: 'HTTPS' };
+const ICON_GRIP = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="4" r="1.2"/><circle cx="10.5" cy="4" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12" r="1.2"/><circle cx="10.5" cy="12" r="1.2"/></svg>';
+const ICON_UP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+const ICON_DOWN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>';
+const ICON_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+
+let activeTab = 'overview';
+
+function setHidden(el, hidden) {
+  if (!el || !el.classList) return;
+  if (typeof el.classList.toggle === 'function') {
+    el.classList.toggle('hidden', hidden);
+  } else if (hidden && typeof el.classList.add === 'function') {
+    el.classList.add('hidden');
+  } else if (!hidden && typeof el.classList.remove === 'function') {
+    el.classList.remove('hidden');
+  }
+}
 
 function switchTab(name, btn) {
-  document.querySelectorAll('main > div').forEach(d => d.classList.add('hidden'));
-  document.getElementById('tab-' + name).classList.remove('hidden');
-  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  activeTab = name;
+  document.querySelectorAll('main > .tab-panel').forEach(d => setHidden(d, true));
+  setHidden(document.getElementById('tab-' + name), false);
+  document.querySelectorAll('nav button').forEach(b => b.classList && b.classList.remove && b.classList.remove('active'));
+  if (btn && btn.classList && btn.classList.add) {
+    btn.classList.add('active');
+    if (typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }
+  if (name === 'logs') {
+    connectLogs();
+  } else {
+    disconnectLogs();
+  }
   if (name === 'overview') loadOverview();
   if (name === 'proxies') loadProxySelector();
+  if (name === 'connections') loadConnections();
   if (name === 'subscriptions') loadSubscriptions();
   if (name === 'groups') loadGroups();
   if (name === 'rules') loadRules();
@@ -220,16 +1841,18 @@ function switchTab(name, btn) {
 
 function toast(msg, type) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.className = 'toast toast-' + type + ' show';
-  setTimeout(() => el.classList.remove('show'), 3000);
+  setTimeout(() => { if (el.classList && el.classList.remove) el.classList.remove('show'); }, 3000);
 }
 
 function formatBytes(b) {
-  if (b < 1024) return b + ' B';
-  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
-  return (b / 1073741824).toFixed(2) + ' GB';
+  const n = Number(b) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
 }
 
 function formatTime(ts) {
@@ -244,15 +1867,48 @@ async function api(path, opts) {
   const res = await fetch(API + path, { headers, ...opts });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || res.statusText);
+    let msg = text || res.statusText;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.message) msg = parsed.message;
+    } catch (_) {}
+    throw new Error(msg);
   }
   if (res.status === 204) return null;
   return res.json();
 }
 
-function esc(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function esc(s) {
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
 
 // ── Overview ─────────────────────────────────────────────────────
+
+let currentTunEnabled = false;
+
+function readTunEnabled(cfg) {
+  if (!cfg) return false;
+  if (typeof cfg['tun-enable'] === 'boolean') return cfg['tun-enable'];
+  if (cfg.tun && typeof cfg.tun.enable === 'boolean') return cfg.tun.enable;
+  return Boolean(cfg['tun-enabled']);
+}
+
+function renderTunControl(enabled) {
+  currentTunEnabled = enabled;
+  const status = document.getElementById('tun-status');
+  const btn = document.getElementById('tun-toggle');
+  if (status) {
+    status.textContent = enabled ? 'Enabled' : 'Disabled';
+  }
+  if (btn) {
+    btn.className = 'tun-switch' + (enabled ? ' is-on' : '');
+    if (typeof btn.setAttribute === 'function') {
+      btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    }
+    btn.title = enabled ? 'Disable TUN' : 'Enable TUN';
+  }
+}
 
 async function loadOverview() {
   try {
@@ -260,20 +1916,27 @@ async function loadOverview() {
     document.querySelectorAll('#mode-selector button').forEach(b => {
       b.classList.toggle('active', b.textContent.toLowerCase() === cfg.mode);
     });
-    document.getElementById('stat-connections').textContent = conns.connections.length;
-    // Listeners
+    const list = (conns && Array.isArray(conns.connections)) ? conns.connections : [];
+    document.getElementById('stat-connections').textContent = list.length;
+    const memEl = document.getElementById('stat-memory');
+    if (memEl) memEl.textContent = formatBytes((conns && conns.memory) || 0);
+
+    const tunEnabled = readTunEnabled(cfg);
+    renderTunControl(tunEnabled);
+
     const li = document.getElementById('listeners-info');
-    li.innerHTML = '';
     const ports = [];
-    if (cfg['mixed-port']) ports.push({label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port']});
-    if (cfg['socks-port']) ports.push({label: 'SOCKS', value: cfg['socks-port']});
-    if (cfg['port']) ports.push({label: 'HTTP', value: cfg['port']});
-    if (cfg['external-controller']) ports.push({label: 'API', value: cfg['external-controller']});
-    if (cfg['tun-enabled']) ports.push({label: 'TUN', value: 'enabled'});
-    if (ports.length === 0) ports.push({label: 'Listeners', value: 'none'});
-    for (const p of ports) {
-      li.innerHTML += `<div class="stat-box"><div class="value" style="font-size:20px">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`;
-    }
+    if (cfg['mixed-port']) ports.push({ label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port'] });
+    if (cfg['socks-port']) ports.push({ label: 'SOCKS', value: cfg['socks-port'] });
+    if (cfg['port']) ports.push({ label: 'HTTP', value: cfg['port'] });
+    if (cfg['redir-port']) ports.push({ label: 'Redir', value: cfg['redir-port'] });
+    if (cfg['tproxy-port']) ports.push({ label: 'TProxy', value: cfg['tproxy-port'] });
+    if (cfg['external-controller']) ports.push({ label: 'API', value: cfg['external-controller'] });
+    if (tunEnabled) ports.push({ label: 'TUN', value: 'enabled' });
+    if (ports.length === 0) ports.push({ label: 'Listeners', value: 'none' });
+    li.innerHTML = ports.map(p =>
+      `<div class="stat-box listener-tile"><div class="value">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`
+    ).join('');
   } catch (e) { toast('Failed to load overview: ' + e.message, 'error'); }
 }
 
@@ -284,6 +1947,21 @@ async function setMode(mode) {
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
+async function toggleTun() {
+  const btn = document.getElementById('tun-toggle');
+  const next = !currentTunEnabled;
+  if (btn) btn.disabled = true;
+  try {
+    await api('/configs', { method: 'PATCH', body: JSON.stringify({ tun: { enable: next } }) });
+    toast(next ? 'TUN enabled' : 'TUN disabled', 'success');
+  } catch (e) {
+    toast('TUN toggle failed: ' + e.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+    await loadOverview();
+  }
+}
+
 // ── Proxies Tab (selector switching) ─────────────────────────────
 
 async function loadProxySelector() {
@@ -292,7 +1970,7 @@ async function loadProxySelector() {
     const container = document.getElementById('proxy-groups-selector');
     const empty = document.getElementById('proxy-selector-empty');
     container.innerHTML = '';
-    empty.classList.toggle('hidden', groups.length > 0);
+    setHidden(empty, groups.length > 0);
 
     for (const g of groups) {
       const card = document.createElement('div');
@@ -300,8 +1978,8 @@ async function loadProxySelector() {
       const badgeClass = g.type === 'select' ? 'select' : g.type === 'url-test' ? 'url-test' : 'fallback';
       const isSelector = g.type === 'select';
 
-      let header = `<div class="group-header"><strong>${esc(g.name)}</strong> <span class="badge badge-${badgeClass}">${esc(g.type)}</span>`;
-      if (isSelector && g.now) header += ` <span style="color:#8899aa;font-size:12px">current: ${esc(g.now)}</span>`;
+      let header = `<div class="group-header"><div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(g.type)}</span></div>`;
+      if (isSelector && g.now) header += `<span class="group-now">current: ${esc(g.now)}</span>`;
       header += '</div>';
 
       let grid = '<div class="proxy-grid">';
@@ -327,12 +2005,122 @@ async function loadProxySelector() {
 async function selectInGroup(group, proxy, el) {
   try {
     await api(`/api/proxy-groups/${encodeURIComponent(group)}/select`, { method: 'PUT', body: JSON.stringify({ name: proxy }) });
-    // Update UI
     const card = el.closest('.group-card');
     card.querySelectorAll('.proxy-item').forEach(i => i.classList.remove('selected'));
     el.classList.add('selected');
-    const currentSpan = card.querySelector('.group-header span[style]');
+    const currentSpan = card.querySelector('.group-now');
     if (currentSpan) currentSpan.textContent = 'current: ' + proxy;
+  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+// ── Connections Tab ──────────────────────────────────────────────
+
+let currentConnections = [];
+let filteredConnections = [];
+let connPage = 1;
+let connSearchTimer = null;
+
+function formatConnTarget(meta) {
+  if (!meta) return '-';
+  const host = meta.host || meta.destinationIP || '-';
+  const port = meta.destinationPort ? ':' + meta.destinationPort : '';
+  if (port && host.includes(':') && !host.startsWith('[')) {
+    return `[${host}]${port}`;
+  }
+  return host + port;
+}
+
+async function loadConnections(opts = {}) {
+  try {
+    const data = await api('/connections');
+    const list = (data && Array.isArray(data.connections)) ? data.connections : [];
+    currentConnections = list.map(c => {
+      const target = formatConnTarget(c.metadata);
+      const chains = Array.isArray(c.chains) ? c.chains.join(' -> ') : '';
+      const rule = c.rule ? (c.rulePayload ? `${c.rule},${c.rulePayload}` : c.rule) : '-';
+      const net = c.metadata ? [c.metadata.network, c.metadata.type].filter(Boolean).join(' · ') : '-';
+      const proc = (c.metadata && c.metadata.process) || '';
+      const src = (c.metadata && c.metadata.sourceIP) || '';
+      return {
+        raw: c,
+        id: c.id || '',
+        target,
+        chains,
+        rule,
+        net,
+        proc,
+        search: `${target} ${src} ${net} ${rule} ${chains} ${proc}`.toLowerCase(),
+      };
+    });
+    const countEl = document.getElementById('conn-count');
+    if (countEl) countEl.textContent = currentConnections.length;
+    const totalsEl = document.getElementById('conn-totals');
+    if (totalsEl) {
+      totalsEl.textContent = `↑ ${formatBytes((data && data.uploadTotal) || 0)} · ↓ ${formatBytes((data && data.downloadTotal) || 0)} · Mem ${formatBytes((data && data.memory) || 0)}`;
+    }
+    applyConnFilter(false);
+  } catch (e) {
+    if (!opts.silent) toast('Failed to load connections: ' + e.message, 'error');
+  }
+}
+
+function onConnSearchInput() {
+  clearTimeout(connSearchTimer);
+  connSearchTimer = setTimeout(() => applyConnFilter(true), 150);
+}
+
+function applyConnFilter(resetPage) {
+  const searchEl = document.getElementById('conn-search');
+  const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  filteredConnections = q ? currentConnections.filter(c => c.search.includes(q)) : currentConnections;
+  const totalPages = Math.max(1, Math.ceil(filteredConnections.length / PAGE_SIZE));
+  connPage = resetPage ? 1 : Math.min(connPage, totalPages);
+  renderConnectionsPage();
+}
+
+function renderConnectionsPage() {
+  const tbody = document.getElementById('conn-list');
+  const empty = document.getElementById('conn-empty');
+  const pager = document.getElementById('conn-pagination');
+  if (!tbody) return;
+  const total = filteredConnections.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const start = (connPage - 1) * PAGE_SIZE;
+  const slice = filteredConnections.slice(start, start + PAGE_SIZE);
+
+  tbody.innerHTML = slice.map(c => {
+    const sub = c.proc ? `<div class="subline">${esc(c.proc)}</div>` : '';
+    const traffic = `↑ ${formatBytes(c.raw.upload)} / ↓ ${formatBytes(c.raw.download)}`;
+    return `<tr><td class="mono cell-primary" data-label="Target">${esc(c.target)}${sub}</td><td class="muted" data-label="Network">${esc(c.net)}</td><td class="mono" data-label="Rule">${esc(c.rule)}</td><td data-label="Chain">${esc(c.chains)}</td><td class="mono" data-label="Traffic">${esc(traffic)}</td><td class="cell-action-row" data-label="Action"><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">Close</button></td></tr>`;
+  }).join('');
+
+  setHidden(empty, total > 0);
+  if (pager) {
+    if (total > PAGE_SIZE) {
+      setHidden(pager, false);
+      pager.innerHTML = `<span>Showing ${start + 1}-${start + slice.length} of ${total}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-conn-page="${connPage - 1}"${connPage <= 1 ? ' disabled' : ''}>Prev</button><span class="pager-label">Page ${connPage} / ${totalPages}</span><button class="btn btn-muted btn-sm" data-conn-page="${connPage + 1}"${connPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+    } else {
+      setHidden(pager, true);
+      pager.innerHTML = '';
+    }
+  }
+}
+
+async function closeConnection(id) {
+  if (!id) return;
+  try {
+    await api(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Connection closed', 'success');
+    await loadConnections();
+  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+async function closeAllConnections() {
+  if (typeof confirm === 'function' && !confirm('Close all active connections?')) return;
+  try {
+    await api('/connections', { method: 'DELETE' });
+    toast('All connections closed', 'success');
+    await loadConnections();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
@@ -344,10 +2132,10 @@ async function loadSubscriptions() {
     const tbody = document.getElementById('sub-list');
     const empty = document.getElementById('sub-empty');
     tbody.innerHTML = '';
-    empty.classList.toggle('hidden', subs.length > 0);
+    setHidden(empty, subs.length > 0);
     for (const s of subs) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>${esc(s.name)}</td><td style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.url)}">${esc(s.url)}</td><td>${s.proxy_count}</td><td>${s.group_count}</td><td>${s.rule_count}</td><td>${formatTime(s.last_updated)}</td><td><button class="btn btn-primary btn-sm" data-action="refresh">Refresh</button> <button class="btn btn-danger btn-sm" data-action="delete">Delete</button></td>`;
+      tr.innerHTML = `<td class="cell-primary" data-label="Name">${esc(s.name)}</td><td class="cell-url mono" data-label="URL" title="${esc(s.url)}">${esc(s.url)}</td><td class="cell-num" data-label="Proxies">${s.proxy_count}</td><td class="cell-num" data-label="Groups">${s.group_count}</td><td class="cell-num" data-label="Rules">${s.rule_count}</td><td class="muted" data-label="Updated">${formatTime(s.last_updated)}</td><td class="cell-action-row" data-label="Actions"><span class="cell-actions"><button class="btn btn-muted btn-sm" data-action="refresh">Refresh</button><button class="btn btn-danger btn-sm" data-action="delete">Delete</button></span></td>`;
       tr.querySelector('[data-action="refresh"]').addEventListener('click', () => refreshSub(s.name));
       tr.querySelector('[data-action="delete"]').addEventListener('click', () => deleteSub(s.name));
       tbody.appendChild(tr);
@@ -405,12 +2193,12 @@ async function loadGroups() {
     const container = document.getElementById('group-list');
     const empty = document.getElementById('group-empty');
     container.innerHTML = '';
-    empty.classList.toggle('hidden', groups.length > 0);
+    setHidden(empty, groups.length > 0);
     for (const g of groups) {
       const div = document.createElement('div');
-      div.className = 'card';
+      div.className = 'group-crud-row';
       const badgeClass = g.type === 'select' ? 'select' : g.type === 'url-test' ? 'url-test' : 'fallback';
-      div.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>${esc(g.name)}</strong> <span class="badge badge-${badgeClass}">${esc(g.type)}</span> <span style="color:#8899aa;font-size:12px">${g.proxies.length} members</span></div><button class="btn btn-danger btn-sm" data-delete-group="${esc(g.name)}">Delete</button></div>`;
+      div.innerHTML = `<div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(g.type)}</span><span class="muted cell-num">${g.proxies.length} members</span></div><button class="btn btn-danger btn-sm" data-delete-group="${esc(g.name)}">Delete</button>`;
       div.querySelector('[data-delete-group]').addEventListener('click', () => deleteGroup(g.name));
       container.appendChild(div);
     }
@@ -445,70 +2233,145 @@ async function deleteGroup(name) {
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
-// ── Rules ────────────────────────────────────────────────────────
+// ── Rules (paginated window + before-match insertion) ────────────
 
 let currentRules = [];
+let filteredRules = [];
+let rulesPage = 1;
+let rulesSearchTimer = null;
+let rulePositionUserPinned = false;
+let dragIdx = null;
 
 function updateRuleTargets() {
   const sel = document.getElementById('rule-target');
+  if (!sel) return;
+  const prev = sel.value;
   sel.innerHTML = '';
-  const targets = ['DIRECT', 'REJECT', 'REJECT-DROP', ...allProxyNames.filter(n => !['DIRECT','REJECT','REJECT-DROP'].includes(n))];
+  const targets = ['DIRECT', 'REJECT', 'REJECT-DROP', ...allProxyNames.filter(n => !['DIRECT', 'REJECT', 'REJECT-DROP'].includes(n))];
   for (const t of targets) {
     const opt = document.createElement('option');
     opt.value = t; opt.textContent = t;
     sel.appendChild(opt);
+  }
+  sel.value = prev && targets.includes(prev) ? prev : targets[0];
+}
+
+function onRulePositionChange() {
+  rulePositionUserPinned = true;
+}
+
+function onRuleTypeChange() {
+  const typeEl = document.getElementById('rule-type');
+  const payloadEl = document.getElementById('rule-payload');
+  const posEl = document.getElementById('rule-position');
+  const isMatch = typeEl && typeEl.value === 'MATCH';
+  if (payloadEl) {
+    payloadEl.disabled = isMatch;
+    if (isMatch) payloadEl.value = '';
+  }
+  if (posEl && !rulePositionUserPinned) {
+    posEl.value = isMatch ? 'bottom' : 'before-match';
   }
 }
 
 async function loadRules() {
   try {
     const data = await api('/rules');
-    currentRules = data.rules;
+    const rawRules = (data && Array.isArray(data.rules)) ? data.rules : [];
+    currentRules = rawRules.map((r, i) => {
+      const idx = typeof r.index === 'number' ? r.index : i;
+      const text = `${r.type},${r.payload}${r.payload ? ',' : ''}${r.proxy}`;
+      const extra = r.extra || {};
+      return {
+        index: idx,
+        text,
+        search: text.toLowerCase(),
+        size: r.size || 0,
+        disabled: Boolean(extra.disabled),
+        hits: extra.hit_count || 0,
+      };
+    });
     document.getElementById('rules-count').textContent = currentRules.length;
-    document.getElementById('rules-search').value = '';
-    renderRules();
+    applyRulesFilter(false);
     if (allProxyNames.length === 0) {
       const proxies = await api('/proxies');
-      allProxyNames = Object.keys(proxies.proxies).sort();
+      allProxyNames = Object.keys((proxies && proxies.proxies) || {}).sort();
       updateRuleTargets();
     }
   } catch (e) { toast('Failed to load rules: ' + e.message, 'error'); }
 }
 
-let dragIdx = null;
-
-function renderRules(filter) {
-  const container = document.getElementById('rules-list');
-  const empty = document.getElementById('rules-empty');
-  container.innerHTML = '';
-  const lf = (filter || '').toLowerCase();
-  let shown = 0;
-  currentRules.forEach((r, i) => {
-    const text = `${r.type},${r.payload}${r.payload ? ',' : ''}${r.proxy}`;
-    if (lf && !text.toLowerCase().includes(lf)) return;
-    shown++;
-    const div = document.createElement('div');
-    div.className = 'rule-row';
-    div.draggable = true;
-    div.dataset.idx = i;
-    div.addEventListener('dragstart', e => { dragIdx = i; e.dataTransfer.effectAllowed = 'move'; div.style.opacity = '0.5'; });
-    div.addEventListener('dragend', () => { div.style.opacity = '1'; });
-    div.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; });
-    div.addEventListener('drop', e => { e.preventDefault(); if (dragIdx !== null && dragIdx !== i) reorderRule(dragIdx, i); dragIdx = null; });
-    div.innerHTML = `<span class="grip">&#x2807;</span><span class="rule-idx">#${i}</span><span class="rule-text">${esc(text)}</span><button class="btn btn-danger btn-sm" onclick="deleteRule(${i})">&#x2715;</button>`;
-    container.appendChild(div);
-  });
-  empty.classList.toggle('hidden', shown > 0);
+function onRulesSearchInput() {
+  clearTimeout(rulesSearchTimer);
+  rulesSearchTimer = setTimeout(() => applyRulesFilter(true), 150);
 }
 
-function filterRules() {
-  renderRules(document.getElementById('rules-search').value);
+function applyRulesFilter(resetPage) {
+  const searchEl = document.getElementById('rules-search');
+  const lf = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  filteredRules = lf ? currentRules.filter(r => r.search.includes(lf)) : currentRules;
+  const totalPages = Math.max(1, Math.ceil(filteredRules.length / PAGE_SIZE));
+  rulesPage = resetPage ? 1 : Math.min(rulesPage, totalPages);
+  renderRulesPage();
+}
+
+function setRulesPage(page) {
+  const totalPages = Math.max(1, Math.ceil(filteredRules.length / PAGE_SIZE));
+  const next = Math.max(1, Math.min(totalPages, parseInt(page, 10) || 1));
+  if (next === rulesPage && document.getElementById('rules-list').innerHTML) {
+    const jump = document.getElementById('rules-page-jump');
+    if (jump) jump.value = String(rulesPage);
+    return;
+  }
+  rulesPage = next;
+  renderRulesPage();
+}
+
+function renderRulesPage() {
+  const container = document.getElementById('rules-list');
+  const empty = document.getElementById('rules-empty');
+  const pager = document.getElementById('rules-pagination');
+  if (!container) return;
+
+  const total = filteredRules.length;
+  const totalRules = currentRules.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const start = (rulesPage - 1) * PAGE_SIZE;
+  const slice = filteredRules.slice(start, start + PAGE_SIZE);
+  const lastIdx = totalRules - 1;
+
+  container.innerHTML = slice.map(r => {
+    const metaParts = [];
+    if (r.hits > 0) metaParts.push(`${r.hits} hits`);
+    if (r.disabled) metaParts.push('disabled');
+    const meta = metaParts.length ? `<span class="rule-meta">${esc(metaParts.join(' · '))}</span>` : '';
+    const disTop = r.index <= 0 ? ' disabled' : '';
+    const disDown = r.index >= lastIdx ? ' disabled' : '';
+    return `<div class="rule-row${r.disabled ? ' disabled' : ''}" draggable="true" data-idx="${r.index}"><span class="grip">${ICON_GRIP}</span><span class="rule-idx">#${r.index}</span><span class="rule-text" title="${esc(r.text)}">${esc(r.text)}</span>${meta}<span class="rule-actions"><button class="btn btn-muted btn-sm" data-rule-action="top" data-idx="${r.index}" title="Move to top"${disTop}>Top</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="up" data-idx="${r.index}" title="Move up" aria-label="Move up"${disTop}>${ICON_UP}</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="down" data-idx="${r.index}" title="Move down" aria-label="Move down"${disDown}>${ICON_DOWN}</button><button class="btn btn-danger btn-sm btn-icon" data-rule-action="delete" data-idx="${r.index}" title="Delete" aria-label="Delete rule">${ICON_CLOSE}</button></span></div>`;
+  }).join('');
+
+  setHidden(empty, total > 0);
+  if (pager) {
+    if (total > PAGE_SIZE) {
+      setHidden(pager, false);
+      const countText = total === totalRules
+        ? `Showing ${start + 1}-${start + slice.length} of ${total}`
+        : `Showing ${start + 1}-${start + slice.length} of ${total} (filtered from ${totalRules})`;
+      pager.innerHTML = `<span>${esc(countText)}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage - 1}"${rulesPage <= 1 ? ' disabled' : ''}>Prev</button><span class="pager-label">Page ${rulesPage} / ${totalPages}</span><input id="rules-page-jump" type="number" min="1" max="${totalPages}" value="${rulesPage}" aria-label="Jump to page" /><button class="btn btn-muted btn-sm" data-rules-jump="1">Go</button><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage + 1}"${rulesPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+    } else {
+      setHidden(pager, true);
+      pager.innerHTML = '';
+    }
+  }
 }
 
 async function addRule() {
   const type = document.getElementById('rule-type').value;
   const payload = document.getElementById('rule-payload').value.trim();
   const target = document.getElementById('rule-target').value;
+  const posEl = document.getElementById('rule-position');
+  const position = (posEl && posEl.value) || (type === 'MATCH' ? 'bottom' : 'before-match');
+  if (!target) return toast('Target required', 'error');
   let ruleStr;
   if (type === 'MATCH') {
     ruleStr = `MATCH,${target}`;
@@ -517,12 +2380,15 @@ async function addRule() {
     ruleStr = `${type},${payload},${target}`;
   }
   try {
-    // Appended to the config's own rule lines: rebuilding them from
-    // GET /rules would lose flags, logic payloads and dropped lines.
-    await api('/rules/append', { method: 'POST', body: JSON.stringify({ rule: ruleStr }) });
-    toast('Rule added', 'success');
+    await api('/rules/append', {
+      method: 'POST',
+      body: JSON.stringify({ rule: ruleStr, position }),
+    });
+    const where = position === 'top' ? 'at top' : position === 'before-match' ? 'before MATCH' : 'at bottom';
+    toast(`Rule added (${where})`, 'success');
     document.getElementById('rule-payload').value = '';
-    loadRules();
+    if (position === 'top') rulesPage = 1;
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
@@ -530,15 +2396,191 @@ async function deleteRule(idx) {
   try {
     await api(`/rules/${idx}`, { method: 'DELETE' });
     toast('Rule deleted', 'success');
-    loadRules();
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
 
 async function reorderRule(from, to) {
+  if (from === to || from < 0 || to < 0 || to >= currentRules.length) return;
   try {
     await api('/rules/reorder', { method: 'POST', body: JSON.stringify({ from, to }) });
-    loadRules();
+    await loadRules();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+// ── Logs Tab (live WebSocket stream) ─────────────────────────────
+
+let logsSocket = null;
+let logsConnected = false;
+let logsReconnect = null;
+let logEntries = [];
+let logsPaused = false;
+
+function setLogStatus(text, badgeClass) {
+  const el = document.getElementById('log-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'badge badge-dot ' + badgeClass;
+}
+
+function disconnectLogs() {
+  clearTimeout(logsReconnect);
+  logsReconnect = null;
+  logsConnected = false;
+  if (logsSocket) {
+    logsSocket.onopen = null;
+    logsSocket.onclose = null;
+    logsSocket.onmessage = null;
+    logsSocket.close();
+    logsSocket = null;
+  }
+  setLogStatus('Disconnected', 'badge-off');
+}
+
+function connectLogs() {
+  clearTimeout(logsReconnect);
+  logsReconnect = null;
+  logsConnected = false;
+  if (logsSocket) {
+    logsSocket.onopen = null;
+    logsSocket.onclose = null;
+    logsSocket.onmessage = null;
+    logsSocket.close();
+  }
+  const levelEl = document.getElementById('log-level');
+  const level = (levelEl && levelEl.value) || 'info';
+  const url = new URL('/logs', API);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('level', level);
+  url.searchParams.set('format', 'structured');
+  const secret = localStorage.getItem('meow-secret') || '';
+  if (secret) url.searchParams.set('token', secret);
+  const socket = new WebSocket(url);
+  logsSocket = socket;
+  setLogStatus('Connecting...', 'badge-off');
+  socket.onopen = () => {
+    if (socket !== logsSocket) return;
+    logsConnected = true;
+    setLogStatus(logsPaused ? 'Paused' : 'Live', logsPaused ? 'badge-warn' : 'badge-on');
+  };
+  socket.onmessage = event => {
+    if (socket !== logsSocket || logsPaused) return;
+    try {
+      const entry = JSON.parse(event.data);
+      const lvl = (entry.level || entry.type || 'info').toLowerCase();
+      logEntries.push({
+        time: entry.time || '',
+        level: lvl,
+        message: entry.message !== undefined ? entry.message : (entry.payload || ''),
+      });
+      if (logEntries.length > MAX_LOG_ENTRIES) {
+        logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+      }
+      renderLogs();
+    } catch (e) { console.error('Invalid log entry', e); }
+  };
+  socket.onclose = () => {
+    if (socket !== logsSocket) return;
+    logsConnected = false;
+    setLogStatus('Disconnected', 'badge-off');
+    if (activeTab === 'logs') {
+      logsReconnect = setTimeout(connectLogs, 2000);
+    }
+  };
+}
+
+function logBadgeClass(level) {
+  if (level === 'error') return 'badge-error';
+  if (level === 'warn' || level === 'warning') return 'badge-warn';
+  if (level === 'debug') return 'badge-debug';
+  return 'badge-info';
+}
+
+function renderLogs() {
+  const list = document.getElementById('log-list');
+  const empty = document.getElementById('log-empty');
+  if (!list) return;
+  const searchEl = document.getElementById('log-search');
+  const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
+  const visible = q
+    ? logEntries.filter(e => e.message.toLowerCase().includes(q) || e.level.includes(q))
+    : logEntries;
+  list.innerHTML = visible.map(e =>
+    `<div class="log-row"><span class="log-time">${esc(e.time)}</span><span class="badge ${logBadgeClass(e.level)}">${esc(e.level)}</span><span class="log-msg">${esc(e.message)}</span></div>`
+  ).join('');
+  setHidden(empty, visible.length > 0);
+}
+
+function onLogLevelChange() {
+  if (activeTab === 'logs') connectLogs();
+}
+
+function toggleLogPause() {
+  logsPaused = !logsPaused;
+  const btn = document.getElementById('log-pause-btn');
+  if (btn) btn.textContent = logsPaused ? 'Resume' : 'Pause';
+  if (logsConnected) {
+    setLogStatus(logsPaused ? 'Paused' : 'Live', logsPaused ? 'badge-warn' : 'badge-on');
+  }
+}
+
+function clearLogs() {
+  logEntries = [];
+  renderLogs();
+}
+
+// ── DNS Diagnostics Tab ──────────────────────────────────────────
+
+async function queryDns() {
+  const nameEl = document.getElementById('dns-name');
+  const typeEl = document.getElementById('dns-type');
+  const out = document.getElementById('dns-result');
+  const btn = document.getElementById('dns-query-btn');
+  const name = ((nameEl && nameEl.value) || '').trim();
+  const qtype = (typeEl && typeEl.value) || 'A';
+  if (!name) return toast('Domain name required', 'error');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(qtype)}`);
+    const statusText = DNS_RCODES[res.Status] || `RCODE ${res.Status}`;
+    const sections = [
+      ['Answer', res.Answer || []],
+      ['Authority', res.Authority || []],
+      ['Additional', res.Additional || []],
+    ];
+    const rows = [];
+    for (const [sec, items] of sections) {
+      for (const r of items) {
+        const typeLabel = DNS_TYPES[r.type] || String(r.type);
+        rows.push(`<tr><td data-label="Section">${esc(sec)}</td><td class="mono cell-primary" data-label="Name">${esc(r.name)}</td><td data-label="Type">${esc(typeLabel)}</td><td class="mono" data-label="TTL">${esc(r.TTL)}</td><td class="mono" data-label="Data">${esc(r.data)}</td></tr>`);
+      }
+    }
+    const table = rows.length
+      ? `<div class="table-wrap"><table class="responsive-cards"><thead><tr><th>Section</th><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+      : '<div class="empty">No records returned</div>';
+    if (out) {
+      out.innerHTML = `<div class="dns-summary">Status: <strong>${esc(statusText)}</strong> · Query: <span class="mono">${esc(name)} (${esc(qtype)})</span></div>${table}`;
+    }
+  } catch (e) {
+    if (out) out.innerHTML = `<div class="dns-error">${esc(e.message)}</div>`;
+    toast('DNS query failed: ' + e.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function flushDnsCache() {
+  try {
+    await api('/cache/dns/flush', { method: 'POST' });
+    toast('DNS cache flushed', 'success');
+  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
+}
+
+async function flushFakeIpCache() {
+  try {
+    await api('/cache/fakeip/flush', { method: 'POST' });
+    toast('FakeIP cache flushed', 'success');
+  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
 }
 
 // ── Save Config ──────────────────────────────────────────────────
@@ -549,6 +2591,92 @@ async function saveConfig() {
     toast('Config saved to disk', 'success');
   } catch (e) { toast('Save failed: ' + e.message, 'error'); }
 }
+
+// ── Event Delegation (Rules & Connections) ───────────────────────
+
+const rulesListEl = document.getElementById('rules-list');
+if (rulesListEl && rulesListEl.addEventListener) {
+  rulesListEl.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-rule-action]') : null;
+    if (!btn || btn.disabled) return;
+    const idx = parseInt(btn.dataset.idx, 10);
+    if (Number.isNaN(idx)) return;
+    const action = btn.dataset.ruleAction;
+    if (action === 'delete') deleteRule(idx);
+    else if (action === 'top') reorderRule(idx, 0);
+    else if (action === 'up') reorderRule(idx, idx - 1);
+    else if (action === 'down') reorderRule(idx, idx + 1);
+  });
+  rulesListEl.addEventListener('dragstart', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (!row) return;
+    dragIdx = parseInt(row.dataset.idx, 10);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    row.style.opacity = '0.5';
+  });
+  rulesListEl.addEventListener('dragend', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (row) row.style.opacity = '1';
+  });
+  rulesListEl.addEventListener('dragover', e => {
+    if (e.target && e.target.closest && e.target.closest('.rule-row')) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    }
+  });
+  rulesListEl.addEventListener('drop', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.rule-row') : null;
+    if (!row) return;
+    e.preventDefault();
+    const targetIdx = parseInt(row.dataset.idx, 10);
+    if (dragIdx !== null && !Number.isNaN(targetIdx) && dragIdx !== targetIdx) {
+      reorderRule(dragIdx, targetIdx);
+    }
+    dragIdx = null;
+  });
+}
+
+const rulesPagerEl = document.getElementById('rules-pagination');
+if (rulesPagerEl && rulesPagerEl.addEventListener) {
+  rulesPagerEl.addEventListener('click', e => {
+    const pageBtn = e.target && e.target.closest ? e.target.closest('[data-rules-page]') : null;
+    if (pageBtn && !pageBtn.disabled) {
+      setRulesPage(pageBtn.dataset.rulesPage);
+      return;
+    }
+    const jumpBtn = e.target && e.target.closest ? e.target.closest('[data-rules-jump]') : null;
+    if (jumpBtn) {
+      const input = document.getElementById('rules-page-jump');
+      if (input) setRulesPage(input.value);
+    }
+  });
+  rulesPagerEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'rules-page-jump') {
+      setRulesPage(e.target.value);
+    }
+  });
+}
+
+const connListEl = document.getElementById('conn-list');
+if (connListEl && connListEl.addEventListener) {
+  connListEl.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-close-conn]') : null;
+    if (btn) closeConnection(btn.dataset.closeConn);
+  });
+}
+
+const connPagerEl = document.getElementById('conn-pagination');
+if (connPagerEl && connPagerEl.addEventListener) {
+  connPagerEl.addEventListener('click', e => {
+    const pageBtn = e.target && e.target.closest ? e.target.closest('[data-conn-page]') : null;
+    if (pageBtn && !pageBtn.disabled) {
+      connPage = parseInt(pageBtn.dataset.connPage, 10) || 1;
+      renderConnectionsPage();
+    }
+  });
+}
+
+// ── WebSocket: /traffic ──────────────────────────────────────────
 
 // /traffic is a continuous stream, not a finite JSON response. Keep one
 // WebSocket open and update counters as samples arrive.
@@ -584,8 +2712,12 @@ window.addEventListener('pagehide', () => {
     trafficSocket.onclose = null;
     trafficSocket.close();
   }
+  disconnectLogs();
 });
-window.addEventListener('pageshow', () => connectTraffic());
+window.addEventListener('pageshow', () => {
+  connectTraffic();
+  if (activeTab === 'logs') connectLogs();
+});
 
 // ── Init ─────────────────────────────────────────────────────────
 
@@ -603,16 +2735,28 @@ secretInput.value = localStorage.getItem('meow-secret') || '';
 secretInput.addEventListener('change', e => {
   localStorage.setItem('meow-secret', e.target.value);
   connectTraffic();
-  loadOverview();
+  if (activeTab === 'overview') loadOverview();
+  else if (activeTab === 'proxies') loadProxySelector();
+  else if (activeTab === 'connections') loadConnections();
+  else if (activeTab === 'rules') loadRules();
+  else if (activeTab === 'logs') connectLogs();
+  else if (activeTab === 'subscriptions') loadSubscriptions();
+  else if (activeTab === 'groups') loadGroups();
 });
 
+updateRuleTargets();
 loadOverview();
 setInterval(async () => {
-  if (!document.getElementById('tab-overview').classList.contains('hidden')) {
+  if (activeTab === 'overview') {
     try {
       const conns = await api('/connections');
-      document.getElementById('stat-connections').textContent = conns.connections.length;
+      const list = (conns && Array.isArray(conns.connections)) ? conns.connections : [];
+      document.getElementById('stat-connections').textContent = list.length;
+      const memEl = document.getElementById('stat-memory');
+      if (memEl) memEl.textContent = formatBytes((conns && conns.memory) || 0);
     } catch (e) {}
+  } else if (activeTab === 'connections') {
+    loadConnections({ silent: true });
   }
 }, 2000);
 </script>
