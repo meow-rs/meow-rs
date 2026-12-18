@@ -10,11 +10,11 @@
 
 use crate::routes::AppState;
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,25 +45,40 @@ pub(crate) fn mount_routes(
     };
 
     let serve_dir = ServeDir::new(&cfg.root);
+    let root_cfg = cfg.clone();
     let index_serve_dir = serve_dir.clone();
-    let index_cfg = cfg;
+    let index_cfg = cfg.clone();
+    let asset_cfg = cfg;
     router
-        .route("/ui", get(redirect_root))
+        .route(
+            "/ui",
+            get(move |req: Request| redirect_root(root_cfg.clone(), req)),
+        )
         .route(
             "/ui/",
             get(move |req: Request| serve_index(index_cfg.clone(), index_serve_dir.clone(), req)),
         )
         .route(
             "/ui/{*rest}",
-            get(move |req: Request| serve_asset(serve_dir.clone(), req)),
+            get(move |req: Request| serve_asset(asset_cfg.clone(), serve_dir.clone(), req)),
         )
 }
 
-async fn redirect_root(req: Request) -> Response {
+async fn external_root_exists(root: &Path) -> bool {
+    tokio::fs::metadata(root).await.is_ok_and(|m| m.is_dir())
+}
+
+async fn redirect_root(cfg: ExternalUiConfig, req: Request) -> Response {
+    if !external_root_exists(&cfg.root).await {
+        return crate::ui::serve_ui().await.into_response();
+    }
     redirect_response("/ui/", req.uri().query())
 }
 
 async fn serve_index(cfg: ExternalUiConfig, serve_dir: ServeDir, mut req: Request) -> Response {
+    if !external_root_exists(&cfg.root).await {
+        return crate::ui::serve_ui().await.into_response();
+    }
     let orig_query = req.uri().query().map(str::to_owned);
     *req.uri_mut() = strip_ui_prefix(req.uri());
 
@@ -86,13 +101,231 @@ async fn serve_index(cfg: ExternalUiConfig, serve_dir: ServeDir, mut req: Reques
     render_directory_index(&cfg.root).await
 }
 
-async fn serve_asset(serve_dir: ServeDir, mut req: Request) -> Response {
+async fn serve_asset(cfg: ExternalUiConfig, serve_dir: ServeDir, mut req: Request) -> Response {
+    if !external_root_exists(&cfg.root).await {
+        return crate::ui::serve_ui().await.into_response();
+    }
     let orig_query = req.uri().query().map(str::to_owned);
     *req.uri_mut() = strip_ui_prefix(req.uri());
 
     let mut resp = serve_dir_response(serve_dir, req).await;
     rewrite_servedir_redirect(&mut resp, orig_query.as_deref());
     resp
+}
+
+/// Resolve the outbound proxy (if any) that should carry an external-UI
+/// download according to the live tunnel's routing rules and mode.
+///
+/// Returns `Ok(None)` for direct egress, `Ok(Some((proxy, route)))` when a
+/// proxy/group should carry the request (callers must keep `route` alive until
+/// the fetch finishes so `dialer-proxy` lookups stay valid across reloads), or
+/// an error when the URL is invalid or blocked by a reject rule.
+#[cfg(all(
+    feature = "external-ui-download",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+pub async fn resolve_download_proxy(
+    tunnel: &meow_tunnel::Tunnel,
+    url: &str,
+) -> anyhow::Result<
+    Option<(
+        Arc<dyn meow_common::adapter::Proxy>,
+        Arc<meow_tunnel::tunnel::RouteTable>,
+    )>,
+> {
+    use meow_common::metadata::metadata_ip_literal;
+    use meow_common::{AdapterType, ConnType, Metadata, Network};
+
+    let (host, port) = meow_config::external_ui::parse_external_ui_url(url)?;
+    let mut meta = Metadata {
+        network: Network::Tcp,
+        conn_type: ConnType::Inner,
+        dst_port: port,
+        ..Metadata::default()
+    };
+    if let Some(ip) = metadata_ip_literal(&host) {
+        meta.dst_ip = Some(ip);
+    } else {
+        meta.host = Metadata::lower_host(&host);
+    }
+
+    let Some(resolved) = tunnel.inner().resolve_proxy(&meta).await else {
+        return Ok(None);
+    };
+    match resolved.adapter.adapter_type() {
+        AdapterType::Direct | AdapterType::Compatible | AdapterType::Pass => Ok(None),
+        AdapterType::Reject
+        | AdapterType::RejectDrop
+        | AdapterType::PassRule
+        | AdapterType::Unavailable
+        | AdapterType::Dns
+        | AdapterType::Rematch => Err(anyhow::anyhow!(
+            "external UI download blocked by rule targeting {}",
+            resolved.adapter.name()
+        )),
+        _ => {
+            let name = resolved.adapter.name();
+            let proxy = resolved
+                .route
+                .proxies
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("resolved outbound '{name}' is unavailable"))?;
+            Ok(Some((proxy, resolved.route)))
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "external-ui-download",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+fn normalize_lock_key(target: &Path) -> PathBuf {
+    // Canonicalize the longest existing ancestor prefix so the lock key stays
+    // identical before and after `target` is first created (e.g. `/tmp` ->
+    // `/private/tmp` on macOS).
+    let mut suffix = Vec::new();
+    let mut cursor = target;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            return suffix
+                .into_iter()
+                .rev()
+                .fold(canon, |acc, part| acc.join(part));
+        }
+        let Some(name) = cursor.file_name() else {
+            return target.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => return target.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "external-ui-download",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+fn upgrade_lock_for(target: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Weak};
+
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let key = normalize_lock_key(target);
+    let mut guard = LOCKS.lock();
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// `POST /upgrade/ui` — download and atomically replace the configured
+/// `external-ui` dashboard, matching upstream mihomo's controller endpoint.
+#[cfg(all(
+    feature = "external-ui-download",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+pub(crate) async fn upgrade_ui(State(state): State<Arc<AppState>>) -> Response {
+    let Some(cfg) = state.external_ui.as_ref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": "external-ui is not configured" })),
+        )
+            .into_response();
+    };
+    if let Err(e) = meow_config::validate_external_ui_name(cfg.default_subdir.as_deref()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let target_dir = match cfg.default_subdir.as_deref() {
+        Some(subdir) => cfg.root.join(subdir),
+        None => cfg.root.clone(),
+    };
+    let url = state
+        .raw_config
+        .read()
+        .external_ui_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || meow_config::external_ui::DEFAULT_EXTERNAL_UI_URL.to_owned(),
+            str::to_owned,
+        );
+
+    if let Err(e) = meow_config::external_ui::parse_external_ui_url(&url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": format!("invalid external-ui-url: {e}") })),
+        )
+            .into_response();
+    }
+
+    let lock = upgrade_lock_for(&target_dir);
+    let _guard = lock.lock().await;
+
+    let routed = match resolve_download_proxy(&state.tunnel, &url).await {
+        Ok(routed) => routed,
+        Err(e) => {
+            tracing::warn!("POST /upgrade/ui routing failed for {url}: {e:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let (proxy, _route) = match routed {
+        Some((p, r)) => (Some(p), Some(r)),
+        None => (None, None),
+    };
+
+    match meow_config::external_ui::download_external_ui_with_proxy(
+        &url,
+        &target_dir,
+        proxy.as_ref(),
+    )
+    .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response(),
+        Err(e) => {
+            tracing::warn!("POST /upgrade/ui failed for {url}: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": format!("external UI upgrade failed: {e}") })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Fallback when `external-ui-download` is compiled out (e.g. `minimal` or
+/// mobile builds): keep the route registered so callers get a clear 501 instead
+/// of 404 while preserving ADR-0007 size caps.
+#[cfg(not(all(
+    feature = "external-ui-download",
+    not(any(target_os = "ios", target_os = "android"))
+)))]
+pub(crate) async fn upgrade_ui(State(_state): State<Arc<AppState>>) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "message": "external-ui download is not enabled in this build"
+        })),
+    )
+        .into_response()
 }
 
 async fn serve_dir_response(serve_dir: ServeDir, req: Request) -> Response {

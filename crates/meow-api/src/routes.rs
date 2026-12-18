@@ -675,6 +675,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/dns/query", get(dns_query_get).post(dns_query))
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
+        .route("/upgrade/ui", post(crate::external_ui::upgrade_ui))
         // Config save
         .route("/api/config/save", post(save_config))
         // Subscriptions
