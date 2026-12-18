@@ -23,9 +23,12 @@ function dashboard(protocol = 'http:', hash = '', customFetch = null) {
   const element = id => {
     if (!elements.has(id)) {
       const classes = new Set();
+      const attrs = {};
       elements.set(id, {
-        textContent: '', innerHTML: '', value: '', className: '', disabled: false,
-        dataset: {}, style: {},
+        textContent: '', innerHTML: '', value: '', className: '', title: '', disabled: false,
+        dataset: {}, style: {}, attrs,
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return attrs[k]; },
         classList: {
           contains: c => classes.has(c),
           add: c => classes.add(c),
@@ -174,13 +177,15 @@ test('overview reads tun-enable and tun.enable and toggles TUN via PATCH /config
   assert.match(ui.element('listeners-info').innerHTML, /TUN/);
   assert.match(ui.element('listeners-info').innerHTML, /7893/);
   assert.equal(ui.element('tun-status').textContent, 'Enabled');
-  assert.equal(ui.element('tun-toggle').textContent, 'Disable TUN');
+  assert.equal(ui.element('tun-toggle').getAttribute('aria-checked'), 'true');
+  assert.match(ui.element('tun-toggle').className, /\bis-on\b/);
 
   await ui.ctx.toggleTun();
   const patchCall = ui.calls.find(c => c.method === 'PATCH' && c.path === '/configs');
   assert.deepEqual(JSON.parse(patchCall.body), { tun: { enable: false } });
   assert.equal(ui.element('tun-status').textContent, 'Disabled');
-  assert.equal(ui.element('tun-toggle').textContent, 'Enable TUN');
+  assert.equal(ui.element('tun-toggle').getAttribute('aria-checked'), 'false');
+  assert.doesNotMatch(ui.element('tun-toggle').className, /\bis-on\b/);
   assert.doesNotMatch(ui.element('listeners-info').innerHTML, /TUN/);
 });
 

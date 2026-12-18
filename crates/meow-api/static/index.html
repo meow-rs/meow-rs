@@ -366,11 +366,90 @@ main {
   box-shadow: var(--shadow-seg);
 }
 
-.tun-control {
+.tun-switch {
+  height: var(--control-h);
+  min-width: 176px;
+  padding: 0 10px 0 12px;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  min-height: var(--control-h);
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--ease), background var(--ease), opacity var(--ease);
+}
+
+.tun-switch:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.tun-switch:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.tun-switch-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.tun-switch.is-on .tun-switch-state {
+  color: var(--text-primary);
+}
+
+.tun-switch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--ease), box-shadow var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
+}
+
+.tun-switch-track {
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-track {
+  background: var(--ok);
+}
+
+.tun-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  transform: translateX(0);
+  transition: transform var(--ease);
+}
+
+.tun-switch.is-on .tun-switch-thumb {
+  transform: translateX(14px);
 }
 
 .stats {
@@ -1192,9 +1271,9 @@ tbody tr:hover {
     padding: 0 8px;
   }
 
-  .tun-control {
-    justify-content: space-between;
+  .tun-switch {
     width: 100%;
+    padding: 0 12px 0 14px;
   }
 
   .stat-box {
@@ -1508,10 +1587,10 @@ tbody tr:hover {
         </div>
         <div class="control-group">
           <span class="control-label">TUN Interface</span>
-          <div class="tun-control">
-            <span id="tun-status" class="badge badge-off badge-dot">Disabled</span>
-            <button id="tun-toggle" class="btn btn-primary" onclick="toggleTun()">Enable TUN</button>
-          </div>
+          <button id="tun-toggle" type="button" role="switch" aria-checked="false" aria-label="Toggle TUN interface" class="tun-switch" onclick="toggleTun()">
+            <span class="tun-switch-state"><span class="tun-switch-dot" aria-hidden="true"></span><span id="tun-status">Disabled</span></span>
+            <span class="tun-switch-track" aria-hidden="true"><span class="tun-switch-thumb"></span></span>
+          </button>
         </div>
       </div>
     </div>
@@ -1833,11 +1912,13 @@ function renderTunControl(enabled) {
   const btn = document.getElementById('tun-toggle');
   if (status) {
     status.textContent = enabled ? 'Enabled' : 'Disabled';
-    status.className = 'badge badge-dot ' + (enabled ? 'badge-on' : 'badge-off');
   }
   if (btn) {
-    btn.textContent = enabled ? 'Disable TUN' : 'Enable TUN';
-    btn.className = 'btn ' + (enabled ? 'btn-danger' : 'btn-primary');
+    btn.className = 'tun-switch' + (enabled ? ' is-on' : '');
+    if (typeof btn.setAttribute === 'function') {
+      btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    }
+    btn.title = enabled ? 'Disable TUN' : 'Enable TUN';
   }
 }
 
