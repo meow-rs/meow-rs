@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-2 -2 68 68' width='64' height='64'%3E%3Cstyle%3E.dark-outline%7Bopacity:0%7D@media(prefers-color-scheme:dark)%7B.dark-outline%7Bopacity:1%7D%7D%3C/style%3E%3Cg class='dark-outline' fill='none' stroke='%23E8E4DC' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5' stroke-width='9.5'/%3E%3Cpath d='M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z' stroke-width='4.5'/%3E%3C/g%3E%3Cpath d='M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5' fill='none' stroke='%23141414' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z' fill='%23141414'/%3E%3Cellipse cx='32.4' cy='27.2' rx='4.7' ry='5.0' transform='rotate(-4 32.4 27.2)' fill='%23DCE1CD'/%3E%3Cellipse cx='48.2' cy='27.6' rx='3.9' ry='4.8' transform='rotate(6 48.2 27.6)' fill='%23DCE1CD'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1000' width='64' height='64'%3E%3Cstyle%3E.body%7Bfill:%23141513%7D@media(prefers-color-scheme:dark)%7B.body%7Bfill:%23FFFFFF%7D%7D%3C/style%3E%3Cpath class='body' d='M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z'/%3E%3Cg fill='%23FC8EAC'%3E%3Cellipse cx='554' cy='448' rx='64' ry='68'/%3E%3Cellipse cx='768' cy='453' rx='56' ry='65' transform='rotate(4 768 453)'/%3E%3C/g%3E%3C/svg%3E">
 <title>meow-rs</title>
 <style>
 :root {
@@ -164,13 +164,17 @@ header {
   display: block;
 }
 
-.brand-mark .dark-outline {
-  opacity: 1;
+.brand-mark .cat-body {
+  fill: var(--text-primary);
+}
+
+.brand-mark .cat-eye {
+  fill: #FC8EAC;
 }
 
 @media (prefers-color-scheme: light) {
-  .brand-mark .dark-outline {
-    opacity: 0;
+  .brand-mark .cat-body {
+    fill: #141513;
   }
 }
 
@@ -1525,15 +1529,12 @@ tbody tr:hover {
     <header>
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 68 68" width="64" height="64">
-            <g class="dark-outline" fill="none" stroke="#E8E4DC" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5" stroke-width="9.5" />
-              <path d="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z" stroke-width="4.5" />
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="64" height="64">
+            <path class="cat-body" d="M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z" />
+            <g class="cat-eye">
+              <ellipse cx="554" cy="448" rx="64" ry="68" />
+              <ellipse cx="768" cy="453" rx="56" ry="65" transform="rotate(4 768 453)" />
             </g>
-            <path d="M 18,59 C 6.1,59 3.2,49.5 5.5,39.4 C 6.1,36.6 7.3,35.5 8.5,35.5" fill="none" stroke="#141414" stroke-width="5" stroke-linecap="round" />
-            <path d="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z" fill="#141414" />
-            <ellipse cx="32.4" cy="27.2" rx="4.7" ry="5.0" transform="rotate(-4 32.4 27.2)" fill="#DCE1CD" />
-            <ellipse cx="48.2" cy="27.6" rx="3.9" ry="4.8" transform="rotate(6 48.2 27.6)" fill="#DCE1CD" />
           </svg>
         </span>
         <h1>meow-rs</h1>
