@@ -343,6 +343,16 @@ async fn time_wait_reuse(close: Option<bool>) {
     peer.send(PORT, NEW_ISN, 0, SYN | ACK, &[]).await;
     let invalid = peer.expect("old ACK", |s| s.dport == PORT).await;
     assert_eq!(invalid.flags, ACK);
+    let half_space = (CLIENT_ISN + 2).wrapping_add(0x8000_0000);
+    peer.send(PORT, half_space, 0, SYN, &[]).await;
+    let wrapped = peer.expect("half-space ACK", |s| s.dport == PORT).await;
+    assert_eq!((wrapped.flags, wrapped.ack), (ACK, CLIENT_ISN + 2));
+    peer.send(PORT, NEW_ISN, 0, SYN, b"x").await;
+    let with_data = peer.expect("data SYN ACK", |s| s.dport == PORT).await;
+    assert_eq!((with_data.flags, with_data.ack), (ACK, CLIENT_ISN + 2));
+    peer.send(PORT, NEW_ISN, 0, SYN | FIN, &[]).await;
+    let syn_fin = peer.expect("SYN|FIN ACK", |s| s.dport == PORT).await;
+    assert_eq!((syn_fin.flags, syn_fin.ack), (ACK, CLIENT_ISN + 2));
     assert_eq!(listener.timewait_count().await, 2);
 
     if let Some(close) = close {
@@ -416,6 +426,341 @@ async fn time_wait_reuse(close: Option<bool>) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[cfg(not(feature = "libc-malloc"))]
+#[tokio::test]
+async fn time_wait_reopen_reuses_matched_slot_under_pool_pressure() {
+    use crate::lwip::{
+        memp_free, memp_malloc, memp_t_MEMP_TCP_SEG, tcp_active_pcbs, tcp_pcb, tcp_slowtmr,
+        tcp_state_CLOSING, tcp_state_ESTABLISHED, tcp_state_LAST_ACK, tcp_state_TIME_WAIT,
+        tcp_tw_pcbs,
+    };
+
+    const TW_TARGET: u16 = 45000;
+    const TW_SIBLING: u16 = 45001;
+    const LAST_ACK_PORT: u16 = 45002;
+    const CLOSING_PORT: u16 = 45003;
+    const EXTRA_PORT: u16 = 45004;
+    const FILLER_BASE: u16 = 20000;
+
+    let _serial = STACK_LOCK.lock().await;
+    let total = usize::try_from(MEMP_NUM_TCP_PCB).unwrap();
+    let mut p = super::LwipCore::build(2048, 8, 1500).unwrap();
+
+    let drain_cmds = |p: &mut super::CoreParts| {
+        while let Ok(cmd) = p.core.cmd_rx.try_recv() {
+            p.core.handle_cmd(cmd);
+        }
+    };
+    let next_for = |p: &mut super::CoreParts, port: u16| loop {
+        let seg = parse(&p.egress_rx.try_recv().expect("a reply frame")).unwrap();
+        if seg.dport == port {
+            break seg;
+        }
+    };
+    let drain_egress = |p: &mut super::CoreParts| {
+        while p.egress_rx.try_recv().is_ok() {}
+    };
+    let open_sync = |p: &mut super::CoreParts, port: u16, isn: u32| {
+        p.core.input(tcp_frame(port, isn, 0, SYN, &[]));
+        let syn_ack = next_for(p, port);
+        assert_eq!(syn_ack.flags & (SYN | RST | ACK), SYN | ACK);
+        assert_eq!(syn_ack.ack, isn.wrapping_add(1));
+        let ack = syn_ack.seq.wrapping_add(1);
+        p.core
+            .input(tcp_frame(port, isn.wrapping_add(1), ack, ACK, &[]));
+        let (stream, _, _) = p.accept_rx.try_recv().unwrap();
+        drain_cmds(p);
+        drain_egress(p);
+        (stream, ack)
+    };
+    let list_len = |mut head: *mut tcp_pcb| {
+        let mut n = 0usize;
+        // SAFETY: STACK_LOCK is held and no background driver runs.
+        unsafe {
+            while !head.is_null() {
+                n += 1;
+                head = (*head).next;
+            }
+        }
+        n
+    };
+    let find_pcb = |mut head: *mut tcp_pcb, port: u16| {
+        // SAFETY: STACK_LOCK is held and no background driver runs.
+        unsafe {
+            while !head.is_null() {
+                if (*head).remote_port == port {
+                    return head;
+                }
+                head = (*head).next;
+            }
+        }
+        std::ptr::null_mut()
+    };
+
+    for port in [TW_TARGET, TW_SIBLING] {
+        let (mut stream, _) = open_sync(&mut p, port, CLIENT_ISN);
+        stream.shutdown().await.unwrap();
+        drain_cmds(&mut p);
+        let fin = next_for(&mut p, port);
+        assert_ne!(fin.flags & FIN, 0);
+        let fin_ack = fin.seq.wrapping_add(1);
+        p.core
+            .input(tcp_frame(port, CLIENT_ISN + 1, fin_ack, ACK, &[]));
+        p.core
+            .input(tcp_frame(port, CLIENT_ISN + 1, fin_ack, FIN | ACK, &[]));
+        assert_eq!(next_for(&mut p, port).ack, CLIENT_ISN + 2);
+        drop(stream);
+        drain_cmds(&mut p);
+        drain_egress(&mut p);
+    }
+
+    let (mut last_ack_stream, last_ack_srv) = open_sync(&mut p, LAST_ACK_PORT, CLIENT_ISN);
+    p.core.input(tcp_frame(
+        LAST_ACK_PORT,
+        CLIENT_ISN + 1,
+        last_ack_srv,
+        FIN | ACK,
+        &[],
+    ));
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+    last_ack_stream.write_all(b"tail").await.unwrap();
+    last_ack_stream.shutdown().await.unwrap();
+    drop(last_ack_stream);
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+    let last_ack_final = last_ack_srv.wrapping_add(5);
+
+    let (mut closing_stream, closing_srv) = open_sync(&mut p, CLOSING_PORT, CLIENT_ISN);
+    closing_stream.shutdown().await.unwrap();
+    drain_cmds(&mut p);
+    let closing_fin = next_for(&mut p, CLOSING_PORT);
+    assert_ne!(closing_fin.flags & FIN, 0);
+    p.core.input(tcp_frame(
+        CLOSING_PORT,
+        CLIENT_ISN + 1,
+        closing_srv,
+        FIN | ACK,
+        &[],
+    ));
+    drop(closing_stream);
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+    let closing_final = closing_fin.seq.wrapping_add(1);
+
+    let mut fillers = Vec::with_capacity(total);
+    for i in 0..(total - 4) {
+        let port = FILLER_BASE + u16::try_from(i).unwrap();
+        let (stream, _) = open_sync(&mut p, port, CLIENT_ISN);
+        fillers.push(stream);
+    }
+
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 2);
+        assert_eq!(list_len(tcp_active_pcbs), total - 2);
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, LAST_ACK_PORT)).state,
+            tcp_state_LAST_ACK
+        );
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, CLOSING_PORT)).state,
+            tcp_state_CLOSING
+        );
+    }
+
+    let mut segs = Vec::new();
+    loop {
+        // SAFETY: exhausting and immediately restoring MEMP_TCP_SEG under STACK_LOCK.
+        let seg = unsafe { memp_malloc(memp_t_MEMP_TCP_SEG) };
+        if seg.is_null() {
+            break;
+        }
+        segs.push(seg);
+    }
+    assert!(!segs.is_empty());
+    p.core
+        .input(tcp_frame(TW_TARGET, CLIENT_ISN + 100_000, 0, SYN, &[]));
+    assert!(p.egress_rx.try_recv().is_err());
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 2);
+        assert_eq!(list_len(tcp_active_pcbs), total - 2);
+        let restored = find_pcb(tcp_tw_pcbs, TW_TARGET);
+        assert!(!restored.is_null());
+        assert_eq!((*restored).state, tcp_state_TIME_WAIT);
+        assert_eq!((*restored).rcv_nxt, CLIENT_ISN + 2);
+        assert!(find_pcb(tcp_active_pcbs, TW_TARGET).is_null());
+        for seg in segs {
+            memp_free(memp_t_MEMP_TCP_SEG, seg);
+        }
+    }
+
+    let (mut tw_stream_1, _) = open_sync(&mut p, TW_TARGET, CLIENT_ISN + 100_000);
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 1);
+        assert!(!find_pcb(tcp_tw_pcbs, TW_SIBLING).is_null());
+        assert_eq!(list_len(tcp_active_pcbs), total - 1);
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, LAST_ACK_PORT)).state,
+            tcp_state_LAST_ACK
+        );
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, CLOSING_PORT)).state,
+            tcp_state_CLOSING
+        );
+    }
+
+    let (sibling_reopened, _) = open_sync(&mut p, TW_SIBLING, CLIENT_ISN + 100_000);
+    fillers.push(sibling_reopened);
+
+    tw_stream_1.shutdown().await.unwrap();
+    drain_cmds(&mut p);
+    let fin1 = next_for(&mut p, TW_TARGET);
+    let fin1_ack = fin1.seq.wrapping_add(1);
+    p.core.input(tcp_frame(
+        TW_TARGET,
+        CLIENT_ISN + 100_001,
+        fin1_ack,
+        ACK,
+        &[],
+    ));
+    p.core.input(tcp_frame(
+        TW_TARGET,
+        CLIENT_ISN + 100_001,
+        fin1_ack,
+        FIN | ACK,
+        &[],
+    ));
+    assert_eq!(next_for(&mut p, TW_TARGET).ack, CLIENT_ISN + 100_002);
+    drop(tw_stream_1);
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 1);
+        assert_eq!(list_len(tcp_active_pcbs), total - 1);
+    }
+
+    let (mut tw_stream_2, _) = open_sync(&mut p, TW_TARGET, CLIENT_ISN + 200_000);
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 0);
+        assert_eq!(list_len(tcp_active_pcbs), total);
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, LAST_ACK_PORT)).state,
+            tcp_state_LAST_ACK
+        );
+        assert_eq!(
+            (*find_pcb(tcp_active_pcbs, CLOSING_PORT)).state,
+            tcp_state_CLOSING
+        );
+    }
+
+    let mut rexmitted = false;
+    for _ in 0..16 {
+        // SAFETY: STACK_LOCK is held and no background driver runs.
+        unsafe {
+            tcp_slowtmr();
+        }
+        while let Ok(frame) = p.egress_rx.try_recv() {
+            if let Some(seg) = parse(&frame) {
+                if seg.dport == LAST_ACK_PORT && seg.len == 4 {
+                    assert!(frame.ends_with(b"tail"));
+                    rexmitted = true;
+                }
+            }
+        }
+        if rexmitted {
+            break;
+        }
+    }
+    assert!(rexmitted);
+
+    p.core.input(tcp_frame(
+        LAST_ACK_PORT,
+        CLIENT_ISN + 2,
+        last_ack_final,
+        ACK,
+        &[],
+    ));
+    p.core.input(tcp_frame(
+        CLOSING_PORT,
+        CLIENT_ISN + 2,
+        closing_final,
+        ACK,
+        &[],
+    ));
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert!(find_pcb(tcp_active_pcbs, LAST_ACK_PORT).is_null());
+        assert!(!find_pcb(tcp_tw_pcbs, CLOSING_PORT).is_null());
+    }
+
+    let (closing_reopened, _) = open_sync(&mut p, CLOSING_PORT, CLIENT_ISN + 100_000);
+    fillers.push(closing_reopened);
+    let (extra_stream, _) = open_sync(&mut p, EXTRA_PORT, CLIENT_ISN);
+    fillers.push(extra_stream);
+
+    tw_stream_2.shutdown().await.unwrap();
+    drain_cmds(&mut p);
+    let fin2 = next_for(&mut p, TW_TARGET);
+    let fin2_ack = fin2.seq.wrapping_add(1);
+    p.core.input(tcp_frame(
+        TW_TARGET,
+        CLIENT_ISN + 200_001,
+        fin2_ack,
+        ACK,
+        &[],
+    ));
+    p.core.input(tcp_frame(
+        TW_TARGET,
+        CLIENT_ISN + 200_001,
+        fin2_ack,
+        FIN | ACK,
+        &[],
+    ));
+    assert_eq!(next_for(&mut p, TW_TARGET).ack, CLIENT_ISN + 200_002);
+    drop(tw_stream_2);
+    drain_cmds(&mut p);
+    drain_egress(&mut p);
+
+    // SAFETY: STACK_LOCK is held and no background driver runs.
+    unsafe {
+        assert_eq!(list_len(tcp_tw_pcbs), 1);
+        assert_eq!(list_len(tcp_active_pcbs), total - 1);
+        let mut cur = tcp_active_pcbs;
+        while !cur.is_null() {
+            assert_eq!((*cur).state, tcp_state_ESTABLISHED);
+            cur = (*cur).next;
+        }
+    }
+
+    let (mut reopened, reopened_ack) = open_sync(&mut p, TW_TARGET, CLIENT_ISN + 300_000);
+    p.core.input(tcp_frame(
+        TW_TARGET,
+        CLIENT_ISN + 300_001,
+        reopened_ack,
+        PSH | ACK,
+        b"ok",
+    ));
+    let mut buf = [0u8; 2];
+    timeout(STEP_TIMEOUT, reopened.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"ok");
+
+    drop((reopened, fillers));
+    drop(p.ingress_tx);
+    p.core.teardown();
+    assert!(*p.done_rx.borrow());
 }
 
 #[tokio::test]

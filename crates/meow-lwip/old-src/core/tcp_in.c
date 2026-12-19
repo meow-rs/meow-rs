@@ -654,6 +654,7 @@ static void
 tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
 {
   struct tcp_pcb *npcb;
+  struct tcp_pcb tw_saved;
   u32_t iss;
   err_t rc;
 
@@ -680,25 +681,24 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
       return;
     }
 #endif /* TCP_LISTEN_BACKLOG */
-    /* tcp_alloc can reclaim TIME_WAIT entries. Hold this one outside
-       the list until the replacement SYN-ACK is queued. */
     if (tw != NULL) {
+      tw_saved = *tw;
       TCP_RMV(&tcp_tw_pcbs, tw);
-    }
-    npcb = tcp_alloc(pcb->prio);
-    /* If a new PCB could not be created (probably due to lack of memory),
-       we don't do anything, but rely on the sender will retransmit the
-       SYN at a time when we have more memory available. */
-    if (npcb == NULL) {
-      err_t err;
-      if (tw != NULL) {
-        TCP_REG(&tcp_tw_pcbs, tw);
+      tcp_pcb_init(tw, pcb->prio);
+      npcb = tw;
+    } else {
+      npcb = tcp_alloc(pcb->prio);
+      /* If a new PCB could not be created (probably due to lack of memory),
+         we don't do anything, but rely on the sender will retransmit the
+         SYN at a time when we have more memory available. */
+      if (npcb == NULL) {
+        err_t err;
+        LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: could not allocate PCB\n"));
+        TCP_STATS_INC(tcp.memerr);
+        TCP_EVENT_ACCEPT(pcb, NULL, pcb->callback_arg, ERR_MEM, err);
+        LWIP_UNUSED_ARG(err); /* err not useful here */
+        return;
       }
-      LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: could not allocate PCB\n"));
-      TCP_STATS_INC(tcp.memerr);
-      TCP_EVENT_ACCEPT(pcb, NULL, pcb->callback_arg, ERR_MEM, err);
-      LWIP_UNUSED_ARG(err); /* err not useful here */
-      return;
     }
 #if TCP_LISTEN_BACKLOG
     pcb->accepts_pending++;
@@ -723,9 +723,8 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
     npcb->rcv_nxt = seqno + 1;
     npcb->rcv_ann_right_edge = npcb->rcv_nxt;
     iss = tcp_next_iss(npcb);
-    /* The tick-based ISS may still overlap the old outbound data. */
-    if (tw != NULL && !TCP_SEQ_GT(iss, tw->snd_nxt)) {
-      iss = tw->snd_nxt + 1;
+    if (tw != NULL && !TCP_SEQ_GT(iss, tw_saved.snd_nxt)) {
+      iss = tw_saved.snd_nxt + 1;
     }
     npcb->snd_wl2 = iss;
     npcb->snd_nxt = iss;
@@ -757,9 +756,14 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
     if (tcp_ext_arg_invoke_callbacks_passive_open(pcb, npcb) != ERR_OK) {
       if (tw != NULL) {
+        tcp_pcb_purge(npcb);
+        TCP_RMV_ACTIVE(npcb);
+        tcp_ext_arg_destroy(npcb);
+        *tw = tw_saved;
         TCP_REG(&tcp_tw_pcbs, tw);
+      } else {
+        tcp_abandon(npcb, 0);
       }
-      tcp_abandon(npcb, 0);
       return;
     }
 #endif
@@ -768,14 +772,23 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
     rc = tcp_enqueue_flags(npcb, TCP_SYN | TCP_ACK);
     if (rc != ERR_OK) {
       if (tw != NULL) {
+        tcp_pcb_purge(npcb);
+        TCP_RMV_ACTIVE(npcb);
+#if LWIP_TCP_PCB_NUM_EXT_ARGS
+        tcp_ext_arg_destroy(npcb);
+#endif
+        *tw = tw_saved;
         TCP_REG(&tcp_tw_pcbs, tw);
+      } else {
+        tcp_abandon(npcb, 0);
       }
-      tcp_abandon(npcb, 0);
       return;
     }
+#if LWIP_TCP_PCB_NUM_EXT_ARGS
     if (tw != NULL) {
-      tcp_free(tw);
+      tcp_ext_arg_destroy(&tw_saved);
     }
+#endif
     tcp_output(npcb);
   }
   return;
