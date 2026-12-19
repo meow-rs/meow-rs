@@ -1393,3 +1393,184 @@ async fn get_configs_never_echoes_controller_tls_keys() {
     assert!(!body.contains("private-key"), "{body}");
     assert!(!body.contains("external-controller-tls"), "{body}");
 }
+
+fn test_api_server(secret: Option<&str>) -> Arc<meow_api::ApiServer> {
+    let resolver = Arc::new(Resolver::new(
+        vec!["8.8.8.8:53".parse().unwrap()],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let raw = test_raw_config();
+    let meow_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+
+    Arc::new(meow_api::ApiServer::new(
+        tunnel,
+        None,
+        secret.map(str::to_owned),
+        Default::default(),
+        None,
+        Arc::new(RwLock::new(raw)),
+        Default::default(),
+        broadcast::channel(16).0,
+        Arc::new(DashMap::new()),
+        Arc::new(RwLock::new(HashMap::new())),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+        None,
+        Default::default(),
+        Default::default(),
+        None,
+        meow_common::new_lan_acl_slot(Arc::new(meow_common::LanAcl::allow_all())),
+    ))
+}
+
+#[tokio::test]
+async fn api_server_run_on_and_serve_on_work_through_erased_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server = test_api_server(None);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let srv = Arc::clone(&server);
+    let tcp_task = tokio::spawn(async move {
+        let _ = srv.run_on(tcp).await;
+    });
+
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("{\"hello\":\"meow\"}"), "{text}");
+    tcp_task.abort();
+
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("erased.sock");
+        let (endpoint, _guard) = meow_api::endpoint::bind_unix(sock_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let srv = Arc::clone(&server);
+        let unix_task = tokio::spawn(async move {
+            let _ = srv.serve_on(endpoint).await;
+        });
+        let mut uconn = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        uconn
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ubuf = Vec::new();
+        uconn.read_to_end(&mut ubuf).await.unwrap();
+        let utext = String::from_utf8_lossy(&ubuf);
+        assert!(utext.starts_with("HTTP/1.1 200"), "{utext}");
+        assert!(utext.contains("{\"hello\":\"meow\"}"), "{utext}");
+        unix_task.abort();
+    }
+}
+
+#[cfg(feature = "api-tls")]
+#[tokio::test]
+async fn api_server_peer_gated_router_blocks_non_loopback_api_and_serves_ui() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    struct ChannelSocketListener {
+        local: SocketAddr,
+        rx: tokio::sync::mpsc::Receiver<(DuplexStream, SocketAddr)>,
+    }
+
+    impl axum::serve::Listener for ChannelSocketListener {
+        type Io = DuplexStream;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.rx.recv().await {
+                Some(pair) => pair,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(self.local)
+        }
+    }
+
+    async fn exchange(
+        tx: &tokio::sync::mpsc::Sender<(DuplexStream, SocketAddr)>,
+        peer: SocketAddr,
+        raw_req: &str,
+    ) -> String {
+        let (mut client, server_io) = tokio::io::duplex(8192);
+        tx.send((server_io, peer)).await.unwrap();
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    let server = test_api_server(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let listener = ChannelSocketListener {
+        local: "0.0.0.0:9443".parse().unwrap(),
+        rx,
+    };
+    let task = tokio::spawn(async move {
+        let _ = server.serve_tls_on(listener).await;
+    });
+
+    let remote_peer: SocketAddr = "198.51.100.9:51000".parse().unwrap();
+    let denied = exchange(
+        &tx,
+        remote_peer,
+        "GET /version HTTP/1.1\r\nHost: 198.51.100.1:9443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    assert!(
+        denied.contains("Controller requires a secret for non-loopback clients"),
+        "{denied}"
+    );
+
+    let ui_ok = exchange(
+        &tx,
+        remote_peer,
+        "GET /ui HTTP/1.1\r\nHost: 198.51.100.1:9443\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(ui_ok.starts_with("HTTP/1.1 200"), "{ui_ok}");
+    assert!(ui_ok.contains("<!DOCTYPE html>"), "{ui_ok}");
+
+    let loopback_peer: SocketAddr = "127.0.0.1:51001".parse().unwrap();
+    let local_ok = exchange(
+        &tx,
+        loopback_peer,
+        concat!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:9443\r\nOrigin: https",
+            "://127.0.0.1:9443\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(local_ok.starts_with("HTTP/1.1 200"), "{local_ok}");
+    assert!(local_ok.contains("{\"hello\":\"meow\"}"), "{local_ok}");
+
+    task.abort();
+}

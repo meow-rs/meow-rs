@@ -1191,7 +1191,7 @@ impl std::fmt::Display for ListenerSpec {
 }
 
 /// A single resolved named-listener entry (either from `listeners:` or auto-named shorthand).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedListener {
     pub name: String,
     /// Protocol kind + per-type parameters (e.g. `TProxy { sni }`).
@@ -1213,7 +1213,7 @@ pub struct NamedListener {
     /// bind; Linux only (warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub client_acl: Option<Arc<meow_common::LanAcl>>,
 }
 

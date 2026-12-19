@@ -33,38 +33,6 @@ pub struct LanAcl {
     denied: Vec<IpNet>,
 }
 
-impl serde::Serialize for LanAcl {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct as _;
-        let allowed: Vec<String> = self.allowed.iter().map(ToString::to_string).collect();
-        let denied: Vec<String> = self.denied.iter().map(ToString::to_string).collect();
-        let mut s = serializer.serialize_struct("LanAcl", 2)?;
-        s.serialize_field("allowed", &allowed)?;
-        s.serialize_field("denied", &denied)?;
-        s.end()
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for LanAcl {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        struct Repr {
-            allowed: Vec<String>,
-            denied: Vec<String>,
-        }
-        let repr = Repr::deserialize(deserializer)?;
-        let parse_vec = |v: Vec<String>| -> Result<Vec<IpNet>, D::Error> {
-            v.into_iter()
-                .map(|s| s.parse::<IpNet>().map_err(serde::de::Error::custom))
-                .collect()
-        };
-        Ok(Self {
-            allowed: parse_vec(repr.allowed)?,
-            denied: parse_vec(repr.denied)?,
-        })
-    }
-}
-
 impl LanAcl {
     pub fn new(allowed: Vec<IpNet>, denied: Vec<IpNet>) -> Self {
         Self { allowed, denied }

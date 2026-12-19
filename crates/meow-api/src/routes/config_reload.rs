@@ -415,7 +415,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
-                serde_json::to_value((list, keepalive)).ok()
+                Some((list, keepalive))
             };
             projection(&guard) != projection(&candidate)
         };

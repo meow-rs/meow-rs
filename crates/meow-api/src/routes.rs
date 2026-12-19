@@ -432,55 +432,14 @@ pub struct TlsTransport;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControllerPeerIp(pub std::net::IpAddr);
 
-impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
-    for ControllerPeerIp
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self(stream.remote_addr().ip())
-    }
-}
-
-#[cfg(feature = "api-tls")]
-impl
-    axum::extract::connect_info::Connected<
-        axum::serve::IncomingStream<'_, crate::endpoint::TlsEndpoint>,
-    > for ControllerPeerIp
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, crate::endpoint::TlsEndpoint>) -> Self {
-        Self(stream.remote_addr().ip())
-    }
-}
-
-fn request_peer_ip(req: &Request) -> Option<std::net::IpAddr> {
-    req.extensions()
-        .get::<ControllerPeerIp>()
-        .map(|p| p.0)
-        .or_else(|| {
-            req.extensions()
-                .get::<axum::extract::ConnectInfo<ControllerPeerIp>>()
-                .map(|ci| ci.0 .0)
-        })
-        .or_else(|| {
-            req.extensions()
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|ci| ci.0.ip())
-        })
-}
-
-async fn require_loopback_peer_without_secret(req: Request, next: Next) -> Response {
-    if let Some(ip) = request_peer_ip(&req) {
-        if !ip.to_canonical().is_loopback() {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "message": "Controller requires a secret for non-loopback clients"
-                })),
-            )
-                .into_response();
-        }
-    }
-    next.run(req).await
+fn unauthed_non_loopback_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "message": "Controller requires a secret for non-loopback clients"
+        })),
+    )
+        .into_response()
 }
 
 /// Outer layer for the TLS endpoint's router — runs before the origin
@@ -526,6 +485,13 @@ async fn allow_header_compat(mut resp: Response) -> Response {
 /// Restrict browser access when the controller has no token. In particular,
 /// an arbitrary DNS name is never a trusted Host, even when Origin matches it.
 async fn require_controller_origin(req: Request, next: Next) -> Response {
+    if req
+        .extensions()
+        .get::<ControllerPeerIp>()
+        .is_some_and(|p| !p.0.to_canonical().is_loopback())
+    {
+        return unauthed_non_loopback_response();
+    }
     if controller_origin_allowed(&req) {
         next.run(req).await
     } else {
@@ -793,7 +759,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
     } else {
         api.layer(middleware::from_fn(require_controller_origin))
-            .layer(middleware::from_fn(require_loopback_peer_without_secret))
     };
 
     // Web UI is intentionally unauthenticated so dashboards can load and then
@@ -819,6 +784,18 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // router attaches `allow`, so the routes are served behind a catch-all
     // fallback service — a `Route` endpoint carries no allow list of its
     // own, so nothing re-adds the header the shim removed (issue #974).
+    wrap_allow_header_compat(app)
+}
+
+pub(crate) fn create_unauthed_remote_router(state: Arc<AppState>) -> Router {
+    let external_ui = state.external_ui.clone();
+    let app = crate::external_ui::mount_routes(Router::new(), external_ui)
+        .fallback(|| async { unauthed_non_loopback_response() })
+        .with_state(state);
+    wrap_allow_header_compat(app)
+}
+
+fn wrap_allow_header_compat(app: Router) -> Router {
     Router::new()
         .fallback_service(middleware::map_response::<_, ()>(allow_header_compat).layer(app))
 }
