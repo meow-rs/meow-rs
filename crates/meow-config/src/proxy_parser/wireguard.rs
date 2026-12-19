@@ -32,15 +32,12 @@ use super::*;
 ///   `WireGuardAdapter::new` keeps the same floor as a backstop).
 /// - `ip-stack` other than `"gvisor"`/`"system"`.
 ///
-/// Phase-1 accepts-but-ignores: `dns` (warns once; `remote-dns-resolve`
-/// covers tunnel-side lookups) and `ip-stack` (`gvisor` maps to the
-/// built-in smoltcp stack; `system` warns once then does the same).
-///
 /// upstream: `adapter/outbound/wireguard.go`
 #[cfg(feature = "wireguard")]
-pub(super) fn parse_wireguard(
+pub(super) fn parse_wireguard_with_destination(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<WireGuardAdapter, String> {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -147,11 +144,6 @@ pub(super) fn parse_wireguard(
     let remote_dns_resolve = boolean("remote-dns-resolve", true)?;
     let persistent_keepalive = opt_u16("persistent-keepalive", 0)?;
 
-    // `dns` is parsed and stored but ignored in Phase-1 — tunnel-side
-    // resolution goes through `remote-dns-resolve` and the injected
-    // resolver. Warn once per parse so generated mihomo configs keep
-    // loading without pretending per-node tunnel DNS works.
-    let dns_present = config.get("dns").is_some_and(|v| !v.is_null());
     let dns: Vec<String> = match config.get("dns") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -169,11 +161,8 @@ pub(super) fn parse_wireguard(
             ));
         }
     };
-    if dns_present {
-        tracing::warn!(
-            "wireguard {name}: 'dns' is accepted but ignored in Phase-1 \
-             (remote-dns-resolve covers tunnel-side lookups)"
-        );
+    if !remote_dns_resolve && !dns.is_empty() {
+        tracing::warn!("wireguard {name}: 'dns' has no effect when 'remote-dns-resolve' is false");
     }
 
     // Phase-1 runs one userspace stack — smoltcp. `gvisor` is the same
@@ -205,7 +194,7 @@ pub(super) fn parse_wireguard(
         }
     }
 
-    WireGuardAdapter::new(WireGuardConfig {
+    let adapter = WireGuardAdapter::new(WireGuardConfig {
         name: name.to_string(),
         server: server.to_string(),
         port,
@@ -222,7 +211,11 @@ pub(super) fn parse_wireguard(
         persistent_keepalive,
         dns,
     })
-    .map_err(|e| format!("wireguard[{name}]: {e}"))
+    .map_err(|e| format!("wireguard[{name}]: {e}"))?;
+    Ok(match dns_cell {
+        Some(cell) => adapter.with_destination_dns_cell(Arc::clone(cell)),
+        None => adapter,
+    })
 }
 
 /// Decode a required WireGuard key field: base64 (standard alphabet, as

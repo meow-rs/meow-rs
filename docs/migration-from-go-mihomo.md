@@ -68,7 +68,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
-| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
+| `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
 | `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
@@ -530,10 +530,10 @@ proxies:
 |-------------------|-----------|-------------|
 | `amnezia-wg-option` | AmneziaWG obfuscation fields | Hard parse error — Phase-1 is standard WireGuard only (Phase-3 planned). |
 | `dialer-proxy` on the node | Field accepted by the outbound schema | Supported — the endpoint's UDP transport rides the front's UDP association (UDP-capable fronts only; a TCP-only front fails the bind at dial time — closed, never a silent direct egress). |
-| `dns` | Per-node tunnel DNS list | Accepted but ignored, warn-once — `remote-dns-resolve` covers tunnel-side resolution (per-node DNS is Phase-2). |
+| `dns` | Per-node tunnel DNS list | Supported inside the node's smoltcp stack when `remote-dns-resolve: true` (UDP, TCP, DoT, DoH, DoQ/DoH3); rejects `#PROXY`/`?proxy=`, `system`, `rcode://`, unreachable IP upstreams, and hostname upstreams without an IP-literal bootstrap sibling. Warns when set alongside `remote-dns-resolve: false`. |
 | `ip-stack: system` | Kernel WG stack | Warn-once, then runs smoltcp anyway — no kernel WG mode in Phase-1. |
 | `mtu` | No bound enforced (default `1408`) | Enforced range 640–9000, default `1420` — the smoltcp inner MTU (`mtu − 64` WG overhead) must stay ≥ 576. |
-| `udp` / `remote-dns-resolve` | Default `false` | Default `true` — UDP relay and tunnel-side DNS resolution are on unless disabled. |
+| `udp` / `remote-dns-resolve` | Default `false` | Default `true` — UDP relay and destination hostname resolution (`dns` in-tunnel when set, local resolver when `dns` is empty) are on unless disabled. |
 | `type: wireguard` without the feature | n/a | Parse error naming the `wireguard` feature — same contract as `anytls`. |
 
 ### Not supported in the default app build

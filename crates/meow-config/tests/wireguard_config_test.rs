@@ -261,26 +261,150 @@ mod enabled {
         }
     }
 
-    #[test]
-    fn dns_field_is_accepted_with_warning() {
-        // Phase-1 stores `dns` and warns once per parse; the warning is a
-        // log, so the contract asserted here is "parses and loads".
-        for extra in [
-            "dns: [1.1.1.1, tls://8.8.8.8]\n",
-            "dns: 1.1.1.1\n",
-            "dns: []\n",
-            "dns: ~\n",
-        ] {
-            parse_proxy(&node(extra), false).unwrap_or_else(|e| panic!("{extra}: {e}"));
+    fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        use std::sync::Mutex;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Collect(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() != tracing::Level::WARN {
+                    return;
+                }
+                struct Msg(String);
+                impl tracing::field::Visit for Msg {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        if field.name() == "message" {
+                            self.0 = value.to_owned();
+                        }
+                    }
+                }
+                let mut msg = Msg(String::new());
+                event.record(&mut msg);
+                self.0.lock().unwrap().push(msg.0);
+            }
         }
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Collect(Arc::clone(&sink)));
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let warns = sink.lock().unwrap().clone();
+        (out, warns)
     }
 
     #[test]
-    fn dns_field_rejects_bad_types() {
-        for extra in ["dns: [1, 2]\n", "dns: {a: b}\n"] {
-            let error = parse_proxy(&node(extra), false).err().unwrap();
+    fn dns_and_remote_dns_resolve_matrix_warnings_and_acceptance() {
+        let doh = format!("{scheme}://10.99.0.1/dns-query", scheme = "https");
+        for extra in [
+            format!("dns: [10.99.0.1, tls://10.99.0.2:853, \"{doh}\", tls://dns.internal.example:853]\n"),
+            "dns: 10.99.0.1\n".to_string(),
+            "dns: []\n".to_string(),
+            "dns: ~\n".to_string(),
+            "remote-dns-resolve: false\n".to_string(),
+            "remote-dns-resolve: false\ndns: []\n".to_string(),
+        ] {
+            let (res, warns) = capture_warns(|| parse_proxy(&node(&extra), false));
+            res.unwrap_or_else(|e| panic!("{extra}: {e}"));
+            assert!(warns.is_empty(), "{extra} emitted unexpected warnings: {warns:?}");
+        }
+
+        let (res, warns) = capture_warns(|| {
+            parse_proxy(
+                &node("remote-dns-resolve: false\ndns: [10.99.0.1]\n"),
+                false,
+            )
+        });
+        res.expect("valid dns with remote-dns-resolve: false still parses");
+        assert_eq!(warns.len(), 1, "expected one warning, got {warns:?}");
+        assert!(
+            warns[0].contains("has no effect when 'remote-dns-resolve' is false"),
+            "unexpected warning text: {:?}",
+            warns[0]
+        );
+    }
+
+    #[test]
+    fn dns_field_rejects_bad_types_and_invalid_upstreams() {
+        for extra in [
+            "dns: [1, 2]\n",
+            "dns: {a: b}\n",
+            "dns: \"\"\n",
+            "dns: [10.99.0.1, \"\"]\n",
+            "dns: 10.99.0.1#other\n",
+            "dns: tls://10.99.0.1:853?proxy=other\n",
+            "dns: system\n",
+            "dns: rcode://refused\n",
+            "dns: [2001:db8::53]\n",
+            "allowed-ips: [10.99.0.0/16]\ndns: [192.0.2.53]\n",
+            "dns: [tls://dns.internal.example:853]\n",
+            "remote-dns-resolve: false\ndns: [tls://dns.internal.example:853]\n",
+        ] {
+            let error = parse_proxy(&node(extra), false)
+                .err()
+                .unwrap_or_else(|| panic!("{extra} must be rejected"));
             assert!(error.contains("dns"), "{extra}: {error}");
         }
+
+        #[cfg(not(feature = "dns-quic"))]
+        {
+            let doh3 = format!("{scheme}://10.99.0.1/dns-query?h3=true", scheme = "https");
+            for extra in [
+                "dns: [quic://10.99.0.1:853]\n".to_string(),
+                format!("dns: [\"{doh3}\"]\n"),
+            ] {
+                let error = parse_proxy(&node(&extra), false)
+                    .err()
+                    .unwrap_or_else(|| panic!("{extra} must fail without dns-quic"));
+                assert!(error.contains("quic-dns"), "{extra}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_is_local_forwards_through_wrapped_and_chained_proxies() {
+        let meta = meow_common::Metadata::default();
+        let plain_tunnel_dns: Arc<dyn meow_common::ProxyAdapter> =
+            parse_proxy(&node("dns: [10.99.0.1]\n"), false).unwrap();
+        assert!(!meow_common::terminal_is_local(&plain_tunnel_dns, &meta));
+
+        let plain_local_dns: Arc<dyn meow_common::ProxyAdapter> =
+            parse_proxy(&node(""), false).unwrap();
+        assert!(meow_common::terminal_is_local(&plain_local_dns, &meta));
+
+        let mut front = HashMap::new();
+        front.insert("name".into(), "front".into());
+        front.insert("type".into(), "direct".into());
+        let wg_with_dns = node("dialer-proxy: front\ndns: [10.99.0.1]\n");
+        let mut wg_no_dns = node("dialer-proxy: front\n");
+        wg_no_dns.insert("name".into(), "fixture-local".into());
+
+        let doc = format!(
+            "{}rules: ['MATCH,DIRECT']\n",
+            to_yaml(&HashMap::from([(
+                "proxies",
+                vec![front, wg_with_dns, wg_no_dns]
+            )]))
+        );
+        let loaded = meow_config::load_config_from_str(&doc).await.unwrap();
+        let p1 = Arc::clone(&loaded.proxies["fixture"]);
+        let chained_tunnel_dns: Arc<dyn meow_common::ProxyAdapter> = p1;
+        let p2 = Arc::clone(&loaded.proxies["fixture-local"]);
+        let chained_local_dns: Arc<dyn meow_common::ProxyAdapter> = p2;
+        assert!(!meow_common::terminal_is_local(&chained_tunnel_dns, &meta));
+        assert!(meow_common::terminal_is_local(&chained_local_dns, &meta));
     }
 
     #[test]

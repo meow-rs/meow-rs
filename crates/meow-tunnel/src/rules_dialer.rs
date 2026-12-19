@@ -395,14 +395,18 @@ impl ProxyAdapter for RulesDialer {
         // `dns.direct-nameserver` dials an unbound socket and forwards the
         // caller's argument verbatim — `0.0.0.0:<port>` here.
         match (resolved.dst_ip, metadata.dst_ip) {
-            // The pin is canonicalized once at construction: writes,
-            // normalization, `local_udp_destination` and quiche's connected
-            // path then all agree on the one spelling of the endpoint.
-            (Some(ip), None) => Ok(Box::new(PeerPinnedPacketConn {
-                inner: conn,
-                peer: meow_common::canonical_socket_addr(SocketAddr::new(ip, resolved.dst_port)),
-                normalize_unspecified,
-            })),
+            (Some(ip), None) => {
+                let bootstrap =
+                    meow_common::canonical_socket_addr(SocketAddr::new(ip, resolved.dst_port));
+                let peer = conn
+                    .local_udp_destination(bootstrap)
+                    .map_or(bootstrap, meow_common::canonical_socket_addr);
+                Ok(Box::new(PeerPinnedPacketConn {
+                    inner: conn,
+                    peer,
+                    normalize_unspecified,
+                }))
+            }
             _ => Ok(conn),
         }
     }

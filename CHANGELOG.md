@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Per-node in-tunnel DNS for `type: wireguard` outbounds:** Configured `dns:` upstreams on a WireGuard node now resolve destination hostnames inside that node's userspace `smoltcp` stack over the encrypted tunnel (supporting UDP, TCP with automatic `TC=1` retry, DoT, DoH, and DoQ/DoH3 when `dns-quic` is enabled, plus two-tier in-tunnel bootstrap for hostname upstreams paired with an IP-literal sibling), overriding locally pre-resolved rule-scan IPs while preserving `redir-host` reverse-mapped targets, operating independently of `udp: false`, and clarifying the 2×2 `(remote-dns-resolve, dns)` contract in validation and documentation (#1195).
+
 ### Fixed
 
 - **TUN TCP reuse of a recently closed port:** when the remote side closed first, the lwIP TUN stack held the 4-tuple in TIME_WAIT for 2·MSL (about two minutes) and answered a client's new SYN on the same source port with the old ACK, so the new connection timed out until the entry expired. A bare SYN whose sequence number is strictly above the old receive point now replaces the TIME_WAIT entry (RFC 6191 without timestamps); stale, equal, older or data-bearing segments keep the TIME_WAIT protection.
