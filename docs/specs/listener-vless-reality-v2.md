@@ -77,7 +77,7 @@ auth_plain = AES-256-GCM-Open(AuthKey, CH.random[20:32], aad,
 
 `auth_plain` 严格为 16 字节：版本 3、保留位 1、Unix 秒 `u32be`、short-id 8。版本与保留位按 v1 解析，不新增拒绝策略。沿用 v1 协议时钟和双向时间窗口，边界含等号，零关闭时间校验。对所有已配置 short-id 做定长恒定时间比较并汇总，不在首次命中时退出。GCM 验证失败不使用明文。
 
-认证通过不等于可镜像。CH 须实际携带至少一份允许组、结构正确的 share，并在 `supported_groups` 声明对应组；选中组的公钥可用性在模板验证时检查。最多保留独立 X25519 候选 32 字节和混合候选 1216 字节，不复制其他 share。**TLS 临时交换独立取目标 SH 所选组对应的 share**：两个候选的 X25519 公钥可以不同，不复用静态认证 ECDH 结果。
+认证通过不等于可镜像。CH 须实际携带至少一份允许组、结构正确的 share，并在 `supported_groups` 声明对应组（启用 `require-x25519mlkem768: true` 时，镜像入口与模板校验仅认可 `0x11ec` 混合组，独立 X25519 仅用于静态认证而不具备会话协商资格）；选中组的公钥可用性在模板验证时检查。最多保留独立 X25519 候选 32 字节和混合候选 1216 字节，不复制其他 share。**TLS 临时交换独立取目标 SH 所选组对应的 share**：两个候选的 X25519 公钥可以不同，不复用静态认证 ECDH 结果。
 
 不因 CH 的 `signature_algorithms` 或 `signature_algorithms_cert` 未列出 `0x0807` 而拒绝已通过 REALITY 认证的连接。继续使用 v1 Ed25519 REALITY 证书和真实的 Ed25519 `CertificateVerify`。这是 REALITY 兼容例外，不是标准 TLS 的签名算法选择规则；pinned Xray 的 Chrome 预设线上广告不等于 uTLS 的实际验证能力。真正不支持 Ed25519 的客户端不能完成握手，不更换签名算法，也不在提交后回落。
 
@@ -93,7 +93,7 @@ auth_plain = AES-256-GCM-Open(AuthKey, CH.random[20:32], aad,
 - random 不是 RFC 8446 §4.1.3 的 HRR 常量，尾部不带与本模板不符的降级标记。
 - `legacy_session_id_echo` 恰为 `ch_message` 中的 32 字节**密文** session-id。
 - cipher 是 §4.2 允许的三套之一，且原 CH 确实提供。
-- 扩展恰含一份 `supported_versions(002b)=0304` 与一份 `key_share(0033)`，线序不限，无重复、未知扩展或 PSK。`key_share` 为 `group:u16 || exchange_len:u16 || exchange`，长度精确闭合，并对应原 CH 已声明且实际提供的可用 share。组不匹配、错长、无效公钥编码或低阶 X25519 均在提交前按模板不兼容处理。目标 share 的 X25519 部分也须通过低阶检查；目标 KEM ciphertext 只检查长度，不解封。
+- 扩展恰含一份 `supported_versions(002b)=0304` 与一份 `key_share(0033)`，线序不限，无重复、未知扩展或 PSK。`key_share` 为 `group:u16 || exchange_len:u16 || exchange`，长度精确闭合，并对应原 CH 已声明且实际提供的可用 share；若 `require-x25519mlkem768: true`，目标 SH 所选组必须为 `0x11ec`（否则按 `UnsupportedGroup` 在提交前回落至 cover）。组不匹配、错长、无效公钥编码或低阶 X25519 均在提交前按模板不兼容处理。目标 share 的 X25519 部分也须通过低阶检查；目标 KEM ciphertext 只检查长度，不解封。
 
 | 目标选中组 | 对应客户端 share | 本地替换的完整服务器 share | 输入 TLS HKDF 的 `tls_dh` | SH 逻辑长度 / wire 长度 |
 |---|---|---|---|---|

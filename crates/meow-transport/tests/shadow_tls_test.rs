@@ -255,19 +255,23 @@ fn server_conn() -> (ServerConnection, rustls::pki_types::CertificateDer<'static
 }
 
 fn client_layer(version: u8, cert_der: &rustls::pki_types::CertificateDer<'static>) -> TlsLayer {
+    client_layer_with_fingerprint(version, cert_der, None)
+}
+
+fn client_layer_with_fingerprint(
+    version: u8,
+    cert_der: &rustls::pki_types::CertificateDer<'static>,
+    fingerprint: Option<&str>,
+) -> TlsLayer {
     let mut cfg = TlsConfig::new("cover.example.com");
     cfg.additional_roots = vec![cert_der.as_ref().to_vec()];
     cfg.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
-    // Upstream floors at TLS 1.2 for every version; v1 caps at 1.2.
     cfg.min_version = Some(TlsVersion::Tls12);
     if version == 1 {
         cfg.max_version = Some(TlsVersion::Tls12);
     }
-    // Mirror the production `tls_config_for` pin: v2 never offers
-    // X25519MLKEM768 (boring ≥5.x would offer it by default).
-    if version == 2 {
-        cfg.curves = Some("X25519:P-256:P-384".to_string());
-    }
+    cfg.fingerprint = fingerprint.map(str::to_owned);
+    cfg.strip_hybrid_pq = version == 2;
     TlsLayer::new(&cfg).expect("tls layer")
 }
 
@@ -464,6 +468,80 @@ async fn v2_end_to_end() {
     let n = s.read(&mut out).await.unwrap();
     assert_eq!(&out[..n], b"v2-payload");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_strips_hybrid_pq_across_utls_profiles() {
+    const GROUP_P521: u16 = 0x0019;
+    install_crypto_provider();
+    for fp in ["chrome", "firefox", "safari", "edge", "random"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut conn, cert) = server_conn();
+        let password = PASSWORD.to_vec();
+        let expect_p521 = fp == "firefox";
+        let fp_label = fp.to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut out_chain = sha1_hmac(&password);
+            let mut asm = OutAssembler::new(2, &password);
+            let mut first_rec = Some(());
+            loop {
+                while conn.wants_write() {
+                    let mut produced = Vec::new();
+                    conn.write_tls(&mut produced).unwrap();
+                    let wire = asm.feed(&produced);
+                    out_chain.update(&wire);
+                    tcp.write_all(&wire).await.unwrap();
+                }
+                if !conn.is_handshaking() && !conn.wants_write() {
+                    break;
+                }
+                let rec = read_record(&mut tcp).await.unwrap();
+                if first_rec.take().is_some() {
+                    assert!(
+                        !ch_offers_group(&rec, GROUP_X25519_MLKEM768),
+                        "{fp_label}: v2 ClientHello must strip X25519MLKEM768"
+                    );
+                    assert!(
+                        !ch_offers_group(&rec, GROUP_P256_KYBER768_DRAFT00),
+                        "{fp_label}: v2 ClientHello must strip Kyber"
+                    );
+                    if expect_p521 {
+                        assert!(
+                            ch_offers_group(&rec, GROUP_P521),
+                            "firefox v2 strip_hybrid_pq must preserve classical P-521 tail"
+                        );
+                    }
+                }
+                conn.read_tls(&mut &rec[..]).unwrap();
+                conn.process_new_packets().expect("cover TLS");
+            }
+            drop(conn);
+            let first = read_record(&mut tcp).await.unwrap();
+            assert_eq!(first[0], 23);
+            let payload = &first[RECORD_HDR..];
+            let expect = out_chain.finalize().into_bytes();
+            assert_eq!(&payload[..8], &expect[..8]);
+            let body = &payload[8..];
+            let mut rec = vec![23u8, 3, 3];
+            rec.extend((body.len() as u16).to_be_bytes());
+            rec.extend(body);
+            tcp.write_all(&rec).await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let layer = client_layer_with_fingerprint(2, &cert, Some(fp));
+        let mut s = meow_transport::shadow_tls::dial(Box::new(tcp), &layer, 2, PASSWORD, false)
+            .await
+            .unwrap_or_else(|e| panic!("{fp} v2 dial: {e}"));
+        s.write_all(b"v2-pq-strip").await.unwrap();
+        let mut out = [0u8; 32];
+        let n = s.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"v2-pq-strip");
+        server.await.unwrap();
+    }
 }
 
 // ─── v3 ─────────────────────────────────────────────────────────────────────

@@ -100,7 +100,7 @@ Out of scope:
 - `support-x25519mlkem768`: boolean. Offers an X25519MLKEM768 key share (with
   its own X25519 key) ahead of X25519. Omitted or null defaults to true;
   Xray REALITY servers >= 26.9.8 require the share. `false` opts out. A
-  non-boolean value is off.
+  non-boolean value is a hard parse error.
 
 Config constraints:
 

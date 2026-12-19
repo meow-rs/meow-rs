@@ -431,6 +431,7 @@ pub struct VerifiedHello {
     pub(crate) auth_key: Zeroizing<[u8; 32]>,
     pub(crate) local_cipher: CipherSuite,
     pub(crate) local_key_group: u16,
+    pub(crate) require_x25519_mlkem768: bool,
 }
 
 /// Small authenticated state needed by mirroring after the large logical
@@ -443,6 +444,7 @@ pub struct AuthenticatedMirrorContext {
     pub(crate) cipher_suites: OfferedCipherSuites,
     pub(crate) supported_groups: SupportedGroups,
     pub(crate) key_shares: ClientKeyShares,
+    pub(crate) require_x25519_mlkem768: bool,
     pub(crate) has_pre_shared_key: bool,
     pub(crate) has_early_data: bool,
     pub(crate) record_size_limit: Option<u16>,
@@ -500,6 +502,7 @@ impl VerifiedHello {
             hello,
             ch_wire,
             auth_key,
+            require_x25519_mlkem768,
             ..
         } = self;
         MirrorHelloUpload {
@@ -510,6 +513,7 @@ impl VerifiedHello {
                 cipher_suites: hello.cipher_suites,
                 supported_groups: hello.supported_groups,
                 key_shares: hello.key_shares,
+                require_x25519_mlkem768,
                 has_pre_shared_key: hello.has_pre_shared_key,
                 has_early_data: hello.has_early_data,
                 record_size_limit: hello.record_size_limit,
@@ -853,6 +857,7 @@ impl RealityServer {
                 auth_key,
                 local_cipher,
                 local_key_group,
+                require_x25519_mlkem768: self.inner.require_x25519_mlkem768,
             }),
             None => Err(ch_wire),
         }
@@ -2276,6 +2281,7 @@ mod tests {
             auth_key: zeroize::Zeroizing::new([0x23; 32]),
             local_cipher: CipherSuite::Aes128GcmSha256,
             local_key_group: GROUP_X25519,
+            require_x25519_mlkem768: false,
         }
     }
 
@@ -2707,6 +2713,7 @@ mod tests {
             cipher_suites,
             supported_groups,
             key_shares,
+            require_x25519_mlkem768: false,
             has_pre_shared_key: false,
             has_early_data: false,
             record_size_limit: None,
@@ -6846,5 +6853,81 @@ mod independent_wire_vectors {
             "bcover-measured moved_prefix_capacity=65537 direction_buffers=32768 accounted={accounted} Bcover=98305 cover_future_state_size={future_state_size}"
         );
         drop(future);
+    }
+
+    #[tokio::test]
+    async fn require_x25519_mlkem768_propagates_through_mirror_scanner_and_prepare() {
+        let mut strict_cfg = vector_config();
+        strict_cfg.require_x25519_mlkem768 = true;
+        let strict_server = RealityServer::new(&strict_cfg).expect("strict server");
+        let permissive_server = vector_server();
+
+        let hybrid_ch = hex_bytes(MIRROR_HYBRID_AES256.ch_message_hex);
+        let mut classical_prefix = target_prefix_for_session(&hybrid_ch[39..71]);
+        classical_prefix[76..78].copy_from_slice(&TLS_AES_256_GCM_SHA384.to_be_bytes());
+
+        let RealityClientHello::Verified {
+            hello: verified_strict,
+            ..
+        } = verify_wire_hello(strict_server.clone(), &hybrid_ch).await
+        else {
+            panic!("hybrid ClientHello must authenticate on strict server");
+        };
+        assert!(verified_strict.require_x25519_mlkem768);
+        assert_eq!(verified_strict.mirror_profile(), Ok(()));
+        assert_eq!(
+            MirrorTemplate::parse(&verified_strict, &classical_prefix),
+            Err(MirrorTemplateError::UnsupportedGroup),
+            "MirrorTemplate::parse must reject classical X25519 ServerHello when require-x25519mlkem768 is true"
+        );
+
+        let (strict_ctx, _wire) = (*verified_strict).into_mirror_upload().finish_upload();
+        assert!(strict_ctx.require_x25519_mlkem768);
+        let mut scanner = strict_server
+            .target_flight_scanner(&strict_ctx)
+            .expect("hybrid context passes entrance profile");
+        assert_eq!(
+            scanner.push(&classical_prefix),
+            Ok(crate::reality_mirror::TargetScanState::Incompatible(
+                MirrorCoverReason::UnsupportedGroup
+            )),
+            "TargetFlightScanner must classify classical dest ServerHello as UnsupportedGroup"
+        );
+        drop(scanner);
+
+        let RealityClientHello::Verified {
+            hello: verified_permissive,
+            ..
+        } = verify_wire_hello(permissive_server, &hybrid_ch).await
+        else {
+            panic!("hybrid ClientHello must authenticate on permissive server");
+        };
+        let forged_classical_template =
+            MirrorTemplate::parse(&verified_permissive, &classical_prefix)
+                .expect("permissive parse accepts classical ServerHello");
+        assert!(
+            strict_server
+                .prepare_mirrored_upload(strict_ctx, forged_classical_template)
+                .is_err(),
+            "prepare_mirrored_upload must refuse a classical template when require-x25519mlkem768 is true"
+        );
+
+        let RealityClientHello::Verified {
+            hello: verified_strict_2,
+            ..
+        } = verify_wire_hello(strict_server, &hybrid_ch).await
+        else {
+            panic!("hybrid ClientHello must authenticate on strict server");
+        };
+        let (mut classical_only_ctx, _) = (*verified_strict_2).into_mirror_upload().finish_upload();
+        classical_only_ctx.key_shares = ClientKeyShares::default();
+        classical_only_ctx
+            .key_shares
+            .insert(GROUP_X25519, &[0x11; 32]);
+        assert_eq!(
+            classical_only_ctx.mirror_profile(),
+            Err(MirrorClientProfileError::NoUsableGroup),
+            "mirror_profile must reject classical-only key_shares when require-x25519mlkem768 is true"
+        );
     }
 }

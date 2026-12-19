@@ -32,9 +32,10 @@ struct FingerprintParams {
     cipher_list: &'static str,
     /// OpenSSL curve-list string (e.g. `"X25519:P-256:P-384"`).
     ///
-    /// Unversioned `chrome` and `firefox` lead with `X25519MLKEM768`.
-    /// The version-pinned aliases (`chrome120`, `firefox120`) and the
-    /// older Safari / iOS / Android / Edge parrots stay on classical
+    /// Unversioned `chrome`, `firefox`, `safari`, `ios`, and `edge`
+    /// (and therefore `random`) lead with `X25519MLKEM768`. The
+    /// version-pinned historical parrots (`chrome120`, `firefox120`,
+    /// `safari16`, `ios14`, `edge85`) and `android` stay on classical
     /// groups. shadow-tls v2 sets `TlsConfig::strip_hybrid_pq` so the
     /// hybrid group is removed after this list is applied, without
     /// replacing the rest of it.
