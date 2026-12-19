@@ -77,6 +77,7 @@ void             tcp_txnow   (void);
 void             tcp_input   (struct pbuf *p, struct netif *inp);
 /* Used within the TCP code only: */
 struct tcp_pcb * tcp_alloc   (u8_t prio);
+void             tcp_pcb_init(struct tcp_pcb *pcb, u8_t prio);
 void             tcp_free    (struct tcp_pcb *pcb);
 void             tcp_abandon (struct tcp_pcb *pcb, int reset);
 err_t            tcp_send_empty_ack(struct tcp_pcb *pcb);
@@ -512,6 +513,7 @@ void tcp_free_ooseq(struct tcp_pcb *pcb);
 
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
 err_t tcp_ext_arg_invoke_callbacks_passive_open(struct tcp_pcb_listen *lpcb, struct tcp_pcb *cpcb);
+void  tcp_ext_arg_destroy(struct tcp_pcb *pcb);
 #endif
 
 #ifdef __cplusplus

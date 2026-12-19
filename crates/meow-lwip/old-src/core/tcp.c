@@ -1824,6 +1824,50 @@ tcp_handle_closepend(void)
   }
 }
 
+void
+tcp_pcb_init(struct tcp_pcb *pcb, u8_t prio)
+{
+  LWIP_ASSERT("tcp_pcb_init: invalid pcb", pcb != NULL);
+
+  /* zero out the whole pcb, so there is no need to initialize members to zero */
+  memset(pcb, 0, sizeof(struct tcp_pcb));
+  pcb->prio = prio;
+  pcb->snd_buf = TCP_SND_BUF;
+  /* Start with a window that does not need scaling. When window scaling is
+     enabled and used, the window is enlarged when both sides agree on scaling. */
+  pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+  pcb->ttl = TCP_TTL;
+  /* As initial send MSS, we use TCP_MSS but limit it to 536.
+     The send MSS is updated when an MSS option is received. */
+  pcb->mss = INITIAL_MSS;
+  pcb->rto = 3000 / TCP_SLOW_INTERVAL;
+  pcb->sv = 3000 / TCP_SLOW_INTERVAL;
+  pcb->rtime = -1;
+  pcb->cwnd = 1;
+  pcb->tmr = tcp_ticks;
+  pcb->last_timer = tcp_timer_ctr;
+
+  /* RFC 5681 recommends setting ssthresh abritrarily high and gives an example
+  of using the largest advertised receive window.  We've seen complications with
+  receiving TCPs that use window scaling and/or window auto-tuning where the
+  initial advertised window is very small and then grows rapidly once the
+  connection is established. To avoid these complications, we set ssthresh to the
+  largest effective cwnd (amount of in-flight data) that the sender can have. */
+  pcb->ssthresh = TCP_SND_BUF;
+
+#if LWIP_CALLBACK_API
+  pcb->recv = tcp_recv_null;
+#endif /* LWIP_CALLBACK_API */
+
+  /* Init KEEPALIVE timer */
+  pcb->keep_idle  = TCP_KEEPIDLE_DEFAULT;
+
+#if LWIP_TCP_KEEPALIVE
+  pcb->keep_intvl = TCP_KEEPINTVL_DEFAULT;
+  pcb->keep_cnt   = TCP_KEEPCNT_DEFAULT;
+#endif /* LWIP_TCP_KEEPALIVE */
+}
+
 /**
  * Allocate a new tcp_pcb structure.
  *
@@ -1886,43 +1930,7 @@ tcp_alloc(u8_t prio)
     }
   }
   if (pcb != NULL) {
-    /* zero out the whole pcb, so there is no need to initialize members to zero */
-    memset(pcb, 0, sizeof(struct tcp_pcb));
-    pcb->prio = prio;
-    pcb->snd_buf = TCP_SND_BUF;
-    /* Start with a window that does not need scaling. When window scaling is
-       enabled and used, the window is enlarged when both sides agree on scaling. */
-    pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
-    pcb->ttl = TCP_TTL;
-    /* As initial send MSS, we use TCP_MSS but limit it to 536.
-       The send MSS is updated when an MSS option is received. */
-    pcb->mss = INITIAL_MSS;
-    pcb->rto = 3000 / TCP_SLOW_INTERVAL;
-    pcb->sv = 3000 / TCP_SLOW_INTERVAL;
-    pcb->rtime = -1;
-    pcb->cwnd = 1;
-    pcb->tmr = tcp_ticks;
-    pcb->last_timer = tcp_timer_ctr;
-
-    /* RFC 5681 recommends setting ssthresh abritrarily high and gives an example
-    of using the largest advertised receive window.  We've seen complications with
-    receiving TCPs that use window scaling and/or window auto-tuning where the
-    initial advertised window is very small and then grows rapidly once the
-    connection is established. To avoid these complications, we set ssthresh to the
-    largest effective cwnd (amount of in-flight data) that the sender can have. */
-    pcb->ssthresh = TCP_SND_BUF;
-
-#if LWIP_CALLBACK_API
-    pcb->recv = tcp_recv_null;
-#endif /* LWIP_CALLBACK_API */
-
-    /* Init KEEPALIVE timer */
-    pcb->keep_idle  = TCP_KEEPIDLE_DEFAULT;
-
-#if LWIP_TCP_KEEPALIVE
-    pcb->keep_intvl = TCP_KEEPINTVL_DEFAULT;
-    pcb->keep_cnt   = TCP_KEEPCNT_DEFAULT;
-#endif /* LWIP_TCP_KEEPALIVE */
+    tcp_pcb_init(pcb, prio);
   }
   return pcb;
 }
@@ -2654,6 +2662,13 @@ tcp_ext_arg_invoke_callbacks_destroyed(struct tcp_pcb_ext_args *ext_args)
       }
     }
   }
+}
+
+void
+tcp_ext_arg_destroy(struct tcp_pcb *pcb)
+{
+  LWIP_ASSERT("pcb != NULL", pcb != NULL);
+  tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
 }
 
 /** This function calls the "passive_open" callback for all ext_args if a connection
