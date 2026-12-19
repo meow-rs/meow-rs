@@ -92,7 +92,7 @@ static err_t tcp_process(struct tcp_pcb *pcb);
 static void tcp_receive(struct tcp_pcb *pcb);
 static void tcp_parseopt(struct tcp_pcb *pcb);
 
-static void tcp_listen_input(struct tcp_pcb_listen *pcb);
+static void tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw);
 static void tcp_timewait_input(struct tcp_pcb *pcb);
 
 static int tcp_input_delayed_close(struct tcp_pcb *pcb);
@@ -118,6 +118,7 @@ void
 tcp_input(struct pbuf *p, struct netif *inp)
 {
   struct tcp_pcb *pcb, *prev;
+  struct tcp_pcb *reopen = NULL;
   struct tcp_pcb_listen *lpcb;
 #if SO_REUSE
   struct tcp_pcb *lpcb_prev = NULL;
@@ -305,6 +306,14 @@ tcp_input(struct pbuf *p, struct netif *inp)
                                        tcphdr_opt2, p) == ERR_OK)
 #endif
         {
+#if TUN2SOCKS && !LWIP_TCP_TIMESTAMPS
+          /* RFC 6191, no timestamps. Only a bare, strictly newer SYN may
+             reach our catch-all listener. Keep all other TIME_WAIT checks. */
+          if (flags == TCP_SYN && tcplen == 1 && TCP_SEQ_GT(seqno, pcb->rcv_nxt)) {
+            reopen = pcb;
+            break;
+          }
+#endif
           tcp_timewait_input(pcb);
         }
         pbuf_free(p);
@@ -383,11 +392,20 @@ tcp_input(struct pbuf *p, struct netif *inp)
                                      tcphdr_opt1len, tcphdr_opt2, p) == ERR_OK)
 #endif
       {
-        tcp_listen_input(lpcb);
+        tcp_listen_input(lpcb, reopen);
       }
       pbuf_free(p);
       return;
     }
+#if TUN2SOCKS && !LWIP_TCP_TIMESTAMPS
+    if (reopen != NULL) {
+      /* No listener: answer as TIME_WAIT always did. `pcb` still points
+         at the TIME_WAIT entry and must not reach the active path. */
+      tcp_timewait_input(reopen);
+      pbuf_free(p);
+      return;
+    }
+#endif
   }
 
 #if TCP_INPUT_DEBUG
@@ -633,7 +651,7 @@ tcp_input_delayed_close(struct tcp_pcb *pcb)
  *       involved is passed as a parameter to this function
  */
 static void
-tcp_listen_input(struct tcp_pcb_listen *pcb)
+tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_pcb *tw)
 {
   struct tcp_pcb *npcb;
   u32_t iss;
@@ -662,12 +680,20 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
       return;
     }
 #endif /* TCP_LISTEN_BACKLOG */
+    /* tcp_alloc can reclaim TIME_WAIT entries. Hold this one outside
+       the list until the replacement SYN-ACK is queued. */
+    if (tw != NULL) {
+      TCP_RMV(&tcp_tw_pcbs, tw);
+    }
     npcb = tcp_alloc(pcb->prio);
     /* If a new PCB could not be created (probably due to lack of memory),
        we don't do anything, but rely on the sender will retransmit the
        SYN at a time when we have more memory available. */
     if (npcb == NULL) {
       err_t err;
+      if (tw != NULL) {
+        TCP_REG(&tcp_tw_pcbs, tw);
+      }
       LWIP_DEBUGF(TCP_DEBUG, ("tcp_listen_input: could not allocate PCB\n"));
       TCP_STATS_INC(tcp.memerr);
       TCP_EVENT_ACCEPT(pcb, NULL, pcb->callback_arg, ERR_MEM, err);
@@ -697,6 +723,10 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
     npcb->rcv_nxt = seqno + 1;
     npcb->rcv_ann_right_edge = npcb->rcv_nxt;
     iss = tcp_next_iss(npcb);
+    /* The tick-based ISS may still overlap the old outbound data. */
+    if (tw != NULL && !TCP_SEQ_GT(iss, tw->snd_nxt)) {
+      iss = tw->snd_nxt + 1;
+    }
     npcb->snd_wl2 = iss;
     npcb->snd_nxt = iss;
     npcb->lastack = iss;
@@ -726,6 +756,9 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
 
 #if LWIP_TCP_PCB_NUM_EXT_ARGS
     if (tcp_ext_arg_invoke_callbacks_passive_open(pcb, npcb) != ERR_OK) {
+      if (tw != NULL) {
+        TCP_REG(&tcp_tw_pcbs, tw);
+      }
       tcp_abandon(npcb, 0);
       return;
     }
@@ -734,8 +767,14 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
     /* Send a SYN|ACK together with the MSS option. */
     rc = tcp_enqueue_flags(npcb, TCP_SYN | TCP_ACK);
     if (rc != ERR_OK) {
+      if (tw != NULL) {
+        TCP_REG(&tcp_tw_pcbs, tw);
+      }
       tcp_abandon(npcb, 0);
       return;
+    }
+    if (tw != NULL) {
+      tcp_free(tw);
     }
     tcp_output(npcb);
   }

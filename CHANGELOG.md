@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- **TUN TCP reuse of a recently closed port:** when the remote side closed first, the lwIP TUN stack held the 4-tuple in TIME_WAIT for 2·MSL (about two minutes) and answered a client's new SYN on the same source port with the old ACK, so the new connection timed out until the entry expired. A bare SYN whose sequence number is strictly above the old receive point now replaces the TIME_WAIT entry (RFC 6191 without timestamps); stale, equal, older or data-bearing segments keep the TIME_WAIT protection.
+
 ## [0.32.0] - 2026-12-17
 
 ### Added

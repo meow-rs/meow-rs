@@ -280,15 +280,22 @@ async fn timewait_reclamation_preserves_live_handles(expire: bool) {
 // hold until ingress closes.
 #[tokio::test]
 async fn time_wait_ends_on_stack_close() {
-    time_wait_at_stack_boundary(true).await;
+    time_wait_reuse(Some(true)).await;
 }
 
 #[tokio::test]
 async fn time_wait_ends_when_stack_pump_is_cancelled() {
-    time_wait_at_stack_boundary(false).await;
+    time_wait_reuse(Some(false)).await;
 }
 
-async fn time_wait_at_stack_boundary(close: bool) {
+#[tokio::test]
+async fn time_wait_accepts_fresh_syn_on_live_stack() {
+    time_wait_reuse(None).await;
+}
+
+// Some(close) replaces the stack after closing or cancelling its pump.
+// None reuses the tuple without ending the generation.
+async fn time_wait_reuse(close: Option<bool>) {
     const PORT: u16 = 42000;
     const NEW_ISN: u32 = CLIENT_ISN + 1_000_000;
 
@@ -322,44 +329,62 @@ async fn time_wait_at_stack_boundary(close: bool) {
         old_streams.push((stream, ack));
     }
     assert_eq!(listener.timewait_count().await, 2);
-    peer.send(PORT, NEW_ISN, 0, SYN, &[]).await;
+    // Replay the actual old SYN, then probe the exact receive boundary.
+    peer.send(PORT, CLIENT_ISN, 0, SYN, &[]).await;
     let stale = peer.expect("old ACK", |s| s.dport == PORT).await;
     assert_eq!(stale.flags & (SYN | RST | ACK), ACK);
     assert_eq!(stale.ack, CLIENT_ISN + 2);
     assert_eq!(listener.timewait_count().await, 2);
 
-    drop((listener, udp));
-    if close {
-        peer.sink.close().await.unwrap();
-        // Retiring a TIME_WAIT pcb must not send a reset or any other frame.
-        assert!(timeout(STEP_TIMEOUT, peer.egress.next())
+    peer.send(PORT, CLIENT_ISN + 2, 0, SYN, &[]).await;
+    let equal = peer.expect("boundary reset", |s| s.dport == PORT).await;
+    assert_ne!(equal.flags & RST, 0);
+    peer.send(PORT, NEW_ISN, 0, RST, &[]).await;
+    peer.send(PORT, NEW_ISN, 0, SYN | ACK, &[]).await;
+    let invalid = peer.expect("old ACK", |s| s.dport == PORT).await;
+    assert_eq!(invalid.flags, ACK);
+    assert_eq!(listener.timewait_count().await, 2);
+
+    if let Some(close) = close {
+        drop(listener);
+        drop(udp);
+        if close {
+            peer.sink.close().await.unwrap();
+            // Retiring a TIME_WAIT pcb must not send a reset or any other frame.
+            assert!(timeout(STEP_TIMEOUT, peer.egress.next())
+                .await
+                .unwrap()
+                .is_none());
+        } else {
+            let pump = tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(peer);
+            });
+            pump.abort();
+            assert!(pump.await.unwrap_err().is_cancelled());
+        }
+        timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
             .await
             .unwrap()
-            .is_none());
-    } else {
-        let pump = tokio::spawn(async move {
-            std::future::pending::<()>().await;
-            drop(peer);
-        });
-        pump.abort();
-        assert!(pump.await.unwrap_err().is_cancelled());
-    }
-    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
-        .await
-        .unwrap()
-        .unwrap();
+            .unwrap();
 
-    let (stack, mut listener, _udp) = NetStack::new().unwrap();
-    let mut done = stack.core_done();
-    let (sink, egress) = stack.split();
-    let mut peer = Peer { sink, egress };
+        let (stack, new_listener, _udp) = NetStack::new().unwrap();
+        listener = new_listener;
+        done = stack.core_done();
+        let (sink, egress) = stack.split();
+        peer = Peer { sink, egress };
+    }
     peer.send(PORT, NEW_ISN, 0, SYN, &[]).await;
-    let reply = peer
-        .expect("reply on replacement stack", |s| s.dport == PORT)
-        .await;
+    let reply = peer.expect("reply to fresh SYN", |s| s.dport == PORT).await;
     assert_eq!(reply.flags & (SYN | RST | ACK), SYN | ACK);
     assert_eq!(reply.ack, NEW_ISN + 1);
-    assert_eq!(listener.timewait_count().await, 0);
+    if close.is_none() {
+        assert!((reply.seq.wrapping_sub(old_streams[0].1) as i32) > 0);
+    }
+    assert_eq!(
+        listener.timewait_count().await,
+        usize::from(close.is_none())
+    );
     peer.send(PORT, NEW_ISN + 1, reply.seq.wrapping_add(1), ACK, &[])
         .await;
     let (mut accepted, _, _) = timeout(STEP_TIMEOUT, listener.next())
@@ -391,6 +416,90 @@ async fn time_wait_at_stack_boundary(close: bool) {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn time_wait_fresh_syn_without_listener_keeps_time_wait() {
+    const PORT: u16 = 30041;
+    let _serial = STACK_LOCK.lock().await;
+    // Drive the real callbacks synchronously so the listener can be retired
+    // while a TIME_WAIT entry for the tuple is still listed.
+    let mut p = super::LwipCore::build(16, 8, 1500).unwrap();
+    let next = |p: &mut super::CoreParts| loop {
+        let seg = parse(&p.egress_rx.try_recv().expect("a reply frame")).unwrap();
+        if seg.dport == PORT {
+            break seg;
+        }
+    };
+    p.core.input(tcp_frame(PORT, CLIENT_ISN, 0, SYN, &[]));
+    let syn_ack = next(&mut p);
+    assert_eq!(syn_ack.flags, SYN | ACK);
+    let ack = syn_ack.seq.wrapping_add(1);
+    p.core.input(tcp_frame(PORT, CLIENT_ISN + 1, ack, ACK, &[]));
+    let (mut stream, _, _) = p.accept_rx.try_recv().unwrap();
+    let cmd = p.core.cmd_rx.try_recv().unwrap();
+    p.core.handle_cmd(cmd);
+    // The relay closes first, so this side ends in TIME_WAIT.
+    stream.shutdown().await.unwrap();
+    let cmd = p.core.cmd_rx.try_recv().unwrap();
+    p.core.handle_cmd(cmd);
+    let fin = next(&mut p);
+    assert_ne!(fin.flags & FIN, 0);
+    let fin_ack = fin.seq.wrapping_add(1);
+    p.core
+        .input(tcp_frame(PORT, CLIENT_ISN + 1, fin_ack, ACK, &[]));
+    p.core
+        .input(tcp_frame(PORT, CLIENT_ISN + 1, fin_ack, FIN | ACK, &[]));
+    assert_eq!(next(&mut p).ack, CLIENT_ISN + 2);
+    let listed = |port: u16| {
+        // SAFETY: the test holds STACK_LOCK and no driver was spawned.
+        unsafe {
+            let count = |mut pcb: *mut crate::lwip::tcp_pcb| {
+                let mut n = 0;
+                while !pcb.is_null() {
+                    n += usize::from((*pcb).remote_port == port);
+                    pcb = (*pcb).next;
+                }
+                n
+            };
+            (
+                count(crate::lwip::tcp_tw_pcbs),
+                count(crate::lwip::tcp_active_pcbs),
+            )
+        }
+    };
+    assert_eq!(listed(PORT), (1, 0));
+
+    // With no listener a fresh, later SYN must get the old TIME_WAIT answer
+    // and leave the entry where it was, never reaching the active path.
+    p.core.close_listener();
+    p.core
+        .input(tcp_frame(PORT, CLIENT_ISN + 1_000_000, 0, SYN, &[]));
+    let reply = next(&mut p);
+    assert_eq!(reply.flags, ACK);
+    assert_eq!(reply.ack, CLIENT_ISN + 2);
+    assert_eq!(listed(PORT), (1, 0));
+    // The entry keeps its old receive state, untouched by any active path.
+    // SAFETY: as above.
+    unsafe {
+        let mut pcb = crate::lwip::tcp_tw_pcbs;
+        while (*pcb).remote_port != PORT {
+            pcb = (*pcb).next;
+        }
+        assert_eq!((*pcb).rcv_nxt, CLIENT_ISN + 2);
+        assert_eq!(u32::from((*pcb).flags) & crate::lwip::TF_ACK_NOW, 0);
+    }
+    // Retransmissions keep getting the same TIME_WAIT answer.
+    p.core
+        .input(tcp_frame(PORT, CLIENT_ISN + 1_000_000, 0, SYN, &[]));
+    let again = next(&mut p);
+    assert_eq!((again.flags, again.ack), (ACK, CLIENT_ISN + 2));
+    assert_eq!(listed(PORT), (1, 0));
+
+    drop(stream);
+    drop(p.ingress_tx);
+    p.core.teardown();
+    assert!(*p.done_rx.borrow());
 }
 
 #[tokio::test]
