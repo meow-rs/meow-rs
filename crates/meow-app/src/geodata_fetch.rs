@@ -1042,6 +1042,7 @@ rules:
             max_connections: 0,
             route_override: meow_common::InboundRouteOverride::new(None, Some("blk")),
             routing_mark: None,
+            client_acl: None,
         }];
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
             Arc::new(RwLock::new(None));

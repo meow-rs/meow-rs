@@ -75,6 +75,11 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
     ),
     ("global-ua", "the top-level config"),
     ("allow-inbound-loopback", "the top-level config"),
+    ("disallow-inbound-private", "the top-level config"),
+    ("disallow-private", "a listeners: entry"),
+    ("client-allowed-ips", "a listeners: entry"),
+    ("client-disallowed-ips", "a listeners: entry"),
+    ("prepend-rules", "a subscriptions: entry"),
     (
         "keep-alive-idle",
         "the top-level config (outbound-dial keepalive)",

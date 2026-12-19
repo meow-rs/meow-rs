@@ -87,7 +87,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         let bound = proxies
@@ -114,7 +114,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap_err();
         assert!(
@@ -296,7 +296,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         assert_eq!(
@@ -324,7 +324,7 @@ mod missing_plugin_placeholder_tests {
             &HashMap::new(),
             None,
             &meow_dns::new_dns_outbound_cell(),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &meow_common::DirectPolicyCell::new(false, false),
         )
         .unwrap();
         assert_eq!(
@@ -435,7 +435,7 @@ mod dialer_proxy_tests {
         let edges = collect_dialer_edges(raw_proxies, false)?;
         let mut static_proxy_names = std::collections::HashSet::new();
         let dns_cell = meow_dns::new_dns_outbound_cell();
-        let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         insert_parsed_leaves(
             proxies,
             &mut static_proxy_names,
@@ -1400,7 +1400,7 @@ mod dialer_proxy_tests {
                 &HashMap::new(),
                 None,
                 &meow_dns::new_dns_outbound_cell(),
-                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &meow_common::DirectPolicyCell::default(),
             )
             .unwrap();
         });
@@ -5954,7 +5954,7 @@ rules:
 "#;
         let cache_dir = std::path::Path::new("/tmp");
         let raw = raw_config(yaml);
-        let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let first = materialize_proxy_providers(
             &raw,
             &HashMap::new(),
@@ -6024,7 +6024,7 @@ rules:
 "#;
         let cache_dir = std::path::Path::new("/tmp");
         let raw = raw_config(yaml);
-        let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let first = materialize_proxy_providers(
             &raw,
             &HashMap::new(),
@@ -6080,7 +6080,7 @@ rules:
 
         // The live provider fetches once and commits the payload.
         let raw = raw_config(&yaml("chrome"));
-        let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loopback_cell = meow_common::DirectPolicyCell::default();
         let live = materialize_proxy_providers(
             &raw,
             &HashMap::new(),

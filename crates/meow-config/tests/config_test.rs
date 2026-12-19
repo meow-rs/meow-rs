@@ -4687,6 +4687,7 @@ strict-bogus-key: 1
             mixed_port: Some(0),
             allow_lan: Some(false),
             allow_inbound_loopback: Some(false),
+            disallow_inbound_private: Some(false),
             bind_address: Some(String::new()),
             mode: Some(String::new()),
             log_level: Some(String::new()),
@@ -4764,6 +4765,7 @@ strict-bogus-key: 1
             "bind-address",
             "connection-notes",
             "disable-keep-alive",
+            "disallow-inbound-private",
             "dns",
             "external-controller",
             "external-controller-cors",
@@ -6829,4 +6831,106 @@ async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
         .unwrap();
     assert_eq!(cfg_abs.api.external_ui, Some(abs));
     assert_eq!(cfg_abs.api.external_ui_name.as_deref(), Some("yacd"));
+}
+
+#[tokio::test]
+async fn openwrt_default_config_validates_and_binds_loopback_controller() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../openwrt/meow/files/config.yaml");
+    let content = std::fs::read_to_string(&path).expect("read openwrt/meow/files/config.yaml");
+    let raw: meow_config::raw::RawConfig =
+        serde_saphyr::from_str(&content).expect("parse openwrt config.yaml");
+    assert_eq!(raw.external_controller.as_deref(), Some("127.0.0.1:9090"));
+    let dns = raw.dns.as_ref().expect("openwrt config must declare dns");
+    let filter = dns
+        .fake_ip_filter
+        .as_ref()
+        .expect("openwrt config must ship default fake-ip-filter");
+    for expected in [
+        "localhost",
+        "+.localhost",
+        "+.local",
+        "+.lan",
+        "+.home.arpa",
+    ] {
+        assert!(
+            filter.iter().any(|entry| entry == expected),
+            "missing {expected} in openwrt fake-ip-filter: {filter:?}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = meow_config::build_config(raw, Some(dir.path()))
+        .await
+        .expect("openwrt default config must pass offline config build");
+    assert_eq!(
+        cfg.api.external_controller,
+        Some("127.0.0.1:9090".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn listener_client_acl_rejected_on_tun_and_accepted_on_tproxy_and_socket() {
+    for acl_key in ["client-allowed-ips", "client-disallowed-ips"] {
+        let yaml = format!(
+            "listeners:\n  - name: l1\n    type: tun\n    {acl_key}:\n      - 192.168.1.0/24\n"
+        );
+        let err = match meow_config::load_config_from_str(&yaml).await {
+            Ok(_) => panic!("expected tun with {acl_key} to fail config validation"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("supported only on socket listeners"),
+            "unexpected error for tun {acl_key}: {err}"
+        );
+    }
+
+    let ok_yaml = r#"
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    disallow-private: true
+    client-allowed-ips:
+      - 127.0.0.0/8
+    client-disallowed-ips:
+      - 127.0.0.2/32
+  - name: tp1
+    type: tproxy
+    port: 17893
+    firewall: false
+    client-allowed-ips:
+      - 192.168.1.0/24
+  - name: rd1
+    type: redir
+    port: 17894
+    client-disallowed-ips:
+      - 192.168.1.99/32
+"#;
+    let cfg = meow_config::load_config_from_str(ok_yaml)
+        .await
+        .expect("socket and tproxy/redir listeners with client ACL and disallow-private must load");
+    assert_eq!(cfg.listeners.named.len(), 3);
+    let nl = &cfg.listeners.named[0];
+    assert!(nl
+        .route_override
+        .as_ref()
+        .is_some_and(|ov| ov.disallow_private));
+    let acl = nl.client_acl.as_ref().expect("mixed client_acl resolved");
+    assert!(acl.allows("127.0.0.1".parse().unwrap()));
+    assert!(!acl.allows("127.0.0.2".parse().unwrap()));
+    assert!(!acl.allows("192.168.1.10".parse().unwrap()));
+
+    let tp_acl = cfg.listeners.named[1]
+        .client_acl
+        .as_ref()
+        .expect("tproxy client_acl resolved");
+    assert!(tp_acl.allows("192.168.1.10".parse().unwrap()));
+    assert!(!tp_acl.allows("10.0.0.1".parse().unwrap()));
+
+    let rd_acl = cfg.listeners.named[2]
+        .client_acl
+        .as_ref()
+        .expect("redir client_acl resolved");
+    assert!(rd_acl.allows("192.168.1.10".parse().unwrap()));
+    assert!(!rd_acl.allows("192.168.1.99".parse().unwrap()));
 }

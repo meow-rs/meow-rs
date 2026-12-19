@@ -128,3 +128,70 @@ async fn lan_acl_slot_hot_swaps_live() {
     *slot.write() = acl(&["0.0.0.0/0"], &["127.0.0.0/8"]);
     assert_dropped(bound).await;
 }
+
+#[tokio::test]
+async fn mixed_listener_enforces_client_acl_and_per_listener_disallow_private() {
+    let denied_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let denied_bound = denied_socket.local_addr().unwrap();
+    let denied_listener = MixedListener::new(direct_tunnel(), denied_bound, "mixed-cacl".into())
+        .with_lan_acl(acl(&["127.0.0.0/8"], &[]))
+        .with_client_acl(Some(acl(&["0.0.0.0/0"], &["127.0.0.1/32"])));
+    tokio::spawn(async move {
+        let _ = denied_listener.run_on(denied_socket).await;
+    });
+    assert_dropped(denied_bound).await;
+
+    let echo = common::spawn_echo_server().await;
+    let isolated_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let isolated_bound = isolated_socket.local_addr().unwrap();
+    let ov = meow_common::InboundRouteOverride::with_policy(None, None, true)
+        .expect("disallow_private override");
+    let isolated_listener =
+        MixedListener::new(direct_tunnel(), isolated_bound, "mixed-isolated".into())
+            .with_client_acl(Some(acl(&["127.0.0.0/8"], &[])))
+            .with_route_override(Some(ov));
+    tokio::spawn(async move {
+        let _ = isolated_listener.run_on(isolated_socket).await;
+    });
+
+    let mut s = tokio::net::TcpStream::connect(isolated_bound)
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, &[0x05, 0x01, 0x00])
+        .await
+        .unwrap();
+    let mut greet = [0u8; 2];
+    tokio::io::AsyncReadExt::read_exact(&mut s, &mut greet)
+        .await
+        .unwrap();
+    assert_eq!(greet, [0x05, 0x00]);
+
+    let std::net::IpAddr::V4(v4) = echo.ip() else {
+        unreachable!()
+    };
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&v4.octets());
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    tokio::io::AsyncWriteExt::write_all(&mut s, &req)
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    tokio::io::AsyncReadExt::read_exact(&mut s, &mut reply)
+        .await
+        .unwrap();
+    assert_eq!(reply[0], 0x05);
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, b"ping").await;
+    let mut ebuf = [0u8; 16];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut s, &mut ebuf),
+    )
+    .await
+    {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!(
+            "disallow-private: true on listener must block private target even for 127.0.0.1 client, got {n} bytes"
+        ),
+        Err(_) => panic!("blocked dial must close stream promptly"),
+    }
+}

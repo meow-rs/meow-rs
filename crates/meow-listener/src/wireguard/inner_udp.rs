@@ -114,10 +114,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
         in_port,
         ..Default::default()
     };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // fake-IP guard and the route scan (upstream Additions order) —
-    // shared, not cloned: the flow-args Arc is dead after this point.
-    metadata.special_route = route_override;
+    meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
 
     if matches!(
         inner.pre_handle_metadata(&mut metadata),

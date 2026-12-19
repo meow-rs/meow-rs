@@ -9,7 +9,7 @@
 //! AEAD v1 ciphers (`aes-*-gcm`, `chacha20-ietf-poly1305`) take the
 //! in-tree fast codec `meow_proxy::shadowsocks_fast::SsFastServerStream`,
 //! while every other cipher (AEAD-2022, `none`, stream ciphers) is
-//! delegated to the `shadowsocks` crate's server-side [`ProxyListener`] /
+//! delegated to the `shadowsocks` crate's server-side
 //! [`ProxyServerStream`] (the same crate the outbound `ss` adapter uses
 //! on the client side). This module owns no crypto of its own — only
 //! accept-loop orchestration, target-address → `Metadata` mapping, and
@@ -18,12 +18,9 @@
 //! # obfs injection
 //!
 //! `simple-obfs` wraps the *raw* TCP stream before SS decryption (it is the
-//! outer layer). On the upstream path [`ProxyListener::accept_map`] lets
-//! us hand the accepted `TcpStream` to a closure that applies the obfs
-//! codec before `ProxyServerStream` reads the SS header — exactly the
-//! right order. The `FastV1` acceptor replicates that sequence manually:
-//! `SsTcpListener::accept` yields the raw socket and the same closure
-//! (keepalive → obfs wrap) runs before `SsFastServerStream` sees the
+//! outer layer). [`SsTcpListener::accept`] yields the raw `TcpStream` so
+//! outer client-ACL admission and socket keepalive/obfs wrapping run
+//! before [`ProxyServerStream`] or [`SsFastServerStream`] sees the
 //! stream. The obfs mode is fixed per listener, so the accept loop is
 //! monomorphised per concrete stream type (`TcpStream` /
 //! `HttpObfsServer` / `TlsObfsServer`) rather than type-erased, keeping
@@ -37,11 +34,14 @@ use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::net::TcpListener as SsTcpListener;
-use shadowsocks::relay::tcprelay::{ProxyListener, ProxyServerStream};
+use shadowsocks::relay::tcprelay::ProxyServerStream;
+use shadowsocks::relay::udprelay::proxy_socket::UdpSocketType;
+use shadowsocks::relay::udprelay::DatagramSocket;
 use shadowsocks::relay::Address;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -89,10 +89,97 @@ pub struct ShadowsocksListener {
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP).
     route_override: Option<meow_common::InboundRouteOverride>,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     /// `listeners[].routing-mark` — `SO_MARK` for the separately bound
     /// UDP relay socket (the TCP listen socket is marked by the caller;
     /// its mark cannot reach this one). Linux only.
     routing_mark: Option<u32>,
+}
+
+const MAX_DROPPED_PER_POLL: usize = 64;
+
+pub struct AclUdpSocket {
+    inner: shadowsocks::net::UdpSocket,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
+}
+
+impl AclUdpSocket {
+    fn new(
+        inner: shadowsocks::net::UdpSocket,
+        client_acl: Option<Arc<meow_common::LanAcl>>,
+    ) -> Self {
+        Self { inner, client_acl }
+    }
+}
+
+impl DatagramSocket for AclUdpSocket {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        DatagramSocket::local_addr(&self.inner)
+    }
+}
+
+impl DatagramReceive for AclUdpSocket {
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        DatagramReceive::poll_recv(&self.inner, cx, buf)
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<SocketAddr>> {
+        let Some(acl) = &self.client_acl else {
+            return DatagramReceive::poll_recv_from(&self.inner, cx, buf);
+        };
+        let filled_before = buf.filled().len();
+        for _ in 0..MAX_DROPPED_PER_POLL {
+            match DatagramReceive::poll_recv_from(&self.inner, cx, buf) {
+                Poll::Ready(Ok(src)) => {
+                    if acl.allows(src.ip()) {
+                        return Poll::Ready(Ok(src));
+                    }
+                    buf.set_filled(filled_before);
+                }
+                other => return other,
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn poll_recv_ready(&self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        DatagramReceive::poll_recv_ready(&self.inner, cx)
+    }
+}
+
+impl DatagramSend for AclUdpSocket {
+    fn poll_send(&self, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        DatagramSend::poll_send(&self.inner, cx, buf)
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> Poll<std::io::Result<usize>> {
+        DatagramSend::poll_send_to(&self.inner, cx, buf, target)
+    }
+
+    fn poll_send_ready(&self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        DatagramSend::poll_send_ready(&self.inner, cx)
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for AclUdpSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.inner.as_raw_fd()
+    }
 }
 
 type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -159,6 +246,7 @@ impl ShadowsocksListener {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             route_override: None,
+            client_acl: None,
             routing_mark: None,
         })
     }
@@ -186,6 +274,11 @@ impl ShadowsocksListener {
         self
     }
 
+    pub fn with_client_acl(mut self, acl: Option<Arc<meow_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
+        self
+    }
+
     /// `listeners[].routing-mark` for the UDP relay socket — the only
     /// socket this listener binds itself (the caller marks the TCP
     /// listen socket). Linux only; `None` writes no sockopt.
@@ -204,7 +297,7 @@ impl ShadowsocksListener {
         &self,
         bound: SocketAddr,
     ) -> Result<
-        Option<shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>>,
+        Option<shadowsocks::ProxySocket<AclUdpSocket>>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
         if !self.udp {
@@ -219,9 +312,18 @@ impl ShadowsocksListener {
         }
         let udp_cfg = ServerConfig::new(bound, self.password.clone(), self.method)
             .map_err(|e| meow_common::MeowError::Config(format!("udp server config: {e}")))?;
-        let udp_sock = shadowsocks::ProxySocket::bind(Arc::clone(&self.ctx), &udp_cfg)
-            .await
-            .map_err(|e| format!("udp bind failed: {e}"))?;
+        let raw_udp = shadowsocks::net::UdpSocket::listen_with_opts(
+            &bound,
+            shadowsocks::net::AcceptOpts::default(),
+        )
+        .await
+        .map_err(|e| format!("udp bind failed: {e}"))?;
+        let udp_sock = shadowsocks::ProxySocket::from_socket(
+            UdpSocketType::Server,
+            Arc::clone(&self.ctx),
+            &udp_cfg,
+            AclUdpSocket::new(raw_udp, self.client_acl.clone()),
+        );
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if let Some(mark) = self.routing_mark {
             use std::os::fd::AsRawFd;
@@ -257,7 +359,7 @@ impl ShadowsocksListener {
     pub async fn run_on_udp(
         &self,
         listener: TcpListener,
-        udp_sock: Option<shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>>,
+        udp_sock: Option<shadowsocks::ProxySocket<AclUdpSocket>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound = listener.local_addr().unwrap_or(self.listen_addr);
         info!(
@@ -269,29 +371,8 @@ impl ShadowsocksListener {
             self.obfs,
         );
 
-        // Convert the already-bound tokio listener into the shadowsocks
-        // crate's listener wrapper (preserves the OS-assigned port for
-        // `port: 0` ephemeral listeners). AcceptOpts::default() keeps the
-        // system TCP defaults (no TFO/MPTCP forcing) — with TFO off the
-        // only fallible step in `from_listener` is unreachable, so this
-        // `?` cannot fire today.
         let ss_listener =
             SsTcpListener::from_listener(listener, shadowsocks::net::AcceptOpts::default())?;
-
-        // AEAD v1 takes the fast codec: raw accepts wrapped in
-        // `SsFastServerStream`, bypassing the crate's one-record-per-poll
-        // `ProxyServerStream` — the same batching/write-coalescing win the
-        // outbound fast path has on the client side.
-        // Other ciphers keep the upstream accept path.
-        let acceptor = if is_aead_v1(self.method) {
-            SsAcceptor::FastV1(ss_listener)
-        } else {
-            SsAcceptor::Upstream(ProxyListener::from_listener(
-                Arc::clone(&self.ctx),
-                ss_listener,
-                self.svr_cfg.as_ref(),
-            ))
-        };
 
         // Guard the background UDP relay task with `AbortOnDrop` so stopping
         // or dropping the listener future tears down the UDP relay too.
@@ -334,13 +415,12 @@ impl ShadowsocksListener {
         let in_port = bound.port();
         match self.obfs {
             None => {
-                // No obfs: the accepted stream is a bare TcpStream.
-                self.accept_loop::<TcpStream, _>(acceptor, |t| t, sem, in_port)
+                self.accept_loop::<TcpStream, _>(ss_listener, |t| t, sem, in_port)
                     .await
             }
             Some(SsObfsMode::Http) => {
                 self.accept_loop::<HttpObfsServer<TcpStream>, _>(
-                    acceptor,
+                    ss_listener,
                     HttpObfsServer::new,
                     sem,
                     in_port,
@@ -349,7 +429,7 @@ impl ShadowsocksListener {
             }
             Some(SsObfsMode::Tls) => {
                 self.accept_loop::<TlsObfsServer<TcpStream>, _>(
-                    acceptor,
+                    ss_listener,
                     TlsObfsServer::new,
                     sem,
                     in_port,
@@ -359,13 +439,9 @@ impl ShadowsocksListener {
         }
     }
 
-    /// Generic accept loop. `map` wraps each accepted `TcpStream` (e.g. in an
-    /// obfs codec) before SS decryption. The closure is `Fn + Clone` so it
-    /// can be handed to `accept_map` per iteration; it captures nothing for
-    /// the obfs modes we support, so the clone is free.
     async fn accept_loop<S, F>(
         &self,
-        acceptor: SsAcceptor,
+        ss_listener: SsTcpListener,
         map: F,
         sem: Option<Arc<Semaphore>>,
         in_port: u16,
@@ -374,11 +450,7 @@ impl ShadowsocksListener {
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
         F: Fn(TcpStream) -> S + Clone + Send + Sync + 'static,
     {
-        // Wrap the codec `map` once so socket posture lands on the raw
-        // accepted socket — before obfs wrapping and SS decryption, the
-        // earliest point this listener sees the TcpStream. `ka` is Copy;
-        // `name` is an `Arc<str>` so `accept_map`'s per-connection
-        // `map.clone()` costs a refcount bump, not a heap alloc.
+        let fast_v1 = is_aead_v1(self.method);
         let map = {
             let ka = self.tcp_keepalive;
             let name: Arc<str> = self.name.as_str().into();
@@ -389,12 +461,33 @@ impl ShadowsocksListener {
             }
         };
         let mut warned_saturated = false;
-        // A persistent accept failure (fd exhaustion) must not spin the loop
-        // or flood the log; a transient one must not be delayed meaningfully.
         let mut accept_backoff = meow_common::ErrorBackoff::new();
         loop {
-            // Acquire a concurrency slot (back-pressures the listen queue when
-            // the cap is reached), mirroring MixedListener.
+            let (raw_stream, peer) = match ss_listener.accept().await {
+                Ok(v) => {
+                    accept_backoff.succeeded();
+                    v
+                }
+                Err(e) => {
+                    if accept_backoff.failed(&e).await {
+                        error!("ss listener '{}' accept error: {}", self.name, e);
+                    } else {
+                        debug!("ss listener '{}' accept error: {}", self.name, e);
+                    }
+                    continue;
+                }
+            };
+
+            if let Some(acl) = &self.client_acl {
+                if !acl.allows(peer.ip()) {
+                    debug!(
+                        "ss listener '{}' dropped {peer}: rejected by client ACL",
+                        self.name
+                    );
+                    continue;
+                }
+            }
+
             let permit = if let Some(sem) = &sem {
                 let sem = Arc::clone(sem);
                 if sem.available_permits() == 0 && !warned_saturated {
@@ -412,45 +505,28 @@ impl ShadowsocksListener {
                         }
                         Some(p)
                     }
-                    Err(_) => return Ok(()), // semaphore closed → shutdown
+                    Err(_) => return Ok(()),
                 }
             } else {
                 None
             };
 
-            let accepted = match &acceptor {
-                SsAcceptor::Upstream(pl) => pl
-                    .accept_map(map.clone())
-                    .await
-                    .map(|(ss, peer)| (AcceptedStream::Upstream(ss), peer)),
-                SsAcceptor::FastV1(l) => l.accept().await.map(|(t, peer)| {
-                    (
-                        AcceptedStream::FastV1(SsFastServerStream::new(
-                            map(t),
-                            self.method,
-                            self.svr_cfg.key(),
-                            Arc::clone(&self.ctx),
-                        )),
-                        peer,
-                    )
-                }),
-            };
-            let (ss, peer) = match accepted {
-                Ok(v) => {
-                    accept_backoff.succeeded();
-                    v
-                }
-                Err(e) => {
-                    drop(permit);
-                    // Loud only when the backoff engaged — per-connection
-                    // errors are queue progress and stay at debug!.
-                    if accept_backoff.failed(&e).await {
-                        error!("ss listener '{}' accept error: {}", self.name, e);
-                    } else {
-                        debug!("ss listener '{}' accept error: {}", self.name, e);
-                    }
-                    continue;
-                }
+            let mapped = map(raw_stream);
+            let ss = if fast_v1 {
+                AcceptedStream::FastV1(SsFastServerStream::new(
+                    mapped,
+                    self.method,
+                    self.svr_cfg.key(),
+                    Arc::clone(&self.ctx),
+                ))
+            } else {
+                AcceptedStream::Upstream(ProxyServerStream::from_stream_with_user_manager(
+                    Arc::clone(&self.ctx),
+                    mapped,
+                    self.method,
+                    self.svr_cfg.key(),
+                    self.svr_cfg.clone_user_manager(),
+                ))
             };
 
             let tunnel = self.tunnel.clone();
@@ -490,15 +566,6 @@ impl ShadowsocksListener {
             });
         }
     }
-}
-
-/// Which SS server codec an accepted socket gets, fixed at construction
-/// by the listener's cipher.
-enum SsAcceptor {
-    /// Upstream `ProxyListener`/`ProxyServerStream` — every non-v1 cipher.
-    Upstream(ProxyListener),
-    /// Raw accepts wrapped in the fast AEAD-v1 server codec.
-    FastV1(SsTcpListener),
 }
 
 /// An accepted SS connection, still pre-handshake.

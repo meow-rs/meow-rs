@@ -25,12 +25,44 @@ pub fn new_lan_acl_slot(acl: Arc<LanAcl>) -> LanAclSlot {
 /// (`meow_config::resolve_lan_acl`): an omitted allow list becomes
 /// `0.0.0.0/0` + `::/0`, so an *explicit* `lan-allowed-ips: []` stays
 /// distinguishable and admits nobody.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanAcl {
     /// CIDRs a remote must match at least one of.
     allowed: Vec<IpNet>,
     /// CIDRs a remote must not match.
     denied: Vec<IpNet>,
+}
+
+impl serde::Serialize for LanAcl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let allowed: Vec<String> = self.allowed.iter().map(ToString::to_string).collect();
+        let denied: Vec<String> = self.denied.iter().map(ToString::to_string).collect();
+        let mut s = serializer.serialize_struct("LanAcl", 2)?;
+        s.serialize_field("allowed", &allowed)?;
+        s.serialize_field("denied", &denied)?;
+        s.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LanAcl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Repr {
+            allowed: Vec<String>,
+            denied: Vec<String>,
+        }
+        let repr = Repr::deserialize(deserializer)?;
+        let parse_vec = |v: Vec<String>| -> Result<Vec<IpNet>, D::Error> {
+            v.into_iter()
+                .map(|s| s.parse::<IpNet>().map_err(serde::de::Error::custom))
+                .collect()
+        };
+        Ok(Self {
+            allowed: parse_vec(repr.allowed)?,
+            denied: parse_vec(repr.denied)?,
+        })
+    }
 }
 
 impl LanAcl {

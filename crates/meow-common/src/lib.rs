@@ -38,6 +38,7 @@ pub mod home_dir;
 pub mod inbound;
 pub mod logbook;
 pub mod metadata;
+pub mod net_ifs;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
@@ -83,6 +84,7 @@ pub use fs_util::{sweep_scratch_siblings, sweep_scratch_siblings_excluding, SCRA
 pub use home_dir::{meow_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
 pub use inbound::InboundRouteOverride;
 pub use metadata::{is_valid_host, metadata_ip_literal, AddrDisplay, Metadata};
+pub use net_ifs::{global_host_addr_cache, local_interface_addrs, DirectPolicyCell, HostAddrCache};
 pub use network::Network;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use outbound_iface::apply_outbound_interface;

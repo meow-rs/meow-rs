@@ -332,6 +332,7 @@ pub(super) struct WgActor {
     /// Shared `proxy:`/`rule:` override stamped onto inner TCP/UDP
     /// metadata (Arc bump per flow/task).
     route_override: Option<Arc<meow_common::InboundRouteOverride>>,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     main_rt: tokio::runtime::Handle,
 }
 
@@ -354,6 +355,7 @@ impl WgActor {
             max_connections,
             sniffer,
             route_override,
+            client_acl,
         } = listener;
 
         let table = PeerTable::new(&cfg).map_err(io::Error::other)?;
@@ -440,6 +442,7 @@ impl WgActor {
             inner: Arc::clone(tunnel.inner()),
             sniffer,
             route_override,
+            client_acl,
             main_rt,
             name,
             endpoint,
@@ -837,6 +840,11 @@ impl WgActor {
                     }
                 };
                 got += 1;
+                if let Some(acl) = &self.client_acl {
+                    if !acl.allows(src.ip()) {
+                        continue;
+                    }
+                }
                 let mut pkt = std::mem::take(slot);
                 // Inbound reserved bytes 1..4 zero before parse — the same
                 // scrub `demux_one` documents (WARP peers stamp the field;
@@ -990,6 +998,11 @@ impl WgActor {
     /// than the last one received (a 32-byte keepalive would cap the
     /// whole session at 32 bytes).
     fn demux_one(&mut self, src: SocketAddr, n: usize) {
+        if let Some(acl) = &self.client_acl {
+            if !acl.allows(src.ip()) {
+                return;
+            }
+        }
         let mut pkt = std::mem::take(&mut self.recv_buf);
         if n >= 4 {
             pkt[1..4].fill(0);
@@ -1889,10 +1902,7 @@ impl WgActor {
                 in_port,
                 ..Default::default()
             };
-            // The named listener's `proxy:`/`rule:` override stamps before
-            // the sniff and the route scan (upstream Additions order) —
-            // shared, not cloned: the task's Arc is dead after this point.
-            metadata.special_route = route_override;
+            meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
             let mut prefix = prefix;
             if let Some(rt) = &sniffer {
                 crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);

@@ -11,11 +11,12 @@ mode: rule
 log-level: info
 ipv6: false
 
-# REST API + built-in web panel (served at /ui). The init script overrides
-# the address with `--ext-ctl 0.0.0.0:<panel_port>` and, when set, the secret
-# through a private runtime file from /etc/config/meow, so LuCI knows how to
-# reach it. OpenWrt's default firewall still blocks WAN-side access.
-external-controller: 0.0.0.0:9090
+# REST API + built-in web panel (served at /ui). When running as a managed
+# service, /etc/init.d/meow passes `--ext-ctl 127.0.0.1:<panel_port>` when
+# `meow.main.secret` is empty, and switches to `0.0.0.0:<panel_port>` with
+# `--secret-file` only when a UCI secret is set. Default to loopback here so
+# direct `/usr/bin/meow -f /etc/meow/config.yaml` invocations stay local-only.
+external-controller: 127.0.0.1:9090
 secret: ""
 
 # SO_MARK for DIRECT sockets (loop avoidance on Linux).
@@ -59,6 +60,12 @@ dns:
   listen: 0.0.0.0:1053
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.0/16
+  fake-ip-filter:
+    - "localhost"
+    - "+.localhost"
+    - "+.local"
+    - "+.lan"
+    - "+.home.arpa"
   nameserver:
     - 223.5.5.5
     - 8.8.8.8

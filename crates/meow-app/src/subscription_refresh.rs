@@ -235,7 +235,7 @@ pub async fn run_loop(
                             .collect();
                         let selection = tunnel.selection_backing();
                         let dns_cell = tunnel.dns_outbound_cell();
-                        let direct_loopback_cell = tunnel.allow_inbound_loopback_cell();
+                        let direct_policy = tunnel.direct_policy_cell();
                         move || {
                             // The runtime variant attaches the tunnel's
                             // selection backing so a `select` group in the
@@ -254,7 +254,7 @@ pub async fn run_loop(
                                 &provider_dialer_registry,
                                 &selection,
                                 &dns_cell,
-                                Some(&direct_loopback_cell),
+                                Some(&direct_policy),
                                 None,
                             )
                         }
@@ -561,6 +561,7 @@ mod tests {
             interval: Some(3600),
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),

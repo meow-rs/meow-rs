@@ -10,6 +10,7 @@ pub use external_ui::ExternalUiConfig;
 pub mod log_stream;
 mod logbook;
 pub mod routes;
+pub use routes::ControllerPeerIp;
 mod storage;
 pub use storage::{UiStorage, UiStorageSlot};
 mod traffic_ledger;
@@ -407,13 +408,27 @@ impl ApiServer {
     #[cfg(feature = "api-tls")]
     pub async fn serve_tls_on<L>(&self, listener: L) -> std::io::Result<()>
     where
-        L: axum::serve::Listener,
-        L::Addr: std::fmt::Debug,
+        L: axum::serve::Listener<Addr = SocketAddr>,
+        for<'a> routes::ControllerPeerIp:
+            axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
     {
+        if !self.state.has_secret() {
+            if let Ok(bound) = listener.local_addr() {
+                if !bound.ip().to_canonical().is_loopback() {
+                    warn!(
+                        "external-controller-tls on {bound} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                    );
+                }
+            }
+        }
         let app = self
             .router()
             .layer(axum::middleware::from_fn(routes::mark_tls_transport));
-        axum::serve(listener, app).await
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<routes::ControllerPeerIp>(),
+        )
+        .await
     }
 
     /// Serve on a pre-bound listener (issue #641 — the startup path binds
@@ -424,14 +439,22 @@ impl ApiServer {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let app = self.router();
 
-        let bound = listener
-            .local_addr()
-            .ok()
-            .or(self.listen_addr)
-            .map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
+        let bound_addr = listener.local_addr().ok().or(self.listen_addr);
+        if !self.state.has_secret() {
+            if let Some(b) = bound_addr.filter(|b| !b.ip().to_canonical().is_loopback()) {
+                warn!(
+                    "external-controller on {b} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                );
+            }
+        }
+        let bound = bound_addr.map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
         info!("REST API listening on {bound}");
         info!("Web UI available at http://{bound}/ui");
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<routes::ControllerPeerIp>(),
+        )
+        .await?;
         Ok(())
     }
 }
