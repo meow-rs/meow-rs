@@ -22,6 +22,7 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384};
+use zeroize::Zeroizing;
 
 pub(crate) const HS_CLIENT_HELLO: u8 = 1;
 pub(crate) const HS_SERVER_HELLO: u8 = 2;
@@ -47,21 +48,32 @@ pub(crate) const GROUP_P384: u16 = 0x0018;
 /// concatenated with an X25519 public key.
 pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
-fn x25519_keypair() -> ([u8; 32], [u8; 32]) {
-    let mut private = rand::random::<[u8; 32]>();
+fn x25519_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
+    let mut private = Zeroizing::new(rand::random::<[u8; 32]>());
     private[0] &= 248;
     private[31] &= 127;
     private[31] |= 64;
-    let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let public = x25519_dalek::x25519(*private, x25519_dalek::X25519_BASEPOINT_BYTES);
     (private, public)
 }
 
-fn x25519_shared(private: [u8; 32], peer: [u8; 32]) -> Result<[u8; 32]> {
-    let out = x25519_dalek::x25519(private, peer);
-    if out == [0u8; 32] {
+fn x25519_shared(private: &[u8; 32], peer: [u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    use subtle::ConstantTimeEq;
+    let out = Zeroizing::new(x25519_dalek::x25519(*private, peer));
+    if bool::from(out.ct_eq(&[0u8; 32])) {
         return Err(TransportError::Tls("tls13: X25519 low-order".into()));
     }
     Ok(out)
+}
+
+fn tls13_group_name(group: u16) -> &'static str {
+    match group {
+        GROUP_X25519_MLKEM768 => "X25519MLKEM768",
+        GROUP_X25519 => "X25519",
+        GROUP_P256 => "P-256",
+        GROUP_P384 => "P-384",
+        _ => "other",
+    }
 }
 
 /// Shares offered by restls and jls. The hybrid group is first so a peer
@@ -124,7 +136,7 @@ pub(crate) struct Tls13Config {
 /// needs HelloRetryRequest (which the restls server cannot relay; upstream
 /// has the same constraint).
 pub(crate) enum Ecdhe {
-    X25519([u8; 32]),
+    X25519(Zeroizing<[u8; 32]>),
     P256(boring::ec::EcKey<boring::pkey::Private>),
     P384(boring::ec::EcKey<boring::pkey::Private>),
     /// ML-KEM-768 decapsulation key plus the hybrid's own X25519 scalar.
@@ -132,7 +144,7 @@ pub(crate) enum Ecdhe {
     /// not reuse this scalar.
     Hybrid {
         mlkem: boring::mlkem::MlKemPrivateKey,
-        x25519: [u8; 32],
+        x25519: Zeroizing<[u8; 32]>,
     },
 }
 
@@ -208,13 +220,14 @@ impl KeyShare {
     }
 
     /// ECDHE shared secret with the cover's key share.
-    pub(crate) fn agree(&self, peer_public: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn agree(&self, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         match &self.key {
             Ecdhe::X25519(private) => {
                 let peer: [u8; 32] = peer_public
                     .try_into()
                     .map_err(|_| TransportError::Tls("tls13: bad X25519 share".into()))?;
-                Ok(x25519_shared(*private, peer)?.to_vec())
+                let shared = x25519_shared(private, peer)?;
+                Ok(Zeroizing::new(shared.to_vec()))
             }
             Ecdhe::Hybrid { mlkem, x25519 } => {
                 let ct_len = boring::mlkem::Algorithm::MlKem768.ciphertext_bytes();
@@ -224,13 +237,13 @@ impl KeyShare {
                 let peer: [u8; 32] = peer_x
                     .try_into()
                     .map_err(|_| TransportError::Tls("tls13: bad X25519MLKEM768 share".into()))?;
-                let pq = mlkem.decapsulate(ciphertext).map_err(|e| {
+                let pq = Zeroizing::new(mlkem.decapsulate(ciphertext).map_err(|e| {
                     TransportError::Tls(format!("tls13: ML-KEM-768 decapsulate: {e}"))
-                })?;
-                let x_shared = x25519_shared(*x25519, peer)?;
-                let mut secret = Vec::with_capacity(pq.len() + x_shared.len());
-                secret.extend_from_slice(&pq);
-                secret.extend_from_slice(&x_shared);
+                })?);
+                let x_shared = x25519_shared(x25519, peer)?;
+                let mut secret = Zeroizing::new(Vec::with_capacity(pq.len() + x_shared.len()));
+                secret.extend_from_slice(&*pq);
+                secret.extend_from_slice(&*x_shared);
                 Ok(secret)
             }
             Ecdhe::P256(key) | Ecdhe::P384(key) => {
@@ -252,6 +265,7 @@ impl KeyShare {
                     .map_err(|e| TransportError::Tls(format!("tls13: derive peer: {e}")))?;
                 deriver
                     .derive_to_vec()
+                    .map(Zeroizing::new)
                     .map_err(|e| TransportError::Tls(format!("tls13: derive: {e}")))
             }
         }
@@ -291,42 +305,105 @@ pub(crate) fn build_client_hello(
     offer_session_ticket: bool,
     shares: &[KeyShare],
 ) -> Result<SentClientHello> {
-    let mut body = Vec::with_capacity(512);
-    body.extend_from_slice(&[0x03, 0x03]); // legacy_version
-    body.extend_from_slice(random);
-    body.push(session_id.len() as u8);
-    body.extend_from_slice(session_id);
-
-    put_u16((ciphers.len() * 2) as u16, &mut body);
-    for c in ciphers {
-        put_u16(*c, &mut body);
+    if server_name.len() > usize::from(u16::MAX) - 3 {
+        return Err(TransportError::Config("tls13: SNI too long".into()));
     }
-    body.extend_from_slice(&[1, 0]); // legacy compression
+    let mut alpn_list_len = 0usize;
+    for proto in alpn {
+        let len = proto.len();
+        if len > usize::from(u8::MAX) {
+            return Err(TransportError::Config("tls13: ALPN id too long".into()));
+        }
+        alpn_list_len += 1 + len;
+    }
+    if alpn_list_len > usize::from(u16::MAX) {
+        return Err(TransportError::Config("tls13: ALPN list too long".into()));
+    }
+    let shares_entries_len: usize = shares.iter().map(|s| 4 + s.public.len()).sum();
+    if shares_entries_len > usize::from(u16::MAX) - 2 {
+        return Err(TransportError::Tls("tls13: key_share too large".into()));
+    }
+    let exact_cap = 91
+        + session_id.len()
+        + ciphers.len() * 2
+        + server_name.len()
+        + shares.len() * 2
+        + SIG_ALGS.len() * 2
+        + shares_entries_len
+        + if alpn.is_empty() {
+            0
+        } else {
+            6 + alpn_list_len
+        }
+        + if offer_session_ticket { 4 } else { 0 };
+    let mut hello = Vec::with_capacity(exact_cap);
+    hello.extend_from_slice(&[HS_CLIENT_HELLO, 0, 0, 0]);
+    hello.extend_from_slice(&[0x03, 0x03]);
+    hello.extend_from_slice(random);
+    hello.push(session_id.len() as u8);
+    hello.extend_from_slice(session_id);
 
-    let mut exts = Vec::new();
-    push_ext(&mut exts, 0, &server_name_ext(server_name)?);
-    // supported_groups — exactly the groups we ship a share for.
-    let groups: Vec<u16> = shares.iter().map(|s| s.group).collect();
-    push_ext(&mut exts, 10, &u16_list_ext(&groups));
-    push_ext(&mut exts, 11, &[1, 0]); // ec_point_formats: uncompressed
-    push_ext(&mut exts, 13, &u16_list_ext(&SIG_ALGS));
+    put_u16((ciphers.len() * 2) as u16, &mut hello);
+    for c in ciphers {
+        put_u16(*c, &mut hello);
+    }
+    hello.extend_from_slice(&[1, 0]);
+
+    let exts_len_pos = hello.len();
+    hello.extend_from_slice(&[0, 0]);
+    let exts_start = hello.len();
+
+    put_u16(0, &mut hello);
+    put_u16((5 + server_name.len()) as u16, &mut hello);
+    put_u16((3 + server_name.len()) as u16, &mut hello);
+    hello.push(0);
+    put_u16(server_name.len() as u16, &mut hello);
+    hello.extend_from_slice(server_name.as_bytes());
+
+    put_u16(10, &mut hello);
+    put_u16((2 + shares.len() * 2) as u16, &mut hello);
+    put_u16((shares.len() * 2) as u16, &mut hello);
+    for share in shares {
+        put_u16(share.group, &mut hello);
+    }
+    push_ext(&mut hello, 11, &[1, 0]);
+    put_u16(13, &mut hello);
+    put_u16((2 + SIG_ALGS.len() * 2) as u16, &mut hello);
+    put_u16((SIG_ALGS.len() * 2) as u16, &mut hello);
+    for sig in SIG_ALGS {
+        put_u16(sig, &mut hello);
+    }
     if !alpn.is_empty() {
-        push_ext(&mut exts, 16, &alpn_ext(alpn)?);
+        put_u16(16, &mut hello);
+        put_u16((2 + alpn_list_len) as u16, &mut hello);
+        put_u16(alpn_list_len as u16, &mut hello);
+        for proto in alpn {
+            let b = proto.as_bytes();
+            hello.push(b.len() as u8);
+            hello.extend_from_slice(b);
+        }
     }
     if offer_session_ticket {
-        push_ext(&mut exts, 35, &[]); // session_ticket (empty)
+        push_ext(&mut hello, 35, &[]);
     }
-    push_ext(&mut exts, 43, &[2, 0x03, 0x04]); // supported_versions: [1.3]
-    push_ext(&mut exts, 45, &[1, 1]); // psk_key_exchange_modes: psk_dhe
-    push_ext(&mut exts, 51, &key_share_ext(shares));
+    push_ext(&mut hello, 43, &[2, 0x03, 0x04]);
+    push_ext(&mut hello, 45, &[1, 1]);
+    push_key_share_ext(&mut hello, shares, shares_entries_len);
 
-    put_u16(exts.len() as u16, &mut body);
-    body.extend_from_slice(&exts);
-
-    let mut hello = Vec::with_capacity(4 + body.len());
-    hello.push(HS_CLIENT_HELLO);
-    put_u24(body.len(), &mut hello);
-    hello.extend_from_slice(&body);
+    let exts_len = hello.len() - exts_start;
+    if exts_len > usize::from(u16::MAX) {
+        return Err(TransportError::Tls(
+            "tls13: ClientHello extensions too large".into(),
+        ));
+    }
+    hello[exts_len_pos..exts_len_pos + 2].copy_from_slice(&(exts_len as u16).to_be_bytes());
+    let body_len = hello.len() - 4;
+    hello[1..4].copy_from_slice(&[
+        (body_len >> 16) as u8,
+        (body_len >> 8) as u8,
+        body_len as u8,
+    ]);
+    debug_assert_eq!(hello.len(), exact_cap);
     Ok(SentClientHello {
         hello,
         session_id: session_id.to_vec(),
@@ -391,32 +468,35 @@ pub(crate) const SIG_ALGS: [u16; 8] = [
 ];
 
 pub(crate) fn server_name_ext(server_name: &str) -> Result<Vec<u8>> {
-    if server_name.len() > u16::MAX as usize {
+    if server_name.len() > usize::from(u16::MAX) - 3 {
         return Err(TransportError::Config("tls13: SNI too long".into()));
     }
-    let mut name = Vec::new();
-    name.push(0);
-    put_u16(server_name.len() as u16, &mut name);
-    name.extend_from_slice(server_name.as_bytes());
-    let mut out = Vec::new();
-    put_u16(name.len() as u16, &mut out);
-    out.extend_from_slice(&name);
+    let mut out = Vec::with_capacity(5 + server_name.len());
+    put_u16((3 + server_name.len()) as u16, &mut out);
+    out.push(0);
+    put_u16(server_name.len() as u16, &mut out);
+    out.extend_from_slice(server_name.as_bytes());
     Ok(out)
 }
 
 pub(crate) fn alpn_ext(alpn: &[&str]) -> Result<Vec<u8>> {
-    let mut list = Vec::new();
+    let mut list_len = 0usize;
     for proto in alpn {
-        let b = proto.as_bytes();
-        if b.len() > u8::MAX as usize {
+        if proto.len() > usize::from(u8::MAX) {
             return Err(TransportError::Config("tls13: ALPN id too long".into()));
         }
-        list.push(b.len() as u8);
-        list.extend_from_slice(b);
+        list_len += 1 + proto.len();
     }
-    let mut out = Vec::new();
-    put_u16(list.len() as u16, &mut out);
-    out.extend_from_slice(&list);
+    if list_len > usize::from(u16::MAX) {
+        return Err(TransportError::Config("tls13: ALPN list too long".into()));
+    }
+    let mut out = Vec::with_capacity(2 + list_len);
+    put_u16(list_len as u16, &mut out);
+    for proto in alpn {
+        let b = proto.as_bytes();
+        out.push(b.len() as u8);
+        out.extend_from_slice(b);
+    }
     Ok(out)
 }
 
@@ -429,17 +509,15 @@ pub(crate) fn u16_list_ext(values: &[u16]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn key_share_ext(shares: &[KeyShare]) -> Vec<u8> {
-    let mut entries = Vec::new();
+fn push_key_share_ext(out: &mut Vec<u8>, shares: &[KeyShare], entries_len: usize) {
+    put_u16(51, out);
+    put_u16((2 + entries_len) as u16, out);
+    put_u16(entries_len as u16, out);
     for share in shares {
-        put_u16(share.group, &mut entries);
-        put_u16(share.public.len() as u16, &mut entries);
-        entries.extend_from_slice(&share.public);
+        put_u16(share.group, out);
+        put_u16(share.public.len() as u16, out);
+        out.extend_from_slice(&share.public);
     }
-    let mut out = Vec::new();
-    put_u16(entries.len() as u16, &mut out);
-    out.extend_from_slice(&entries);
-    out
 }
 
 pub(crate) fn push_ext(out: &mut Vec<u8>, typ: u16, data: &[u8]) {
@@ -1306,9 +1384,9 @@ impl CoverCipher for RecordKey {
 struct HandshakeKeys {
     client: RecordKey,
     server: RecordKey,
-    client_secret: Vec<u8>,
-    server_secret: Vec<u8>,
-    master_secret: Vec<u8>,
+    client_secret: Zeroizing<Vec<u8>>,
+    server_secret: Zeroizing<Vec<u8>>,
+    master_secret: Zeroizing<Vec<u8>>,
 }
 
 impl HandshakeKeys {
@@ -1316,16 +1394,23 @@ impl HandshakeKeys {
         let hash = cipher.hash();
         let zero = vec![0u8; hash.len()];
         let empty_hash = hash.digest(&[]);
-        let early_secret = hash.extract(&zero, &zero);
-        let derived = hash.derive_secret(&early_secret, b"derived", &empty_hash);
-        let handshake_secret = hash.extract(&derived, shared_secret);
+        let early_secret = Zeroizing::new(hash.extract(&zero, &zero));
+        let derived = Zeroizing::new(hash.derive_secret(&early_secret, b"derived", &empty_hash));
+        let handshake_secret = Zeroizing::new(hash.extract(&derived, shared_secret));
         let transcript_hash = hash.digest(transcript);
-        let client_secret =
-            hash.derive_secret(&handshake_secret, b"c hs traffic", &transcript_hash);
-        let server_secret =
-            hash.derive_secret(&handshake_secret, b"s hs traffic", &transcript_hash);
-        let derived = hash.derive_secret(&handshake_secret, b"derived", &empty_hash);
-        let master_secret = hash.extract(&derived, &zero);
+        let client_secret = Zeroizing::new(hash.derive_secret(
+            &handshake_secret,
+            b"c hs traffic",
+            &transcript_hash,
+        ));
+        let server_secret = Zeroizing::new(hash.derive_secret(
+            &handshake_secret,
+            b"s hs traffic",
+            &transcript_hash,
+        ));
+        let derived =
+            Zeroizing::new(hash.derive_secret(&handshake_secret, b"derived", &empty_hash));
+        let master_secret = Zeroizing::new(hash.extract(&derived, &zero));
         Self {
             client: RecordKey::new(cipher, &client_secret),
             server: RecordKey::new(cipher, &server_secret),
@@ -1342,12 +1427,17 @@ fn verify_finished(
     transcript: &[u8],
     received: &[u8],
 ) -> Result<()> {
-    let finished_key = cipher
-        .hash()
-        .expand_label(secret, b"finished", &[], cipher.hash().len());
-    let expected = cipher
-        .hash()
-        .hmac(&finished_key, &cipher.hash().digest(transcript));
+    let finished_key = Zeroizing::new(cipher.hash().expand_label(
+        secret,
+        b"finished",
+        &[],
+        cipher.hash().len(),
+    ));
+    let expected = Zeroizing::new(
+        cipher
+            .hash()
+            .hmac(&finished_key, &cipher.hash().digest(transcript)),
+    );
     use subtle::ConstantTimeEq;
     if bool::from(expected.as_slice().ct_eq(received)) {
         Ok(())
@@ -1359,9 +1449,12 @@ fn verify_finished(
 }
 
 fn finished_verify_data(cipher: CipherSuite, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
-    let finished_key = cipher
-        .hash()
-        .expand_label(secret, b"finished", &[], cipher.hash().len());
+    let finished_key = Zeroizing::new(cipher.hash().expand_label(
+        secret,
+        b"finished",
+        &[],
+        cipher.hash().len(),
+    ));
     cipher
         .hash()
         .hmac(&finished_key, &cipher.hash().digest(transcript))
@@ -1424,8 +1517,8 @@ pub(crate) struct Tls13Outcome<S> {
     /// Always `false` for restls, where auth is orthogonal to PKI.
     pub(crate) random_authed: bool,
     pub(crate) cipher: CipherSuite,
-    pub(crate) client_ap_secret: Vec<u8>,
-    pub(crate) server_ap_secret: Vec<u8>,
+    pub(crate) client_ap_secret: Zeroizing<Vec<u8>>,
+    pub(crate) server_ap_secret: Zeroizing<Vec<u8>>,
     /// Undecoded handshake bytes buffered past the server Finished — a
     /// record may coalesce post-handshake messages (NST, KeyUpdate) after
     /// Finished, or end mid-message. Consumers that reassemble post-
@@ -1450,7 +1543,7 @@ pub(crate) async fn drive_tls13<S>(
     mut inner: S,
     cfg: &Tls13Config,
     sent: SentClientHello,
-    shares: &[KeyShare],
+    shares: Vec<KeyShare>,
     mask_secret: Option<&[u8; 32]>,
     check_sh: impl Fn(&ParsedServerHello, &[u8]) -> Result<bool>,
 ) -> Result<Tls13Outcome<S>>
@@ -1486,16 +1579,20 @@ where
         )));
     }
     let random_authed = check_sh(&parsed, &server_hello)?;
-    let share = shares
-        .iter()
-        .find(|s| s.group == parsed.key_share_group)
-        .ok_or_else(|| TransportError::Tls("tls13: unoffered key_share group".into()))?;
-    let shared_secret = share.agree(&parsed.key_share)?;
+    let shared_secret = {
+        let share = shares
+            .iter()
+            .find(|s| s.group == parsed.key_share_group)
+            .ok_or_else(|| TransportError::Tls("tls13: unoffered key_share group".into()))?;
+        share.agree(&parsed.key_share)?
+    };
+    drop(shares);
     transcript.extend_from_slice(&server_hello);
     let server_random = parsed.random;
 
     let cipher = CipherSuite::try_from(parsed.cipher_suite)?;
     let hs = HandshakeKeys::derive(cipher, &shared_secret, &transcript);
+    drop(shared_secret);
     let mut server_hs = hs.server;
     let mut client_hs = hs.client;
 
@@ -1621,16 +1718,11 @@ where
     // Transcript now runs through the server Finished: derive the
     // application secrets, then compute and send the client Finished.
     let hash = cipher.hash();
-    let client_ap_secret = hash.derive_secret(
-        &hs.master_secret,
-        b"c ap traffic",
-        &hash.digest(&transcript),
-    );
-    let server_ap_secret = hash.derive_secret(
-        &hs.master_secret,
-        b"s ap traffic",
-        &hash.digest(&transcript),
-    );
+    let flight_hash = hash.digest(&transcript);
+    let client_ap_secret =
+        Zeroizing::new(hash.derive_secret(&hs.master_secret, b"c ap traffic", &flight_hash));
+    let server_ap_secret =
+        Zeroizing::new(hash.derive_secret(&hs.master_secret, b"s ap traffic", &flight_hash));
 
     // A CertificateRequest obliges a client Certificate message — empty
     // since we never carry client certs. It precedes Finished both on the
@@ -1647,14 +1739,19 @@ where
         let sealed = client_hs.seal(wire::TLS_RECORD_HANDSHAKE, &cert_msg)?;
         inner.write_all(&sealed).await?;
     }
-    let fin = finished_verify_data(cipher, &hs.client_secret, &transcript);
-    let mut fin_msg = Vec::with_capacity(4 + fin.len());
+    let fin = Zeroizing::new(finished_verify_data(cipher, &hs.client_secret, &transcript));
+    let mut fin_msg = Zeroizing::new(Vec::with_capacity(4 + fin.len()));
     fin_msg.push(HS_FINISHED);
     put_u24(fin.len(), &mut fin_msg);
     fin_msg.extend_from_slice(&fin);
     let client_finished = client_hs.seal(wire::TLS_RECORD_HANDSHAKE, &fin_msg)?;
     inner.write_all(&client_finished).await?;
     inner.flush().await?;
+    tracing::debug!(
+        kex = tls13_group_name(parsed.key_share_group),
+        cipher_suite = format_args!("0x{:04x}", parsed.cipher_suite),
+        "tls13 handshake complete"
+    );
 
     Ok(Tls13Outcome {
         inner,
@@ -1688,7 +1785,7 @@ where
     let client_random: [u8; 32] = rand::random();
     let sent = build_restls_client_hello(cfg, &client_random, &shares, secret)?;
 
-    let out = drive_tls13(inner, cfg, sent, &shares, Some(secret), |_, _| {
+    let out = drive_tls13(inner, cfg, sent, shares, Some(secret), |_, _| {
         // restls always verifies the cover certificate — auth is
         // orthogonal to PKI here (the driver's session-id echo check is
         // the gate, and the masked-record probe carries the restls auth).
@@ -1716,9 +1813,6 @@ where
 mod tests {
     use super::*;
 
-    /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
-    /// v1.5 schemes — stricter than upstream's default-list check, and
-    /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
     #[test]
     fn hybrid_share_agrees_with_boringssl_encapsulation() {
         let share = KeyShare::generate(GROUP_X25519_MLKEM768).expect("hybrid share");
@@ -1741,11 +1835,14 @@ mod tests {
         let client_x: [u8; 32] = share.public[ek_len..].try_into().expect("x25519 suffix");
         assert_eq!(
             &agreed[mlkem_secret.len()..],
-            &x25519_shared(server_private, client_x).expect("x25519")
+            &*x25519_shared(&server_private, client_x).expect("x25519")
         );
         assert!(share.agree(&peer[..peer.len() - 1]).is_err());
     }
 
+    /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
+    /// v1.5 schemes — stricter than upstream's default-list check, and
+    /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
     #[test]
     fn cv_schemes_are_offered_minus_v15() {
         for s in TLS13_CV_SCHEMES {
@@ -1754,5 +1851,27 @@ mod tests {
         assert!(!TLS13_CV_SCHEMES.contains(&0x0401));
         assert!(!TLS13_CV_SCHEMES.contains(&0x0501));
         assert_eq!(TLS13_CV_SCHEMES.len(), SIG_ALGS.len() - 2);
+    }
+
+    #[test]
+    fn build_client_hello_hybrid_never_reallocates() {
+        let shares = hybrid_client_shares().expect("hybrid client shares");
+        let random = [0x42u8; 32];
+        let sid = [0x11u8; 32];
+        for (alpn, ticket) in [(&["h2", "http/1.1"][..], true), (&[][..], false)] {
+            let sent = build_client_hello(
+                "cover.example.com",
+                &random,
+                &sid,
+                &RESTLS_CIPHERS,
+                alpn,
+                ticket,
+                &shares,
+            )
+            .expect("build hybrid client hello");
+            assert_eq!(sent.hello.len(), sent.hello.capacity());
+            assert!(sent.hello.len() > 1500);
+        }
+        assert!(server_name_ext(&"a".repeat(usize::from(u16::MAX) - 2)).is_err());
     }
 }

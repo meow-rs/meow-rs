@@ -405,6 +405,10 @@ timed_test!(e2e_tls12_tagged, e2e_tls12_tagged_impl);
 timed_test!(e2e_tls12_p256_group, e2e_tls12_p256_group_impl);
 timed_test!(e2e_tls13_p256_keyshare, e2e_tls13_p256_keyshare_impl);
 timed_test!(
+    e2e_tls13_x25519_mlkem768_keyshare,
+    e2e_tls13_x25519_mlkem768_keyshare_impl
+);
+timed_test!(
     e2e_tls13_client_cert_request,
     e2e_tls13_client_cert_request_impl
 );
@@ -1315,4 +1319,143 @@ async fn e2e_tls13_client_cert_request_impl() {
 async fn e2e_tls12_client_cert_request_impl() {
     let (conn, cert) = server_conn_tls12_client_auth();
     e2e_tls12_tagged_inner(conn, cert).await;
+}
+
+fn parse_server_hello_group(record: &[u8]) -> Option<(u16, usize)> {
+    if record.first().copied() != Some(22) || record.len() < RECORD_HDR + 39 {
+        return None;
+    }
+    let body = &record[RECORD_HDR..];
+    if body[0] != 2 {
+        return None;
+    }
+    let mut pos = 38;
+    let sid_len = *body.get(pos)? as usize;
+    pos += 1 + sid_len + 2 + 1;
+    let ext_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
+    pos += 2;
+    let end = pos.checked_add(ext_len)?;
+    while pos + 4 <= end && pos + 4 <= body.len() {
+        let typ = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        let data = body.get(pos + 4..pos + 4 + len)?;
+        if typ == 51 && data.len() >= 4 {
+            let group = u16::from_be_bytes([data[0], data[1]]);
+            let share_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+            return Some((group, share_len));
+        }
+        pos += 4 + len;
+    }
+    None
+}
+
+async fn e2e_tls13_x25519_mlkem768_keyshare_impl() {
+    use boring::ssl::{SslAcceptor, SslMethod, SslOptions, SslVersion};
+
+    let (cert_der, _key_der, cert_pem, key_pem) = gen_cert(&["cover.example.com"]);
+    let cert_x509 = boring::x509::X509::from_pem(cert_pem.as_bytes()).unwrap();
+    let pkey = boring::pkey::PKey::private_key_from_pem(key_pem.as_bytes()).unwrap();
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    builder.set_options(SslOptions::NO_TICKET);
+    builder.set_curves_list("X25519MLKEM768").unwrap();
+    builder.set_certificate(&cert_x509).unwrap();
+    builder.set_private_key(&pkey).unwrap();
+    let acceptor = builder.build();
+
+    let cover_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cover_addr = cover_listener.local_addr().unwrap();
+    let cover_task = tokio::spawn(async move {
+        let (stream, _) = cover_listener.accept().await.unwrap();
+        let _tls = tokio_boring::accept(&acceptor, stream)
+            .await
+            .expect("BoringSSL X25519MLKEM768 cover handshake");
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let secret = secret(PASSWORD);
+
+    let relay_task = tokio::spawn(async move {
+        let (mut client_tcp, _) = relay_listener.accept().await.unwrap();
+        let mut cover_tcp = TcpStream::connect(cover_addr).await.unwrap();
+
+        let ch_rec = read_record(&mut client_tcp).await.unwrap();
+        let (sid, shares) = parse_client_hello(&ch_rec);
+        assert_eq!(sid.len(), 32);
+        assert_eq!(
+            shares[0].0, 0x11ec,
+            "X25519MLKEM768 must lead client key_share"
+        );
+        assert_eq!(shares[0].1.len(), 1216);
+        assert_eq!(ch_tag(&secret, &shares), sid[..16]);
+        let ccs_rec = read_record(&mut client_tcp).await.unwrap();
+        assert_eq!(ccs_rec[0], 20);
+        cover_tcp.write_all(&ch_rec).await.unwrap();
+        cover_tcp.write_all(&ccs_rec).await.unwrap();
+
+        let mut server_random = [0u8; 32];
+        let mut saw_server_group = None;
+        let mut masked = false;
+        while !masked {
+            let mut rec = read_record(&mut cover_tcp).await.unwrap();
+            if rec[0] == 22 && rec.len() > 43 && rec[RECORD_HDR] == 2 {
+                server_random.copy_from_slice(&rec[RECORD_HDR + 6..RECORD_HDR + 38]);
+                saw_server_group = parse_server_hello_group(&rec);
+            } else if rec[0] == 23 {
+                mask_server_auth(&mut rec, &secret, &server_random);
+                masked = true;
+            }
+            client_tcp.write_all(&rec).await.unwrap();
+        }
+        assert_eq!(saw_server_group, Some((0x11ec, 1120)));
+
+        let client_fin = loop {
+            let rec = read_record(&mut client_tcp).await.unwrap();
+            if rec[0] == 20 {
+                cover_tcp.write_all(&rec).await.unwrap();
+                continue;
+            }
+            assert_eq!(rec[0], 23);
+            cover_tcp.write_all(&rec).await.unwrap();
+            break Some(rec);
+        };
+        cover_task.await.unwrap();
+
+        let rec = read_record(&mut client_tcp).await.unwrap();
+        let (data_len, _) = server_extract(
+            &rec,
+            &secret,
+            &server_random,
+            0,
+            client_fin.as_deref(),
+            false,
+        )
+        .expect("tagged hybrid record");
+        let reply = server_build(
+            &rec[RECORD_HDR + AUTH_HEADER_LEN..RECORD_HDR + AUTH_HEADER_LEN + data_len],
+            &secret,
+            &server_random,
+            0,
+            [0, 0],
+            false,
+        );
+        client_tcp.write_all(&reply).await.unwrap();
+    });
+
+    let tcp = TcpStream::connect(relay_addr).await.unwrap();
+    let mut s = restls::dial(tcp, &client_cfg(&cert_der))
+        .await
+        .expect("restls dial vs X25519MLKEM768 BoringSSL cover");
+    s.write_all(b"pq-restls").await.unwrap();
+    let mut out = [0u8; 32];
+    let n = s.read(&mut out).await.unwrap();
+    assert_eq!(&out[..n], b"pq-restls");
+    drop(s);
+    relay_task.await.unwrap();
 }

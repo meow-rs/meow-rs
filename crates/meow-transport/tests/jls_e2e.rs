@@ -208,6 +208,7 @@ struct ParsedCH {
     session_id: Vec<u8>,
     server_name: String,
     x25519_share: [u8; 32],
+    hybrid_share: Option<Vec<u8>>,
 }
 
 fn parse_client_hello(record: &[u8]) -> ParsedCH {
@@ -231,6 +232,7 @@ fn parse_client_hello(record: &[u8]) -> ParsedCH {
     let mut ep = 0;
     let mut server_name = String::new();
     let mut x25519_share = [0u8; 32];
+    let mut hybrid_share = None;
     while ep + 4 <= exts.len() {
         let typ = u16::from_be_bytes([exts[ep], exts[ep + 1]]);
         let len = u16::from_be_bytes([exts[ep + 2], exts[ep + 3]]) as usize;
@@ -248,6 +250,8 @@ fn parse_client_hello(record: &[u8]) -> ParsedCH {
                     let klen = u16::from_be_bytes([data[sp + 2], data[sp + 3]]) as usize;
                     if group == 0x001d && klen == 32 {
                         x25519_share.copy_from_slice(&data[sp + 4..sp + 4 + klen]);
+                    } else if group == 0x11ec && klen == 1216 {
+                        hybrid_share = Some(data[sp + 4..sp + 4 + klen].to_vec());
                     }
                     sp += 4 + klen;
                 }
@@ -262,6 +266,7 @@ fn parse_client_hello(record: &[u8]) -> ParsedCH {
         session_id,
         server_name,
         x25519_share,
+        hybrid_share,
     }
 }
 
@@ -287,8 +292,17 @@ async fn jls_handshake(
     corrupt_sid: bool,
     tail: &[u8],
 ) -> io::Result<JlsServerSide> {
+    jls_handshake_kex(tcp, cert_der, corrupt_sid, tail, false).await
+}
+
+async fn jls_handshake_kex(
+    tcp: TcpStream,
+    cert_der: &[u8],
+    corrupt_sid: bool,
+    tail: &[u8],
+    hybrid: bool,
+) -> io::Result<JlsServerSide> {
     let mut tcp = tcp;
-    // 1. ClientHello — verify the JLS auth blob in `random`.
     let rec = read_record(&mut tcp).await?;
     let ch = parse_client_hello(&rec);
     assert_eq!(ch.server_name, "cover.example.com");
@@ -299,20 +313,45 @@ async fn jls_handshake(
         "client random failed jls auth"
     );
 
-    // 2. Client compat CCS.
     let ccs = read_record(&mut tcp).await?;
     assert_eq!(ccs[0], 20);
 
-    // 3. ServerHello with our own sealed random (X25519, AES128-SHA256).
-    let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
-    let public = x25519_dalek::PublicKey::from(&secret);
-    let shared = secret
-        .diffie_hellman(&x25519_dalek::PublicKey::from(ch.x25519_share))
-        .to_bytes();
+    let (group_id, server_share, shared): (u16, Vec<u8>, Vec<u8>) = if hybrid {
+        let client_hybrid = ch
+            .hybrid_share
+            .as_ref()
+            .expect("client must offer X25519MLKEM768 key share");
+        let ek_len = boring::mlkem::Algorithm::MlKem768.public_key_bytes();
+        let (ciphertext, mlkem_secret) = boring::mlkem::MlKemPublicKey::from_slice(
+            boring::mlkem::Algorithm::MlKem768,
+            &client_hybrid[..ek_len],
+        )
+        .expect("ML-KEM-768 encapsulation key")
+        .encapsulate()
+        .expect("ML-KEM-768 encapsulate");
+        let client_x: [u8; 32] = client_hybrid[ek_len..].try_into().unwrap();
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let x_shared = secret
+            .diffie_hellman(&x25519_dalek::PublicKey::from(client_x))
+            .to_bytes();
+        let mut server_share = ciphertext;
+        server_share.extend_from_slice(public.as_bytes());
+        let mut shared = mlkem_secret.to_vec();
+        shared.extend_from_slice(&x_shared);
+        (0x11ec, server_share, shared)
+    } else {
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let shared = secret
+            .diffie_hellman(&x25519_dalek::PublicKey::from(ch.x25519_share))
+            .to_bytes();
+        (0x001d, public.as_bytes().to_vec(), shared.to_vec())
+    };
 
     let mut sh_body = Vec::new();
-    sh_body.extend_from_slice(&[0x03, 0x03]); // legacy_version
-    sh_body.extend_from_slice(&[0u8; 32]); // random placeholder
+    sh_body.extend_from_slice(&[0x03, 0x03]);
+    sh_body.extend_from_slice(&[0u8; 32]);
     let echo_sid = if corrupt_sid {
         vec![0xff; ch.session_id.len()]
     } else {
@@ -320,12 +359,15 @@ async fn jls_handshake(
     };
     sh_body.push(echo_sid.len() as u8);
     sh_body.extend_from_slice(&echo_sid);
-    sh_body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
-    sh_body.push(0); // compression
+    sh_body.extend_from_slice(&[0x13, 0x01]);
+    sh_body.push(0);
     let mut sh_exts = Vec::new();
-    sh_exts.extend_from_slice(&[0, 43, 0, 2, 0x03, 0x04]); // supported_versions
-    sh_exts.extend_from_slice(&[0, 51, 0, 36, 0, 0x1d, 0, 32]); // key_share
-    sh_exts.extend_from_slice(public.as_bytes());
+    sh_exts.extend_from_slice(&[0, 43, 0, 2, 0x03, 0x04]);
+    sh_exts.extend_from_slice(&[0, 51]);
+    sh_exts.extend_from_slice(&((4 + server_share.len()) as u16).to_be_bytes());
+    sh_exts.extend_from_slice(&group_id.to_be_bytes());
+    sh_exts.extend_from_slice(&(server_share.len() as u16).to_be_bytes());
+    sh_exts.extend_from_slice(&server_share);
     sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
     sh_body.extend_from_slice(&sh_exts);
     let mut sh_wire = vec![0x02];
@@ -513,6 +555,44 @@ async fn e2e_authed_data_path_impl() {
     let mut buf = [0u8; 8];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"jls-ping");
+    drop(stream);
+    server.await.unwrap();
+}
+
+async fn e2e_x25519_mlkem768_authed_data_path_impl() {
+    let (cert_der, _key, _, _) = gen_cert(&["cover.example.com"]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut s = jls_handshake_kex(tcp, cert_der.as_ref(), false, &[], true)
+            .await
+            .unwrap();
+        loop {
+            let Ok(rec) = read_record(&mut s.tcp).await else {
+                break;
+            };
+            if rec[0] == 20 {
+                continue;
+            }
+            let Some((typ, body)) = s.c_ap.open(&rec) else {
+                continue;
+            };
+            if typ != 23 {
+                continue;
+            }
+            let r = s.s_ap.seal(23, &body);
+            s.tcp.write_all(&r).await.unwrap();
+            s.tcp.flush().await.unwrap();
+        }
+    });
+    let mut stream = jls::dial(TcpStream::connect(addr).await.unwrap(), &client_cfg(None))
+        .await
+        .expect("jls X25519MLKEM768 dial");
+    stream.write_all(b"jls-pq-ping").await.unwrap();
+    let mut buf = [0u8; 11];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"jls-pq-ping");
     drop(stream);
     server.await.unwrap();
 }
@@ -1053,6 +1133,10 @@ async fn e2e_upstream_interop_impl() {
 }
 
 timed_test!(e2e_authed_data_path, e2e_authed_data_path_impl);
+timed_test!(
+    e2e_x25519_mlkem768_authed_data_path,
+    e2e_x25519_mlkem768_authed_data_path_impl
+);
 timed_test!(e2e_unauthed_fails, e2e_unauthed_fails_impl);
 timed_test!(e2e_wrong_password_fails, e2e_wrong_password_fails_impl);
 timed_test!(e2e_keyupdate, e2e_keyupdate_impl);

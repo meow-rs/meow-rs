@@ -100,6 +100,7 @@ restls = [
     "dep:x25519-dalek",
     "dep:rand",
     "dep:chacha20poly1305",
+    "dep:zeroize",
 ]
 # jls client transport — record-level TLS 1.3 built on restls's shared
 # `tls13` driver (hello-random credential auth, plain appdata records).

@@ -3213,3 +3213,165 @@ async fn reality_mimic_probe_eof_enters_half_close_aware_cover_once() {
     assert_no_replayed_tls_records(&conn, OracleDownloadExpectation::BytesOnly);
     task.abort();
 }
+
+fn vision_reality_adapter_hybrid(port: u16, uuid: [u8; 16], hybrid: bool) -> VlessAdapter {
+    let tls = TlsConfig {
+        reality: Some(RealityConfig {
+            public_key: reality_public_key(),
+            short_id: SHORT_ID,
+            support_x25519_mlkem768: hybrid,
+            protocol_clock: None,
+            mldsa65_verify: None,
+        }),
+        ..TlsConfig::new("localhost")
+    };
+    vision_adapter(port, uuid, &tls, Some(VlessFlow::XtlsRprxVision))
+}
+
+fn hybrid_mimic_flight(session_id: &[u8; 32]) -> Vec<u8> {
+    let secret = x25519_dalek::StaticSecret::from([0x33u8; 32]);
+    let x_pub = x25519_dalek::PublicKey::from(&secret).to_bytes();
+    let mut share = vec![0x44u8; 1088];
+    share.extend_from_slice(&x_pub);
+    let mut sh_body = Vec::new();
+    sh_body.extend_from_slice(&[0x03, 0x03]);
+    sh_body.extend_from_slice(&[0x66; 32]);
+    sh_body.push(32);
+    sh_body.extend_from_slice(session_id);
+    sh_body.extend_from_slice(&0x1301u16.to_be_bytes());
+    sh_body.push(0);
+    let mut exts = vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33];
+    exts.extend_from_slice(&((4 + share.len()) as u16).to_be_bytes());
+    exts.extend_from_slice(&0x11ecu16.to_be_bytes());
+    exts.extend_from_slice(&(share.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&share);
+    sh_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    sh_body.extend_from_slice(&exts);
+    let mut sh = vec![0x02];
+    sh.extend_from_slice(&(sh_body.len() as u32).to_be_bytes()[1..4]);
+    sh.extend_from_slice(&sh_body);
+
+    let mut flight = Vec::new();
+    flight.extend_from_slice(&[0x16, 0x03, 0x03]);
+    flight.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+    flight.extend_from_slice(&sh);
+    flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+    for len in [25u16, 3217, 281, 69] {
+        flight.extend_from_slice(&[0x17, 0x03, 0x03]);
+        flight.extend_from_slice(&len.to_be_bytes());
+        flight.resize(flight.len() + usize::from(len), 0x5a);
+    }
+    flight
+}
+
+async fn start_hybrid_mimic_target() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let first = read_one_tls_record(&mut stream).await;
+                assert_eq!(first[0], 0x16);
+                assert_eq!(first[5], 0x01);
+                assert_eq!(first[5 + 38], 32);
+                let session_id: [u8; 32] = first[5 + 39..5 + 71].try_into().unwrap();
+                let flight = hybrid_mimic_flight(&session_id);
+                if stream.write_all(&flight).await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+                let mut sink = [0u8; 512];
+                while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reality_require_x25519mlkem768_enforced_across_mimic_off_and_dial_first() {
+    let echo = start_tcp_echo().await;
+    let (classical_cover, _) = start_tls13_echo().await;
+
+    let mut off_spec = reality_spec(
+        &format!("127.0.0.1:{}", classical_cover.port()),
+        vec![("alice", ALICE)],
+    );
+    if let VlessSecuritySpec::Reality(rc) = &mut off_spec.security {
+        rc.require_x25519_mlkem768 = true;
+    }
+    let (off_port, _off_listener, off_task) =
+        start_listener(off_spec, tunnel_with_rules(&[]), "vless-pq-off-it").await;
+
+    let classical_client = vision_reality_adapter_hybrid(off_port, ALICE, false);
+    assert!(
+        adapter_echo(&classical_client, echo, b"classical-off")
+            .await
+            .is_err(),
+        "classical client must be rejected under mimic: off when require-x25519mlkem768 is true"
+    );
+    let hybrid_client = vision_reality_adapter_hybrid(off_port, ALICE, true);
+    adapter_echo(&hybrid_client, echo, b"hybrid-off")
+        .await
+        .expect("hybrid client must succeed under mimic: off");
+    off_task.abort();
+
+    let classical_mimic = start_mimic_target().await;
+    let mut dial_first_classical_spec =
+        reality_dial_first_spec(classical_mimic, vec![("alice", ALICE)]);
+    if let VlessSecuritySpec::Reality(rc) = &mut dial_first_classical_spec.security {
+        rc.require_x25519_mlkem768 = true;
+    }
+    let (df_classical_port, df_classical_listener, df_classical_task) = start_listener(
+        dial_first_classical_spec,
+        tunnel_with_rules(&[]),
+        "vless-pq-df-classical-it",
+    )
+    .await;
+
+    let hybrid_vs_classical_dest = vision_reality_adapter_hybrid(df_classical_port, ALICE, true);
+    assert!(
+        adapter_echo(&hybrid_vs_classical_dest, echo, b"must-not-downgrade")
+            .await
+            .is_err(),
+        "dial-first must cover-relay instead of downgrading to classical X25519 when dest selects X25519"
+    );
+    let snap = wait_for_metric(&df_classical_listener, |s| {
+        s.cover_total.get("unsupported_group") == Some(&1)
+    })
+    .await;
+    assert_eq!(snap.committed_total, 0);
+    assert_eq!(snap.mimic_hit_total, 0);
+    df_classical_task.abort();
+
+    let hybrid_mimic = start_hybrid_mimic_target().await;
+    let mut dial_first_hybrid_spec = reality_dial_first_spec(hybrid_mimic, vec![("alice", ALICE)]);
+    if let VlessSecuritySpec::Reality(rc) = &mut dial_first_hybrid_spec.security {
+        rc.require_x25519_mlkem768 = true;
+    }
+    let (df_hybrid_port, df_hybrid_listener, df_hybrid_task) = start_listener(
+        dial_first_hybrid_spec,
+        tunnel_with_rules(&[]),
+        "vless-pq-df-hybrid-it",
+    )
+    .await;
+
+    let classical_vs_hybrid_dest = vision_reality_adapter_hybrid(df_hybrid_port, ALICE, false);
+    assert!(
+        adapter_echo(&classical_vs_hybrid_dest, echo, b"classical-df")
+            .await
+            .is_err(),
+        "classical client must fail preflight under dial-first when require-x25519mlkem768 is true"
+    );
+    let _ = wait_for_metric(&df_hybrid_listener, |s| {
+        s.cover_total.get("auth_failed") == Some(&1)
+    })
+    .await;
+
+    let hybrid_vs_hybrid_dest = vision_reality_adapter_hybrid(df_hybrid_port, ALICE, true);
+    adapter_echo(&hybrid_vs_hybrid_dest, echo, b"hybrid-df-ok")
+        .await
+        .expect("hybrid client against hybrid dest must succeed under dial-first");
+    let snap = wait_for_metric(&df_hybrid_listener, |s| s.mimic_hit_total == 1).await;
+    assert_eq!(snap.committed_total, 1);
+    df_hybrid_task.abort();
+}

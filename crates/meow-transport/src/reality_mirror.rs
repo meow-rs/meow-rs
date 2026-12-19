@@ -165,6 +165,7 @@ fn mirror_context_for_test(verified: &VerifiedHello) -> AuthenticatedMirrorConte
         cipher_suites: verified.hello.cipher_suites,
         supported_groups: verified.hello.supported_groups,
         key_shares: verified.hello.key_shares.clone(),
+        require_x25519_mlkem768: verified.require_x25519_mlkem768,
         has_pre_shared_key: verified.hello.has_pre_shared_key,
         has_early_data: verified.hello.has_early_data,
         record_size_limit: verified.hello.record_size_limit,
@@ -192,8 +193,8 @@ pub(crate) fn mirror_profile_context(
     if context.key_share_malformed {
         return Err(MirrorClientProfileError::MalformedKeyShare);
     }
-    let x = client_key_share_usable(context, GROUP_X25519);
     let hybrid = client_key_share_usable(context, GROUP_X25519_MLKEM768);
+    let x = !context.require_x25519_mlkem768 && client_key_share_usable(context, GROUP_X25519);
     if !x && !hybrid {
         return Err(MirrorClientProfileError::NoUsableGroup);
     }
@@ -440,6 +441,9 @@ fn parse_template_server_hello(
         return Err(MirrorTemplateError::MissingExtension);
     }
     let (group, share_range) = selected.ok_or(MirrorTemplateError::MissingExtension)?;
+    if verified.require_x25519_mlkem768 && group != GROUP_X25519_MLKEM768 {
+        return Err(MirrorTemplateError::UnsupportedGroup);
+    }
     let share = &sh[share_range.clone()];
     match group {
         GROUP_X25519 => {
@@ -1435,6 +1439,23 @@ async fn read_mirrored_client_finished(
     ))
 }
 
+fn validate_template_context(
+    verified: &AuthenticatedMirrorContext,
+    template: &MirrorTemplate,
+) -> TransportResult<()> {
+    if verified.session_id != template.client_session_id {
+        return Err(TransportError::Tls(
+            "REALITY mirror template is bound to a different ClientHello".into(),
+        ));
+    }
+    if verified.require_x25519_mlkem768 && template.group != GROUP_X25519_MLKEM768 {
+        return Err(TransportError::Tls(
+            "REALITY mirror template group violates require-x25519mlkem768".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::needless_pass_by_value,
@@ -1447,6 +1468,7 @@ pub(crate) fn prepare_mirrored_flight(
     fixed_crypto: Option<&MirrorCryptoInput>,
 ) -> TransportResult<PreparedFlight> {
     let context = mirror_context_for_test(verified);
+    validate_template_context(&context, &template)?;
     let crypto = resolve_test_crypto(&context, template.group, fixed_crypto)?;
     prepare_mirrored_flight_with_crypto(
         certificate,
@@ -1470,6 +1492,7 @@ pub(crate) fn prepare_mirrored_flight_context_fixed(
     template: MirrorTemplate,
     fixed_crypto: Option<&MirrorCryptoInput>,
 ) -> TransportResult<PreparedFlight> {
+    validate_template_context(&verified, &template)?;
     let crypto = resolve_test_crypto(&verified, template.group, fixed_crypto)?;
     prepare_mirrored_flight_with_crypto(
         certificate,
@@ -1491,6 +1514,7 @@ pub(crate) fn prepare_mirrored_flight_context(
     verified: AuthenticatedMirrorContext,
     template: MirrorTemplate,
 ) -> TransportResult<PreparedFlight> {
+    validate_template_context(&verified, &template)?;
     let random = random_mirror_server_random();
     let (server_share, tls_dh) = random_ephemeral_exchange(&verified, template.group)?;
     prepare_mirrored_flight_with_crypto(
@@ -1512,11 +1536,6 @@ fn prepare_mirrored_flight_with_crypto(
     server_share: &[u8],
     tls_dh: &[u8],
 ) -> TransportResult<PreparedFlight> {
-    if verified.session_id != template.client_session_id {
-        return Err(TransportError::Tls(
-            "REALITY mirror template is bound to a different ClientHello".into(),
-        ));
-    }
     if server_share.len() != template.share_range.len() {
         return Err(TransportError::Tls(
             "REALITY mirror server share length does not match template".into(),
@@ -1683,6 +1702,7 @@ mod tests {
             auth_key: Zeroizing::new([0x23; 32]),
             local_cipher: CipherSuite::Aes128GcmSha256,
             local_key_group: selected,
+            require_x25519_mlkem768: false,
         }
     }
 

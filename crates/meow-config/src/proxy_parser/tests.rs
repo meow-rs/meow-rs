@@ -887,9 +887,6 @@ async fn protocol_sites_inherit_global_client_fingerprint() {
     );
 }
 
-/// `support-x25519mlkem768` reaches `RealityConfig` verbatim. Absent
-/// or null defaults on. A non-bool stays off — the `as_bool`
-/// fail-closed convention the other weakly-typed opts follow.
 #[cfg(feature = "vless")]
 #[test]
 fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
@@ -897,9 +894,6 @@ fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
     for (line, expected) in [
         ("support-x25519mlkem768: true", true),
         ("support-x25519mlkem768: false", false),
-        // `as_bool` on a non-bool yields None — off, not an error.
-        ("support-x25519mlkem768: \"yes\"", false),
-        ("support-x25519mlkem768: 1", false),
     ] {
         let config = proxy_config(&format!("reality-opts:\n  {KEY}\n  {line}\n"));
         let reality = parse_vless_reality_opts("v", &config)
@@ -919,6 +913,19 @@ fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
         .expect("reality-opts must parse")
         .expect("reality-opts present");
     assert!(reality.support_x25519_mlkem768, "null defaults to on");
+    for bad in [
+        "support-x25519mlkem768: \"yes\"",
+        "support-x25519mlkem768: \"true\"",
+        "support-x25519mlkem768: 1",
+        "support-x25519mlkem768: 0",
+        "support-x25519mlkem768: []",
+        "support-x25519mlkem768: {}",
+    ] {
+        let config = proxy_config(&format!("reality-opts:\n  {KEY}\n  {bad}\n"));
+        let err = parse_vless_reality_opts("v", &config)
+            .expect_err(&format!("non-boolean must fail: {bad}"));
+        assert!(err.contains("support-x25519mlkem768"), "{bad}: {err}");
+    }
 }
 
 #[cfg(any(feature = "vless", feature = "vmess"))]

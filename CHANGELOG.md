@@ -14,6 +14,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- **Inbound REALITY `require-x25519mlkem768` enforcement under `mimic.mode: dial-first` and post-quantum hardening:** Propagated `require-x25519mlkem768` through `AuthenticatedMirrorContext`, `mirror_profile`, `TargetFlightScanner`, and `prepare_mirrored_upload` so default `dial-first` mirroring cover-relays to `dest` (`unsupported_group`) instead of completing a classical `X25519` session when `dest` does not negotiate `X25519MLKEM768`; made non-boolean `reality-opts.support-x25519mlkem768` values a hard parse error; clarified inbound WireGuard `peers:` `preshared-key` naming in documentation; and added `Zeroizing` key erasure, single-allocation hybrid ClientHello serialization, `kex` debug logging, and pure-Rust `X25519MLKEM768` end-to-end tests for `restls` and `jls` (#1194).
 - **TUN TCP reuse of a recently closed port:** when the remote side closed first, the lwIP TUN stack held the 4-tuple in TIME_WAIT for 2·MSL (about two minutes) and answered a client's new SYN on the same source port with the old ACK, so the new connection timed out until the entry expired. A bare SYN whose sequence number is strictly above the old receive point now replaces the TIME_WAIT entry (RFC 6191 without timestamps); stale, equal, older or data-bearing segments keep the TIME_WAIT protection.
 
 ## [0.32.0] - 2026-12-17

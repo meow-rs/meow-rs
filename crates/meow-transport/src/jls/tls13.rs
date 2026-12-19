@@ -84,7 +84,7 @@ where
     };
     // The ServerHello check is non-fatal upstream — the handshake completes
     // either way, and authentication failure surfaces only after it.
-    let out = drive_tls13(inner, &tls_cfg, sent, &shares, None, |parsed, raw| {
+    let out = drive_tls13(inner, &tls_cfg, sent, shares, None, |parsed, raw| {
         let auth_data = auth::server_hello_auth_data(raw)?;
         Ok(auth::check_fake_random(
             &cfg.username,
