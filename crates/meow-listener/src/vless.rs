@@ -201,6 +201,7 @@ pub struct VlessListener {
     conn_max: usize,
     tcp_keepalive: TcpKeepaliveConfig,
     route_override: Option<meow_common::InboundRouteOverride>,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     bound_endpoints: Arc<EndpointSet>,
     vision_raw_switches: Arc<VisionRawSwitchCounters>,
 }
@@ -341,6 +342,7 @@ impl VlessListener {
             conn_max: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             route_override: None,
+            client_acl: None,
             bound_endpoints,
             vision_raw_switches: Arc::new(VisionRawSwitchCounters::default()),
         })
@@ -361,6 +363,11 @@ impl VlessListener {
 
     pub fn with_route_override(mut self, ov: Option<meow_common::InboundRouteOverride>) -> Self {
         self.route_override = ov;
+        self
+    }
+
+    pub fn with_client_acl(mut self, acl: Option<Arc<meow_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
         self
     }
 
@@ -471,6 +478,15 @@ impl VlessListener {
                             continue;
                         }
                     };
+                    if let Some(acl) = &self.client_acl {
+                        if !acl.allows(peer.ip()) {
+                            debug!(
+                                "vless listener '{}' dropped {peer}: rejected by client ACL",
+                                self.name
+                            );
+                            continue;
+                        }
+                    }
                     let permit = if let Some(sem) = &self.conn_slots {
                         let sem = Arc::clone(sem);
                         if sem.available_permits() == 0 && !warned_saturated {
@@ -954,109 +970,7 @@ fn endpoint_coverage(socket: &TcpListener, addr: SocketAddr) -> BoundEndpointCov
 /// wildcard-bind cover self-loop to a non-loopback local NIC escape
 /// detection.
 fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
-    let raw = {
-        #[cfg(unix)]
-        {
-            crate::local_interface_addrs()
-        }
-        #[cfg(windows)]
-        {
-            local_interface_addrs_windows()
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            None
-        }
-    };
-    raw.map(|set| {
-        set.into_iter()
-            .map(|ip| ip.to_canonical())
-            .collect::<HashSet<_>>()
-    })
-}
-
-/// Windows interface inventory through `GetAdaptersAddresses`, walking
-/// every adapter's unicast address list. Unlike the TUN device's
-/// name-lookup use, nothing here may skip unicast — the unicast table IS
-/// the answer — so the walk validates each sockaddr's family and length
-/// before copying it rather than trusting the list's shape.
-#[cfg(windows)]
-fn local_interface_addrs_windows() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_SKIP_ANYCAST,
-        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    };
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
-    };
-
-    const FLAGS: u32 = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    // Same buffer discipline as the TUN device's name lookup: the u64
-    // store keeps the list 8-aligned, overflow retries grow it, and more
-    // than four overflows in a row is treated as enumeration failure
-    // (conservative `None`), never as a partial table.
-    let mut size: u32 = 15000;
-    let mut buf = vec![0u64; size as usize / 8 + 1];
-    let mut addrs = HashSet::new();
-    for _ in 0..4 {
-        // SAFETY: `buf` is 8-aligned by its element type, holds at least
-        // `size` initialised bytes, and outlives the call; on overflow
-        // the API writes the size it needs back through the same pointer.
-        let result = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC as u32,
-                FLAGS | GAA_FLAG_INCLUDE_ALL_INTERFACES,
-                std::ptr::null(),
-                buf.as_mut_ptr().cast(),
-                &raw mut size,
-            )
-        };
-        if result == ERROR_BUFFER_OVERFLOW {
-            buf.resize(size as usize / 8 + 1, 0);
-            continue;
-        }
-        if result != 0 {
-            return None;
-        }
-        // SAFETY: on success the buffer starts with the adapter linked
-        // list the call built inside it; the walk only reads entries of
-        // that list while the buffer is alive.
-        let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        while !adapter.is_null() {
-            let mut unicast = unsafe { (*adapter).FirstUnicastAddress };
-            while !unicast.is_null() {
-                // SAFETY: `unicast` is one node of the per-adapter list
-                // the API chained inside the same buffer.
-                let addr = unsafe { &*unicast };
-                let sockaddr = addr.Address.lpSockaddr;
-                let len = addr.Address.iSockaddrLength;
-                if !sockaddr.is_null() {
-                    // SAFETY: family/length are validated against the
-                    // concrete sockaddr type before it is read as one.
-                    unsafe {
-                        let family = (*sockaddr).sa_family;
-                        if family == AF_INET && len as usize >= std::mem::size_of::<SOCKADDR_IN>() {
-                            let sa = &*(sockaddr as *const SOCKADDR_IN);
-                            addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                                sa.sin_addr.S_un.S_addr,
-                            ))));
-                        } else if family == AF_INET6
-                            && len as usize >= std::mem::size_of::<SOCKADDR_IN6>()
-                        {
-                            let sa = &*(sockaddr as *const SOCKADDR_IN6);
-                            addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.u.Byte)));
-                        }
-                    }
-                }
-                unicast = addr.Next;
-            }
-            adapter = unsafe { (*adapter).Next };
-        }
-        return (!addrs.is_empty()).then_some(addrs);
-    }
-    None
+    meow_common::local_interface_addrs().map(|addrs| addrs.into_iter().collect())
 }
 
 fn endpoint_is_self(

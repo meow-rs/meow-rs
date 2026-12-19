@@ -360,12 +360,12 @@ Lifecycle invariants of this algorithm:
   - [x] Add `LanAclSlot` (`Arc<RwLock<Arc<LanAcl>>>`) in `crates/meow-common/src/acl.rs`.
   - [x] Wire `LanAclSlot` into `MixedListener` (`mixed`/`http`/`socks5`, matching upstream mihomo `ipfilter` scope).
   - [x] Hot-swap `state.lan_acl_slot` inside `swap_config_and_reconcile_tun` on `PUT /configs`.
-- [ ] **F3 / F5 (`meow-config`, `openwrt`)**:
-  - [ ] Force `allow_external_plugin = false` (with Class-B `warn!`) on `Vehicle::Http` in `crates/meow-config/src/proxy_provider.rs`, and pre-filter `node_selects_external_plugin` (pre- and post-`override:`) with warn-and-skip on `Vehicle::Http`.
-  - [ ] Update `openwrt/meow/files/config.yaml` (`external-controller: 127.0.0.1:9090` + default `dns.fake-ip-filter`).
-- [ ] **F4 (`meow-config`, `meow-api`)**:
-  - [ ] Add `prepend_rules: Option<bool>` to `RawSubscription` (`crates/meow-config/src/raw.rs`) and `POST`/`GET /api/subscriptions`.
-  - [ ] Implement `local_guard_prefix_end` pre-`MATCH` insertion when `prepend-rules: false` in `crates/meow-config/src/subscription.rs`.
-- [ ] **Docs & Regression Bar**:
-  - [ ] Update `config.example.yaml` and `website/guide/configuration.md` for `allow-inbound-loopback`, expanded live `lan-allowed-ips` / `lan-disallowed-ips`, `proxy-providers` `http` plugin policy, and `subscriptions[].prepend-rules`.
-  - [ ] Run full `CLAUDE.md` Regression Bar (`cargo fmt`, 3-way `clippy -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, unit + integration suites).
+- [x] **F3 / F5 (`meow-config`, `openwrt`)**:
+  - [x] Force `allow_external_plugin = false` (with Class-B `warn!`) on `Vehicle::Http` in `crates/meow-config/src/proxy_provider.rs`, and pre-filter `node_selects_external_plugin` (pre- and post-`override:`) with warn-and-skip on `Vehicle::Http`.
+  - [x] Update `openwrt/meow/files/config.yaml` (`external-controller: 127.0.0.1:9090` + default `dns.fake-ip-filter`).
+- [x] **F4 (`meow-config`, `meow-api`)**:
+  - [x] Add `prepend_rules: Option<bool>` to `RawSubscription` (`crates/meow-config/src/raw.rs`) and `POST`/`GET /api/subscriptions`.
+  - [x] Implement `local_guard_prefix_end` pre-`MATCH` insertion when `prepend-rules: false` in `crates/meow-config/src/subscription.rs`.
+- [x] **Docs & Regression Bar**:
+  - [x] Update `config.example.yaml` and `website/guide/configuration.md` for `allow-inbound-loopback`, expanded live `lan-allowed-ips` / `lan-disallowed-ips`, `proxy-providers` `http` plugin policy, and `subscriptions[].prepend-rules`.
+  - [x] Run full `CLAUDE.md` Regression Bar (`cargo fmt`, 3-way `clippy -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, unit + integration suites).

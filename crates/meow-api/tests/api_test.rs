@@ -89,6 +89,38 @@ fn test_state_ephemeral(raw: RawConfig) -> Arc<AppState> {
     test_state_with_backing(raw, None)
 }
 
+fn populate_test_tunnel(tunnel: &Tunnel, raw: &RawConfig) {
+    tunnel.set_allow_inbound_loopback(meow_config::effective_allow_inbound_loopback(
+        raw.allow_inbound_loopback,
+    ));
+    tunnel.set_disallow_inbound_private(meow_config::effective_disallow_inbound_private(
+        raw.disallow_inbound_private,
+    ));
+    let resolver_slot = tunnel.resolver_slot();
+    let selection = tunnel.selection_backing();
+    let dns_cell = tunnel.dns_outbound_cell();
+    let direct_policy = tunnel.direct_policy_cell();
+    let meow_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meow_config::rebuild_from_raw_runtime_with_policy(
+        raw,
+        Some(&resolver_slot),
+        &HashMap::new(),
+        None,
+        &Default::default(),
+        &selection,
+        &dns_cell,
+        Some(&direct_policy),
+        None,
+    )
+    .unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+}
+
 fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<AppState> {
     let resolver = Arc::new(Resolver::new(
         vec!["8.8.8.8:53".parse().unwrap()],
@@ -99,16 +131,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         true,
     ));
     let tunnel = Tunnel::new(resolver);
-
-    // Build proxies/rules from raw and apply
-    let meow_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meow_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
 
     Arc::new(AppState {
         tunnel,
@@ -194,14 +217,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
     ));
     let tunnel = Tunnel::new(resolver);
     let raw = test_raw_config();
-    let meow_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meow_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
@@ -279,6 +295,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         },
         NamedListener {
             name: "mixed".into(),
@@ -288,6 +305,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         },
     ];
 
@@ -539,6 +557,7 @@ fn vless_reality_named_listener(
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        client_acl: None,
     }
 }
 
@@ -863,14 +882,7 @@ fn test_state_with_external_ui(
     ));
     let tunnel = Tunnel::new(resolver);
     let raw = test_raw_config();
-    let meow_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meow_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
     Arc::new(AppState {
         tunnel,
         secret: secret.map(str::to_owned),
@@ -4466,6 +4478,7 @@ async fn get_subscriptions_with_data() {
         interval: Some(3600),
         last_updated: Some(1000000),
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -4500,6 +4513,7 @@ async fn get_subscriptions_reports_counts() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         // Counts report the subscription's own contribution (issue
         // #640), not merged section totals — mark S1/G/MATCH,G as
         // applied while `selfhop` stays local and uncounted.
@@ -4572,6 +4586,7 @@ async fn delete_subscription_clears_data() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: vec!["S1".into()],
         applied_groups: vec!["G".into()],
         applied_rules: vec!["MATCH,G".into()],
@@ -4690,6 +4705,7 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -5216,6 +5232,7 @@ async fn delete_subscription_without_backing_file_skips_persist() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -5332,6 +5349,7 @@ async fn refresh_subscription_without_backing_file_reports_not_persisted() {
         interval: Some(600),
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: vec![],
         applied_groups: vec![],
         applied_rules: vec![],
@@ -8962,6 +8980,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
             interval: None,
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: vec!["node-1".into()],
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -8973,6 +8992,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
             interval: None,
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: vec!["t-node".into()],
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -13991,6 +14011,7 @@ async fn get_listeners_named_tun_reports_no_socket() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         });
     let resp = create_router(Arc::clone(&state))
         .oneshot(
@@ -14044,6 +14065,7 @@ async fn put_configs_refuses_dropping_running_listener_dependency() {
         max_connections: 256,
         route_override: meow_common::InboundRouteOverride::new(Some("sel"), None),
         routing_mark: None,
+        client_acl: None,
     }];
 
     // The candidate removes the listener AND its forced group — the
@@ -16214,4 +16236,360 @@ mod upgrade_ui_tests {
             "<html>via-proxy</html>"
         );
     }
+}
+
+#[tokio::test]
+async fn api_subscriptions_prepend_rules_roundtrip() {
+    let _globals_lane = process_globals_lane().await;
+    let addr = spawn_sub_origin(
+        "proxies:\n  - {name: sub-node, type: direct}\nrules:\n  - DOMAIN,sub.example.test,DIRECT\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    let mut raw = test_raw_config();
+    raw.rules = Some(vec![
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into(),
+        "MATCH,REJECT".into(),
+    ]);
+    let state = test_state(raw);
+    let sub_url = format!("{}://{addr}/sub.yaml", "http");
+
+    let post_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/subscriptions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "name": "guarded",
+                        "url": sub_url,
+                        "prepend-rules": false,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    let list = body_json(api_call(&state, "GET", "/api/subscriptions").await).await;
+    assert_eq!(list[0]["name"], "guarded");
+    assert_eq!(list[0]["prepend-rules"], false);
+
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap(),
+        &[
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "DOMAIN,sub.example.test,DIRECT",
+            "MATCH,DIRECT",
+            "MATCH,REJECT",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn api_patch_and_put_disallow_inbound_private_roundtrip() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let initial = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(initial["disallow-inbound-private"], false);
+    assert!(!state.tunnel.disallow_inbound_private());
+
+    let patch_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"disallow-inbound-private": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.disallow_inbound_private());
+    let after_patch = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_patch["disallow-inbound-private"], true);
+
+    let direct = state
+        .tunnel
+        .route_snapshot()
+        .proxies
+        .get("DIRECT")
+        .map(Arc::clone)
+        .expect("DIRECT in route table");
+    let private_meta = meow_common::Metadata {
+        src_ip: Some("198.51.100.9".parse().unwrap()),
+        dst_ip: Some("192.168.1.10".parse().unwrap()),
+        dst_port: 80,
+        ..Default::default()
+    };
+    let err = direct
+        .dial_tcp(&private_meta)
+        .await
+        .err()
+        .expect("disallow-inbound-private=true must block RFC 1918 targets via live DIRECT");
+    assert!(err.to_string().contains("private/non-global"), "{err}");
+
+    let put_yaml = "mode: rule\ndisallow-inbound-private: false\nrules:\n  - MATCH,DIRECT\n";
+    let resp = put_configs_payload(&state, put_yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!state.tunnel.disallow_inbound_private());
+    let after_put = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_put["disallow-inbound-private"], false);
+}
+
+#[tokio::test]
+async fn unauthenticated_controller_rejects_non_loopback_peer_and_allows_ui_and_loopback() {
+    use axum::http::header;
+    use meow_api::ControllerPeerIp;
+
+    for state in [test_state_default(), test_state_with_secret("")] {
+        let app = create_router(Arc::clone(&state));
+        for path in ["/", "/configs", "/traffic", "/nonexistent"] {
+            let mut req = Request::get(path)
+                .header(header::HOST, "198.51.100.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated non-loopback peer must get 401 on {path}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(
+                body["message"],
+                "Controller requires a secret for non-loopback clients"
+            );
+        }
+
+        for ui_path in ["/ui", "/ui/"] {
+            let mut req = Request::get(ui_path)
+                .header(header::HOST, "198.51.100.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "static dashboard shell at {ui_path} must load for remote browsers"
+            );
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.to_ascii_lowercase().contains("<html"));
+        }
+
+        for loopback_peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let mut req = Request::get("/version")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp(loopback_peer.parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "loopback peer {loopback_peer}"
+            );
+        }
+
+        let unix_req = Request::get("/version")
+            .header(header::HOST, "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let unix_resp = app.oneshot(unix_req).await.unwrap();
+        assert_eq!(
+            unix_resp.status(),
+            StatusCode::OK,
+            "local IPC transport without ControllerPeerIp must remain allowed"
+        );
+    }
+
+    let authed_app = create_router(test_state_with_secret("s3cr3t"));
+    let mut remote_unauthed = Request::get("/version")
+        .header(header::HOST, "198.51.100.1:9090")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_unauthed
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app
+            .clone()
+            .oneshot(remote_unauthed)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut remote_authed = Request::get("/version")
+        .header(header::HOST, "198.51.100.1:9090")
+        .header(header::AUTHORIZATION, "Bearer s3cr3t")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_authed
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app
+            .clone()
+            .oneshot(remote_authed)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut remote_ui = Request::get("/ui")
+        .header(header::HOST, "198.51.100.1:9090")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_ui
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app.oneshot(remote_ui).await.unwrap().status(),
+        StatusCode::OK,
+        "when secret is configured, /ui remains reachable for remote browsers to show token prompt"
+    );
+}
+
+#[test]
+fn put_configs_warns_when_listener_client_acl_or_disallow_private_changes() {
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let base_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+rules:
+  - MATCH,DIRECT
+";
+    let explicit_false_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: false
+rules:
+  - MATCH,DIRECT
+";
+    let disallow_private_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: true
+rules:
+  - MATCH,DIRECT
+";
+    let client_acl_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: true
+    client-allowed-ips:
+      - 192.168.1.0/24
+rules:
+  - MATCH,DIRECT
+";
+
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    install_capture_fallback();
+    tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _globals_lane = process_globals_lane().await;
+                let state = test_state_default();
+                assert_eq!(
+                    put_configs_payload(&state, base_doc, "").await.status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, explicit_false_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    !logs.contains("listeners: changed"),
+                    "explicit disallow-private: false matches default: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, disallow_private_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "toggling disallow-private must trigger listener restart warning: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, client_acl_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "changing client-allowed-ips must trigger listener restart warning: {logs}"
+                );
+            });
+    });
 }

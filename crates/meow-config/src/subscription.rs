@@ -22,9 +22,84 @@ fn proxy_entry_name(entry: &HashMap<String, Value>) -> Option<&str> {
     entry.get("name").and_then(Value::as_str)
 }
 
-/// Remove each string in `applied` from `rules` at most once (multiset
-/// subtraction): a rule the user also wrote by hand keeps its own copy.
-fn subtract_rules(rules: &mut Vec<String>, applied: &[String]) {
+fn is_top_level_match_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let head = trimmed.split_once(',').map_or(trimmed, |(h, _)| h).trim();
+    head.eq_ignore_ascii_case("MATCH")
+        || matches!(
+            meow_common::RuleType::from_mihomo_name(head),
+            Some(meow_common::RuleType::Match)
+        )
+}
+
+fn unclaimed_match_boundary(rules: &[String], mut claimed_matches: HashMap<&str, usize>) -> usize {
+    for (idx, line) in rules.iter().enumerate() {
+        if !is_top_level_match_rule(line) {
+            continue;
+        }
+        match claimed_matches.get_mut(line.as_str()) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => return idx,
+        }
+    }
+    rules.len()
+}
+
+fn local_guard_prefix_end(
+    kept: &[String],
+    prepended_claims: &HashMap<String, usize>,
+    post_guard_claims: &HashMap<String, usize>,
+) -> usize {
+    let mut claimed_matches: HashMap<&str, usize> = HashMap::new();
+    for (r, &n) in prepended_claims.iter().chain(post_guard_claims.iter()) {
+        if n > 0 && is_top_level_match_rule(r) {
+            *claimed_matches.entry(r.as_str()).or_default() += n;
+        }
+    }
+    let zone4_start = unclaimed_match_boundary(kept, claimed_matches);
+    let mut remaining_physical: HashMap<&str, usize> = HashMap::new();
+    for line in &kept[..zone4_start] {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            *remaining_physical.entry(line.as_str()).or_default() += 1;
+        }
+    }
+    let mut prepended_left = prepended_claims.clone();
+    for (idx, line) in kept[..zone4_start].iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rem = remaining_physical.get(line.as_str()).copied().unwrap_or(0);
+        let post = post_guard_claims.get(line.as_str()).copied().unwrap_or(0);
+        if let Some(pre) = prepended_left.get_mut(line.as_str()) {
+            if *pre > 0 && rem > post {
+                *pre -= 1;
+                if let Some(r) = remaining_physical.get_mut(line.as_str()) {
+                    *r -= 1;
+                }
+                continue;
+            }
+        }
+        if post > 0 && rem <= post {
+            return idx;
+        }
+        if let Some(r) = remaining_physical.get_mut(line.as_str()) {
+            *r -= 1;
+        }
+    }
+    zone4_start
+}
+
+fn subtract_rules_ordered(
+    rules: &mut Vec<String>,
+    applied: &[String],
+    prepend_rules: bool,
+    zone4_start: usize,
+) {
     if applied.is_empty() {
         return;
     }
@@ -32,13 +107,28 @@ fn subtract_rules(rules: &mut Vec<String>, applied: &[String]) {
     for r in applied {
         *pending.entry(r.as_str()).or_default() += 1;
     }
-    rules.retain(|r| match pending.get_mut(r.as_str()) {
-        Some(remaining) if *remaining > 0 => {
-            *remaining -= 1;
-            false
+    if prepend_rules {
+        rules.retain(|r| match pending.get_mut(r.as_str()) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                false
+            }
+            _ => true,
+        });
+        return;
+    }
+    let bound = zone4_start.min(rules.len());
+    let mut keep = vec![true; rules.len()];
+    for idx in (0..bound).rev().chain((bound..rules.len()).rev()) {
+        if let Some(remaining) = pending.get_mut(rules[idx].as_str()) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                keep[idx] = false;
+            }
         }
-        _ => true,
-    });
+    }
+    let mut iter = keep.into_iter();
+    rules.retain(|_| iter.next().unwrap_or(true));
 }
 
 /// Merge a fetched payload into `raw` as subscription `name`'s
@@ -99,13 +189,24 @@ pub fn apply_subscription(
     // already handled correctly by per-subscription `subtract_rules`
     // counts — stripping a sibling's tracked copies here would leak the
     // strings it applied (issue #640 review).
-    for s in subs
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(i, s)| (i != idx).then_some(s))
-    {
-        s.applied_proxies.retain(|n| !remote_proxies.contains(n));
-        s.applied_groups.retain(|n| !remote_groups.contains(n));
+    let prepend_rules = subs[idx].prepend_rules.unwrap_or(true);
+    let mut prepended_claims: HashMap<String, usize> = HashMap::new();
+    let mut post_guard_claims: HashMap<String, usize> = HashMap::new();
+    for (i, s) in subs.iter_mut().enumerate() {
+        if i != idx {
+            s.applied_proxies.retain(|n| !remote_proxies.contains(n));
+            s.applied_groups.retain(|n| !remote_groups.contains(n));
+            if !prepend_rules {
+                let bucket = if s.prepend_rules.unwrap_or(true) {
+                    &mut prepended_claims
+                } else {
+                    &mut post_guard_claims
+                };
+                for r in &s.applied_rules {
+                    *bucket.entry(r.clone()).or_default() += 1;
+                }
+            }
+        }
     }
     let sub = &mut subs[idx];
 
@@ -151,16 +252,32 @@ pub fn apply_subscription(
     groups.extend(fetched.proxy_groups);
     raw.proxy_groups = Some(groups);
 
-    // Rules: drop the subscription's previous contribution (multiset
-    // subtraction), then prepend the fresh remote table. The applied set
-    // stores the contributed strings verbatim — duplicates included — so
-    // the next apply removes exactly what was added.
     let mut rules: Vec<String> = raw.rules.take().unwrap_or_default();
-    subtract_rules(&mut rules, &prev_rules);
+    let prior_zone4 = if prepend_rules {
+        0
+    } else {
+        let mut all_matches: HashMap<&str, usize> = HashMap::new();
+        for (r, &n) in prepended_claims.iter().chain(post_guard_claims.iter()) {
+            if n > 0 && is_top_level_match_rule(r) {
+                *all_matches.entry(r.as_str()).or_default() += n;
+            }
+        }
+        for r in &prev_rules {
+            if is_top_level_match_rule(r) {
+                *all_matches.entry(r.as_str()).or_default() += 1;
+            }
+        }
+        unclaimed_match_boundary(&rules, all_matches)
+    };
+    subtract_rules_ordered(&mut rules, &prev_rules, prepend_rules, prior_zone4);
+    let insert_at = if prepend_rules {
+        0
+    } else {
+        local_guard_prefix_end(&rules, &prepended_claims, &post_guard_claims)
+    };
     sub.applied_rules = fetched.rules;
-    let mut merged = sub.applied_rules.clone();
-    merged.extend(rules);
-    raw.rules = Some(merged);
+    rules.splice(insert_at..insert_at, sub.applied_rules.iter().cloned());
+    raw.rules = Some(rules);
 
     // Sorted for deterministic written-back YAML — the sets iterate in
     // arbitrary order otherwise and churn the save file every refresh.
@@ -182,16 +299,31 @@ pub fn apply_subscription(
 /// proxies, groups, and rules it never declared stay (issue #640). The
 /// `subscriptions` entry itself is retained for the caller to remove.
 pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
-    let Some(sub) = raw
-        .subscriptions
-        .as_ref()
-        .and_then(|subs| subs.iter().find(|s| s.name == name))
-    else {
+    let Some(subs) = raw.subscriptions.as_ref() else {
+        return;
+    };
+    let Some(sub) = subs.iter().find(|s| s.name == name) else {
         return;
     };
     let prev_proxies: HashSet<String> = sub.applied_proxies.iter().cloned().collect();
     let prev_groups: HashSet<String> = sub.applied_groups.iter().cloned().collect();
     let prev_rules = sub.applied_rules.clone();
+    let prepend_rules = sub.prepend_rules.unwrap_or(true);
+    let prior_zone4 = if prepend_rules {
+        0
+    } else {
+        let mut all_matches: HashMap<&str, usize> = HashMap::new();
+        for s in subs {
+            for r in &s.applied_rules {
+                if is_top_level_match_rule(r) {
+                    *all_matches.entry(r.as_str()).or_default() += 1;
+                }
+            }
+        }
+        raw.rules
+            .as_deref()
+            .map_or(0, |r| unclaimed_match_boundary(r, all_matches))
+    };
 
     if let Some(proxies) = raw.proxies.as_mut() {
         proxies.retain(|p| !proxy_entry_name(p).is_some_and(|n| prev_proxies.contains(n)));
@@ -200,7 +332,7 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
         groups.retain(|g| !prev_groups.contains(&g.name));
     }
     if let Some(rules) = raw.rules.as_mut() {
-        subtract_rules(rules, &prev_rules);
+        subtract_rules_ordered(rules, &prev_rules, prepend_rules, prior_zone4);
     }
 
     // Clear the entry's tracking too: the sole caller deletes the entry
@@ -526,6 +658,7 @@ mod tests {
             interval: None,
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -1141,12 +1274,203 @@ mod tests {
         );
     }
 
-    /// The direct path (`proxy:` absent/DIRECT resolves to `None`) still
-    /// works and parses the payload.
     #[tokio::test]
     async fn fetch_subscription_direct() {
         let url = spawn_payload_server("proxies:\n  - {name: n1, type: direct}\n").await;
         let data = fetch_subscription(&url, false, None).await.unwrap();
         assert_eq!(data.proxies[0].get("name").unwrap(), "n1");
+    }
+
+    #[test]
+    fn subscription_prepend_rules_false_preserves_local_guards_ahead_of_remote_and_local_match_behind(
+    ) {
+        let mut s = sub("primary");
+        s.prepend_rules = Some(false);
+        let mut raw = raw_with_sub(s);
+        raw.rules = Some(vec![
+            "DOMAIN-SUFFIX,home.arpa,DIRECT".into(),
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into(),
+            "MATCH,DIRECT".into(),
+        ]);
+
+        let fetched = parse_subscription_yaml(
+            r#"
+proxies:
+  - { name: edge-1, type: direct }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [edge-1] }
+rules:
+  - DOMAIN-SUFFIX,example.test,Proxy
+  - MATCH,Proxy
+"#,
+            false,
+        )
+        .unwrap();
+        apply_subscription(&mut raw, "primary", fetched).unwrap();
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "DOMAIN-SUFFIX,example.test,Proxy",
+                "MATCH,Proxy",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let refreshed = parse_subscription_yaml(
+            r#"
+proxies:
+  - { name: edge-1, type: direct }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [edge-1] }
+rules:
+  - DOMAIN,api.example.test,Proxy
+  - MATCH,Proxy
+"#,
+            false,
+        )
+        .unwrap();
+        apply_subscription(&mut raw, "primary", refreshed).unwrap();
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "DOMAIN,api.example.test,Proxy",
+                "MATCH,Proxy",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let lenient = crate::subscription_lenient_rule_indices(&raw, false);
+        assert!(lenient.contains(&2));
+        assert!(lenient.contains(&3));
+        assert!(!lenient.contains(&0));
+        assert!(!lenient.contains(&4));
+
+        remove_subscription_contribution(&mut raw, "primary");
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let mut s1 = sub("s1");
+        s1.prepend_rules = Some(false);
+        let mut s2 = sub("s2");
+        s2.prepend_rules = Some(false);
+        let mut multi = crate::raw::RawConfig {
+            subscriptions: Some(vec![s1, s2]),
+            rules: Some(vec!["IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into()]),
+            ..Default::default()
+        };
+        apply_subscription(
+            &mut multi,
+            "s1",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![
+                    "DOMAIN,one.example.test,DIRECT".into(),
+                    "MATCH,DIRECT".into(),
+                ],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut multi,
+            "s2",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["DOMAIN,two.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            multi.rules.as_deref().unwrap(),
+            &[
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "DOMAIN,two.example.test,DIRECT",
+                "DOMAIN,one.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let mut p_top = sub("p-top");
+        p_top.prepend_rules = Some(true);
+        let mut s_post1 = sub("s-post1");
+        s_post1.prepend_rules = Some(false);
+        let mut s_post2 = sub("s-post2");
+        s_post2.prepend_rules = Some(false);
+        let shared_lan = "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve";
+        let mut mixed = crate::raw::RawConfig {
+            subscriptions: Some(vec![p_top, s_post1, s_post2]),
+            rules: Some(vec![
+                shared_lan.into(),
+                "DOMAIN-SUFFIX,home.arpa,DIRECT".into(),
+                "MATCH,DIRECT".into(),
+            ]),
+            ..Default::default()
+        };
+        apply_subscription(
+            &mut mixed,
+            "p-top",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![shared_lan.into(), "DOMAIN,top.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut mixed,
+            "s-post1",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![shared_lan.into(), "DOMAIN,post1.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut mixed,
+            "s-post2",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["DOMAIN,post2.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.rules.as_deref().unwrap(),
+            &[
+                shared_lan,
+                "DOMAIN,top.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "DOMAIN,post2.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN,post1.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+        remove_subscription_contribution(&mut mixed, "s-post1");
+        assert_eq!(
+            mixed.rules.as_deref().unwrap(),
+            &[
+                shared_lan,
+                "DOMAIN,top.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "DOMAIN,post2.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
     }
 }

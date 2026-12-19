@@ -13,6 +13,8 @@ pub(super) struct SubscriptionInfo {
     interval: Option<u64>,
     last_updated: Option<i64>,
     proxy: Option<String>,
+    #[serde(rename = "prepend-rules")]
+    prepend_rules: bool,
     proxy_count: usize,
     group_count: usize,
     rule_count: usize,
@@ -31,6 +33,7 @@ pub(super) async fn get_subscriptions(
             interval: s.interval,
             last_updated: s.last_updated,
             proxy: s.proxy.clone(),
+            prepend_rules: s.prepend_rules.unwrap_or(true),
             // Per-subscription contribution counts (issue #640) — the
             // entries this subscription last applied, not merged section
             // totals (those are identical on every row and in the
@@ -49,6 +52,8 @@ pub(super) struct AddSubscriptionRequest {
     url: String,
     interval: Option<u64>,
     proxy: Option<String>,
+    #[serde(default, rename = "prepend-rules", alias = "prepend_rules")]
+    prepend_rules: Option<bool>,
 }
 
 pub(super) async fn add_subscription(
@@ -112,6 +117,7 @@ pub(super) async fn add_subscription(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            prepend_rules: body.prepend_rules,
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),

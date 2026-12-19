@@ -58,6 +58,7 @@ pub struct TProxyListener {
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP TPROXY).
     route_override: Option<InboundRouteOverride>,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
 }
 
 /// Abort the UDP multiplexer if the TCP listener frame exits or is
@@ -132,6 +133,7 @@ impl TProxyListener {
             transparent: false,
             prepared: None,
             route_override: None,
+            client_acl: None,
         }
     }
 
@@ -198,6 +200,11 @@ impl TProxyListener {
     /// UDP TPROXY path alike).
     pub fn with_route_override(mut self, ov: Option<InboundRouteOverride>) -> Self {
         self.route_override = ov;
+        self
+    }
+
+    pub fn with_client_acl(mut self, acl: Option<Arc<meow_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
         self
     }
 
@@ -379,6 +386,7 @@ impl TProxyListener {
             let udp_port = bound_addr.port();
             let udp_addrs = local_addrs.clone();
             let udp_override = self.route_override.clone();
+            let udp_client_acl = self.client_acl.clone();
             // `run_udp` retries socket errors internally and only ends via
             // abort. Keep an abort handle scoped to this frame so both
             // ingress sockets and their reply dispatcher die with the TCP
@@ -393,6 +401,7 @@ impl TProxyListener {
                     udp_port,
                     udp_addrs,
                     udp_override,
+                    udp_client_acl,
                 )
                 .await;
             });
@@ -454,7 +463,8 @@ impl TProxyListener {
         let tcp_keepalive = self.tcp_keepalive;
         let transparent = self.transparent;
         let route_override = self.route_override;
-        bounded_accept_loop(listener, max_connections, name.clone(), {
+        let client_acl = self.client_acl;
+        bounded_accept_loop(listener, max_connections, name.clone(), client_acl, {
             move |stream, src_addr| {
                 let tunnel = tunnel.clone();
                 let sniffer = sniffer.clone();
@@ -504,6 +514,7 @@ async fn bounded_accept_loop<F, Fut>(
     listener: TcpListener,
     max_connections: usize,
     name: String,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     mut handle: F,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
@@ -521,6 +532,37 @@ where
     let mut accept_backoff = meow_common::ErrorBackoff::new();
 
     loop {
+        // Log, back off, and continue on accept errors (matching mixed.rs)
+        // rather than propagating: a transient EMFILE/ECONNABORTED must not
+        // tear down `run_on`'s `_firewall` guard and take the redirect rules
+        // with it. Loud only when the backoff engaged (socket-level failure,
+        // error! so fd-exhaustion events are visible at default log levels);
+        // per-connection errors are queue progress and stay at debug!.
+        let (stream, src_addr) = match listener.accept().await {
+            Ok(v) => {
+                accept_backoff.succeeded();
+                v
+            }
+            Err(e) => {
+                if accept_backoff.failed(&e).await {
+                    error!("TProxy listener '{}' accept error: {e}", name);
+                } else {
+                    debug!("TProxy listener '{}' accept error: {e}", name);
+                }
+                continue;
+            }
+        };
+
+        if let Some(acl) = &client_acl {
+            if !acl.allows(src_addr.ip()) {
+                debug!(
+                    "TProxy listener '{}' dropped {src_addr}: rejected by client ACL",
+                    name
+                );
+                continue;
+            }
+        }
+
         let permit = if let Some(sem) = &conn_limit {
             let sem = Arc::clone(sem);
             if sem.available_permits() == 0 && !warned_saturated {
@@ -542,28 +584,6 @@ where
             }
         } else {
             None
-        };
-
-        // Log, back off, and continue on accept errors (matching mixed.rs)
-        // rather than propagating: a transient EMFILE/ECONNABORTED must not
-        // tear down `run_on`'s `_firewall` guard and take the redirect rules
-        // with it. Loud only when the backoff engaged (socket-level failure,
-        // error! so fd-exhaustion events are visible at default log levels);
-        // per-connection errors are queue progress and stay at debug!.
-        let (stream, src_addr) = match listener.accept().await {
-            Ok(v) => {
-                accept_backoff.succeeded();
-                v
-            }
-            Err(e) => {
-                drop(permit);
-                if accept_backoff.failed(&e).await {
-                    error!("TProxy listener '{}' accept error: {e}", name);
-                } else {
-                    debug!("TProxy listener '{}' accept error: {e}", name);
-                }
-                continue;
-            }
         };
 
         let fut = handle(stream, src_addr);
@@ -675,10 +695,10 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
               the non-unix arm is infallible but must match the signature"
 )]
 fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        if let Some(addrs) = crate::local_interface_addrs() {
-            return Some(addrs);
+        if let Some(addrs) = meow_common::local_interface_addrs() {
+            return Some(addrs.into_iter().collect());
         }
         warn!(
             "tproxy: could not enumerate local interface addresses — a same-port \
@@ -687,10 +707,8 @@ fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
         let _ = bound;
         None
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        // No `getifaddrs` walk wired up for this platform — the minimal
-        // self set is the bound address itself plus loopbacks.
         let mut addrs = HashSet::new();
         if !bound.ip().is_unspecified() {
             addrs.insert(bound.ip());
@@ -1002,6 +1020,7 @@ mod tests {
                 listener,
                 CAP,
                 "test-tproxy".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1103,6 +1122,7 @@ mod tests {
                 listener,
                 0, // unlimited sentinel
                 "test-tproxy-unbounded".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1158,6 +1178,77 @@ mod tests {
             CLIENTS,
             "max_connections=0 must allow more concurrent handlers than any small cap"
         );
+    }
+
+    #[tokio::test]
+    async fn accept_loop_client_acl_drops_disallowed_peer_before_handler() {
+        use tokio::io::AsyncReadExt;
+
+        let deny_loopback = Arc::new(meow_common::LanAcl::new(
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec!["127.0.0.0/8".parse().unwrap()],
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_h = Arc::clone(&handled);
+
+        let loop_task = tokio::spawn(async move {
+            bounded_accept_loop(
+                listener,
+                1,
+                "tproxy-acl-deny".to_string(),
+                Some(deny_loopback),
+                move |_stream, _src| {
+                    let handled = Arc::clone(&handled_h);
+                    async move {
+                        handled.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("denied peer socket must be closed immediately")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+        loop_task.abort();
+
+        let allow_loopback = Arc::new(meow_common::LanAcl::new(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            vec![],
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let admitted = Arc::new(Notify::new());
+        let admitted_h = Arc::clone(&admitted);
+
+        let loop_task = tokio::spawn(async move {
+            bounded_accept_loop(
+                listener,
+                1,
+                "tproxy-acl-allow".to_string(),
+                Some(allow_loopback),
+                move |_stream, _src| {
+                    let admitted = Arc::clone(&admitted_h);
+                    async move {
+                        admitted.notify_one();
+                    }
+                },
+            )
+            .await
+        });
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), admitted.notified())
+            .await
+            .expect("allowed peer must reach handler");
+        loop_task.abort();
     }
 
     /// Issue #563: `firewall: false` delegates rule management to an

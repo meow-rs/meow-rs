@@ -612,6 +612,7 @@ fn ensure_rejects_uncompiled_shadowsocks_listener() {
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        client_acl: None,
     }];
     let err = meow_api::ensure_listeners_supported(&named, without_shadowsocks)
         .expect_err("ss listener must fail on a feature-less build");
@@ -638,6 +639,7 @@ fn ensure_rejects_uncompiled_anytls_listener() {
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        client_acl: None,
     }];
     let err = meow_api::ensure_listeners_supported(&named, without_anytls)
         .expect_err("anytls listener must fail on a feature-less build");

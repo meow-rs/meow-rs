@@ -19,6 +19,10 @@ Use it as a pre-flight check.
 | `tproxy-port` | u16 | — | Transparent proxy listen port (binds `127.0.0.1`) |
 | `bind-address` | string | `127.0.0.1` | Default bind address for listeners |
 | `allow-lan` | bool | `false` | Accept connections from non-loopback addresses |
+| `allow-inbound-loopback` | bool | `false` | Allow non-local inbound clients to dial host loopback, `0.0.0.0/8`, link-local, and cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) via `DIRECT` (`PUT`/`PATCH /configs` live) |
+| `disallow-inbound-private` | bool | `false` | Block non-local inbound clients from dialing host-own interface IPs (unless `allow-inbound-loopback: true`) and any private or non-global IPv4/IPv6 target (RFC 1918, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, FakeIP `198.18.0.0/15`, multicast, reserved) via `DIRECT` (`PUT`/`PATCH /configs` live) |
+| `lan-allowed-ips` | list | `["0.0.0.0/0", "::/0"]` | Source CIDRs admitted on `mixed`/`http`/`socks5` listeners (`PUT /configs` hot-reloads live) |
+| `lan-disallowed-ips` | list | `[]` | Source CIDRs denied on `mixed`/`http`/`socks5` listeners (wins over `lan-allowed-ips`; `PUT /configs` hot-reloads live) |
 | `mode` | string | `rule` | Tunnel mode: `rule`, `global`, or `direct` |
 | `log-level` | string | `info` | `debug` · `info` · `warning`/`warn` · `error` · `silent` |
 | `ipv6` | bool | `false` | Enable IPv6 (AAAA) resolution |
@@ -30,7 +34,7 @@ Use it as a pre-flight check.
 | `external-controller-cors` | map | — | API CORS policy: `allow-origins` (list of origins/globs, `[]` = allow-all) and `allow-private-network` (default `true`), in upstream's configured `cors.New` wire shape (max-age 300, per-header echo). An *absent* map resolves the same `["*"]`/`true` defaults — needs a `secret` for any CORS at all (deliberate divergence; upstream's `secret: ""` permissive mode is not served) |
 | `tls` | map | — | `certificate`/`private-key` feed `external-controller-tls` only (both or neither); `client-auth-type`, `client-auth-certificates`, `ech-key`, `custom-certifactes` are parsed but ignored with a warning |
 | `external-controller-routing-mark` | u32 | — | Parsed, ignored with a warning (controller-socket `SO_MARK` not implemented) |
-| `secret` | string | — | API bearer-token secret (empty = no auth) |
+| `secret` | string | — | API bearer-token secret (when unset or empty, non-loopback TCP/TLS peers are rejected with `401 Unauthorized` on all REST and WebSocket endpoints while static `/ui` assets remain reachable) |
 | `external-ui` | string | — | Directory of static dashboard files served at `/ui` |
 | `external-ui-name` | string | — | Sub-directory within `external-ui` holding the files |
 | `external-ui-url` | string | — | URL the UI archive can be fetched from (recorded only) |
@@ -124,7 +128,10 @@ subscriptions:
 Each entry takes `name`, `url`, `interval` (seconds, optional), `proxy`
 (optional — a top-level proxy or group name the fetch is routed through;
 absent, empty, or `DIRECT` fetches direct, and an unknown name fails the
-fetch rather than leaking a direct request), `last-updated` (a unix
+fetch rather than leaking a direct request), `prepend-rules` (optional
+`bool`, default `true` — when `false`, remote rules are inserted after
+local non-`MATCH` guard rules and immediately before the first local
+`MATCH,` fallback rule), `last-updated` (a unix
 timestamp the daemon writes back itself), and the
 `applied-proxies`/`applied-groups`/`applied-rules` bookkeeping fields —
 all daemon-managed write-back, not meant to be set by hand.

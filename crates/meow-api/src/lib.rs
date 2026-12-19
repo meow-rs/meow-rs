@@ -10,6 +10,7 @@ pub use external_ui::ExternalUiConfig;
 pub mod log_stream;
 mod logbook;
 pub mod routes;
+pub use routes::ControllerPeerIp;
 mod storage;
 pub use storage::{UiStorage, UiStorageSlot};
 mod traffic_ledger;
@@ -397,7 +398,12 @@ impl ApiServer {
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
-        axum::serve(listener, self.router()).await
+        serve_erased(
+            ErasedApiListener::without_peer_ip(listener),
+            self.router(),
+            None,
+        )
+        .await
     }
 
     /// `serve_on` for `external-controller-tls`: the router clone carries
@@ -407,13 +413,28 @@ impl ApiServer {
     #[cfg(feature = "api-tls")]
     pub async fn serve_tls_on<L>(&self, listener: L) -> std::io::Result<()>
     where
-        L: axum::serve::Listener,
-        L::Addr: std::fmt::Debug,
+        L: axum::serve::Listener<Addr = SocketAddr>,
     {
-        let app = self
+        if !self.state.has_secret() {
+            if let Ok(bound) = listener.local_addr() {
+                if !bound.ip().to_canonical().is_loopback() {
+                    warn!(
+                        "external-controller-tls on {bound} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                    );
+                }
+            }
+        }
+        let full = self
             .router()
             .layer(axum::middleware::from_fn(routes::mark_tls_transport));
-        axum::serve(listener, app).await
+        let unauthed_remote = (!self.state.has_secret())
+            .then(|| routes::create_unauthed_remote_router(Arc::clone(&self.state)));
+        serve_erased(
+            ErasedApiListener::with_socket_addr(listener),
+            full,
+            unauthed_remote,
+        )
+        .await
     }
 
     /// Serve on a pre-bound listener (issue #641 — the startup path binds
@@ -422,17 +443,132 @@ impl ApiServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let app = self.router();
-
-        let bound = listener
-            .local_addr()
-            .ok()
-            .or(self.listen_addr)
-            .map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
+        let bound_addr = listener.local_addr().ok().or(self.listen_addr);
+        if !self.state.has_secret() {
+            if let Some(b) = bound_addr.filter(|b| !b.ip().to_canonical().is_loopback()) {
+                warn!(
+                    "external-controller on {b} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                );
+            }
+        }
+        let bound = bound_addr.map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
         info!("REST API listening on {bound}");
         info!("Web UI available at http://{bound}/ui");
-        axum::serve(listener, app).await?;
+        let unauthed_remote = (!self.state.has_secret())
+            .then(|| routes::create_unauthed_remote_router(Arc::clone(&self.state)));
+        serve_erased(
+            ErasedApiListener::with_socket_addr(listener),
+            self.router(),
+            unauthed_remote,
+        )
+        .await?;
         Ok(())
+    }
+}
+
+trait ApiIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> ApiIo for T {}
+
+type BoxApiIo = Box<dyn ApiIo>;
+type AcceptFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (BoxApiIo, Option<std::net::IpAddr>)> + Send + 'a>,
+>;
+
+trait DynApiListener: Send + 'static {
+    fn accept(&mut self) -> AcceptFuture<'_>;
+    fn local_ip(&self) -> std::io::Result<Option<std::net::IpAddr>>;
+}
+
+struct MappedApiListener<L: axum::serve::Listener> {
+    inner: L,
+    peer_ip: fn(&L::Addr) -> Option<std::net::IpAddr>,
+}
+
+impl<L: axum::serve::Listener> DynApiListener for MappedApiListener<L> {
+    fn accept(&mut self) -> AcceptFuture<'_> {
+        let peer_ip = self.peer_ip;
+        Box::pin(async move {
+            let (io, addr) = self.inner.accept().await;
+            let ip = peer_ip(&addr);
+            (Box::new(io) as BoxApiIo, ip)
+        })
+    }
+
+    fn local_ip(&self) -> std::io::Result<Option<std::net::IpAddr>> {
+        self.inner.local_addr().map(|addr| (self.peer_ip)(&addr))
+    }
+}
+
+struct ErasedApiListener(Box<dyn DynApiListener>);
+
+impl ErasedApiListener {
+    fn without_peer_ip<L: axum::serve::Listener>(listener: L) -> Self {
+        Self(Box::new(MappedApiListener {
+            inner: listener,
+            peer_ip: |_| None,
+        }))
+    }
+
+    fn with_socket_addr<L: axum::serve::Listener<Addr = SocketAddr>>(listener: L) -> Self {
+        Self(Box::new(MappedApiListener {
+            inner: listener,
+            peer_ip: |addr| Some(addr.ip()),
+        }))
+    }
+}
+
+impl axum::serve::Listener for ErasedApiListener {
+    type Io = BoxApiIo;
+    type Addr = Option<std::net::IpAddr>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        self.0.accept().await
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_ip()
+    }
+}
+
+async fn serve_erased(
+    listener: ErasedApiListener,
+    full: axum::Router,
+    unauthed_remote: Option<axum::Router>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        PeerGatedRouter {
+            full,
+            unauthed_remote,
+        },
+    )
+    .await
+}
+
+#[derive(Clone)]
+struct PeerGatedRouter {
+    full: axum::Router,
+    unauthed_remote: Option<axum::Router>,
+}
+
+impl tower::Service<axum::serve::IncomingStream<'_, ErasedApiListener>> for PeerGatedRouter {
+    type Response = axum::Router;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<axum::Router, std::convert::Infallible>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, stream: axum::serve::IncomingStream<'_, ErasedApiListener>) -> Self::Future {
+        let router = match (&self.unauthed_remote, *stream.remote_addr()) {
+            (Some(remote), Some(ip)) if !ip.to_canonical().is_loopback() => remote.clone(),
+            _ => self.full.clone(),
+        };
+        std::future::ready(Ok(router))
     }
 }
 

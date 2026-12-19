@@ -825,3 +825,143 @@ async fn ss_udp_2022_replayed_packet_id_is_dropped() {
         "a replayed packet ID must not produce a reply"
     );
 }
+
+#[tokio::test]
+async fn ss_listener_client_acl_blocks_tcp_and_yields_under_udp_flood() {
+    let echo_tcp = spawn_echo_server().await;
+    let echo_udp = spawn_udp_echo_server().await;
+
+    let denied_tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let denied_addr = denied_tcp_listener.local_addr().unwrap();
+    let deny_v4_acl = std::sync::Arc::new(meow_common::LanAcl::new(
+        vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        vec!["127.0.0.0/8".parse().unwrap()],
+    ));
+    let ss_denied = ShadowsocksListener::new(
+        direct_tunnel(),
+        denied_addr,
+        "ss-cacl-deny".into(),
+        CIPHER,
+        PASSWORD,
+        false,
+        None,
+    )
+    .unwrap()
+    .with_client_acl(Some(deny_v4_acl));
+    let tcp_task = tokio::spawn(async move {
+        let _ = ss_denied.run_on(denied_tcp_listener).await;
+    });
+
+    let ctx = Context::new_shared(ServerType::Local);
+    let cfg = client_cfg(denied_addr);
+    let mut denied_stream =
+        tokio::time::timeout(TIMEOUT, ProxyClientStream::connect(ctx, &cfg, echo_tcp))
+            .await
+            .unwrap()
+            .unwrap();
+    let _ = denied_stream.write_all(b"denied").await;
+    let mut tbuf = [0u8; 32];
+    match tokio::time::timeout(Duration::from_secs(2), denied_stream.read(&mut tbuf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!("denied SS TCP client received {n} bytes"),
+        Err(_) => panic!("denied SS TCP client timed out instead of closing"),
+    }
+    tcp_task.abort();
+
+    let dual_tcp = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    dual_tcp.set_only_v6(false).unwrap();
+    dual_tcp.set_nonblocking(true).unwrap();
+    dual_tcp
+        .bind(&"[::]:0".parse::<std::net::SocketAddr>().unwrap().into())
+        .unwrap();
+    dual_tcp.listen(128).unwrap();
+    let dual_tcp = TcpListener::from_std(dual_tcp.into()).unwrap();
+    let dual_port = dual_tcp.local_addr().unwrap().port();
+    let dual_bound: std::net::SocketAddr = format!("[::]:{dual_port}").parse().unwrap();
+
+    let allow_v4_deny_v6 = std::sync::Arc::new(meow_common::LanAcl::new(
+        vec!["127.0.0.1/32".parse().unwrap()],
+        vec!["::1/128".parse().unwrap()],
+    ));
+    let tunnel = direct_tunnel();
+    tunnel.set_allow_inbound_loopback(true);
+    let ss_dual = ShadowsocksListener::new(
+        tunnel,
+        dual_bound,
+        "ss-cacl-dual".into(),
+        CIPHER,
+        PASSWORD,
+        true,
+        None,
+    )
+    .unwrap()
+    .with_client_acl(Some(allow_v4_deny_v6));
+    let udp_sock = ss_dual.bind_udp(dual_bound).await.unwrap();
+    let dual_task = tokio::spawn(async move {
+        let _ = ss_dual.run_on_udp(dual_tcp, udp_sock).await;
+    });
+
+    let ss_v6_target: std::net::SocketAddr = format!("[::1]:{dual_port}").parse().unwrap();
+    let ss_v4_target: std::net::SocketAddr = format!("127.0.0.1:{dual_port}").parse().unwrap();
+
+    let denied_udp = UdpSocket::bind("[::1]:0").await.unwrap();
+    for _ in 0..200 {
+        let _ = denied_udp.send_to(&[0xaa; 48], ss_v6_target).await;
+    }
+
+    let denied_ss_raw =
+        shadowsocks::net::UdpSocket::bind(&"[::1]:0".parse::<std::net::SocketAddr>().unwrap())
+            .await
+            .unwrap();
+    let denied_ss_client = ProxySocket::from_socket(
+        shadowsocks::relay::udprelay::proxy_socket::UdpSocketType::Client,
+        Context::new_shared(ServerType::Local),
+        &client_cfg(ss_v6_target),
+        denied_ss_raw,
+    );
+    denied_ss_client
+        .send_to(
+            ss_v6_target,
+            &Address::SocketAddress(echo_udp),
+            b"blocked-v6",
+        )
+        .await
+        .unwrap();
+    let mut dbuf = [0u8; 256];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            denied_ss_client.recv_from(&mut dbuf),
+        )
+        .await
+        .is_err(),
+        "denied [::1] SS UDP client must be dropped before decryption"
+    );
+
+    let allowed_ss_raw =
+        shadowsocks::net::UdpSocket::bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .await
+            .unwrap();
+    let allowed_ss_client = ProxySocket::from_socket(
+        shadowsocks::relay::udprelay::proxy_socket::UdpSocketType::Client,
+        Context::new_shared(ServerType::Local),
+        &client_cfg(ss_v4_target),
+        allowed_ss_raw,
+    );
+    let mut abuf = [0u8; 256];
+    let n = udp_echo_with_retry(
+        &allowed_ss_client,
+        ss_v4_target,
+        &Address::SocketAddress(echo_udp),
+        b"allowed-after-flood",
+        &mut abuf,
+    )
+    .await;
+    assert_eq!(&abuf[..n], b"allowed-after-flood");
+    dual_task.abort();
+}

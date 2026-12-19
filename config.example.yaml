@@ -31,15 +31,16 @@ mixed-port: 7890
 
 allow-lan: false
 bind-address: "127.0.0.1"
+# allow-inbound-loopback: false     # block non-local inbound clients from dialing loopback, 0.0.0.0/8, link-local, and cloud IMDS via DIRECT
+# disallow-inbound-private: false   # server-node egress isolation: block non-local inbound clients from dialing host NIC IPs and RFC 1918 / CGNAT / ULA / non-global IPs via DIRECT
 
 # CIDR admission control on the TCP accept loops of the mixed/HTTP/SOCKS
-# listeners (tproxy, TUN, shadowsocks and wireguard are exempt — their
-# traffic arrives already authorized). Entries must be CIDRs; host bits
-# are truncated. Omitted `lan-allowed-ips` admits every source; an
-# explicit `lan-allowed-ips: []` admits none. `lan-disallowed-ips` wins
-# over the allow list. Rejected peers are dropped silently at accept —
-# before auth, sniffing or any protocol bytes. Startup-only: PUT /configs
-# validates and stores them for the next boot; nothing rebinds live.
+# listeners (tproxy, redir, and server inbounds use per-listener
+# `client-allowed-ips`/`client-disallowed-ips` instead). Entries must be
+# CIDRs; host bits are truncated. Omitted `lan-allowed-ips` admits every
+# source; an explicit `lan-allowed-ips: []` admits none.
+# `lan-disallowed-ips` wins over the allow list. Hot-applied live on
+# `PUT /configs` without restarting the listener.
 # lan-allowed-ips: [10.0.0.0/8, 192.168.0.0/16, fd00::/8]
 # lan-disallowed-ips: [192.168.3.0/24]
 
@@ -111,8 +112,8 @@ ipv6: false
 
 # REST API
 external-controller: 127.0.0.1:9090
-# Use a strong secret for remote access, DNS hostnames other than localhost,
-# or cross-origin dashboards.
+# Non-loopback clients receive 401 Unauthorized on REST/WS routes when `secret` is empty (`/ui` remains reachable).
+# Configure a strong secret for remote/LAN API access or cross-origin dashboards.
 secret: ""
 # Applying a change to the controller secret requires a restart.
 # Mount a third-party dashboard (metacubexd, yacd, …) at /ui instead of the
@@ -257,6 +258,9 @@ rules:
 #     type: socks5
 #     port: 7895
 #     rule: guest         # scans the `sub-rules.guest` block only
+#     disallow-private: true               # block host NIC and private/non-global DIRECT egress for flows on this listener
+#     client-allowed-ips: [192.168.0.0/16] # outer peer CIDR allowlist (all socket listeners; rejected on tun)
+#     client-disallowed-ips: [192.168.99.0/24]
 #     routing-mark: 255   # SO_MARK on the listen socket (Linux)
 #   - name: edge
 #     type: tun           # TUN device, fields flat on the entry (no port/
@@ -287,3 +291,4 @@ rules:
 #     url: https://example.com/clash.yaml
 #     interval: 86400
 #     proxy: PROXY
+#     prepend-rules: false # keep local non-MATCH rules ahead of remote subscription rules (default: true)

@@ -626,7 +626,7 @@ pub(crate) fn parse_static_proxy(
     resolver: Option<&meow_dns::ResolverSlot>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
@@ -634,7 +634,7 @@ pub(crate) fn parse_static_proxy(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("missing proxy name")?;
-            let adapter = parse_direct(name, config, ipv6, Some(slot), direct_loopback_cell)?;
+            let adapter = parse_direct(name, config, ipv6, Some(slot), direct_policy)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_node_dialer_opts(parse_node_dialer_opts(config, name)?),
@@ -649,7 +649,7 @@ pub(crate) fn parse_static_proxy(
                 ipv6,
                 global_client_fingerprint,
                 dns_cell,
-                direct_loopback_cell,
+                direct_policy,
             )
         }
     }
@@ -888,7 +888,7 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
     dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -907,7 +907,7 @@ pub(crate) fn parse_proxy_provider_node_with_fp_typed(
         ipv6,
         global_client_fingerprint,
         dns_cell,
-        direct_loopback_cell,
+        direct_policy,
     )
 }
 
@@ -955,7 +955,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     let name = config
         .get("name")
@@ -1235,7 +1235,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
-            let adapter = parse_direct(name, config, ipv6, None, direct_loopback_cell)?;
+            let adapter = parse_direct(name, config, ipv6, None, direct_policy)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts),
             ))
@@ -2035,7 +2035,7 @@ fn parse_direct(
     config: &HashMap<String, serde_json::Value>,
     ipv6: bool,
     direct_slot: Option<&meow_dns::ResolverSlot>,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<DirectAdapter, String> {
     use meow_common::DnsMode;
     use meow_dns::Resolver;
@@ -2043,8 +2043,8 @@ fn parse_direct(
     use std::net::{IpAddr, SocketAddr};
 
     let mut adapter = DirectAdapter::new();
-    if let Some(cell) = direct_loopback_cell {
-        adapter = adapter.with_allow_inbound_loopback(Arc::clone(cell));
+    if let Some(policy) = direct_policy {
+        adapter = adapter.with_direct_policy(policy.clone());
     }
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the

@@ -132,6 +132,8 @@ pub struct Metadata {
     pub internal: bool,
     #[serde(skip)]
     pub local_origin: bool,
+    #[serde(skip)]
+    pub disallow_private: bool,
     /// The marker a `type: rematch` control outbound stamped on this flow
     /// (issue #974, upstream `Metadata.RematchName`/`C.Rematch`): the
     /// value `REMATCH-NAME` rules compare against. `None` costs the
@@ -343,6 +345,7 @@ impl Default for Metadata {
             rematch_name: None,
             internal: false,
             local_origin: false,
+            disallow_private: false,
             flow_lookup: Arc::default(),
         }
     }
@@ -489,6 +492,7 @@ impl Metadata {
             rematch_name: self.rematch_name.clone(),
             internal: self.internal,
             local_origin: self.local_origin,
+            disallow_private: self.disallow_private,
             // The tracked copy shares the flow's lookup memo: the ledger
             // reuses an `always` scan (miss included) instead of rescanning.
             flow_lookup: Arc::clone(&self.flow_lookup),

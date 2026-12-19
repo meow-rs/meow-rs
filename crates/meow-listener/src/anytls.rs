@@ -99,6 +99,7 @@ pub struct AnytlsListener {
     /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
     /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
+    client_acl: Option<Arc<meow_common::LanAcl>>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UoT).
     route_override: Option<meow_common::InboundRouteOverride>,
@@ -177,6 +178,7 @@ impl AnytlsListener {
                 .then(|| Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS))),
             conn_max: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
+            client_acl: None,
             route_override: None,
         })
     }
@@ -198,6 +200,11 @@ impl AnytlsListener {
 
     /// Install the named listener's `proxy:`/`rule:` route override —
     /// stamped onto every flow's `Metadata` before routing.
+    pub fn with_client_acl(mut self, acl: Option<Arc<meow_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
+        self
+    }
+
     pub fn with_route_override(mut self, ov: Option<meow_common::InboundRouteOverride>) -> Self {
         self.route_override = ov;
         self
@@ -241,6 +248,15 @@ impl AnytlsListener {
                     continue;
                 }
             };
+            if let Some(acl) = &self.client_acl {
+                if !acl.allows(peer.ip()) {
+                    debug!(
+                        "anytls listener '{}' dropped {peer}: rejected by client ACL",
+                        self.name
+                    );
+                    continue;
+                }
+            }
             let permit = if let Some(sem) = &self.conn_slots {
                 let sem = Arc::clone(sem);
                 if sem.available_permits() == 0 && !warned_saturated {
@@ -1725,5 +1741,49 @@ mod tests {
         let n = srv_tls.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"first-record");
         assert!(srv_tls.read(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn anytls_client_acl_drops_before_tls_handshake() {
+        let proxy = Arc::new(EchoTcpProxy {
+            dials: AtomicUsize::new(0),
+            seen: StdMutex::new(Vec::new()),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let tunnel = echo_tunnel(&proxy);
+        let acl = Arc::new(meow_common::LanAcl::new(
+            vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            vec!["127.0.0.0/8".parse().unwrap()],
+        ));
+        let listener = AnytlsListener::new(
+            tunnel,
+            "anytls-cacl".into(),
+            AnytlsListenerSpec {
+                users: vec![("alice".into(), digest("pw"))],
+                certificate: None,
+                private_key: None,
+                allow_insecure: true,
+                padding_scheme: None,
+            },
+        )
+        .unwrap()
+        .with_client_acl(Some(acl));
+
+        let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bound.local_addr().unwrap();
+        let server = tokio::spawn(async move { Arc::new(listener).run_on(bound).await });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = client
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4])
+            .await;
+        let mut buf = [0u8; 16];
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("denied AnyTLS client received {n} bytes"),
+            Err(_) => panic!("denied AnyTLS client connection did not close promptly"),
+        }
+        assert_eq!(proxy.dials.load(Ordering::Relaxed), 0);
+        server.abort();
     }
 }

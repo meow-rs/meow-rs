@@ -38,6 +38,7 @@ pub struct MixedListener {
     /// `ipfilter` gate). `None` = no ACL configured (e.g. tests that
     /// build the listener directly).
     lan_acl: Option<LanAclSlot>,
+    client_acl: Option<Arc<LanAcl>>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (upstream `BaseOption`
     /// Additions). `None` = plain routing.
@@ -64,6 +65,7 @@ impl MixedListener {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             lan_acl: None,
+            client_acl: None,
             route_override: None,
             routing_mark: None,
             #[cfg(test)]
@@ -117,6 +119,11 @@ impl MixedListener {
 
     pub fn with_lan_acl_slot(mut self, slot: LanAclSlot) -> Self {
         self.lan_acl = Some(slot);
+        self
+    }
+
+    pub fn with_client_acl(mut self, acl: Option<Arc<LanAcl>>) -> Self {
+        self.client_acl = acl;
         self
     }
 
@@ -174,9 +181,40 @@ impl MixedListener {
         let mut accept_backoff = meow_common::ErrorBackoff::new();
 
         loop {
-            // Acquire a slot before accepting — back-pressures the TCP listen
-            // queue when the cap is reached rather than spawning unbounded
-            // tasks and bloating RSS.
+            let (stream, src_addr) = match listener.accept().await {
+                Ok(v) => {
+                    accept_backoff.succeeded();
+                    v
+                }
+                Err(e) => {
+                    if accept_backoff.failed(&e).await {
+                        error!("Mixed listener '{}' accept error: {}", self.name, e);
+                    } else {
+                        debug!("Mixed listener '{}' accept error: {}", self.name, e);
+                    }
+                    continue;
+                }
+            };
+
+            if let Some(acl) = &self.lan_acl {
+                if !acl.read().allows(src_addr.ip()) {
+                    debug!(
+                        "Mixed listener '{}' dropped {src_addr}: outside lan-allowed-ips",
+                        self.name
+                    );
+                    continue;
+                }
+            }
+            if let Some(acl) = &self.client_acl {
+                if !acl.allows(src_addr.ip()) {
+                    debug!(
+                        "Mixed listener '{}' dropped {src_addr}: rejected by client ACL",
+                        self.name
+                    );
+                    continue;
+                }
+            }
+
             let permit = if let Some(sem) = &conn_limit {
                 let sem = Arc::clone(sem);
                 if sem.available_permits() == 0 && !warned_saturated {
@@ -194,46 +232,11 @@ impl MixedListener {
                         }
                         Some(p)
                     }
-                    Err(_) => return Ok(()), // semaphore closed → shutdown
+                    Err(_) => return Ok(()),
                 }
             } else {
                 None
             };
-
-            let (stream, src_addr) = match listener.accept().await {
-                Ok(v) => {
-                    accept_backoff.succeeded();
-                    v
-                }
-                Err(e) => {
-                    drop(permit);
-                    // Loud only when the backoff engaged — per-connection
-                    // errors (a reset embryo, a pending network error) are
-                    // queue progress and stay at debug!.
-                    if accept_backoff.failed(&e).await {
-                        error!("Mixed listener '{}' accept error: {}", self.name, e);
-                    } else {
-                        debug!("Mixed listener '{}' accept error: {}", self.name, e);
-                    }
-                    continue;
-                }
-            };
-
-            // `lan-allowed-ips`/`lan-disallowed-ips` (upstream
-            // `IsRemoteAddrDisAllowed`): the ACL runs inside the accept
-            // loop — before keepalive, sniffing, auth, protocol peek and
-            // the spawn — and only against the real remote IP. A denied
-            // peer gets no protocol response; the socket and permit drop
-            // with the iteration.
-            if let Some(acl) = &self.lan_acl {
-                if !acl.read().allows(src_addr.ip()) {
-                    debug!(
-                        "Mixed listener '{}' dropped {src_addr}: outside lan-allowed-ips",
-                        self.name
-                    );
-                    continue;
-                }
-            }
 
             // Earliest point in the accepted socket's life: posture must be
             // set before protocol peek/handshake/relay so nodelay covers the

@@ -936,6 +936,8 @@ pub struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_inbound_loopback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disallow_inbound_private: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -1521,6 +1523,20 @@ pub struct RawListener {
     /// disables the cap for this listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disallow_private: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lan_acl",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_allowed_ips: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lan_acl",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_disallowed_ips: Option<Vec<String>>,
 
     // ── named-routing overrides (upstream `BaseOption` Additions) ──
     /// `proxy:` — force every flow through this proxy/group name,
@@ -2455,6 +2471,8 @@ pub struct RawSubscription {
         deserialize_with = "deserialize_subscription_proxy"
     )]
     pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_rules: Option<bool>,
     /// Names/rules this subscription's last fetch contributed to
     /// `proxies:`/`proxy-groups:`/`rules:` — subscription apply is a
     /// contribution merge (issue #640): only these tracked entries are

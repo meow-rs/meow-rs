@@ -415,7 +415,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
-                serde_json::to_value((list, keepalive)).ok()
+                Some((list, keepalive))
             };
             projection(&guard) != projection(&candidate)
         };
@@ -696,6 +696,11 @@ pub(super) async fn swap_config_and_reconcile_tun(
             .tunnel
             .set_allow_inbound_loopback(meow_config::effective_allow_inbound_loopback(
                 final_doc.allow_inbound_loopback,
+            ));
+        state
+            .tunnel
+            .set_disallow_inbound_private(meow_config::effective_disallow_inbound_private(
+                final_doc.disallow_inbound_private,
             ));
         if let Some(lan_acl) = lan_acl {
             *state.lan_acl_slot.write() = lan_acl;
@@ -1519,7 +1524,7 @@ pub(super) async fn put_configs(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
-        state.tunnel.allow_inbound_loopback_cell(),
+        state.tunnel.direct_policy_cell(),
         None,
     )
     .await
@@ -1577,7 +1582,7 @@ pub(super) async fn put_configs(
                     state.provider_dialer_registry.clone(),
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
-                    state.tunnel.allow_inbound_loopback_cell(),
+                    state.tunnel.direct_policy_cell(),
                     Some(meow_config::RuleAdmissionOverride {
                         strict: meow_config::effective_rule_strict(raw_config.strict),
                         strict_key_present: raw_config.strict.is_some(),

@@ -25,7 +25,7 @@ pub fn new_lan_acl_slot(acl: Arc<LanAcl>) -> LanAclSlot {
 /// (`meow_config::resolve_lan_acl`): an omitted allow list becomes
 /// `0.0.0.0/0` + `::/0`, so an *explicit* `lan-allowed-ips: []` stays
 /// distinguishable and admits nobody.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanAcl {
     /// CIDRs a remote must match at least one of.
     allowed: Vec<IpNet>,

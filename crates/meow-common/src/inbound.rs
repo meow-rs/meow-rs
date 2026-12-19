@@ -25,17 +25,28 @@ pub struct InboundRouteOverride {
     /// replaces the top-level rule list for this flow's scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<SmolStr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disallow_private: bool,
 }
 
 impl InboundRouteOverride {
     /// Normalize raw `proxy`/`rule` values — empty strings mean unset,
     /// and an entry carrying neither yields `None` (no override).
     pub fn new(proxy: Option<&str>, rule: Option<&str>) -> Option<Self> {
+        Self::with_policy(proxy, rule, false)
+    }
+
+    pub fn with_policy(
+        proxy: Option<&str>,
+        rule: Option<&str>,
+        disallow_private: bool,
+    ) -> Option<Self> {
         let o = Self {
             proxy: proxy.filter(|s| !s.is_empty()).map(SmolStr::from),
             rule: rule.filter(|s| !s.is_empty()).map(SmolStr::from),
+            disallow_private,
         };
-        (o.proxy.is_some() || o.rule.is_some()).then_some(o)
+        (o.proxy.is_some() || o.rule.is_some() || o.disallow_private).then_some(o)
     }
 
     /// Stamp the override onto `metadata` — run at the same sites
@@ -46,11 +57,20 @@ impl InboundRouteOverride {
     /// assignments do; a route shared with other clones is copied first
     /// (`Arc::make_mut`), never mutated out from under them.
     pub fn apply(&self, metadata: &mut Metadata) {
+        if self.disallow_private {
+            metadata.disallow_private = true;
+        }
         if self.proxy.is_none() && self.rule.is_none() {
             return;
         }
         match &mut metadata.special_route {
-            slot @ None => *slot = Some(Arc::new(self.clone())),
+            slot @ None => {
+                *slot = Some(Arc::new(Self {
+                    proxy: self.proxy.clone(),
+                    rule: self.rule.clone(),
+                    disallow_private: false,
+                }));
+            }
             Some(route) => {
                 let route = Arc::make_mut(route);
                 if let Some(p) = &self.proxy {
@@ -60,6 +80,18 @@ impl InboundRouteOverride {
                     route.rule = Some(r.clone());
                 }
             }
+        }
+    }
+
+    pub fn apply_owned_arc(ov: Option<Arc<Self>>, metadata: &mut Metadata) {
+        let Some(ov) = ov else {
+            return;
+        };
+        if ov.disallow_private {
+            metadata.disallow_private = true;
+        }
+        if ov.proxy.is_some() || ov.rule.is_some() {
+            metadata.special_route = Some(ov);
         }
     }
 }

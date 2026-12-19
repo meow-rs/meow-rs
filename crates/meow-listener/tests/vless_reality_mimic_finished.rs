@@ -1225,9 +1225,51 @@ async fn t4_hit_with_wrong_uuid_never_reaches_vless_routing() {
     run_auth_negative("vless-t4-wronguuid-it", [0x99; 16], true).await;
 }
 
-/// §9 T4 row: a missing vision flow after a genuine mimic hit produces no
-/// VLESS routing dial either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t4_hit_without_vision_flow_never_reaches_vless_routing() {
     run_auth_negative("vless-t4-noflow-it", ALICE, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_client_acl_drops_before_reality_dial_first_probe() {
+    let (target_addr, target_accepts) = start_counting_tcp_echo().await;
+    let acl = Arc::new(meow_common::LanAcl::new(
+        vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        vec!["127.0.0.0/8".parse().unwrap()],
+    ));
+    let listener = Arc::new(
+        VlessListener::new(
+            common::direct_tunnel(),
+            "vless-client-acl-it".into(),
+            reality_dial_first_spec(target_addr),
+        )
+        .unwrap()
+        .with_client_acl(Some(acl)),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = socket.local_addr().unwrap();
+    listener.note_bound_endpoint(&socket, bound);
+    let task_listener = Arc::clone(&listener);
+    let task = tokio::spawn(async move {
+        let _ = task_listener.run_on(socket).await;
+    });
+
+    let mut client = TcpStream::connect(bound).await.unwrap();
+    let _ = client
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5])
+        .await;
+    let mut buf = [0u8; 32];
+    match timeout(Duration::from_secs(2), client.read(&mut buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!("denied client received {n} bytes"),
+        Err(_) => panic!("denied client connection did not close promptly"),
+    }
+
+    let snapshot = listener
+        .reality_v2_metrics_snapshot()
+        .expect("reality metrics");
+    assert_eq!(snapshot.dial_started_total, 0);
+    assert_eq!(snapshot.tcp_connect_started_total, 0);
+    assert_eq!(target_accepts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    task.abort();
 }
