@@ -1125,6 +1125,30 @@ impl Resolver {
         }
     }
 
+    pub fn from_clients(main: Vec<Arc<DnsClient>>, ipv6: bool) -> Self {
+        let mut hosts = DomainTrie::new();
+        hosts.seal();
+        Self {
+            main,
+            fallback: None,
+            cache: DnsCache::new(4096),
+            mode: DnsMode::Normal,
+            hosts: Arc::new(hosts),
+            system_hosts: None,
+            use_hosts: false,
+            inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
+            policy: None,
+            response_rules: Vec::new(),
+            fallback_filter: None,
+            fakeip_v4: None,
+            fakeip_v6: None,
+            fakeip_skipper: None,
+            fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            ipv6,
+            direct: None,
+        }
+    }
+
     /// Build one UDP `DnsClient` per address. Used by the simple `new()`
     /// constructor and tests.
     fn build_clients(servers: &[SocketAddr]) -> Vec<Arc<DnsClient>> {
@@ -1465,11 +1489,79 @@ impl Resolver {
         Arc::new(Self::build_resolver_client(url, resolved, proxy))
     }
 
+    pub fn try_build_single_resolver_with_proxy(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+    ) -> Result<Arc<DnsClient>, String> {
+        Self::try_build_resolver_client(url, resolved, proxy).map(Arc::new)
+    }
+
     fn build_resolver_client(
         url: &NameServerUrl,
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
     ) -> DnsClient {
+        Self::try_build_resolver_client(url, resolved, proxy).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub fn validate_nameserver_features(url: &NameServerUrl) -> Result<(), String> {
+        match url {
+            NameServerUrl::Tls { .. } => {
+                #[cfg(not(feature = "encrypted"))]
+                {
+                    return Err(
+                        "nameserver uses scheme 'tls' which requires the 'encrypted' \
+                        Cargo feature; rebuild with --features encrypted"
+                            .into(),
+                    );
+                }
+            }
+            NameServerUrl::Https { h3, .. } => {
+                #[cfg(feature = "quic-dns")]
+                let _ = h3;
+                #[cfg(not(feature = "encrypted"))]
+                {
+                    let _ = h3;
+                    return Err(
+                        "nameserver uses scheme 'https' which requires the 'encrypted' \
+                        Cargo feature; rebuild with --features encrypted"
+                            .into(),
+                    );
+                }
+                #[cfg(all(feature = "encrypted", not(feature = "quic-dns")))]
+                if h3.is_enabled() {
+                    return Err(
+                        "nameserver requests HTTP/3 (prefer-h3 / ?h3=) which requires \
+                        the 'quic-dns' Cargo feature; rebuild with --features quic-dns"
+                            .into(),
+                    );
+                }
+            }
+            NameServerUrl::Quic { .. } => {
+                #[cfg(not(feature = "quic-dns"))]
+                {
+                    return Err(
+                        "nameserver uses scheme 'quic' which requires the 'quic-dns' \
+                        Cargo feature; rebuild with --features quic-dns"
+                            .into(),
+                    );
+                }
+            }
+            NameServerUrl::Udp { .. }
+            | NameServerUrl::Tcp { .. }
+            | NameServerUrl::System
+            | NameServerUrl::RCode { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn try_build_resolver_client(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+    ) -> Result<DnsClient, String> {
+        Self::validate_nameserver_features(url)?;
         let (socket_addr, proxy_target) = match url {
             NameServerUrl::Udp { addr, port }
             | NameServerUrl::Tcp { addr, port }
@@ -1514,10 +1606,10 @@ impl Resolver {
                 // programmatically supplied adapter attached so the exchange
                 // fails explicitly instead of silently falling back to a
                 // direct system-network query.
-                return match proxy {
+                return Ok(match proxy {
                     Some(p) => client.with_proxy(p),
                     None => client,
-                };
+                });
             }
             NameServerUrl::RCode { code, .. } => {
                 let client = DnsClient::rcode(*code);
@@ -1525,7 +1617,7 @@ impl Resolver {
                     Some(p) => client.with_proxy(p),
                     None => client,
                 };
-                return client;
+                return Ok(client);
             }
         };
         let label = encrypted_upstream_label(url);
@@ -1540,10 +1632,11 @@ impl Resolver {
                 #[cfg(not(feature = "encrypted"))]
                 {
                     let _ = sni;
-                    panic!(
+                    return Err(
                         "nameserver uses scheme 'tls' which requires the 'encrypted' \
                         Cargo feature; rebuild with --features encrypted"
-                    )
+                            .into(),
+                    );
                 }
             }
             NameServerUrl::Https { sni, path, h3, .. } => {
@@ -1559,9 +1652,10 @@ impl Resolver {
                 {
                     let _ = h3;
                     if h3.is_enabled() {
-                        panic!(
+                        return Err(
                             "nameserver requests HTTP/3 (prefer-h3 / ?h3=) which requires \
                             the 'quic-dns' Cargo feature; rebuild with --features quic-dns"
+                                .into(),
                         );
                     }
                     DnsClient::doh(socket_addr, sni, path)
@@ -1569,10 +1663,11 @@ impl Resolver {
                 #[cfg(not(feature = "encrypted"))]
                 {
                     let _ = (sni, path, h3);
-                    panic!(
+                    return Err(
                         "nameserver uses scheme 'https' which requires the 'encrypted' \
                         Cargo feature; rebuild with --features encrypted"
-                    )
+                            .into(),
+                    );
                 }
             }
             NameServerUrl::Quic { sni, .. } => {
@@ -1583,10 +1678,11 @@ impl Resolver {
                 #[cfg(not(feature = "quic-dns"))]
                 {
                     let _ = sni;
-                    panic!(
+                    return Err(
                         "nameserver uses scheme 'quic' which requires the 'quic-dns' \
                         Cargo feature; rebuild with --features quic-dns"
-                    )
+                            .into(),
+                    );
                 }
             }
             NameServerUrl::System | NameServerUrl::RCode { .. } => {
@@ -1597,11 +1693,11 @@ impl Resolver {
             Some(label) => client.with_upstream_label(label),
             None => client,
         };
-        match (proxy, proxy_target) {
+        Ok(match (proxy, proxy_target) {
             (Some(p), Some((host, port))) => client.with_proxy(p).with_proxy_target(host, port),
             (Some(p), None) => client.with_proxy(p),
             (None, _) => client,
-        }
+        })
     }
 
     /// Resolve `host` through bootstrap-safe sources only: `hosts:` and the
@@ -1758,6 +1854,10 @@ impl Resolver {
             // filtered answer is `None`, not `Some(vec![])`.
             return Ok(self.filter_enabled_ips(&ips));
         }
+        self.resolve_ips_unfenced(host).await
+    }
+
+    pub async fn resolve_ips_direct(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         self.resolve_ips_unfenced(host).await
     }
 

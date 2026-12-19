@@ -184,6 +184,7 @@ tokio = { workspace = true, features = ["test-util"] }
 meow-common = { workspace = true, features = ["logbook"] }
 # Loopback anytls *server* for the integration tests (rustls-based, test-only).
 meow-anytls = { workspace = true, features = ["server"] }
+meow-dns = { workspace = true, features = ["encrypted", "doh-h2"] }
 meow-trie = { workspace = true }
 # `reality`: the REALITY leg of `xray_server_docker_integration`.
 meow-transport = { workspace = true, features = ["xhttp", "reality"] }

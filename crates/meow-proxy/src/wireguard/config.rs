@@ -1,10 +1,4 @@
-//! Configuration surface for the WireGuard outbound (issue #899, Phase-1).
-//!
-//! [`WireGuardConfig`] is the typed form of the mihomo-compatible
-//! `type: wireguard` proxy block; `meow-config`'s parser constructs it.
-//! Phase-1 scope (see the implementation spec): standard WireGuard only —
-//! no AmneziaWG, no kernel `ip-stack: system`, and the `dns` field is
-//! accepted but ignored by the parser.
+//! Configuration surface for the WireGuard outbound (issues #899, #1195).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -16,60 +10,24 @@ pub(crate) const WG_OVERHEAD: usize = 64;
 
 /// One `type: wireguard` proxy block, validated at parse time.
 ///
-/// `ip`/`ipv6` are the tunnel interface addresses assigned to the smoltcp
-/// interface — bare addresses (a CIDR suffix in YAML is stripped by the
-/// parser; the prefix is meaningless on a point-to-point WG interface and
-/// is assigned /32 resp. /128 internally). `allowed_ips` is checked at
-/// dial time: a destination outside every CIDR is rejected before the
-/// handshake work begins, matching `AllowedIPs` routing semantics.
-///
 /// [`Debug`] is hand-rolled: the struct carries the client's private key,
 /// which must never land in a log line.
 #[derive(Clone)]
 pub struct WireGuardConfig {
-    /// Proxy name (the `name:` key) — used for logs and error strings.
     pub name: String,
-    /// WG server hostname or IP literal.
     pub server: String,
-    /// WG server UDP port.
     pub port: u16,
-    /// Local static private key, base64-decoded to 32 bytes.
     pub private_key: [u8; 32],
-    /// Peer (server) static public key, base64-decoded to 32 bytes.
     pub public_key: [u8; 32],
-    /// Optional pre-shared symmetric key (Noise `psk` mixing).
     pub pre_shared_key: Option<[u8; 32]>,
-    /// Tunnel IPv4 address (smoltcp interface address; required for IPv4
-    /// TCP flows — smoltcp needs a source address for the SYN).
     pub ip: Option<Ipv4Addr>,
-    /// Tunnel IPv6 address (same role for IPv6 destinations).
     pub ipv6: Option<Ipv6Addr>,
-    /// CIDRs routed into the tunnel; default `["0.0.0.0/0", "::/0"]` is
-    /// applied by `WireGuardAdapter` when the list is empty.
     pub allowed_ips: Vec<ipnet::IpNet>,
-    /// Cloudflare WARP-style 3-byte `reserved` field. boringtun has no
-    /// reserved-byte API, so the pump overwrites bytes 1..4 of every
-    /// outbound WG datagram header *after* encapsulation (post-encapsulation
-    /// mutation — WG header = 1 type byte + 3 reserved bytes).
     pub reserved: Option<[u8; 3]>,
-    /// Outer MTU (default 1420); inner IP MTU = `mtu - 64`.
     pub mtu: u16,
-    /// Whether `dial_udp` is offered (`support_udp`).
     pub udp: bool,
-    /// Resolve destination hostnames via the injected/system resolver
-    /// before sending them through the tunnel. `false` restricts dials to
-    /// IP-literal destinations.
     pub remote_dns_resolve: bool,
-    /// WG persistent-keepalive interval in seconds; 0 disables it.
     pub persistent_keepalive: u16,
-    /// `dns:` entries from the proxy block — *stored* for parser
-    /// round-trip completeness but **ignored** in Phase 1: endpoint and
-    /// destination lookups go through the injected/global resolver instead.
-    /// (The parser rejects `amnezia-wg-option` outright and accepts
-    /// `ip-stack` with a warn-once. `dialer-proxy` is accepted too —
-    /// a TCP-only front cannot carry the UDP endpoint and fails at
-    /// dial time, while a UDP-capable dialer — `direct`, `ss`,
-    /// `socks5` — is injected via `WireGuardAdapter::with_dialer`.)
     pub dns: Vec<String>,
 }
 

@@ -1,6 +1,6 @@
 # WireGuard outbound
 
-Last updated: 2026-11-12. Tracks the `wireguard` Cargo feature (issue
+Last updated: 2026-12-19. Tracks the `wireguard` Cargo feature (issues #1195 and
 [#899](https://github.com/meow-rs/meow-rs/issues/899)).
 Audience: users routing traffic through a WireGuard peer — a commercial
 WG VPN, Cloudflare WARP, or a self-hosted WireGuard server.
@@ -87,8 +87,8 @@ A `proxies:` entry with `type: wireguard` takes these fields:
 | `persistent-keepalive` | `u16` seconds | `0` | ≥ 0 | `0` disables; ~25 holds NAT state open |
 | `mtu` | `u16` | `1420` | 640–9000 | outer MTU; inner = `mtu - 64` ≥ 576 |
 | `udp` | `bool` | `true` | — | carry UDP flows through the tunnel |
-| `remote-dns-resolve` | `bool` | `true` | — | resolve destination domains inside the tunnel |
-| `dns` | list of nameservers | `[]` | **accepted but ignored** — warns once | per-node tunnel DNS is Phase-2 |
+| `remote-dns-resolve` | `bool` | `true` | — | resolve destination domains (`dns` in-tunnel when set, local tunnel DNS otherwise); `false` rejects domain targets |
+| `dns` | string or list of nameservers | `[]` | valid nameserver URLs reachable inside the tunnel | per-node in-tunnel DNS resolvers (UDP, TCP, DoT, DoH, DoQ/DoH3) |
 | `dialer-proxy` | proxy name | none | front must provide a UDP association | the endpoint's UDP transport rides the front hop (e.g. `direct` with routing-mark, `ss`, `socks5`); a UDP-less front fails at dial time |
 | `amnezia-wg-option` | — | — | **hard error** | AmneziaWG is not in this build (Phase-3) |
 | `ip-stack` | `"gvisor"` / `"system"` | none | accepted; `system` warns once, both map to smoltcp | no kernel WG mode in Phase-1 |
@@ -121,13 +121,26 @@ Field notes:
   the session in QUIC/TLS 1.3, whose key is BoringSSL's default hybrid
   group; the P-256 key on that node is the client certificate. Prefer
   masque when a pre-shared key cannot be set.
-- **`dns`** is parsed for mihomo config compatibility, stored, and
-  ignored — Phase-1 resolves tunnel-side names through the injected
-  resolver under `remote-dns-resolve`, not a per-node DNS list. A
-  warning naming the node is logged once per config load.
+- **`dns`** configures per-node in-tunnel DNS upstreams (`10.99.0.1`,
+  `tcp://10.99.0.1:53`, `tls://10.99.0.1:853#dns.internal.example`, DoH,
+  and DoQ/DoH3 when `dns-quic` is compiled in). When `remote-dns-resolve`
+  is `true` and `dns` is non-empty, destination hostnames resolve inside
+  the node's smoltcp stack over the WireGuard session (overriding locally
+  pre-resolved rule-scan IPs except under `enhanced-mode: redir-host`
+  reverse mapping, and working even when `udp: false`). When `dns` is
+  omitted or empty under `remote-dns-resolve: true`, destination hostnames
+  resolve locally through meow's active DNS resolver before dialing the
+  resolved IP through the tunnel. Entries must not carry `#PROXY` /
+  `?proxy=`, `system`, or `rcode://`; IP-literal upstreams must match a
+  configured tunnel address family (`ip`/`ipv6`) and `allowed-ips`; and
+  hostname upstreams require at least one IP-literal sibling entry on the
+  same node for in-tunnel bootstrap. The outer WireGuard `server` endpoint
+  always resolves outside the tunnel.
 - **`remote-dns-resolve: false`** restricts the node to IP-literal
-  destinations: a domain-named flow fails the dial rather than leaking
-  a lookup onto the local network.
+  destinations on both TCP and UDP: a domain-named flow fails closed
+  before any tunnel dial rather than resolving locally or in-tunnel. Setting
+  a non-empty `dns` list alongside `remote-dns-resolve: false` still
+  validates the entries and logs a one-time warning that `dns` has no effect.
 - **`dialer-proxy`** routes the WG endpoint's UDP transport through the
   named front's UDP association instead of a raw socket — for a routing
   mark/binding on the egress (`direct`), or a real chained front (`ss`
@@ -197,8 +210,8 @@ selects it.
 | `udp` | ✓ | default true |
 | `persistent-keepalive` | ✓ | |
 | `allowed-ips` | ✓ | default ["0.0.0.0/0", "::/0"] |
-| `remote-dns-resolve` | ✓ | default true |
-| `dns` | accepted (ignored, Phase-1) | custom tunnel DNS planned for Phase-2 |
+| `remote-dns-resolve` | ✓ | default true; pairs with `dns` for in-tunnel resolution or resolves locally when `dns` is empty |
+| `dns` | ✓ | per-node in-tunnel DNS resolvers (UDP, TCP, DoT, DoH, DoQ/DoH3; two-tier in-tunnel hostname bootstrap) |
 | `dialer-proxy` | ✓ (UDP fronts) | endpoint UDP rides the front's UDP association; UDP-less fronts fail at dial time |
 | `ip-stack` | accepted (smoltcp) | "system" silently maps to smoltcp |
 | `amnezia-wg-option` | ✗ hard reject | AmneziaWG planned for Phase-3 |
@@ -252,9 +265,6 @@ to the chained path unchanged.
   as any dial. It cannot sit at a later relay hop: it exposes no stream
   transport for `connect_over` to run the next hop's handshake over, so
   the trait default `NotSupported` fires at dial.
-- **`dns` is accepted but ignored** — parsed and stored, warned once
-  per config load; `remote-dns-resolve` covers tunnel-side resolution
-  in Phase-1. Per-node tunnel DNS lists are Phase-2.
 - **`ip-stack` is accepted but always smoltcp.** `gvisor` maps to the
   built-in smoltcp stack; `system` logs a warn-once and uses smoltcp
   too — there is no kernel WireGuard mode in Phase-1 (a kernel WG

@@ -504,9 +504,10 @@ Cloudflare WARP `reserved`, plus UDP-capable `dialer-proxy` chaining.
 | `persistent-keepalive` | u16 | | `0` | Keepalive seconds (`0` disables) |
 | `mtu` | u16 | | `1420` | Outer MTU (640–9000; inner MTU = `mtu - 64`) |
 | `udp` | bool | | `true` | Carry UDP flows through the tunnel |
-| `remote-dns-resolve` | bool | | `true` | Resolve destination domains inside the tunnel |
+| `remote-dns-resolve` | bool | | `true` | Resolve destination domains (`dns` inside the tunnel when configured, local DNS when `dns` is empty; `false` restricts the node to IP literals) |
+| `dns` | string \| list | | `[]` | Per-node in-tunnel DNS upstreams (UDP, TCP, DoT, DoH, DoQ/DoH3; hostname upstreams require an IP-literal bootstrap sibling on the node) |
 
-Per-node `dns` is currently ignored with a warning; `amnezia-wg-option` is a hard error.
+`amnezia-wg-option` is a hard error; `ip-stack: system` maps to the built-in `smoltcp` stack with a load-time warning.
 See [`docs/wireguard.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/wireguard.md)
 for the complete reference.
 
