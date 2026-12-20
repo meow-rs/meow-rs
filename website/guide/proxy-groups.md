@@ -37,8 +37,8 @@ name contains a region tag.
 ## `select` — manual selection
 
 The user picks the active member (via the dashboard or `PUT /proxies/{name}`). The choice
-is persisted across restarts. `url`, `interval`, `lazy`, `tolerance` and
-`expected-status` are accepted for upstream-config compatibility but ignored (with a
+is persisted across restarts. `url`, `chain-url`, `interval`, `lazy`, `tolerance` and
+`expected-status` are accepted for config compatibility but ignored (with a
 warning): `select` runs no health-check task.
 
 ```yaml
@@ -54,7 +54,8 @@ Periodically probes each member with an HTTP GET and auto-selects the fastest.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `url` | string | — | Health-check URL, e.g. `https://www.gstatic.com/generate_204` |
+| `url` | string | `https://www.gstatic.com/generate_204` | Single-hop member health-check URL |
+| `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes; when omitted, defaults to `url` unless `url` targets the chained server's own host/IP, in which case chain probes automatically fall back to `https://www.gstatic.com/generate_204` |
 | `interval` | u64 | — | Probe interval in seconds |
 | `tolerance` | u16 | `150` | Only switch if the new node is faster by more than this (ms) |
 | `lazy` | bool | `false` | Probe only when the group is in use — housekeeping traffic (provider/geodata downloads, DNS-via-proxy exchanges, probes chained through `dialer-proxy`) does not count |
@@ -76,7 +77,8 @@ moves to the next.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `url` | string | — | Health-check URL |
+| `url` | string | `https://www.gstatic.com/generate_204` | Single-hop member health-check URL |
+| `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes (auto-falls back to `https://www.gstatic.com/generate_204` when `url` targets the chained server itself) |
 | `interval` | u64 | — | Probe interval in seconds |
 | `lazy` | bool | `false` | Probe only when in use — housekeeping traffic does not count |
 | `expected-status` | string | — | Probe success expression, e.g. `204` |
@@ -96,7 +98,8 @@ Spreads connections across members.
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `strategy` | string | `round-robin` | `round-robin` or `consistent-hashing` |
-| `url` | string | `https://www.gstatic.com/generate_204` | Health-check URL |
+| `url` | string | `https://www.gstatic.com/generate_204` | Single-hop member health-check URL |
+| `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes (auto-falls back to `https://www.gstatic.com/generate_204` when `url` targets the chained server itself) |
 | `interval` | u64 | — | Probe interval in seconds |
 | `lazy` | bool | `false` | Probe only when in use — housekeeping traffic does not count |
 | `expected-status` | string | — | Probe success expression, e.g. `204` |
@@ -116,7 +119,7 @@ An unknown strategy is a hard error.
 ## `relay` — chain hops
 
 Chains members in series: `A → B → C`. Requires **at least 2** proxies (fewer is a hard
-error). `url`, `interval`, `lazy`, `tolerance` and `expected-status` are ignored (with a
+error). `url`, `chain-url`, `interval`, `lazy`, `tolerance` and `expected-status` are ignored (with a
 warning): `relay` runs no health-check task. A relay is static-only — provider fields
 (`use`, `include-all`, `include-all-providers`, `filter`, `exclude-filter`,
 `exclude-type`) are ignored with a warning as well.

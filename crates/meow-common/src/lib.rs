@@ -136,4 +136,4 @@ pub use vless_reality::{
 };
 
 pub mod health_check;
-pub use health_check::HealthCheckSpec;
+pub use health_check::{HealthCheckSpec, DEFAULT_HEALTH_CHECK_URL};
