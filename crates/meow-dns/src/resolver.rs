@@ -419,6 +419,41 @@ impl FallbackFilter {
     }
 }
 
+fn has_socket_protector() -> bool {
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    {
+        meow_common::socket_protector().is_some()
+    }
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    {
+        false
+    }
+}
+
+fn must_use_protected_system_dns() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+        || has_socket_protector()
+        || meow_common::outbound_interface().is_some()
+        || meow_common::routing_mark() != 0
+        || meow_common::global_interface_name().is_some()
+        || crate::client::has_custom_socket_factory()
+        || crate::system::has_explicit_system_nameservers()
+}
+
+fn is_os_name_not_found(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(11001..=11004)) {
+        return true;
+    }
+    !meow_common::MeowError::io_errno_backed(e)
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::NotConnected | io::ErrorKind::Unsupported
+        )
+        && !meow_common::MeowError::Io(meow_common::rebuild_io_error_preserving_type(e))
+            .is_local_resource_error()
+}
+
 pub struct Resolver {
     main: Vec<Arc<DnsClient>>,
     fallback: Option<Vec<Arc<DnsClient>>>,
@@ -450,6 +485,7 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    os_fallback: bool,
 }
 
 impl Resolver {
@@ -518,7 +554,7 @@ impl Resolver {
 }
 
 pub(crate) enum HostsLookup<'a> {
-    Addresses(HostsIps<'a>),
+    Addresses(HostsIps<'a>, Option<&'a str>),
     Alias(&'a str),
 }
 
@@ -1070,7 +1106,10 @@ impl Resolver {
         for _ in 0..64 {
             match self.hosts.search(current) {
                 Some(HostEntry::Addresses(ips)) => {
-                    return Some(HostsLookup::Addresses(HostsIps::Borrowed(ips.as_slice())));
+                    return Some(HostsLookup::Addresses(
+                        HostsIps::Borrowed(ips.as_slice()),
+                        terminal_alias,
+                    ));
                 }
                 Some(HostEntry::Alias(alias)) => {
                     terminal_alias = Some(alias.as_str());
@@ -1079,7 +1118,10 @@ impl Resolver {
                 None => {
                     if let Some(ips) = self.system_hosts.as_ref().and_then(|sh| sh.lookup(current))
                     {
-                        return Some(HostsLookup::Addresses(HostsIps::Shared(ips)));
+                        return Some(HostsLookup::Addresses(
+                            HostsIps::Shared(ips),
+                            terminal_alias,
+                        ));
                     }
                     return terminal_alias.map(HostsLookup::Alias);
                 }
@@ -1122,6 +1164,7 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            os_fallback: false,
         }
     }
 
@@ -1146,6 +1189,39 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            os_fallback: false,
+        }
+    }
+
+    /// Construct the system-backed fallback resolver used when `dns.enable` is
+    /// `false` (or the `dns:` section is omitted). Standard desktop/server
+    /// lookups delegate to the OS stub resolver after consulting `hosts:`,
+    /// while TUN/VPN/protected-socket environments query platform nameservers
+    /// through `DnsClient::system` so DNS sockets stay loop-free.
+    pub fn new_system(
+        hosts: impl Into<Arc<DomainTrie<HostEntry>>>,
+        use_hosts: bool,
+        ipv6: bool,
+    ) -> Self {
+        Self {
+            main: vec![Arc::new(DnsClient::system())],
+            fallback: None,
+            cache: DnsCache::new(4096),
+            mode: DnsMode::Normal,
+            hosts: hosts.into(),
+            system_hosts: None,
+            use_hosts,
+            inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
+            policy: None,
+            response_rules: Vec::new(),
+            fallback_filter: None,
+            fakeip_v4: None,
+            fakeip_v6: None,
+            fakeip_skipper: None,
+            fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            ipv6,
+            direct: None,
+            os_fallback: true,
         }
     }
 
@@ -1448,6 +1524,7 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            os_fallback: false,
         })
     }
 
@@ -1717,7 +1794,7 @@ impl Resolver {
         // Perform ONE hosts lookup so a concurrent system-hosts refresh cannot
         // split the local address check from the redirect target name.
         let lookup_host = match self.lookup_hosts_entry(host) {
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, target)) => {
                 if let Some(matched) = self
                     .filter_enabled_ips(&ips)
                     .and_then(|enabled| filter_bootstrap_ip_version(enabled, ip_version))
@@ -1727,7 +1804,7 @@ impl Resolver {
                 // Wrong-family-only hosts pin (e.g. IPv6-only entry under
                 // `ip-version: ipv4`): fall through rather than short-circuiting
                 // straight to the system resolver (issue #1077).
-                host
+                target.unwrap_or(host)
             }
             Some(HostsLookup::Alias(alias)) => alias,
             None => host,
@@ -1832,7 +1909,9 @@ impl Resolver {
     /// `is_local_resource_error` intact instead of decaying into a
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
-        if meow_common::socket_protect::in_dns_via_proxy_dial() {
+        if meow_common::socket_protect::in_dns_via_proxy_dial()
+            && !(self.os_fallback && !must_use_protected_system_dns())
+        {
             if let Some(ips) = self
                 .resolve_ips_bootstrap_only(
                     host,
@@ -1861,29 +1940,111 @@ impl Resolver {
         self.resolve_ips_unfenced(host).await
     }
 
+    fn resolve_hosts_step<'a>(&'a self, host: &'a str) -> Result<Vec<IpAddr>, &'a str> {
+        match self.lookup_hosts_entry(host) {
+            Some(HostsLookup::Addresses(ips, target)) => {
+                // A hosts entry with no enabled IPs (e.g. IPv6-only under
+                // `ipv6: false`) falls through to upstream rather than
+                // short-circuiting to `None`.
+                if let Some(enabled) = self.filter_enabled_ips(&ips) {
+                    conn_note!(Dns, "hosts: {host} → {}", IpList(&enabled));
+                    return Ok(enabled);
+                }
+                Err(target.unwrap_or(host))
+            }
+            Some(HostsLookup::Alias(alias)) => Err(alias),
+            None => Err(host),
+        }
+    }
+
+    /// Resolve `host` for a disabled `ResolverSlot` (`dns.enable: false`): consults
+    /// `hosts:` first, then delegates to the OS stub resolver or protected
+    /// `DnsClient::system` without ever contacting custom `self.main` upstreams.
+    pub async fn resolve_ips_system(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let lookup_host = match self.resolve_hosts_step(host) {
+            Ok(enabled) => return Ok(Some(enabled)),
+            Err(lookup_host) => lookup_host,
+        };
+        if self.os_fallback {
+            return self.resolve_ips_unfenced_after_hosts(lookup_host).await;
+        }
+        if !must_use_protected_system_dns() {
+            return self.resolve_ips_via_os(lookup_host).await;
+        }
+        let required = if self.ipv6 {
+            QueryFamilies::BOTH
+        } else {
+            QueryFamilies::IPV4
+        };
+        let system_pool = [Arc::new(DnsClient::system())];
+        let (set, err) = meow_common::dialer_opts_scope(
+            meow_common::DialerOpts::global_only(),
+            meow_common::brutal_carrier_scope(
+                None,
+                query_pool_set(
+                    &system_pool,
+                    lookup_host,
+                    required,
+                    self.ipv6,
+                    UpstreamRouting::UnproxiedOnly,
+                ),
+            ),
+        )
+        .await;
+        match collapse_outcome(set, err, required) {
+            Ok(Some(set)) => Ok(self.filter_enabled_ips(&set.positive_ips())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_io()),
+        }
+    }
+
+    async fn resolve_ips_via_os(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let addrs = match meow_common::resolve_host_all_system(lookup_host, 0).await {
+            Ok(addrs) => addrs,
+            Err(e) if is_os_name_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut ips = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let ip = addr.ip().to_canonical();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        Ok(self.filter_enabled_ips(&ips))
+    }
+
     /// [`Self::resolve_ips`] with the DNS-via-proxy fence bypassed — the
     /// proxy-server path only. See [`Self::resolve_ips_for_proxy_server`].
     async fn resolve_ips_unfenced(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
-        let lookup_host = match self.lookup_hosts_entry(host) {
-            Some(HostsLookup::Addresses(ips)) => {
-                // Review issue E: a hosts entry that has no *enabled* IPs
-                // (e.g. v6-only under `ipv6: false`) must NOT short-circuit
-                // to `None` — fall through to upstream so DirectAdapter can
-                // still reach a host that the hosts file only pins for the
-                // other family.
-                if let Some(enabled) = self.filter_enabled_ips(&ips) {
-                    conn_note!(Dns, "hosts: {host} → {}", IpList(&enabled));
-                    return Ok(Some(enabled));
-                }
-                host
-            }
-            Some(HostsLookup::Alias(alias)) => alias,
-            None => host,
+        let lookup_host = match self.resolve_hosts_step(host) {
+            Ok(enabled) => return Ok(Some(enabled)),
+            Err(lookup_host) => lookup_host,
         };
         self.resolve_ips_unfenced_after_hosts(lookup_host).await
     }
 
     async fn resolve_ips_unfenced_after_hosts(
+        &self,
+        lookup_host: &str,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
+        if self.os_fallback {
+            if !must_use_protected_system_dns() {
+                return self.resolve_ips_via_os(lookup_host).await;
+            }
+            return meow_common::dialer_opts_scope(
+                meow_common::DialerOpts::global_only(),
+                meow_common::brutal_carrier_scope(
+                    None,
+                    self.resolve_ips_protected_pipeline(lookup_host),
+                ),
+            )
+            .await;
+        }
+        self.resolve_ips_protected_pipeline(lookup_host).await
+    }
+
+    async fn resolve_ips_protected_pipeline(
         &self,
         lookup_host: &str,
     ) -> io::Result<Option<Vec<IpAddr>>> {
@@ -2001,11 +2162,11 @@ impl Resolver {
         hosts: Option<HostsLookup<'a>>,
     ) -> Result<Vec<IpAddr>, &'a str> {
         let lookup_host = match hosts {
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, target)) => {
                 if let Some(enabled) = self.filter_enabled_ips(&ips) {
                     return Ok(enabled);
                 }
-                host
+                target.unwrap_or(host)
             }
             Some(HostsLookup::Alias(alias)) => alias,
             None => host,
@@ -2019,7 +2180,9 @@ impl Resolver {
     }
 
     async fn resolve_ips_after_hosts(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
-        if meow_common::socket_protect::in_dns_via_proxy_dial() {
+        if meow_common::socket_protect::in_dns_via_proxy_dial()
+            && !(self.os_fallback && !must_use_protected_system_dns())
+        {
             if let Some(ips) = self
                 .resolve_ips_bootstrap_only_after_hosts(
                     lookup_host,
@@ -2046,7 +2209,7 @@ impl Resolver {
     pub async fn resolve_hosts_override(&self, host: &str) -> HostsOverride {
         let lookup_host = match self.lookup_hosts_entry(host) {
             None => return HostsOverride::None,
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, target)) => {
                 if let Some(ip) = ips.iter().copied().find(|&ip| self.is_enabled_ip(ip)) {
                     conn_note!(Dns, "hosts: {host} → {}", IpList(&[ip]));
                     return HostsOverride::Resolved(ip);
@@ -2055,7 +2218,7 @@ impl Resolver {
                 // entry carrying only disabled-family IPs (e.g. IPv6-only under
                 // `ipv6: false`) falls through to cache/upstream for `host`
                 // without re-entering hosts.
-                host
+                target.unwrap_or(host)
             }
             Some(HostsLookup::Alias(alias)) => alias,
         };
@@ -2161,7 +2324,7 @@ impl Resolver {
         hosts: Option<HostsLookup<'a>>,
     ) -> LocalLookup<'a> {
         match hosts {
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, _)) => {
                 return LocalLookup::Decided(
                     ips.iter()
                         .find(|ip| ip.is_ipv4())
@@ -2247,7 +2410,7 @@ impl Resolver {
             return LocalLookup::Decided(AddressLookupResult::NoData);
         }
         match hosts {
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, _)) => {
                 return LocalLookup::Decided(
                     ips.iter()
                         .find(|ip| ip.is_ipv6())
@@ -2449,7 +2612,7 @@ impl Resolver {
     /// NOERROR with zero answers per DNS spec).
     pub fn lookup_hosts_all(&self, host: &str) -> Option<HostsIps<'_>> {
         match self.lookup_hosts_entry(host) {
-            Some(HostsLookup::Addresses(ips)) => Some(ips),
+            Some(HostsLookup::Addresses(ips, _)) => Some(ips),
             Some(HostsLookup::Alias(_)) | None => None,
         }
     }
@@ -7058,5 +7221,207 @@ mod bootstrap_transport_tests {
         assert!(ans.is_some());
         fast_task.abort();
         drop(silent);
+    }
+
+    #[test]
+    fn os_name_not_found_preserves_errno_and_local_resource_errors() {
+        assert!(is_os_name_not_found(&io::Error::other(
+            "failed to lookup address information"
+        )));
+        assert!(!is_os_name_not_found(&io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "oom"
+        )));
+        assert!(!is_os_name_not_found(&io::Error::new(
+            io::ErrorKind::NotConnected,
+            "ohos bootstrap missing"
+        )));
+        assert!(!is_os_name_not_found(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(!is_os_name_not_found(&meow_common::local_resource_limit(
+            "pool full"
+        )));
+        #[cfg(unix)]
+        assert!(!is_os_name_not_found(&io::Error::from_raw_os_error(
+            libc::EMFILE
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_os_name_not_found(&io::Error::from_raw_os_error(11001)));
+            assert!(!is_os_name_not_found(&io::Error::from_raw_os_error(10024)));
+        }
+    }
+
+    #[tokio::test]
+    async fn new_system_resolves_localhost_and_honors_hosts_alias_and_family_policy() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        crate::update_system_nameservers(None);
+
+        let pinned_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let corp_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let mut hosts = DomainTrie::new();
+        hosts.insert("pinned.test", HostEntry::Addresses(vec![pinned_v4]));
+        hosts.insert("+.corp.test", HostEntry::Addresses(vec![corp_v4]));
+        hosts.insert("alias.test", HostEntry::Alias("localhost".into()));
+        hosts.insert(
+            "localhost",
+            HostEntry::Addresses(vec!["2001:db8::1".parse().unwrap()]),
+        );
+        hosts.seal();
+        let hosts = Arc::new(hosts);
+
+        let v4_only = Resolver::new_system(Arc::clone(&hosts), true, false);
+        assert_eq!(
+            v4_only.resolve_ips("pinned.test").await.unwrap(),
+            Some(vec![pinned_v4])
+        );
+        assert_eq!(
+            v4_only.resolve_ips("api.corp.test").await.unwrap(),
+            Some(vec![corp_v4])
+        );
+        let alias_ips = v4_only
+            .resolve_ips("alias.test")
+            .await
+            .unwrap()
+            .expect("alias to localhost must resolve via OS");
+        assert!(alias_ips.iter().all(|ip| ip.is_ipv4() && ip.is_loopback()));
+
+        // Disabled-family hosts entry (`localhost -> 2001:db8::1` with `ipv6: false`)
+        // must fall through to OS resolution rather than returning `None`.
+        let fallthrough = v4_only
+            .resolve_ips("localhost")
+            .await
+            .unwrap()
+            .expect("disabled-family hosts entry must fall through to OS");
+        assert!(fallthrough
+            .iter()
+            .all(|ip| ip.is_ipv4() && ip.is_loopback()));
+
+        // Filtered-out IPv6 result under `ipv6: false` yields `Ok(None)`.
+        assert_eq!(v4_only.resolve_ips("[::1]").await.unwrap(), None);
+
+        let dual = Resolver::new_system(Arc::clone(&hosts), true, true);
+        assert_eq!(
+            dual.resolve_ips("localhost").await.unwrap(),
+            Some(vec!["2001:db8::1".parse().unwrap()])
+        );
+
+        let no_hosts = Resolver::new_system(hosts, false, false);
+        let os_localhost = no_hosts
+            .resolve_ips("localhost")
+            .await
+            .unwrap()
+            .expect("use_hosts: false must bypass hosts trie and query OS");
+        assert!(os_localhost
+            .iter()
+            .all(|ip| ip.is_ipv4() && ip.is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn protected_system_dns_uses_platform_servers_and_skips_custom_main() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::{A, TXT};
+        use hickory_proto::rr::{RData, Record};
+        use std::str::FromStr;
+
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+
+        let system_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let system_addr = system_sock.local_addr().unwrap();
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let expected_v4 = Ipv4Addr::new(198, 51, 100, 42);
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = system_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.add_query(q.clone());
+                if q.name.to_ascii() == "nx.internal.test." {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                } else {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    match q.query_type {
+                        RecordType::A => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::A(A(expected_v4)),
+                            ));
+                        }
+                        RecordType::TXT => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name,
+                                60,
+                                RData::TXT(TXT::new(vec!["ok".to_string()])),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = system_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        crate::update_system_nameservers(Some(vec![system_addr]));
+
+        let mut empty_hosts = DomainTrie::new();
+        empty_hosts.seal();
+        let empty_hosts = Arc::new(empty_hosts);
+        let sys_resolver = Resolver::new_system(Arc::clone(&empty_hosts), true, false);
+        assert_eq!(
+            sys_resolver.resolve_ips("app.internal.test").await.unwrap(),
+            Some(vec![IpAddr::V4(expected_v4)])
+        );
+        assert_eq!(
+            sys_resolver.lookup_ipv4("wire.internal.test").await,
+            Some(IpAddr::V4(expected_v4))
+        );
+        let txt = sys_resolver
+            .forward_generic(
+                "txt.internal.test",
+                &Name::from_str("txt.internal.test.").unwrap(),
+                RecordType::TXT,
+            )
+            .await
+            .expect("generic query must forward to platform nameserver");
+        assert_eq!(txt.answers.len(), 1);
+        assert_eq!(
+            sys_resolver.resolve_ips("nx.internal.test").await.unwrap(),
+            None
+        );
+
+        let custom = Resolver::new(
+            vec![blackhole_addr],
+            vec![],
+            DnsMode::Normal,
+            empty_hosts,
+            true,
+            false,
+        );
+        assert_eq!(
+            custom
+                .resolve_ips_system("slot.internal.test")
+                .await
+                .unwrap(),
+            Some(vec![IpAddr::V4(expected_v4)])
+        );
+        assert_eq!(
+            custom.resolve_ips_system("nx.internal.test").await.unwrap(),
+            None
+        );
+        let mut probe = [0u8; 64];
+        assert!(
+            blackhole.try_recv_from(&mut probe).is_err(),
+            "resolve_ips_system must never contact custom self.main"
+        );
+
+        server_task.abort();
     }
 }

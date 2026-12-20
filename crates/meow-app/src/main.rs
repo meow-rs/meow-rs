@@ -1221,9 +1221,9 @@ async fn run(
     // Android installed it unconditionally before proxy-server resolution
     // moved cross-platform; gating it on `dns.enable` there would resurrect
     // that loop for `dns.enable: false` configs (the very case
-    // `socket_protect::resolve_addrs` warns about). The stub upstream is a
-    // worse resolver than the OS one, but a reachable one beats a lookup that
-    // deadlocks against the tunnel carrying it.
+    // `socket_protect::resolve_addrs` warns about). With `dns.enable: false`,
+    // `config.dns.resolver` is `Resolver::new_system`, which queries platform
+    // nameservers over protected sockets instead of a hardcoded public IP.
     const VPN_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
     if config.dns.enabled || VPN_PLATFORM {
         meow_common::set_host_resolver(Arc::new(
