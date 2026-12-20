@@ -20,7 +20,7 @@ Use it as a pre-flight check.
 | `bind-address` | string | `127.0.0.1` | Default bind address for listeners |
 | `allow-lan` | bool | `false` | Accept connections from non-loopback addresses |
 | `allow-inbound-loopback` | bool | `false` | Allow non-local inbound clients to dial host loopback, `0.0.0.0/8`, link-local, and cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) via `DIRECT` (`PUT`/`PATCH /configs` live) |
-| `disallow-inbound-private` | bool | `false` | Block non-local inbound clients from dialing host-own interface IPs (unless `allow-inbound-loopback: true`) and any private or non-global IPv4/IPv6 target (RFC 1918, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, FakeIP `198.18.0.0/15`, multicast, reserved) via `DIRECT` (`PUT`/`PATCH /configs` live) |
+| `disallow-inbound-private` | bool | `false` | Block non-local inbound clients from dialing host-own interface IPs (including public NIC IPs, regardless of `allow-inbound-loopback`) and any private or non-global IPv4/IPv6 target (RFC 1918, CGNAT `100.64.0.0/10`, ULA `fc00::/7`, FakeIP `198.18.0.0/15`, multicast, reserved) via `DIRECT` (`PUT`/`PATCH /configs` live) |
 | `lan-allowed-ips` | list | `["0.0.0.0/0", "::/0"]` | Source CIDRs admitted on `mixed`/`http`/`socks5` listeners (`PUT /configs` hot-reloads live) |
 | `lan-disallowed-ips` | list | `[]` | Source CIDRs denied on `mixed`/`http`/`socks5` listeners (wins over `lan-allowed-ips`; `PUT /configs` hot-reloads live) |
 | `mode` | string | `rule` | Tunnel mode: `rule`, `global`, or `direct` |
