@@ -5973,16 +5973,25 @@ mod delay_support {
         InstantStatus(u16, &'static str),
         /// Dials to the port fail as refused; the rest succeed instantly.
         RefusesPort(u16),
+        /// Optional refused port, HTTP 200 on `status_200_port`, and HTTP 204 elsewhere.
+        RefusesAnd200OnPort {
+            refuses: Option<u16>,
+            status_200_port: u16,
+        },
     }
+
+    pub type RelayedTargets = Arc<Mutex<Vec<(String, u16)>>>;
 
     pub struct TestAdapter {
         name: String,
         addr: String,
         /// `connect_over` passes the stream through rather than refusing.
         relays: bool,
+        reject_self_target: bool,
         health: ProxyHealth,
         behavior: DialBehavior,
         pub dial_starts: Arc<Mutex<Vec<Instant>>>,
+        relayed_targets: RelayedTargets,
     }
 
     impl TestAdapter {
@@ -5991,9 +6000,11 @@ mod delay_support {
                 name: name.to_string(),
                 addr: String::new(),
                 relays: false,
+                reject_self_target: false,
                 health: ProxyHealth::new(),
                 behavior,
                 dial_starts: Arc::new(Mutex::new(Vec::new())),
+                relayed_targets: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -6011,10 +6022,21 @@ mod delay_support {
             self
         }
 
+        pub fn self_isolated(mut self) -> Self {
+            self.relays = true;
+            self.reject_self_target = true;
+            self
+        }
+
         pub fn into_proxy(self) -> Arc<dyn Proxy> {
             Arc::new(WrappedTest {
                 inner: Arc::new(self),
             })
+        }
+
+        pub fn into_proxy_with_targets(self) -> (Arc<dyn Proxy>, RelayedTargets) {
+            let targets = Arc::clone(&self.relayed_targets);
+            (self.into_proxy(), targets)
         }
     }
 
@@ -6122,6 +6144,18 @@ mod delay_support {
                 DialBehavior::RefusesPort(port) if metadata.dst_port == *port => {
                     Err(MeowError::Proxy("connection refused".into()))
                 }
+                DialBehavior::RefusesAnd200OnPort {
+                    refuses,
+                    status_200_port,
+                } => {
+                    if refuses.is_some_and(|p| metadata.dst_port == p) {
+                        Err(MeowError::Proxy("connection refused".into()))
+                    } else if metadata.dst_port == *status_200_port {
+                        Ok(Box::new(CannedConn::with_status(200, "OK")))
+                    } else {
+                        Ok(Box::new(CannedConn::ok()))
+                    }
+                }
                 DialBehavior::InstantOk | DialBehavior::RefusesPort(_) => {
                     Ok(Box::new(CannedConn::ok()))
                 }
@@ -6145,13 +6179,34 @@ mod delay_support {
         async fn connect_over(
             &self,
             stream: Box<dyn ProxyConn>,
-            _metadata: &Metadata,
+            metadata: &Metadata,
         ) -> Result<Box<dyn ProxyConn>> {
             if !self.relays {
                 return Err(MeowError::NotSupported(format!(
                     "{}: connect_over not supported",
                     self.name
                 )));
+            }
+            let target_host = if metadata.host.is_empty() {
+                metadata.dst_ip.map(|ip| ip.to_string()).unwrap_or_default()
+            } else {
+                metadata.host.to_string()
+            };
+            self.relayed_targets
+                .lock()
+                .unwrap()
+                .push((target_host.clone(), metadata.dst_port));
+            if self.reject_self_target {
+                let own_host = self
+                    .addr
+                    .rsplit_once(':')
+                    .map_or(self.addr.as_str(), |(h, _)| h);
+                if target_host.eq_ignore_ascii_case(own_host) {
+                    return Err(MeowError::Proxy(
+                        "connection blocked: local/private target not allowed".into(),
+                    ));
+                }
+                return Ok(Box::new(CannedConn::ok()));
             }
             Ok(stream)
         }
@@ -6277,6 +6332,17 @@ mod delay_support {
         Arc::new(meow_proxy::UrlTestGroup::new(name, members, 150))
     }
 
+    pub fn url_test_group_with_chain_url(
+        name: &str,
+        members: Vec<Arc<dyn Proxy>>,
+        chain_url: &str,
+    ) -> Arc<dyn Proxy> {
+        Arc::new(
+            meow_proxy::UrlTestGroup::new(name, members, 150)
+                .with_chain_url(Some(chain_url.to_string())),
+        )
+    }
+
     /// Same as `state_with_proxies` but configures the auth middleware with a
     /// bearer secret so the delay endpoints can be exercised under the gated
     /// subrouter.
@@ -6332,7 +6398,7 @@ mod delay_support {
 
 use delay_support::{
     fallback_group, state_with_proxies, state_with_proxies_and_secret, url_test_group,
-    DialBehavior, TestAdapter,
+    url_test_group_with_chain_url, DialBehavior, TestAdapter,
 };
 
 fn url_q() -> &'static str {
@@ -7405,6 +7471,24 @@ async fn chain_health_refuses_what_it_cannot_probe() {
             "'direct' has no server to dial through 'HK'",
         ),
         case(
+            format!("{}&chain-url=", chain_health_path("daniel", "HK")),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
+            format!("{}&chain-url=not-a-url", chain_health_path("daniel", "HK")),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
+            format!(
+                "{}&chain_url=ftp://probe.example",
+                chain_health_path("daniel", "HK")
+            ),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
             chain_health_path("hy2", "HK"),
             StatusCode::UNPROCESSABLE_ENTITY,
             "'hy2' cannot run over another proxy's stream, so it cannot be chained",
@@ -7421,6 +7505,111 @@ async fn chain_health_refuses_what_it_cannot_probe() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn chain_health_decouples_self_targeted_url_via_group_chain_url_query_override_and_auto_fallback(
+) {
+    const LANDING_URL: &str = "http://203.0.113.10:18999/";
+    const CHAIN_URL: &str = "http://probe.example/generate_204";
+
+    let (landing, relayed_targets) = TestAdapter::new("landing", DialBehavior::InstantOk)
+        .at("203.0.113.10:23302")
+        .self_isolated()
+        .into_proxy_with_targets();
+    let hk = TestAdapter::new(
+        "HK",
+        DialBehavior::RefusesAnd200OnPort {
+            refuses: None,
+            status_200_port: 18999,
+        },
+    )
+    .at("198.51.100.1:443")
+    .into_proxy();
+    let sg = TestAdapter::new(
+        "SG",
+        DialBehavior::RefusesAnd200OnPort {
+            refuses: Some(23302),
+            status_200_port: 18999,
+        },
+    )
+    .at("198.51.100.2:443")
+    .into_proxy();
+    let transit_with_chain = url_test_group_with_chain_url(
+        "transit-with-chain",
+        vec![Arc::clone(&hk), Arc::clone(&sg)],
+        CHAIN_URL,
+    );
+    let transit_plain = url_test_group("transit-plain", vec![Arc::clone(&hk), Arc::clone(&sg)]);
+    let transit_single = url_test_group("transit-single", vec![Arc::clone(&hk)]);
+    let state = state_with_proxies(vec![
+        ("landing", landing),
+        ("HK", hk),
+        ("SG", sg),
+        ("transit-with-chain", transit_with_chain),
+        ("transit-plain", transit_plain),
+        ("transit-single", transit_single),
+    ]);
+
+    // 1. Inherits `dialer.chain_url()` when query omits `chain-url`.
+    let resp = delay_req(
+        create_router(Arc::clone(&state)),
+        format!(
+            "/proxies/landing/chain-health?dialer=transit-with-chain&url={LANDING_URL}&expected=200&timeout=1000"
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let members = body["members"].as_array().unwrap();
+    assert_eq!(members[0]["name"], "HK");
+    assert_eq!(members[0]["verdict"], "reached");
+    assert!(members[0]["delay"].as_u64().unwrap() > 0);
+    assert!(members[0]["member-delay"].as_u64().unwrap() > 0);
+    assert_eq!(members[1]["name"], "SG");
+    assert_eq!(members[1]["verdict"], "failed");
+    assert!(members[1]["member-delay"].as_u64().unwrap() > 0);
+    assert_eq!(members[1]["reason"], "connection refused");
+    assert_eq!(
+        *relayed_targets.lock().unwrap(),
+        vec![("probe.example".to_string(), 80)]
+    );
+
+    // 2. Explicit `chain-url` and `chain_url` query params decouple the two-hop probe.
+    for param in ["chain-url", "chain_url"] {
+        relayed_targets.lock().unwrap().clear();
+        let resp = delay_req(
+            create_router(Arc::clone(&state)),
+            format!(
+                "/proxies/landing/chain-health?dialer=transit-plain&url={LANDING_URL}&{param}={CHAIN_URL}&expected=200&timeout=1000"
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let members = body["members"].as_array().unwrap();
+        assert_eq!(members[0]["verdict"], "reached", "{param}: {body}");
+        assert_eq!(members[1]["verdict"], "failed", "{param}: {body}");
+        assert_eq!(
+            *relayed_targets.lock().unwrap(),
+            vec![("probe.example".to_string(), 80)]
+        );
+    }
+
+    // 3. Self-targeted `url` without any `chain-url` falls back to `www.gstatic.com:443` with zero self-dials.
+    relayed_targets.lock().unwrap().clear();
+    let resp = delay_req(
+        create_router(Arc::clone(&state)),
+        format!(
+            "/proxies/landing/chain-health?dialer=transit-single&url={LANDING_URL}&expected=200&timeout=300"
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        *relayed_targets.lock().unwrap(),
+        vec![("www.gstatic.com".to_string(), 443)]
+    );
 }
 
 #[tokio::test]

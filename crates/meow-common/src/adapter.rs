@@ -292,6 +292,12 @@ pub trait ProxyAdapter: Send + Sync {
     fn has_configured_dialer(&self) -> bool {
         false
     }
+    /// For an outbound configured with a `dialer-proxy`, the immediate front
+    /// proxy or group as the live registry resolves it (`None` for unchained
+    /// outbounds, groups, or an unresolvable front).
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        None
+    }
     /// The network an injected dialer's hop to the server takes for a
     /// flow over `flow`, which a group front may pick for differently (a
     /// load-balance front picks a UDP hop among its UDP-capable members).
@@ -463,6 +469,11 @@ pub trait Proxy: ProxyAdapter {
 
     /// Group health-check URL exposed by the mihomo API.
     fn test_url(&self) -> Option<&str> {
+        None
+    }
+
+    /// Group chain-probe URL override (`proxy-groups[].chain-url`).
+    fn chain_url(&self) -> Option<&str> {
         None
     }
 

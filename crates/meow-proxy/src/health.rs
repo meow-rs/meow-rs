@@ -594,10 +594,15 @@ pub struct SweptMember {
 ///
 /// A failed check is recorded in the logbook (`dialer-proxy.check`), and
 /// so is the next passing health check of that outbound.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one sweep spec across members; a struct would only rename the same arguments"
+)]
 pub async fn sweep_members(
     members: Vec<(String, Arc<dyn Proxy>)>,
     fronts: &[Arc<dyn Proxy>],
     url: &str,
+    chain_url: Option<&str>,
     expected: Option<&str>,
     timeout: Duration,
     concurrency: usize,
@@ -610,7 +615,9 @@ pub async fn sweep_members(
     let sweeps: Vec<_> = members
         .into_iter()
         .map(|(name, proxy)| {
-            sweep_member(name, proxy, fronts, url, expected, timeout, hold, unified)
+            sweep_member(
+                name, proxy, fronts, url, chain_url, expected, timeout, hold, unified,
+            )
         })
         .collect();
     futures::stream::iter(sweeps)
@@ -629,11 +636,37 @@ async fn sweep_member(
     proxy: Arc<dyn Proxy>,
     fronts: &[Arc<dyn Proxy>],
     url: &str,
+    chain_url: Option<&str>,
     expected: Option<&str>,
     timeout: Duration,
     hold: Duration,
     unified: bool,
 ) -> SweptMember {
+    // Resolve chain-probe URL before the initial dial on chained outbounds so
+    // landing self-dial isolation neither drops the probe nor records a false
+    // passive strike against the chosen front member; single-hop members keep
+    // `(url, expected)` verbatim.
+    let known_front = chain_of(fronts, &name);
+    let resolved_front = proxy.dialer_front().and_then(active_chain_front);
+    let pre_target = known_front
+        .as_ref()
+        .map(|(_, target)| target.clone())
+        .or_else(|| {
+            proxy
+                .has_configured_dialer()
+                .then(|| ChainTarget::from_server_addr(proxy.addr()))
+                .flatten()
+        });
+    let pre_chain_url = chain_url
+        .or_else(|| known_front.and_then(|(front, _)| front.chain_url()))
+        .or_else(|| resolved_front.as_deref().and_then(Proxy::chain_url));
+    let (step1_url, step1_expected) = match &pre_target {
+        Some(target) => {
+            let (u, e, _) = resolve_chain_probe_url(url, pre_chain_url, expected, target);
+            (u, e)
+        }
+        None => (url, expected),
+    };
     let (result, front_pick) = {
         let _permit = global_delay_probe_limiter()
             .acquire()
@@ -641,8 +674,8 @@ async fn sweep_member(
             .expect("global delay probe semaphore is never closed");
         crate::group::watch_member_dial(url_test_with(
             proxy.as_ref(),
-            url,
-            expected,
+            step1_url,
+            step1_expected,
             timeout,
             unified,
         ))
@@ -654,16 +687,22 @@ async fn sweep_member(
             let reason = url_test_reason(&error);
             match chain_of(fronts, &name) {
                 Some((front, target)) => {
+                    let round_chain_url = chain_url.or_else(|| front.chain_url());
+                    let (round_url, round_expected, _) =
+                        resolve_chain_probe_url(url, round_chain_url, expected, &target);
+                    let tried = (step1_url == round_url && step1_expected == round_expected)
+                        .then(|| front_pick.as_ref().map(|member| (member.name(), reason)))
+                        .flatten();
                     let round = ChainRound {
                         group: front,
                         target: &target,
                         owner: &proxy,
-                        url,
-                        expected,
+                        url: round_url,
+                        expected: round_expected,
                         timeout,
                         hold,
                         unified,
-                        tried: front_pick.as_ref().map(|member| (member.name(), reason)),
+                        tried,
                     };
                     check_chain(&round, &name, reason).await
                 }
@@ -692,6 +731,20 @@ fn chain_of<'a>(
             .find(|(_, owners)| owners.iter().any(|o| o == owner))?;
         Some((front, target))
     })
+}
+
+fn active_chain_front(mut front: Arc<dyn Proxy>) -> Option<Arc<dyn Proxy>> {
+    for _ in 0..crate::dialer::MAX_DIALER_CHAIN_DEPTH {
+        if front.chain_health().is_some() {
+            return Some(front);
+        }
+        let selected = front.current()?;
+        front = front
+            .member_proxies()?
+            .into_iter()
+            .find(|m| m.name() == selected)?;
+    }
+    None
 }
 
 /// [`sweep_members`]' chain check of `owner`, whose health check failed
@@ -798,19 +851,33 @@ pub async fn diagnose_chain(
     owner: &Arc<dyn Proxy>,
     members: &[Arc<dyn Proxy>],
     url: &str,
+    chain_url: Option<&str>,
     expected: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<MemberDiagnosis>, ChainDiagnosisError> {
     if owner.member_proxies().is_some() {
         return Err(ChainDiagnosisError::Group);
     }
-    if ChainTarget::from_server_addr(owner.addr()).is_none() {
+    let Some(target) = ChainTarget::from_server_addr(owner.addr()) else {
         return Err(ChainDiagnosisError::NoServer);
-    }
+    };
+    let (chain_probe_url, chain_expected, _) =
+        resolve_chain_probe_url(url, chain_url, expected, &target);
     let unified = unified_delay();
     let probes: Vec<_> = members
         .iter()
-        .map(|member| diagnose_member(owner, member, url, expected, timeout, unified))
+        .map(|member| {
+            diagnose_member(
+                owner,
+                member,
+                url,
+                expected,
+                chain_probe_url,
+                chain_expected,
+                timeout,
+                unified,
+            )
+        })
         .collect();
     let mut found: Vec<MemberDiagnosis> = futures::stream::iter(probes)
         .buffered(GROUP_DELAY_CONCURRENCY)
@@ -838,11 +905,17 @@ pub async fn diagnose_chain(
 
 /// [`diagnose_chain`] for one member. A member that fails the chain is
 /// [`ChainDiagnosis::Failed`] until the caller sees whether any reached.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-hop and two-hop probe specs stay explicit without an ephemeral struct"
+)]
 async fn diagnose_member(
     owner: &Arc<dyn Proxy>,
     member: &Arc<dyn Proxy>,
-    url: &str,
-    expected: Option<&str>,
+    alone_url: &str,
+    alone_expected: Option<&str>,
+    chain_url: &str,
+    chain_expected: Option<&str>,
     timeout: Duration,
     unified: bool,
 ) -> Result<MemberDiagnosis, ChainDiagnosisError> {
@@ -862,8 +935,8 @@ async fn diagnose_member(
     }
     let probe = ChainProbe::new(member, owner);
     let (chain, alone) = tokio::join!(
-        limited_url_test(&probe, url, expected, timeout, unified),
-        limited_url_test(member.as_ref(), url, expected, timeout, unified),
+        limited_url_test(&probe, chain_url, chain_expected, timeout, unified),
+        limited_url_test(member.as_ref(), alone_url, alone_expected, timeout, unified),
     );
     if probe.unsupported.load(Ordering::Relaxed) {
         return Err(ChainDiagnosisError::Unsupported);
@@ -2030,6 +2103,7 @@ mod tests {
                 std::slice::from_ref(fast),
                 URL,
                 None,
+                None,
                 Duration::from_secs(5),
                 4,
                 Duration::from_secs(600),
@@ -2165,6 +2239,162 @@ mod tests {
             assert!(!member.alive());
             assert_eq!(audited.dials(), 1);
         }
+
+        #[tokio::test]
+        async fn sweep_members_decouples_self_targeted_url_on_chained_outbound_without_touching_single_hop(
+        ) {
+            use crate::group::test_support::{registry_of, ChainedProxy};
+            const LANDING_URL: &str = "http://203.0.113.10:18999/";
+
+            let audited =
+                StreamProxy::auditing_with_200_on_port("SG-01", "198.51.100.1:443", 23302, 18999);
+            audited.set_delay(10);
+            let clean = StreamProxy::with_200_on_port("HK-01", "198.51.100.2:443", 18999);
+            clean.set_delay(20);
+            let fast: Arc<dyn Proxy> = Arc::new(
+                crate::group::urltest::UrlTestGroup::new(
+                    "transit-pool",
+                    vec![Arc::clone(&audited) as _, Arc::clone(&clean) as _],
+                    0,
+                )
+                .with_runtime_options(LANDING_URL.to_string(), "200".to_string(), None)
+                .with_chain_url(Some(URL.to_string())),
+            );
+            let registry = registry_of(&[&fast]);
+
+            let transit_swept = sweep_members(
+                vec![
+                    ("SG-01".to_string(), Arc::clone(&audited) as _),
+                    ("HK-01".to_string(), Arc::clone(&clean) as _),
+                ],
+                std::slice::from_ref(&fast),
+                LANDING_URL,
+                Some(URL),
+                Some("200"),
+                Duration::from_secs(5),
+                2,
+                Duration::from_secs(600),
+            )
+            .await;
+            assert!(
+                transit_swept.iter().all(|m| m.delay > 0),
+                "{transit_swept:?}"
+            );
+
+            let landing = ChainedProxy::self_isolated(
+                "landing-ss",
+                "203.0.113.10:23302",
+                "transit-pool",
+                &registry,
+            );
+            let landing_dyn: Arc<dyn Proxy> = Arc::clone(&landing) as _;
+            let outer_swept = sweep_members(
+                vec![("landing-ss".to_string(), Arc::clone(&landing_dyn))],
+                std::slice::from_ref(&fast),
+                LANDING_URL,
+                None,
+                Some("200"),
+                Duration::from_secs(5),
+                1,
+                Duration::from_secs(600),
+            )
+            .await;
+            assert!(outer_swept[0].delay > 0, "{outer_swept:?}");
+            assert!(landing_dyn.alive());
+            assert!(blocked(&fast, &landing_dyn, "SG-01"));
+            assert!(!blocked(&fast, &landing_dyn, "HK-01"));
+            assert_eq!(
+                landing.dialed_targets(),
+                vec![
+                    ("probe.example".to_string(), 80),
+                    ("probe.example".to_string(), 80),
+                ]
+            );
+
+            let fast_no_chain_url: Arc<dyn Proxy> =
+                Arc::new(crate::group::urltest::UrlTestGroup::new(
+                    "transit-auto",
+                    vec![Arc::clone(&clean) as _],
+                    0,
+                ));
+            let auto_registry = registry_of(&[&fast_no_chain_url]);
+            let auto_landing = ChainedProxy::self_isolated(
+                "landing-auto",
+                "203.0.113.10:23302",
+                "transit-auto",
+                &auto_registry,
+            );
+            let auto_dyn: Arc<dyn Proxy> = Arc::clone(&auto_landing) as _;
+            let _ = sweep_members(
+                vec![("landing-auto".to_string(), auto_dyn)],
+                std::slice::from_ref(&fast_no_chain_url),
+                LANDING_URL,
+                None,
+                Some("200"),
+                Duration::from_millis(300),
+                1,
+                Duration::from_secs(600),
+            )
+            .await;
+            assert!(
+                auto_landing
+                    .dialed_targets()
+                    .iter()
+                    .all(|(h, p)| h == "www.gstatic.com" && *p == 443),
+                "unexpected targets: {:?}",
+                auto_landing.dialed_targets()
+            );
+        }
+
+        #[tokio::test]
+        async fn sweep_members_inherits_chain_url_through_selector_front_on_cold_sweep() {
+            use crate::group::test_support::{registry_of, ChainedProxy};
+            const LANDING_URL: &str = "http://203.0.113.10:18999/";
+
+            let clean = StreamProxy::with_200_on_port("HK-01", "198.51.100.2:443", 18999);
+            clean.set_delay(20);
+            let transit_pool: Arc<dyn Proxy> = Arc::new(
+                crate::group::urltest::UrlTestGroup::new(
+                    "transit-pool",
+                    vec![Arc::clone(&clean) as _],
+                    0,
+                )
+                .with_chain_url(Some(URL.to_string())),
+            );
+            let manual_front: Arc<dyn Proxy> =
+                Arc::new(crate::group::selector::SelectorGroup::new(
+                    "manual-front",
+                    vec![Arc::clone(&transit_pool)],
+                ));
+            let registry = registry_of(&[&transit_pool, &manual_front]);
+            let landing = ChainedProxy::self_isolated(
+                "landing-indirect",
+                "203.0.113.10:23302",
+                "manual-front",
+                &registry,
+            );
+            let landing_dyn: Arc<dyn Proxy> = Arc::clone(&landing) as _;
+
+            let swept = sweep_members(
+                vec![("landing-indirect".to_string(), Arc::clone(&landing_dyn))],
+                std::slice::from_ref(&transit_pool),
+                LANDING_URL,
+                None,
+                Some("404"),
+                Duration::from_secs(5),
+                1,
+                Duration::from_secs(600),
+            )
+            .await;
+            assert!(swept[0].delay > 0, "{swept:?}");
+            assert!(landing_dyn.alive());
+            assert_eq!(clean.dials(), 1);
+            assert_eq!(
+                landing.dialed_targets(),
+                vec![("probe.example".to_string(), 80)],
+            );
+            assert!(!blocked(&transit_pool, &landing_dyn, "HK-01"));
+        }
     }
 
     mod diagnose {
@@ -2182,7 +2412,7 @@ mod tests {
             owner: &Arc<dyn Proxy>,
             members: &[Arc<dyn Proxy>],
         ) -> Result<Vec<MemberDiagnosis>, ChainDiagnosisError> {
-            diagnose_chain(owner, members, URL, None, Duration::from_millis(300)).await
+            diagnose_chain(owner, members, URL, None, None, Duration::from_millis(300)).await
         }
 
         /// Each member gets its own verdict, in the group's order: the
@@ -2412,6 +2642,72 @@ mod tests {
                     &v4_target,
                 ),
                 ("http://203.0.113.10:18999/", Some("200"), false)
+            );
+        }
+
+        #[tokio::test]
+        async fn diagnose_chain_decouples_two_hop_probe_from_self_targeted_url() {
+            const LANDING_URL: &str = "http://203.0.113.10:18999/";
+            let owner = StreamProxy::self_isolated("landing-ss", "203.0.113.10:23302");
+            let owner_dyn: Arc<dyn Proxy> = Arc::clone(&owner) as _;
+            let clean = StreamProxy::with_200_on_port("HK-01", "198.51.100.1:443", 18999);
+            let audited =
+                StreamProxy::auditing_with_200_on_port("SG-01", "198.51.100.2:443", 23302, 18999);
+            let members: Vec<Arc<dyn Proxy>> = vec![clean, audited];
+
+            let found = diagnose_chain(
+                &owner_dyn,
+                &members,
+                LANDING_URL,
+                Some(URL),
+                Some("200"),
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    found[0].diagnosis,
+                    ChainDiagnosis::Reached {
+                        delay: 1..,
+                        member_delay: Some(1..),
+                    }
+                ),
+                "{found:?}"
+            );
+            assert!(
+                matches!(
+                    found[1].diagnosis,
+                    ChainDiagnosis::Failed {
+                        member_delay: 1..,
+                        reason: CLOSED_BEFORE_REPLY,
+                    }
+                ),
+                "{found:?}"
+            );
+            assert_eq!(
+                owner.relayed_targets(),
+                vec![
+                    ("probe.example".to_string(), 80),
+                    ("probe.example".to_string(), 80),
+                ],
+            );
+
+            let owner_auto = StreamProxy::self_isolated("landing-auto", "203.0.113.10:23302");
+            let owner_auto_dyn: Arc<dyn Proxy> = Arc::clone(&owner_auto) as _;
+            let _ = diagnose_chain(
+                &owner_auto_dyn,
+                &members[..1],
+                LANDING_URL,
+                None,
+                Some("200"),
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                owner_auto.relayed_targets(),
+                vec![("www.gstatic.com".to_string(), 443)],
             );
         }
     }

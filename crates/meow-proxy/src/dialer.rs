@@ -206,6 +206,10 @@ pub trait TcpDialer: Send + Sync {
     /// `ProxyAdapter::dialer_hop`): `Tcp` as [`Self::dial`] dials,
     /// `Udp` as [`Self::dial_udp_conn`] does. `None` for a dialer that
     /// dials itself, and for a pick that sends nothing.
+    fn front_proxy(&self) -> Option<Arc<dyn Proxy>> {
+        None
+    }
+
     fn front_hop(&self, _host: &str, _port: u16, _network: Network) -> Option<Arc<dyn Proxy>> {
         None
     }
@@ -1654,6 +1658,10 @@ impl TcpDialer for ProxyDialer {
         true
     }
 
+    fn front_proxy(&self) -> Option<Arc<dyn Proxy>> {
+        Some(Arc::clone(&self.proxy))
+    }
+
     fn front_hop(&self, host: &str, port: u16, network: Network) -> Option<Arc<dyn Proxy>> {
         front_hop_carrier(&self.proxy, &front_hop_metadata(host, port, network))
     }
@@ -2218,6 +2226,10 @@ impl TcpDialer for NamedProxyDialer {
 
     fn is_proxy(&self) -> bool {
         true
+    }
+
+    fn front_proxy(&self) -> Option<Arc<dyn Proxy>> {
+        self.target.resolve()
     }
 
     fn front_hop(&self, host: &str, port: u16, network: Network) -> Option<Arc<dyn Proxy>> {

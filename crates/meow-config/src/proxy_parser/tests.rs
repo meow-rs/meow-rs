@@ -4502,8 +4502,28 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
             interval: Some(60),
             ..Default::default()
         };
-        parse_proxy_group(&valid, &direct_reject(), &[], &Default::default())
+        let built_group = parse_proxy_group(&valid, &direct_reject(), &[], &Default::default())
             .expect("valid chain-url must parse");
+        assert_eq!(
+            built_group.chain_url(),
+            Some("http://probe.example/generate_204")
+        );
+        assert_eq!(
+            ChainedProxy::new(Arc::clone(&built_group)).chain_url(),
+            Some("http://probe.example/generate_204")
+        );
+        let without_chain_url = crate::raw::RawProxyGroup {
+            chain_url: None,
+            ..valid.clone()
+        };
+        let default_group = parse_proxy_group(
+            &without_chain_url,
+            &direct_reject(),
+            &[],
+            &Default::default(),
+        )
+        .expect("group without chain-url must parse");
+        assert_eq!(default_group.chain_url(), None);
         let specs = crate::extract_health_check_specs(std::slice::from_ref(&valid));
         assert_eq!(specs.len(), 1);
         assert_eq!(

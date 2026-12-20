@@ -232,6 +232,13 @@ impl ProxyAdapter for WrappedProxy {
         self.hop.is_some()
     }
 
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        match &self.hop {
+            Some(hop) => hop.dialer.front_proxy(),
+            None => self.adapter.dialer_front(),
+        }
+    }
+
     /// Transparent like every other leaf signal here — a wrapped
     /// `type: rematch` leaf must still report its action to the
     /// match-time probe or it reads as an ordinary dialable target
@@ -376,6 +383,10 @@ impl ProxyAdapter for ChainedProxy {
         self.inner.has_configured_dialer()
     }
 
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        self.inner.dialer_front()
+    }
+
     fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
         self.inner.dialer_hop_network(flow)
     }
@@ -454,6 +465,10 @@ impl Proxy for ChainedProxy {
 
     fn test_url(&self) -> Option<&str> {
         self.inner.test_url()
+    }
+
+    fn chain_url(&self) -> Option<&str> {
+        self.inner.chain_url()
     }
 
     fn expected_status(&self) -> Option<&str> {

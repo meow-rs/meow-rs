@@ -162,6 +162,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             members,
             &fronts,
             &spec.url,
+            spec.chain_url.as_deref(),
             expected_status,
             PROBE_TIMEOUT,
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
@@ -1103,10 +1104,53 @@ mod tests {
         }
     }
 
+    struct StreamAsProxyConn<S>(S);
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StreamAsProxyConn<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StreamAsProxyConn<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync>
+        meow_common::ProxyConn for StreamAsProxyConn<S>
+    {
+    }
+
     struct SelfIsolatedLandingMock {
         name: String,
         server_ip: &'static str,
+        port: u16,
         addr: String,
+        dialer: Option<meow_proxy::dialer::NamedProxyDialer>,
         health: meow_common::ProxyHealth,
         relayed_targets: parking_lot::Mutex<Vec<(String, u16)>>,
         self_dial_hits: std::sync::atomic::AtomicUsize,
@@ -1117,7 +1161,32 @@ mod tests {
             std::sync::Arc::new(Self {
                 name: name.to_string(),
                 server_ip,
+                port,
                 addr: format!("{server_ip}:{port}"),
+                dialer: None,
+                health: meow_common::ProxyHealth::new(),
+                relayed_targets: parking_lot::Mutex::new(Vec::new()),
+                self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn chained(
+            name: &str,
+            server_ip: &'static str,
+            port: u16,
+            dialer_name: &str,
+            registry: &meow_proxy::dialer::ProxyRegistry,
+        ) -> std::sync::Arc<Self> {
+            let dialer = meow_proxy::dialer::NamedProxyDialer::new(
+                meow_proxy::dialer::DialerTarget::new(dialer_name, registry),
+            )
+            .owned_by(name);
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                server_ip,
+                port,
+                addr: format!("{server_ip}:{port}"),
+                dialer: Some(dialer),
                 health: meow_common::ProxyHealth::new(),
                 relayed_targets: parking_lot::Mutex::new(Vec::new()),
                 self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
@@ -1152,11 +1221,30 @@ mod tests {
             false
         }
 
+        fn has_configured_dialer(&self) -> bool {
+            self.dialer.is_some()
+        }
+
+        fn dialer_front(&self) -> Option<std::sync::Arc<dyn Proxy>> {
+            self.dialer
+                .as_ref()
+                .and_then(meow_proxy::dialer::TcpDialer::front_proxy)
+        }
+
         async fn dial_tcp(
             &self,
-            _metadata: &Metadata,
+            metadata: &Metadata,
         ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
-            Err(meow_common::MeowError::Proxy("direct dial unused".into()))
+            use meow_proxy::dialer::TcpDialer as _;
+            let Some(dialer) = &self.dialer else {
+                return Err(meow_common::MeowError::Proxy("direct dial unused".into()));
+            };
+            let stream = dialer
+                .dial(self.server_ip, self.port, metadata.is_internal())
+                .await
+                .map_err(|e| meow_common::MeowError::Proxy(e.to_string()))?;
+            self.connect_over(Box::new(StreamAsProxyConn(stream)), metadata)
+                .await
         }
 
         async fn connect_over(
@@ -1320,6 +1408,138 @@ mod tests {
 
         assert_eq!(landing.self_dial_hits(), 0);
         let chain_health = group.chain_health().unwrap();
+        assert!(chain_health.is_blocked(&target, "jp-01"));
+        assert!(!chain_health.is_blocked(&target, "us-01"));
+        assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_group_sweep_decouples_chained_landing_member_from_self_targeted_url() {
+        let tunnel = stub_tunnel();
+        let jp_audited = TransitHopMock::auditing("jp-01", 23302);
+        jp_audited.health.record_delay(10);
+        let us_clean = TransitHopMock::clean("us-01");
+        us_clean.health.record_delay(20);
+
+        let transit_group = std::sync::Arc::new(
+            meow_proxy::group::urltest::UrlTestGroup::new(
+                "transit-pool",
+                vec![
+                    std::sync::Arc::clone(&jp_audited) as std::sync::Arc<dyn Proxy>,
+                    std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>,
+                ],
+                0,
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let chained_landing = SelfIsolatedLandingMock::chained(
+            "landing-ss",
+            "203.0.113.10",
+            23302,
+            "transit-pool",
+            &registry,
+        );
+        let chained_landing_dyn: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::<SelfIsolatedLandingMock>::clone(&chained_landing);
+        let wrapper_inner = SelfIsolatedLandingMock::new("landing-wrap", "203.0.113.10", 23302);
+        let clean_front = std::sync::Arc::new(
+            meow_proxy::group::urltest::UrlTestGroup::new(
+                "clean-front",
+                vec![std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>],
+                0,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+        let wrapper_landing: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::new(meow_proxy::DialerProxyAdapter::new(
+                std::sync::Arc::clone(&wrapper_inner) as std::sync::Arc<dyn Proxy>,
+                meow_proxy::dialer::DialerTarget::new("clean-front", &registry),
+            ));
+        let outer_group = std::sync::Arc::new(
+            meow_proxy::group::fallback::FallbackGroup::new(
+                "landing-pool",
+                vec![
+                    std::sync::Arc::clone(&chained_landing_dyn),
+                    std::sync::Arc::clone(&wrapper_landing),
+                ],
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            ),
+        );
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "jp-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&jp_audited),
+        );
+        proxies.insert(
+            "us-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&us_clean),
+        );
+        proxies.insert(
+            "landing-ss".into(),
+            std::sync::Arc::clone(&chained_landing_dyn),
+        );
+        proxies.insert(
+            "landing-wrap".into(),
+            std::sync::Arc::clone(&wrapper_landing),
+        );
+        proxies.insert(
+            "transit-pool".into(),
+            std::sync::Arc::<meow_proxy::group::urltest::UrlTestGroup>::clone(&transit_group),
+        );
+        proxies.insert(
+            "clean-front".into(),
+            std::sync::Arc::<meow_proxy::group::urltest::UrlTestGroup>::clone(&clean_front),
+        );
+        proxies.insert(
+            "landing-pool".into(),
+            std::sync::Arc::<meow_proxy::group::fallback::FallbackGroup>::clone(&outer_group),
+        );
+        registry.publish(std::sync::Arc::new(proxies.clone()));
+        tunnel.update_proxies(proxies, registry);
+
+        let outer_spec = HealthCheckSpec {
+            group_name: "landing-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: None,
+            interval_secs: 60,
+            lazy: false,
+        };
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            outer_spec,
+        ));
+        until(Duration::from_secs(5), || {
+            chained_landing_dyn.last_delay() >= 1 && wrapper_landing.last_delay() >= 1
+        })
+        .await;
+        task.abort();
+
+        assert!(chained_landing_dyn.alive());
+        assert!(wrapper_landing.alive());
+        assert_eq!(chained_landing.self_dial_hits(), 0);
+        assert_eq!(wrapper_inner.self_dial_hits(), 0);
+        assert_eq!(
+            chained_landing.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        assert_eq!(
+            wrapper_inner.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        let target = meow_common::ChainTarget::from_server_addr(chained_landing.addr()).unwrap();
+        let chain_health = transit_group.chain_health().unwrap();
         assert!(chain_health.is_blocked(&target, "jp-01"));
         assert!(!chain_health.is_blocked(&target, "us-01"));
         assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
