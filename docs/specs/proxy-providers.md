@@ -49,7 +49,7 @@ In scope:
 5. Proxy group `use:` field — reference one or more providers by name;
    proxies from those providers are merged into the group's proxy list
    at startup and re-merged on each provider refresh.
-6. Proxy group `include-all:` / `include-all-proxies:` — boolean;
+6. Proxy group `include-all:` / `include-all-providers:` — boolean;
    when true, the group includes proxies from ALL defined providers
    (plus any explicit `proxies:` list).
 7. Proxy group `filter:` and `exclude-filter:` — regex applied to
@@ -108,8 +108,7 @@ proxy-providers:
       enable: true
       url: https://www.gstatic.com/generate_204
       interval: 300      # seconds between health-check sweeps
-      lazy: true         # upstream: skip sweeps while the provider is idle;
-                         # NOT honoured here (warns at load)
+      lazy: true         # skip idle ticks after the initial sweep
       expected-status: 204  # HTTP status code that counts as healthy
     override:            # optional; applied to every proxy in this provider
       skip-cert-verify: true
@@ -160,7 +159,7 @@ proxy-groups:
 | `health-check.url` | string | no | `""` | URL used for reachability probes, stored trimmed (upstream `strings.TrimSpace`s it in `execute()`/`registerHealthCheckTask`) — no gstatic default. Empty, whitespace-only or absent means **no probes**: upstream's `NewHealthCheck` zeroes the interval on an empty url, so no sweep runs and the manual endpoint skips too (204). `enable: true` with no url additionally logs a `warn!` naming the provider. |
 | `health-check.interval` | integer | no | `300` | Health-check sweep interval in seconds, run by the refresh supervisor; `0` maps to the default `300`, never to "every tick" (mihomo). Applies only when `enable` and a non-empty `url` both hold. |
 | `health-check.timeout` | integer | no | `5000` | Per-probe timeout in milliseconds; `0` maps to `5000` like an absent value (mihomo `NewHealthCheck`), never to a 1 ms dead probe. |
-| `health-check.lazy` | bool | no | `false` | Upstream (schema default `true`) *skips* a sweep when the provider saw no traffic during the last interval — idle providers stay quiet. **Not honoured**: meow tracks no per-provider last-touch, so sweeps run every interval regardless (same precedent as group `lazy` — #555, ADR-0002); an explicit `lazy: true` logs a `warn!` naming the provider. |
+| `health-check.lazy` | bool | no | `false` | Set to `true` to skip periodic sweeps unless a group used this provider less than one interval ago. Startup and member replacement always trigger a check when enabled with a URL. |
 | `health-check.expected-status` | integer or string | no | any 2xx | HTTP status that counts as healthy: a bare code (`204`), codes and ranges separated by `,` or `/` (`"200-299"`, `"200/204"`), or `*` for any. Validated at load whenever the block is present — a bad spec fails the provider even with `enable: false` (upstream `NewUnsignedRanges` runs before `Enable` is read). |
 | `override` | map | no | `{}` | Key-value overrides applied to every proxy. See §Override. |
 | `filter` | string | no | `""` | Regex. Include only proxies whose `name` matches. Empty = include all. |
@@ -451,7 +450,7 @@ impl ProxyProvider {
 }
 ```
 
-Step 6 is intentionally passive — groups hold `Arc<ProxyProvider>` and
+Step 6 is intentionally passive — groups hold live provider slots and
 read on each dial (or on URLTest/Fallback health-check sweep). Nothing
 pushes the new list to groups; the only notification lives inside the
 provider — a `members_changed` `Notify` signalled on each commit, which
@@ -465,35 +464,21 @@ longer in the provider's list.** Document this with a comment.
 
 ### Health-check task
 
-```rust
-async fn health_check_loop(provider: Arc<ProxyProvider>) {
-    let mut ticker = tokio::time::interval(health_check_interval);
-    loop {
-        // As shipped (mihomo `setProxies` → `go hc.check()` parity): the
-        // wait also listens on the provider's member-commit Notify, so a
-        // payload landing mid-interval is probed on arrival instead of
-        // one interval late. `lazy` is not honoured — upstream skips a
-        // tick when the provider saw no traffic during the last interval,
-        // and meow tracks no per-provider last-touch (same precedent as
-        // group `lazy` — #555, ADR-0002); an explicit `lazy: true` warns
-        // at load.
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = provider.members_changed().notified() => {}
-        }
-        if provider.proxies.is_empty() || hc.url.is_empty() {
-            continue; // upstream check()/execute() skip both cases
-        }
-        probe_all_proxies(&provider).await;
-    }
-}
+The first sweep runs immediately. A pending notification for the initial
+population counts as that sweep. Replacing members wakes the loop even
+when the provider is idle, without restarting the periodic clock.
 
-async fn probe_all_proxies(provider: &ProxyProvider) {
-    let proxies = provider.proxies.read().await.clone();
-    // spawn one probe per proxy, bounded concurrency (max 10 concurrent)
-    // update provider.health on each result
-}
-```
+On each periodic tick, an eager provider probes all members. A lazy
+provider does so only if its last use was **less than** one interval ago.
+A provider with no recorded use skips the tick.
+
+A real TCP or UDP dial through `select`, `url-test`, `fallback` or
+`load-balance` records use before choosing a member. This covers every
+provider attached via `use`, `include-all` or `include-all-providers`,
+even if a group filter hides all of that provider's members. Filtered
+views share the source provider's timestamp. Listing members, querying
+the selection, internal probes and housekeeping leave it unchanged.
+This keeps nested groups from sustaining each other's checks.
 
 A sweep exists only where upstream's `auto()` says so — `enable` **and**
 a non-empty `url`. The rest of the block (`url`, `timeout`,
@@ -600,7 +585,8 @@ handlers access providers through `State<Arc<AppState>>` as today.
 | 6 | HTTP fetch failure at startup — upstream skips provider silently | B | We warn-once with the URL and error; matching the rule-provider "best-effort keep running" pattern but with a visible warn. No hard-error at startup because the cache path may still satisfy the load. |
 | 7 | Duplicate proxy name across providers — upstream last-write-wins silently | B | We warn-once per collision naming both source providers and the winning entry. Config-file order (`proxy-providers:` key order) is the deterministic iteration order; last definition wins. Warn text: `"proxy name '<name>' is defined in both provider '<A>' and provider '<B>'; using the entry from '<B>' (later in config). Rename one to disambiguate."` Once per collision per load; new collisions introduced by a refresh also warn. |
 | 8 | `RULE-SET` inside a rule-provider payload — upstream parses it and resolves the name lazily through `tunnel.RuleProviders()` at match time (a payload may reference a provider declared later; references may even cycle — the recursion just never matches) | B | We resolve eagerly against the scoped provider map, so a payload `RULE-SET` fails "unknown rule-provider". Stricter, deliberately: payloads stay self-contained and cycles are impossible. |
-| 9 | `health-check.lazy` — upstream skips a sweep when the provider saw no traffic during the last interval (schema default `true`, `lastTouch` gating) | B | We probe every interval regardless — meow tracks no per-provider last-touch (same precedent as group `lazy`, #555). An explicit `lazy: true` warns at load. |
+| 9 | Explicit `health-check.lazy` | Parity | As in mihomo, `true` gates periodic ticks on recent use and `false` keeps them eager. Startup and member replacement bypass the gate. |
+| 9a | Omitted `health-check.lazy` and internal dials | B | Keep the eager default (`false`, upstream `true`) for existing configurations. Exclude internal traffic even on nested dials to prevent probe feedback. |
 | 10 | Empty/absent `health-check.expected-status` — upstream means `*` (any status) | B | We mean 2xx, the shared `parse_expected` default every delay endpoint also uses. Changing it would flip group/delay semantics beyond this PR; recorded as a deliberate divergence. The API echo diverges with it: upstream reports `expectedStatus: "*"` (even for a provider with no block at all), we echo the configured string verbatim — `""` when unset or the block is absent. |
 | 11 | `expected-status` grammar — upstream also tolerates bracketed entries (`[200]`) and inverted bounds, and caps the list at 28 ranges | B | We reject brackets and inverted ranges (the stricter direction is safe there), but enforce no range cap — the divergence runs both ways: a 29+-entry list that upstream's `NewUnsignedRanges` rejects parses fine here, so not everything we accept is upstream-legal. |
 | 12 | A `use:`ing group's own health-check registration onto the provider — upstream `registerHealthCheckTask` lets a group's url/expected-status/filter/interval extend the provider's sweep set (and inherits `testUrl`/`expectedStatus` onto the group when unset) | B | Not implemented: group and provider sweeps are independent. Wiring the provider map into group parsing is out of scope. |

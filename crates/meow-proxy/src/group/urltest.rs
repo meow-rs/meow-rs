@@ -122,6 +122,13 @@ impl UrlTestGroup {
         self
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.usage.providers = providers;
+        self
+    }
+
     fn contains_name(&self, name: &str) -> bool {
         self.static_proxies.iter().any(|p| p.name() == name)
             || self.provider_slots.iter().any(|slot| {

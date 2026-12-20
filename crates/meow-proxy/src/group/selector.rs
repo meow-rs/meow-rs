@@ -12,6 +12,7 @@ pub struct SelectorGroup {
     name: SmolStr,
     static_proxies: Vec<Arc<dyn Proxy>>,
     provider_slots: Vec<ProviderSlot>,
+    provider_usage: Vec<Arc<super::ProviderUsage>>,
     /// Name of the currently selected proxy; `None` means use the first.
     /// (Upstream prefers a `COMPATIBLE` member as the initial default;
     /// we keep the simpler first-member default — COMPATIBLE dials like
@@ -29,6 +30,7 @@ impl SelectorGroup {
             name: SmolStr::from(name),
             static_proxies: proxies,
             provider_slots: Vec::new(),
+            provider_usage: Vec::new(),
             selected: RwLock::new(None),
             store: None,
             health: ProxyHealth::new(),
@@ -45,6 +47,7 @@ impl SelectorGroup {
             name: SmolStr::from(name),
             static_proxies: proxies,
             provider_slots: slots,
+            provider_usage: Vec::new(),
             selected: RwLock::new(None),
             store: None,
             health: ProxyHealth::new(),
@@ -70,6 +73,13 @@ impl SelectorGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.provider_usage = providers;
         self
     }
 
@@ -200,6 +210,7 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        super::touch_providers(&self.provider_usage, metadata);
         let proxy = self
             .selected_proxy()
             .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;
@@ -211,6 +222,7 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        super::touch_providers(&self.provider_usage, metadata);
         let lease_key = self as *const Self as usize;
         let proxy = super::udp_pick_with_lease(lease_key, || self.selected_proxy())
             .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;
@@ -219,6 +231,9 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
+        if touch {
+            super::touch_providers(&self.provider_usage, metadata);
+        }
         if metadata.network == meow_common::Network::Udp && touch {
             let lease_key = self as *const Self as usize;
             return super::udp_pick_with_lease(lease_key, || self.selected_proxy());

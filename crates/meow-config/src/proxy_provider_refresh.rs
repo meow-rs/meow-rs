@@ -283,7 +283,7 @@ async fn refresh_loop(
     }
 }
 
-/// Probe a provider's members every `interval_secs`, starting right away
+/// Probe on eligible periodic ticks, at startup
 /// (mihomo checks a provider on load) *and* whenever a payload commit
 /// lands between ticks (mihomo's `setProxies` fires `go hc.check()`).
 /// The provider and its `health-check` settings are re-read by name each
@@ -293,7 +293,9 @@ async fn health_check_loop(
     interval_secs: u64,
     registry: Weak<DashMap<String, Arc<ProxyProvider>>>,
 ) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    let interval = Duration::from_secs(interval_secs);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut startup = true;
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Resolve this iteration's generation *before* the wait: the
@@ -320,16 +322,20 @@ async fn health_check_loop(
         let Some(hc) = provider.health_check.as_ref() else {
             return;
         };
-        // Sleep until the next interval tick or the next member commit —
-        // a payload landing between ticks is probed on arrival, not an
-        // interval late (a commit made before this wait left a stored
-        // permit and fires the first `notified()` immediately). The
-        // generation parked on may swap out mid-sleep; the probe below
-        // still runs on it — harmless — and the next iteration rebinds.
+        // Prefer a stored commit permit over the unconditional startup
+        // sweep. Both describe the same initial population. Later commits
+        // still wake us immediately, independently of the periodic clock.
         tokio::select! {
-            _ = ticker.tick() => {}
+            biased;
             _ = provider.members_changed().notified() => {}
+            _ = std::future::ready(()), if startup => {}
+            _ = ticker.tick() => {
+                if provider.usage.as_ref().is_some_and(|usage| !usage.used_within(interval)) {
+                    continue;
+                }
+            }
         }
+        startup = false;
         let members: Vec<_> = provider
             .proxies()
             .into_iter()
@@ -757,5 +763,162 @@ mod tests {
                 "{name} must keep the block for the manual endpoint"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_lazy {
+    use super::*;
+    use crate::test_support::{Dial, ScriptedProxy, WarnCapture};
+    use meow_common::{ConnType, Metadata};
+
+    fn provider(name: &str, lazy: &str) -> Arc<ProxyProvider> {
+        let raw = serde_saphyr::from_str(&format!(
+            "type: inline
+payload: [{{name: node, type: direct}}]
+health-check:
+  enable: true
+  url: http://127.0.0.1/
+  interval: 10
+  {lazy}"
+        ))
+        .unwrap();
+        let p = Arc::new(
+            ProxyProvider::new(name, &raw, None, false, true, Default::default()).unwrap(),
+        );
+        *p.slot.write() = vec![ScriptedProxy::arc("node", Dial::Fail)];
+        p
+    }
+
+    fn sweeps(p: &ProxyProvider) -> usize {
+        p.proxies()[0].health().delay_history().len()
+    }
+
+    async fn step(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        // Allow the timer driver and the immediately failing probe to run.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    async fn start(p: &Arc<ProxyProvider>) -> Arc<DashMap<String, Arc<ProxyProvider>>> {
+        let registry = Arc::new(DashMap::new());
+        registry.insert(p.name.clone(), Arc::clone(p));
+        tokio::spawn(health_check_loop(
+            p.name.clone(),
+            10,
+            Arc::downgrade(&registry),
+        ));
+        step(0).await;
+        registry
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_until_replacement() {
+        let p = provider("p", "lazy: true");
+        let _registry = start(&p).await;
+        assert_eq!(sweeps(&p), 1);
+        step(2).await;
+        *p.slot.write() = vec![ScriptedProxy::arc("replacement", Dial::Fail)];
+        p.members_changed().notify_one();
+        step(0).await;
+        assert_eq!(sweeps(&p), 1, "replacement must run between ticks");
+        step(8).await;
+        step(10).await;
+        assert_eq!(sweeps(&p), 1, "idle ticks must skip");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stored_permit_and_eager_ticks() {
+        for lazy in ["", "lazy: false", "lazy: true"] {
+            let p = provider("p", lazy);
+            p.members_changed().notify_one();
+            let _registry = start(&p).await;
+            assert_eq!(sweeps(&p), 1, "single startup for {lazy}");
+            step(10).await;
+            step(10).await;
+            assert_eq!(sweeps(&p), if lazy == "lazy: true" { 1 } else { 3 });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn group_traffic_only_wakes_attached_providers_for_one_interval() {
+        for (kind, source) in [
+            ("select", "use: [p, q]"),
+            ("url-test", "use: [p, q]\nfilter: ^node$"),
+            ("fallback", "include-all: true\nexclude-filter: ^other$"),
+            (
+                "load-balance",
+                "include-all-providers: true\nfilter: ^node$",
+            ),
+        ] {
+            let p = provider("p", "lazy: true");
+            let q = provider("q", "lazy: true");
+            *q.slot.write() = vec![ScriptedProxy::arc("other", Dial::Fail)];
+            let providers =
+                HashMap::from([("p".into(), Arc::clone(&p)), ("q".into(), Arc::clone(&q))]);
+            let raw = serde_saphyr::from_str(&format!("name: g\ntype: {kind}\n{source}")).unwrap();
+            let group =
+                crate::proxy_parser::parse_proxy_group(&raw, &HashMap::new(), &[], &providers)
+                    .unwrap();
+            let _first = start(&p).await;
+            let _second = start(&q).await;
+            let counts = || (sweeps(&p), sweeps(&q));
+            step(5).await;
+            let _ = group.members();
+            let _ = group.unwrap_proxy(&Metadata::default(), false);
+            for meta in [
+                Metadata {
+                    internal: true,
+                    ..Default::default()
+                },
+                Metadata {
+                    conn_type: ConnType::Tunnel,
+                    ..Default::default()
+                },
+            ] {
+                let _ = group.dial_tcp(&meta).await;
+                let _ = group.unwrap_proxy(&meta, true);
+            }
+            step(5).await;
+            assert_eq!(counts(), (1, 1), "{kind} reads and internal traffic");
+            // Simulate a late tick. A use exactly one interval old has
+            // expired, even if no tick has observed it yet.
+            step(5).await;
+            let _ = group.unwrap_proxy(&Metadata::default(), true);
+            step(10).await;
+            assert_eq!(counts(), (1, 1), "{kind} expired use");
+
+            for udp in [false, true] {
+                step(5).await;
+                if udp {
+                    let _ = group
+                        .dial_udp(&Metadata {
+                            network: meow_common::Network::Udp,
+                            ..Default::default()
+                        })
+                        .await;
+                } else {
+                    let _ = group.dial_tcp(&Metadata::default()).await;
+                }
+                let before = counts();
+                step(5).await;
+                assert_eq!(counts(), (before.0 + 1, before.1 + 1), "{kind} udp={udp}");
+                step(10).await;
+                assert_eq!(counts(), (before.0 + 1, before.1 + 1), "{kind} idle");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_lazy_loads_without_warning_and_remains_boolean() {
+        assert!(serde_saphyr::from_str::<RawProxyProvider>(
+            "type: inline\nhealth-check: {lazy: [true]}"
+        )
+        .is_err());
+        let warnings = WarnCapture::start();
+        let p = provider("p", "lazy: true");
+        assert!(p.health_check.as_ref().unwrap().lazy);
+        let lines = warnings.take();
+        assert!(!lines.contains("lazy"), "{lines}");
     }
 }

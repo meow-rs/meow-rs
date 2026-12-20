@@ -103,6 +103,13 @@ impl FallbackGroup {
         self
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.usage.providers = providers;
+        self
+    }
+
     fn find_member(&self, name: &str) -> Option<Arc<dyn Proxy>> {
         for p in &self.static_proxies {
             if p.name() == name {
