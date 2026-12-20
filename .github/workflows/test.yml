@@ -224,7 +224,7 @@ jobs:
           # On a cache hit the staged binary is already in place — skip
           # the release-asset download entirely (GitHub CDN 504 shield).
           if [ ! -x "$RUNNER_TEMP/ci-peers/sing-box" ]; then
-            curl -fsSL -o /tmp/sing-box.tar.gz \
+            curl -fsSL --retry 3 --retry-delay 2 -o /tmp/sing-box.tar.gz \
               "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
             tar -xzf /tmp/sing-box.tar.gz -C /tmp
             mkdir -p "$RUNNER_TEMP/ci-peers"
@@ -247,7 +247,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -x "$RUNNER_TEMP/ci-peers/gost" ]; then
-            curl -fsSL -o /tmp/gost.tar.gz \
+            curl -fsSL --retry 3 --retry-delay 2 -o /tmp/gost.tar.gz \
               "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
             tar -xzf /tmp/gost.tar.gz -C /tmp gost
             mkdir -p "$RUNNER_TEMP/ci-peers"

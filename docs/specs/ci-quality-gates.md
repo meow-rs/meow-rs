@@ -125,6 +125,16 @@ fi
 aarch64 and x86_64 remain **hard-gated** (release fails if exceeded).
 No functional validation (no QEMU runner) for mipsel regardless of budget pass/fail.
 
+### 5. CI network-fetch isolation and async interop counter invariants
+
+1. **Registry & toolchain download retries (`build.yml`, `prepare-release.yml`, Docker E2E harnesses)**:
+   - Toolchain-container release legs (`matrix.toolchain != ''` in `.github/workflows/build.yml`) MUST pull `$TOOLCHAIN_IMAGE` explicitly in a bounded retry loop (`5` attempts, `10 s` backoff) before invoking `docker run --rm --pull=never ...`. Separating image pull from container execution ensures transient registry TCP resets (`read: connection reset by peer`) are retried without ever retrying genuine compile or packaging failures inside `toolchain_script`.
+   - Host-side `rustup toolchain install` and `rustup target add` calls in `.github/workflows/build.yml` and `.github/workflows/prepare-release.yml` MUST use the same `5`-attempt (`10 s` backoff) retry policy as `scripts/build-armv7-musl.sh`.
+   - Docker-backed shell suites (`tests/test_openwrt_apk.sh`, `tests/test_openwrt_docker.sh`, `tests/test_tproxy_docker.sh`), Rust Docker integration suites (`vless_interop_docker.rs`, `snell_server_docker_integration.rs`, `xray_server_docker_integration.rs`), and uncached peer tarball fetches in `.github/workflows/test.yml` MUST use bounded retries (`3` attempts) and surface pull diagnostics on terminal failure.
+2. **Pre-action counter snapshot invariant (`vless_interop_docker.rs`)**:
+   - Any test barrier waiting on an asynchronous server-side counter (such as `start_tls13_echo`'s `echo_handshakes` in `positive_tcp`) MUST snapshot `accepted_before` (`Ordering::Acquire`) **before** initiating `dial_tcp` / `TlsConnector::connect`, pair `Ordering::Release` on server-side `fetch_add`, and wait while `echo_handshakes.load(Ordering::Acquire) <= accepted_before`.
+   - Sampling `accepted_before` after `TlsConnector::connect` resolves is a check-after-event race: TLS 1.3 `connect` completes on the client as soon as its `Finished` flight is queued locally, so a prompt server task can already increment `echo_handshakes` before a post-connect snapshot and stall the barrier until timeout.
+
 ## Acceptance criteria
 
 1. `lint` job fails if any `cargo doc --workspace --no-deps` warning is raised
@@ -137,12 +147,20 @@ No functional validation (no QEMU runner) for mipsel regardless of budget pass/f
    on `v*` tag push; mipsel size overrun emits `::warning::` but does NOT fail
    the release job (soft gate, ADR-0007 §1).
 5. `cargo test --lib` is not changed or broken.
+6. Transient registry/rustup connection resets in `build.yml`, `prepare-release.yml`,
+   and Docker integration harnesses retry boundedly without masking build or test
+   failures, and `vless_interop_docker` handshake barriers succeed deterministically
+   even when the inner TLS 1.3 server finishes `accept()` before the client task
+   reaches the post-connect barrier.
 
 ## Implementation checklist (engineer-b handoff)
 
-- [ ] Add `cargo doc` step to the `lint` job in `.github/workflows/test.yml`.
-- [ ] Add `features` job to `.github/workflows/test.yml` with
+- [x] Add `cargo doc` step to the `lint` job in `.github/workflows/test.yml`.
+- [x] Add `features` job to `.github/workflows/test.yml` with
       `cargo hack --feature-powerset check` for the three crates.
-- [ ] Create `.github/workflows/coverage.yml` (nightly schedule + dispatch).
+- [x] Create `.github/workflows/coverage.yml` (nightly schedule + dispatch).
 - [ ] Add `mipsel-unknown-linux-musl` entry to the `release.yml` build matrix.
-- [ ] Verify all four changes pass on a test branch before merging.
+- [x] Isolate and retry container/toolchain downloads in `build.yml`,
+      `prepare-release.yml`, and Docker test harnesses (`--pull=never` on toolchain container run).
+- [x] Fix post-connect `echo_handshakes` snapshot race in `vless_interop_docker.rs`
+      and lock with a deterministic regression test.

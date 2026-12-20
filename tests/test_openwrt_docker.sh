@@ -147,8 +147,20 @@ echo "=== Building ipks ($OW_ARCH) ==="
 bash "$ROOT_DIR/openwrt/build-ipk.sh" meow --binary "$BINARY" --version 0.0.0-e2e --arch "$OW_ARCH" --outdir "$WORK" >/dev/null
 bash "$ROOT_DIR/openwrt/build-ipk.sh" luci --version 0.0.0-e2e --outdir "$WORK" >/dev/null
 
-echo "=== Pulling $IMAGE ==="
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull --platform "$PLAT" "$IMAGE" >/dev/null
+pull_image() {
+    local attempt
+    docker image inspect "${@: -1}" >/dev/null 2>&1 && return 0
+    for attempt in 1 2 3; do
+        docker pull "$@" >/dev/null && return 0
+        [ "$attempt" -lt 3 ] && sleep $((attempt * 2))
+    done
+    echo "FAIL: docker pull $* failed" >&2
+    return 1
+}
+
+echo "=== Pulling $IMAGE and alpine:3.20 ==="
+pull_image --platform "$PLAT" "$IMAGE"
+pull_image alpine:3.20
 
 echo "=== Networks ==="
 # Docker reserves .1 for the bridge gateway, so park it at .254 and use .1 for

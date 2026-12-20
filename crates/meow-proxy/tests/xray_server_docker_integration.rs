@@ -101,20 +101,36 @@ fn extract_xray_binary(dir: &Path) -> Option<PathBuf> {
     // keeps their extraction containers apart.
     static EXTRACTIONS: AtomicUsize = AtomicUsize::new(0);
 
-    let cached = Command::new("docker")
-        .args(["image", "inspect", IMAGE_XRAY])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !cached {
-        let pulled = Command::new("docker")
-            .args(["pull", IMAGE_XRAY])
+    let is_cached = || {
+        Command::new("docker")
+            .args(["image", "inspect", IMAGE_XRAY])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|status| status.success());
+            .is_ok_and(|status| status.success())
+    };
+    if !is_cached() {
+        let mut last_err = String::new();
+        let mut pulled = false;
+        for attempt in 1..=3 {
+            match Command::new("docker").args(["pull", IMAGE_XRAY]).output() {
+                Ok(out) if out.status.success() => {
+                    pulled = true;
+                    break;
+                }
+                Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => last_err = e.to_string(),
+            }
+            if is_cached() {
+                pulled = true;
+                break;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_secs(2 * attempt));
+            }
+        }
         if !pulled {
+            eprintln!("docker pull {IMAGE_XRAY} failed: {last_err}");
             return None;
         }
     }

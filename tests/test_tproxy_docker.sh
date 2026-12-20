@@ -60,9 +60,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+pull_image() {
+    local attempt
+    docker image inspect "$1" >/dev/null 2>&1 && return 0
+    for attempt in 1 2 3; do
+        docker pull "$1" >/dev/null && return 0
+        [ "$attempt" -lt 3 ] && sleep $((attempt * 2))
+    done
+    echo "FAIL: docker pull $1 failed" >&2
+    return 1
+}
+
 echo "=== Preparing builder image ==="
 if [ "$BUILDER_IMAGE" = "meow-tproxy-builder" ] \
     && ! docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
+    pull_image rust:1-bookworm
     docker build -t "$BUILDER_IMAGE" -f - "$EMPTY_CTX" <<'DOCKERFILE'
 FROM rust:1-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -110,6 +122,7 @@ cp \
     "$BUILD_CTX/"
 
 echo "=== Building test container ==="
+pull_image debian:bookworm-slim
 docker build -t "$DOCKER_IMAGE" -f - "$BUILD_CTX" <<'DOCKERFILE'
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
