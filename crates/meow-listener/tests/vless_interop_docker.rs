@@ -102,23 +102,32 @@ fn docker_available() -> bool {
 }
 
 fn ensure_image(image: &str) -> Result<(), String> {
-    let cached = Command::new("docker")
-        .args(["image", "inspect", image])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if cached {
+    let is_cached = || {
+        Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if is_cached() {
         return Ok(());
     }
-    Command::new("docker")
-        .args(["pull", image])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        .then_some(())
-        .ok_or_else(|| format!("failed to pull docker image {image}"))
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        match Command::new("docker").args(["pull", image]).output() {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => last_err = e.to_string(),
+        }
+        if is_cached() {
+            return Ok(());
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_secs(2 * attempt));
+        }
+    }
+    Err(format!("failed to pull docker image {image}: {last_err}"))
 }
 
 fn docker_prerequisites() -> Result<(), String> {
@@ -410,6 +419,54 @@ fn network_gateway_parser_requires_an_ipv4_gateway() {
         err.contains("did not report an IPv4 gateway"),
         "unexpected error: {err}"
     );
+}
+
+#[tokio::test]
+async fn pre_connect_handshake_snapshot_tolerates_prompt_server_accept() {
+    let (echo_addr, echo_ca, echo_handshakes) =
+        start_tls13_echo(vec![TLS_INNER_DOMAIN.to_string()]).await;
+    let accepted_before = echo_handshakes.load(Ordering::Acquire);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(echo_ca).unwrap();
+    let cfg = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let raw = TcpStream::connect(echo_addr).await.unwrap();
+    let _tls = connector
+        .connect(ServerName::try_from(TLS_INNER_DOMAIN).unwrap(), raw)
+        .await
+        .unwrap();
+
+    assert!(
+        wait_handshake_completed(&echo_handshakes, 0, Duration::from_secs(2)).await,
+        "server accept should increment handshake counter"
+    );
+    assert_eq!(echo_handshakes.load(Ordering::Acquire), 1);
+    assert!(
+        wait_handshake_completed(&echo_handshakes, accepted_before, Duration::from_millis(50))
+            .await,
+        "pre-connect baseline must succeed immediately when server already accepted"
+    );
+    let post_connect_stale_baseline = echo_handshakes.load(Ordering::Acquire);
+    assert!(
+        !wait_handshake_completed(
+            &echo_handshakes,
+            post_connect_stale_baseline,
+            Duration::from_millis(25),
+        )
+        .await,
+        "sampling after prompt server accept reproduces the timeout bug"
+    );
+
+    let delayed = Arc::new(AtomicUsize::new(3));
+    let writer = Arc::clone(&delayed);
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(15)).await;
+        writer.fetch_add(1, Ordering::Release);
+    });
+    assert!(wait_handshake_completed(&delayed, 3, Duration::from_secs(1)).await);
 }
 
 struct ManagedContainer {
@@ -1207,7 +1264,7 @@ async fn start_tls13_echo(
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
-                accepted.fetch_add(1, Ordering::Relaxed);
+                accepted.fetch_add(1, Ordering::Release);
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 let _ = tokio::io::copy(&mut rd, &mut wr).await;
             });
@@ -1239,7 +1296,7 @@ async fn start_tls12_echo(
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
-                accepted.fetch_add(1, Ordering::Relaxed);
+                accepted.fetch_add(1, Ordering::Release);
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 let _ = tokio::io::copy(&mut rd, &mut wr).await;
             });
@@ -1489,6 +1546,21 @@ where
     );
 }
 
+async fn wait_handshake_completed(
+    echo_handshakes: &AtomicUsize,
+    accepted_before: usize,
+    timeout_limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout_limit;
+    while echo_handshakes.load(Ordering::Acquire) <= accepted_before {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
 async fn positive_tcp(
     client: &ClientContainer,
     security: Security,
@@ -1500,6 +1572,8 @@ async fn positive_tcp(
     let adapter = socks_adapter(client);
     let domain = security.inner_domain();
     let before = listener.vision_raw_switch_counts();
+    // TLS 1.3 connect resolves once client Finished is queued locally, before server accept returns.
+    let accepted_before = echo_handshakes.load(Ordering::Acquire);
     let outer = timeout(
         T,
         adapter.dial_tcp(&metadata_domain(domain, echo.port(), Network::Tcp)),
@@ -1558,18 +1632,12 @@ async fn positive_tcp(
     // accepted the handshake — that proves the client's CCS/Finished flight
     // has already been consumed — then make the first application write a
     // small, isolated record before the bulk transfer.
-    let accepted_before = echo_handshakes.load(Ordering::Relaxed);
-    let accept_deadline = Instant::now() + Duration::from_secs(5);
-    while echo_handshakes.load(Ordering::Relaxed) == accepted_before {
-        if Instant::now() >= accept_deadline {
-            panic!(
-                "{} {}: inner TLS server never completed the handshake",
-                client.kind.label(),
-                security.label()
-            );
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        wait_handshake_completed(echo_handshakes, accepted_before, Duration::from_secs(5)).await,
+        "{} {}: inner TLS server never completed the handshake",
+        client.kind.label(),
+        security.label()
+    );
     let mut inner = inner;
     let prime = *b"prime";
     timeout(T, inner.write_all(&prime))

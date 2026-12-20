@@ -90,7 +90,17 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
     if [ "${MEOW_REQUIRE_DOCKER:-0}" = 1 ]; then echo "FAIL: docker required"; exit 1; fi
     echo "SKIP: docker not available"
 else
-    docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        pulled=0
+        for attempt in 1 2 3; do
+            if docker pull "$IMAGE" >/dev/null; then
+                pulled=1
+                break
+            fi
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 2))
+        done
+        [ "$pulled" -eq 1 ] || { echo "FAIL: docker pull $IMAGE failed" >&2; exit 1; }
+    fi
     # Stand-in for the feed package luci-app-meow depends on (no network here).
     # luci-base already ships in the 25.12 rootfs image.
     mkdir -p "$WORK/empty"
