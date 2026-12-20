@@ -862,16 +862,10 @@ async fn handle_tproxy_flow(
     }
 
     // Recover hostname:
-    // 1. Pre-fill DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 1. Pre-fill active Fake-IP or mapping-mode DNS snooping reverse lookup
     // 2. SnifferRuntime (TLS SNI or HTTP Host) — respects `override-destination`
     //    without unconditionally clobbering the snooped/FakeIP domain.
-    if let Some(domain) = tunnel
-        .resolver()
-        .reverse_lookup(orig_dst.ip())
-        .filter(|d| meow_common::is_valid_host(d))
-    {
-        metadata.host = domain;
-    }
+    tunnel.inner().prefill_inbound_host(&mut metadata);
     if let Some(rt) = sniffer.as_deref() {
         rt.sniff(&stream, &mut metadata).await;
     }
@@ -1790,5 +1784,122 @@ mod tests {
         };
         assert_ne!(get_opt(libc::SOL_IP, libc::IP_TRANSPARENT), 0);
         assert_ne!(get_opt(libc::SOL_IPV6, libc::IPV6_TRANSPARENT), 0);
+    }
+
+    /// Issue #1208: in `DnsMode::Normal`, `handle_tproxy_flow` must neither
+    /// adopt a `DnsCache::reverse` entry onto a bare-IP flow nor let that
+    /// cached domain short-circuit `sniffer.parse-pure-ip: true` TLS SNI
+    /// extraction; in `DnsMode::Mapping`, `prefill_inbound_host` recovers the
+    /// snooped domain and stamps `DnsMode::Mapping`.
+    #[tokio::test]
+    async fn tproxy_snooping_honors_dns_mode_and_preserves_pure_ip_sniffing() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn run_flow(
+            dns_mode: meow_common::DnsMode,
+            dns_enabled: bool,
+            send_tls_hello: bool,
+        ) -> Vec<((&'static str, String), u64)> {
+            let resolver = Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                dns_mode,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            ));
+            let dst_ip: IpAddr = "198.51.100.7".parse().unwrap();
+            resolver.preload_cache("cached.example", &[dst_ip], Duration::from_secs(300));
+
+            let tunnel = Tunnel::new(Arc::clone(&resolver));
+            tunnel.set_resolver(resolver, dns_enabled);
+            let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.update_proxies(res.proxies, res.dialer_registry);
+            tunnel.update_rules(vec![
+                meow_rules::parse_rule("DOMAIN,sniffed.example,REJECT", &Default::default())
+                    .unwrap(),
+                meow_rules::parse_rule("DOMAIN,cached.example,REJECT", &Default::default())
+                    .unwrap(),
+                meow_rules::parse_rule("IP-CIDR,198.51.100.7/32,REJECT", &Default::default())
+                    .unwrap(),
+                Box::new(meow_rules::final_rule::FinalRule::new("DIRECT")),
+            ]);
+
+            let sniffer = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig {
+                enable: true,
+                parse_pure_ip: true,
+                tls_ports: vec![443],
+                timeout: Duration::from_millis(80),
+                ..Default::default()
+            }));
+
+            let listener_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener_sock.local_addr().unwrap();
+            let mut client = TcpStream::connect(listen_addr).await.unwrap();
+            let (server, peer) = listener_sock.accept().await.unwrap();
+            let orig_dst = SocketAddr::new(dst_ip, 443);
+            let stats = Arc::clone(tunnel.statistics());
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let task = tokio::spawn(handle_tproxy_flow(
+                    tunnel,
+                    server,
+                    peer,
+                    orig_dst,
+                    listen_addr,
+                    true,
+                    Some(sniffer),
+                    "tp-1208".into(),
+                    None,
+                ));
+                if send_tls_hello {
+                    let hello = crate::sniffer::tests::build_client_hello("sniffed.example");
+                    client.write_all(&hello).await.unwrap();
+                }
+                let _ = client.shutdown().await;
+                drop(client);
+                let _ = task.await.unwrap();
+            })
+            .await
+            .expect("tproxy flow timed out");
+
+            stats
+                .rule_match
+                .snapshot()
+                .into_iter()
+                .map(|((rt, px), n)| ((rt, px.to_string()), n))
+                .collect()
+        }
+
+        // DnsMode::Normal + bare IP + no TLS SNI -> must match IP-CIDR, NOT cached.example.
+        let normal_bare = run_flow(meow_common::DnsMode::Normal, true, false).await;
+        assert!(
+            normal_bare.contains(&(("IP-CIDR", "REJECT".to_string()), 1))
+                && !normal_bare.iter().any(|((rt, _), _)| *rt == "DOMAIN"),
+            "DnsMode::Normal must not snoop reverse DNS cache onto bare IP, got {normal_bare:?}"
+        );
+
+        // DnsMode::Normal + TLS ClientHello -> parse-pure-ip must NOT be short-circuited
+        // by cached.example; sniffed.example must be extracted and matched.
+        let normal_tls = run_flow(meow_common::DnsMode::Normal, true, true).await;
+        assert!(
+            normal_tls.contains(&(("DOMAIN", "REJECT".to_string()), 1)),
+            "DnsMode::Normal must still allow parse-pure-ip TLS SNI extraction, got {normal_tls:?}"
+        );
+
+        // DnsMode::Mapping + dns.enable=false -> must not snoop cached.example.
+        let disabled_bare = run_flow(meow_common::DnsMode::Mapping, false, false).await;
+        assert!(
+            disabled_bare.contains(&(("IP-CIDR", "REJECT".to_string()), 1))
+                && !disabled_bare.iter().any(|((rt, _), _)| *rt == "DOMAIN"),
+            "dns.enable=false must disable reverse-cache snooping, got {disabled_bare:?}"
+        );
+
+        // DnsMode::Mapping + dns.enable=true -> snoops cached.example even with no SNI.
+        let mapping_bare = run_flow(meow_common::DnsMode::Mapping, true, false).await;
+        assert!(
+            mapping_bare.contains(&(("DOMAIN", "REJECT".to_string()), 1)),
+            "DnsMode::Mapping on TProxy must snoop cached.example, got {mapping_bare:?}"
+        );
     }
 }

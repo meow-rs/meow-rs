@@ -138,3 +138,69 @@ impl fmt::Display for ConnType {
         }
     }
 }
+
+impl ConnType {
+    /// Whether bare-IP flows on this inbound may recover a hostname from the
+    /// ordinary `DnsCache::reverse` snooping table (`redir-host` /
+    /// `fake-ip-filter`). Only kernel/L3 transparent capture inbounds lack
+    /// protocol-level target metadata and share the local/LAN DNS snooping
+    /// domain; explicit proxies and authenticated multi-peer server inbounds
+    /// encode target types explicitly and must stay isolated from other
+    /// clients' forward DNS cache entries.
+    #[must_use]
+    pub const fn supports_dns_snooping(self) -> bool {
+        matches!(self, ConnType::Tun | ConnType::Redir | ConnType::TProxy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnType;
+
+    #[test]
+    fn supports_dns_snooping_is_exhaustive_across_conn_types() {
+        const ALL: [ConnType; 17] = [
+            ConnType::Http,
+            ConnType::Https,
+            ConnType::Socks4,
+            ConnType::Socks5,
+            ConnType::Shadowsocks,
+            ConnType::Vmess,
+            ConnType::Vless,
+            ConnType::Redir,
+            ConnType::TProxy,
+            ConnType::Trojan,
+            ConnType::Tun,
+            ConnType::Tunnel,
+            ConnType::Tuic,
+            ConnType::Hysteria2,
+            ConnType::Inner,
+            ConnType::WireGuard,
+            ConnType::Anytls,
+        ];
+        for conn_type in ALL {
+            let expected = match conn_type {
+                ConnType::Tun | ConnType::Redir | ConnType::TProxy => true,
+                ConnType::Http
+                | ConnType::Https
+                | ConnType::Socks4
+                | ConnType::Socks5
+                | ConnType::Shadowsocks
+                | ConnType::Vmess
+                | ConnType::Vless
+                | ConnType::Trojan
+                | ConnType::Tunnel
+                | ConnType::Tuic
+                | ConnType::Hysteria2
+                | ConnType::Inner
+                | ConnType::WireGuard
+                | ConnType::Anytls => false,
+            };
+            assert_eq!(
+                conn_type.supports_dns_snooping(),
+                expected,
+                "{conn_type:?} snooping classification mismatch"
+            );
+        }
+    }
+}

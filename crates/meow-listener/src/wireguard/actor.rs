@@ -1905,7 +1905,7 @@ impl WgActor {
             meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
             let mut prefix = prefix;
             if let Some(rt) = &sniffer {
-                crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
+                inner.prefill_inbound_host(&mut metadata);
                 rt.sniff_stream(&mut stream, &mut prefix, &mut metadata)
                     .await;
             }

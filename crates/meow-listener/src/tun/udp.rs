@@ -658,7 +658,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     };
 
     if sniffer.is_some() {
-        crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+        tunnel.inner().prefill_inbound_host(&mut metadata);
     }
     if let Some(rt) = sniffer.as_deref().filter(|rt| rt.wants_quic(&metadata)) {
         let deadline = Instant::now() + rt.timeout();
