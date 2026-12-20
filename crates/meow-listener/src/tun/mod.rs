@@ -1313,10 +1313,7 @@ impl TunListener {
                                 ov.apply(&mut metadata);
                             }
                             if let Some(rt) = sniffer.as_deref() {
-                                crate::sniffer::prefill_host(
-                                    &tunnel.inner().resolver(),
-                                    &mut metadata,
-                                );
+                                tunnel.inner().prefill_inbound_host(&mut metadata);
                                 rt.sniff(&stream, &mut metadata).await;
                             }
                             meow_tunnel::tcp::handle_tcp_socket(tunnel.inner(), stream, metadata)
@@ -1715,7 +1712,7 @@ async fn handle_tcp_flow(
     let mut tcp = tcp;
     let mut prefix = prefix;
     if let Some(rt) = sniffer {
-        crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+        tunnel.inner().prefill_inbound_host(&mut metadata);
         rt.sniff_stream(&mut tcp, &mut prefix, &mut metadata).await;
     }
 

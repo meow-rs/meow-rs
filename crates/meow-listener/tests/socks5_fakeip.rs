@@ -106,3 +106,81 @@ async fn socks5_connect_to_fake_ip_reverse_maps_and_dials_real_host() {
     drop(client_stream);
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
+
+/// Issue #1208: a forward DNS resolution by one client (`attacker.example` ->
+/// `echo_addr.ip()`) populates `DnsCache::reverse`, which must never rewrite a
+/// subsequent SOCKS5 `ATYP_IPV4` bare-IP connection from another client onto
+/// `attacker.example` (even when `DnsMode::Mapping` or `DnsMode::FakeIp` is
+/// active).
+#[tokio::test]
+async fn socks5_bare_ip_connect_is_immune_to_reverse_cache_poisoning() {
+    let echo_addr = spawn_echo_server().await;
+
+    let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Mapping,
+        meow_trie::DomainTrie::new(),
+        true,
+        true,
+    ));
+    resolver.preload_cache(
+        "attacker.example",
+        &[echo_addr.ip()],
+        Duration::from_secs(300),
+    );
+    assert_eq!(
+        resolver.reverse_lookup(echo_addr.ip()).as_deref(),
+        Some("attacker.example")
+    );
+
+    let tunnel = meow_tunnel::Tunnel::new(resolver);
+    tunnel.set_mode(meow_common::TunnelMode::Rule);
+    let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+    tunnel.update_proxies(res.proxies, res.dialer_registry);
+    tunnel.update_rules(vec![
+        meow_rules::parse_rule("DOMAIN,attacker.example,REJECT", &Default::default()).unwrap(),
+        Box::new(meow_rules::final_rule::FinalRule::new("DIRECT")),
+    ]);
+
+    let (server_stream, mut client_stream) = loopback_pair().await;
+    let listener_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let handle = tokio::spawn(async move {
+        meow_listener::socks5::handle_socks5(
+            &tunnel,
+            server_stream,
+            listener_addr,
+            None,
+            None,
+            "test-1208",
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+
+    client_stream
+        .write_all(&socks5_connect_ipv4(echo_addr))
+        .await
+        .unwrap();
+
+    let mut reply = [0u8; 12];
+    client_stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[3], 0x00, "CONNECT must succeed");
+
+    let probe = b"bare-ip-clean";
+    client_stream.write_all(probe).await.unwrap();
+    let mut echo_buf = [0u8; 13];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client_stream.read_exact(&mut echo_buf),
+    )
+    .await
+    .expect("echo timed out — bare IP flow was poisoned by reverse DNS cache")
+    .expect("echo read failed — bare IP flow hit DOMAIN,attacker.example,REJECT");
+    assert_eq!(&echo_buf, probe);
+
+    drop(client_stream);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

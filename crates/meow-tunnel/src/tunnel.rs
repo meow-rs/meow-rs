@@ -337,6 +337,14 @@ async fn teardown_tun(handle: TunHandle) {
     }
 }
 
+fn can_snoop_reverse_cache(
+    dns_enabled: bool,
+    resolver: &Resolver,
+    conn_type: meow_common::ConnType,
+) -> bool {
+    dns_enabled && resolver.mode().mapping_enabled() && conn_type.supports_dns_snooping()
+}
+
 impl TunnelInner {
     /// Snapshot the current route table: one short read lock + `Arc` clone.
     /// The returned `Arc` is safe to hold across `.await` points.
@@ -348,6 +356,38 @@ impl TunnelInner {
     /// `Arc` clone. Always reflects the latest `Tunnel::set_resolver`.
     pub fn resolver(&self) -> Arc<Resolver> {
         Arc::clone(&self.resolver.read().resolver)
+    }
+
+    fn resolver_state(&self) -> (Arc<Resolver>, bool) {
+        let guard = self.resolver.read();
+        (Arc::clone(&guard.resolver), guard.enabled)
+    }
+
+    /// Pre-populate `metadata.host` before listener-side payload sniffing so
+    /// `parse-pure-ip` and `force-domain` observe active Fake-IP or
+    /// transparent-inbound snooped hostnames without leaking
+    /// `DnsCache::reverse` onto explicit/server inbounds or `DnsMode::Normal`.
+    pub fn prefill_inbound_host(&self, metadata: &mut Metadata) {
+        if !metadata.host.is_empty() {
+            return;
+        }
+        let Some(ip) = metadata.dst_ip.map(|ip| ip.to_canonical()) else {
+            return;
+        };
+        let (resolver, dns_enabled) = self.resolver_state();
+        if !dns_enabled {
+            return;
+        }
+        if resolver.in_fake_ip_range(ip) {
+            if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
+                metadata.host = host;
+            }
+        } else if can_snoop_reverse_cache(dns_enabled, &resolver, metadata.conn_type) {
+            if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
+                metadata.host = host;
+                metadata.dns_mode = meow_common::DnsMode::Mapping;
+            }
+        }
     }
 
     /// Subscribe a UDP flow to [`Tunnel::close_all_udp_sessions`] (issue
@@ -380,8 +420,9 @@ impl TunnelInner {
     /// Rewrite a fake-IP destination back to its real hostname before rule
     /// matching. Mirrors upstream `preHandleMetadata` in
     /// `tunnel/tunnel.go`. Every inbound that can dial calls this before
-    /// [`Self::pre_resolve`]; outside fake-IP mode it is a no-op except
-    /// for the snooping-cache hostname fill-in.
+    /// [`Self::pre_resolve`]; outside the fake-IP range it is a no-op
+    /// except for snooping-cache hostname fill-in on transparent inbounds
+    /// when DNS mapping is enabled.
     ///
     /// After a fake-IP rewrite the metadata has:
     /// - `metadata.host` ← real domain recovered from the pool reverse map
@@ -467,8 +508,8 @@ impl TunnelInner {
             return PreHandleOutcome::Continue;
         };
         metadata.dst_ip = Some(ip);
-        let resolver = self.resolver();
-        if resolver.in_fake_ip_range(ip) {
+        let (resolver, dns_enabled) = self.resolver_state();
+        if dns_enabled && resolver.in_fake_ip_range(ip) {
             match resolver.reverse_lookup_with_source(ip) {
                 Some(hit) if !is_valid_host(&hit.host) => {
                     debug!(
@@ -544,11 +585,21 @@ impl TunnelInner {
             }
             return PreHandleOutcome::Continue;
         }
-        // Outside fake-IP mode — also fold in a snooping-cache hostname
-        // if metadata.host is currently empty. Preserves the upstream
-        // `DNSMapping` mode contract used by the tproxy listener.
-        let mut snooped = false;
-        if metadata.host.is_empty() {
+        // Outside the fake-IP range, consult `DnsCache::reverse` only on
+        // transparent capture inbounds (`Tun`/`Redir`/`TProxy`) when DNS is
+        // enabled in a mapping mode (`Mapping` or `FakeIp` `fake-ip-filter`).
+        let mut snooped = metadata.dns_mode == meow_common::DnsMode::Mapping
+            && !metadata.host.is_empty()
+            && metadata.conn_type.supports_dns_snooping();
+        if snooped {
+            conn_note!(
+                Dns,
+                "{ip} was resolved earlier for {}; using that name",
+                metadata.host
+            );
+        } else if metadata.host.is_empty()
+            && can_snoop_reverse_cache(dns_enabled, &resolver, metadata.conn_type)
+        {
             if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                 conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                 metadata.host = host;
@@ -606,14 +657,15 @@ impl TunnelInner {
         else {
             return false;
         };
-        let resolver = self.resolver();
-        let unmapped = if resolver.in_fake_ip_range(ip) {
+        let (resolver, dns_enabled) = self.resolver_state();
+        if dns_enabled && resolver.in_fake_ip_range(ip) {
             // Allocation-free answer for the common case, a live mapping.
-            !resolver.is_fake_ip(ip)
+            !resolver.is_fake_ip(ip) && resolver.reverse_lookup(ip).is_none()
         } else {
             is_benchmarking_ip(ip)
-        };
-        unmapped && resolver.reverse_lookup(ip).is_none()
+                && !(can_snoop_reverse_cache(dns_enabled, &resolver, metadata.conn_type)
+                    && resolver.reverse_lookup(ip).is_some())
+        }
     }
 
     /// Pre-process metadata before rule matching: if the rule set this
@@ -4356,6 +4408,7 @@ mod tests {
     fn tcp_flow(dst: [u8; 4], sniff_host: &str) -> Metadata {
         Metadata {
             network: Network::Tcp,
+            conn_type: meow_common::ConnType::Tun,
             dst_ip: Some(std::net::IpAddr::from(dst)),
             dst_port: 443,
             sniff_host: sniff_host.into(),
@@ -6197,5 +6250,274 @@ rules:
                 .pre_handle_metadata_with_provenance(&mut md_unmapped),
             PreHandleOutcome::Drop
         );
+    }
+
+    /// Issue #1208: cross-connection `DnsCache::reverse` poisoning prevention.
+    /// Forward DNS resolution by Client A (`attacker.example -> 203.0.113.10`)
+    /// must never rewrite bare-IP flows from Client B on explicit proxy or
+    /// multi-peer server inbounds, in `DnsMode::Normal`, or when `dns.enable`
+    /// is turned off — while transparent inbounds (`Tun`/`Redir`/`TProxy`) in
+    /// `Mapping` or `FakeIp` (`fake-ip-filter`) mode continue to recover the
+    /// snooped domain and `FakeIp` range allocations continue to work across
+    /// all inbounds when DNS is enabled.
+    #[tokio::test]
+    async fn reverse_cache_snooping_is_isolated_by_conn_type_mode_and_dns_enable() {
+        use meow_common::ConnType;
+
+        const TRANSPARENT: [ConnType; 3] = [ConnType::Tun, ConnType::Redir, ConnType::TProxy];
+        const NON_SNOOPING: [ConnType; 14] = [
+            ConnType::Http,
+            ConnType::Https,
+            ConnType::Socks4,
+            ConnType::Socks5,
+            ConnType::Shadowsocks,
+            ConnType::Vmess,
+            ConnType::Vless,
+            ConnType::Trojan,
+            ConnType::Tunnel,
+            ConnType::Tuic,
+            ConnType::Hysteria2,
+            ConnType::Inner,
+            ConnType::WireGuard,
+            ConnType::Anytls,
+        ];
+        let shared_ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+
+        for mode in [DnsMode::Mapping, DnsMode::FakeIp] {
+            let mut resolver = Resolver::new(vec![], vec![], mode, DomainTrie::new(), true, true);
+            let mut allocated_fake_ip = None;
+            if mode == DnsMode::FakeIp {
+                let pool = Arc::new(
+                    meow_dns::fakeip::Pool::new(
+                        "198.18.0.0/16".parse().unwrap(),
+                        Arc::new(meow_dns::fakeip::MemoryStore::new(256)),
+                    )
+                    .unwrap(),
+                );
+                allocated_fake_ip = Some(pool.lookup("pool-target.example"));
+                resolver.set_fakeip_v4(pool);
+            }
+            // Client A resolves attacker.example -> 203.0.113.10 (populates DnsCache::reverse).
+            resolver.preload_cache(
+                "attacker.example",
+                &[shared_ip],
+                std::time::Duration::from_secs(300),
+            );
+            let resolver = Arc::new(resolver);
+            let tunnel = Tunnel::new(Arc::clone(&resolver));
+            let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.update_proxies(res.proxies, res.dialer_registry);
+            tunnel.update_rules(vec![
+                meow_rules::parse_rule("DOMAIN,attacker.example,REJECT", &Default::default())
+                    .unwrap(),
+                Box::new(meow_rules::final_rule::FinalRule::new("DIRECT")),
+            ]);
+            let inner = tunnel.inner();
+
+            // 1. Every non-transparent inbound (TCP & UDP) must ignore DnsCache::reverse.
+            for conn_type in NON_SNOOPING {
+                for network in [Network::Tcp, Network::Udp] {
+                    let mut md = Metadata {
+                        network,
+                        conn_type,
+                        dst_ip: Some(shared_ip),
+                        dst_port: 443,
+                        ..Default::default()
+                    };
+                    inner.prefill_inbound_host(&mut md);
+                    assert_eq!(
+                        md.host, "",
+                        "prefill poisoned {conn_type:?}/{network:?} in {mode:?}"
+                    );
+                    assert_eq!(md.dns_mode, DnsMode::Normal);
+                    assert_eq!(
+                        inner.pre_handle_metadata(&mut md),
+                        PreHandleVerdict::Continue
+                    );
+                    assert_eq!(
+                        md.host, "",
+                        "pre_handle poisoned {conn_type:?}/{network:?} in {mode:?}"
+                    );
+                    assert_eq!(md.dns_mode, DnsMode::Normal);
+                    assert_eq!(md.dst_ip, Some(shared_ip));
+
+                    let matched = inner
+                        .resolve_proxy_lazy(&mut md)
+                        .await
+                        .expect("final rule matches");
+                    assert_eq!(
+                        matched.adapter.name(),
+                        "DIRECT",
+                        "Client A DNS cache poisoned Client B routing on {conn_type:?}/{network:?}"
+                    );
+                }
+
+                // Fake-IP pool addresses inside fake-ip-range still resolve across ALL inbounds.
+                if let Some(fake_ip) = allocated_fake_ip {
+                    let mut fake_md = Metadata {
+                        network: Network::Tcp,
+                        conn_type,
+                        dst_ip: Some(fake_ip),
+                        dst_port: 443,
+                        ..Default::default()
+                    };
+                    inner.prefill_inbound_host(&mut fake_md);
+                    assert_eq!(fake_md.host, "pool-target.example");
+                    assert_eq!(
+                        inner.pre_handle_metadata_with_provenance(&mut fake_md),
+                        PreHandleOutcome::FakeIpPool(fake_ip)
+                    );
+                    assert_eq!(fake_md.host, "pool-target.example");
+                    assert_eq!(fake_md.dst_ip, None);
+                }
+            }
+
+            // 2. Transparent inbounds snoop DnsCache::reverse in Mapping and FakeIp (fake-ip-filter),
+            //    preserving ConnNotes even when prefill_inbound_host ran outside ConnNotes::scope.
+            for conn_type in TRANSPARENT {
+                let mut prefilled = Metadata {
+                    network: Network::Tcp,
+                    conn_type,
+                    dst_ip: Some(shared_ip),
+                    dst_port: 443,
+                    ..Default::default()
+                };
+                inner.prefill_inbound_host(&mut prefilled);
+                assert_eq!(prefilled.host, "attacker.example");
+                assert_eq!(prefilled.dns_mode, DnsMode::Mapping);
+
+                let notes = ConnNotes::new();
+                ConnNotes::scope(Some(notes.clone()), async {
+                    assert_eq!(
+                        inner.pre_handle_metadata(&mut prefilled),
+                        PreHandleVerdict::Continue
+                    );
+                })
+                .await;
+                assert_eq!(prefilled.host, "attacker.example");
+                assert_eq!(prefilled.dns_mode, DnsMode::Mapping);
+                assert_eq!(prefilled.dst_ip, Some(shared_ip));
+                let texts = notes.texts();
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("was resolved earlier for attacker.example")),
+                    "ConnNotes missing snooped DNS note after prefill: {texts:?}"
+                );
+            }
+
+            // 3. Hot-reloading `dns.enable: false` via `set_resolver(..., false)` disables
+            //    both reverse-cache snooping and stale fake-ip range interception.
+            tunnel.set_resolver(Arc::clone(&resolver), false);
+            for conn_type in TRANSPARENT {
+                let mut md = Metadata {
+                    network: Network::Tcp,
+                    conn_type,
+                    dst_ip: Some(shared_ip),
+                    dst_port: 443,
+                    ..Default::default()
+                };
+                inner.prefill_inbound_host(&mut md);
+                assert_eq!(md.host, "");
+                assert_eq!(
+                    inner.pre_handle_metadata(&mut md),
+                    PreHandleVerdict::Continue
+                );
+                assert_eq!(md.host, "");
+                assert_eq!(md.dns_mode, DnsMode::Normal);
+            }
+            if let Some(fake_ip) = allocated_fake_ip {
+                let mut fake_md = Metadata {
+                    network: Network::Tcp,
+                    conn_type: ConnType::Socks5,
+                    dst_ip: Some(fake_ip),
+                    dst_port: 443,
+                    ..Default::default()
+                };
+                inner.prefill_inbound_host(&mut fake_md);
+                assert_eq!(fake_md.host, "");
+                assert_eq!(
+                    inner.pre_handle_metadata(&mut fake_md),
+                    PreHandleVerdict::Continue
+                );
+                assert_eq!(fake_md.host, "");
+                assert_eq!(fake_md.dst_ip, Some(fake_ip));
+            }
+        }
+
+        // 4. DnsMode::Normal never snoops DnsCache::reverse even on transparent inbounds,
+        //    and foreign 198.18.0.0/15 benchmarking IPs remain eligible for sniff rescue
+        //    whenever reverse-cache snooping does not apply.
+        let normal_resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        ));
+        let bench_ip: std::net::IpAddr = "198.18.1.220".parse().unwrap();
+        normal_resolver.preload_cache(
+            "cached.example",
+            &[shared_ip, bench_ip],
+            std::time::Duration::from_secs(300),
+        );
+        let normal_tunnel = Tunnel::new(normal_resolver);
+        let normal_inner = normal_tunnel.inner();
+
+        for conn_type in TRANSPARENT {
+            let mut md = Metadata {
+                network: Network::Tcp,
+                conn_type,
+                dst_ip: Some(shared_ip),
+                dst_port: 443,
+                ..Default::default()
+            };
+            normal_inner.prefill_inbound_host(&mut md);
+            assert_eq!(md.host, "");
+            assert_eq!(
+                normal_inner.pre_handle_metadata(&mut md),
+                PreHandleVerdict::Continue
+            );
+            assert_eq!(md.host, "");
+            assert_eq!(md.dns_mode, DnsMode::Normal);
+
+            let bench_md = Metadata {
+                network: Network::Tcp,
+                conn_type,
+                dst_ip: Some(bench_ip),
+                dst_port: 443,
+                ..Default::default()
+            };
+            assert!(
+                normal_inner.needs_sniffed_name(&bench_md),
+                "DnsMode::Normal must still rescue foreign 198.18.0.0/15 via sniff even if cached"
+            );
+        }
+
+        // Likewise in DnsMode::Mapping, a non-transparent inbound hitting 198.18.1.220
+        // still triggers `needs_sniffed_name` despite 198.18.1.220 sitting in DnsCache::reverse.
+        let mapping_resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Mapping,
+            DomainTrie::new(),
+            true,
+            true,
+        ));
+        mapping_resolver.preload_cache(
+            "cached-bench.example",
+            &[bench_ip],
+            std::time::Duration::from_secs(300),
+        );
+        let mapping_tunnel = Tunnel::new(mapping_resolver);
+        let socks_bench = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::Socks5,
+            dst_ip: Some(bench_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert!(mapping_tunnel.inner().needs_sniffed_name(&socks_bench));
     }
 }
