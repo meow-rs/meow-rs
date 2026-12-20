@@ -2023,6 +2023,8 @@ pub struct RawProxyGroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<u16>,

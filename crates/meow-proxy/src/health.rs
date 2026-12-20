@@ -290,6 +290,43 @@ pub struct ChainProbeReport {
     pub failed: Vec<String>,
 }
 
+pub fn is_valid_probe_url(url: &str) -> bool {
+    ParsedUrl::parse(url).is_some()
+}
+
+pub fn probe_url_targets_chain_target(url: &str, target: &ChainTarget) -> bool {
+    let Some(parsed) = ParsedUrl::parse(url) else {
+        return false;
+    };
+    match (meow_common::metadata_ip_literal(&parsed.host), target) {
+        (Some(url_ip), ChainTarget::Addr(addr)) => {
+            url_ip.to_canonical() == addr.ip().to_canonical()
+        }
+        (None, ChainTarget::Host { host, .. }) => {
+            let a = parsed.host.trim_end_matches('.');
+            let b = host.trim_end_matches('.');
+            !a.is_empty() && a.eq_ignore_ascii_case(b)
+        }
+        _ => false,
+    }
+}
+
+pub fn resolve_chain_probe_url<'a>(
+    spec_url: &'a str,
+    chain_url: Option<&'a str>,
+    expected_status: Option<&'a str>,
+    target: &ChainTarget,
+) -> (&'a str, Option<&'a str>, bool) {
+    if let Some(url) = chain_url {
+        let expected = (url == spec_url).then_some(expected_status).flatten();
+        return (url, expected, false);
+    }
+    if probe_url_targets_chain_target(spec_url, target) {
+        return (meow_common::DEFAULT_HEALTH_CHECK_URL, None, true);
+    }
+    (spec_url, expected_status, false)
+}
+
 /// The active half of [`meow_common::chain_health`]: probe the
 /// `dialer-proxy` chain to `target`, `[member, owner]` to `url`, through
 /// the members of `group`, an automatic group, and record the verdicts in
@@ -1204,36 +1241,55 @@ impl ParsedUrl {
         if rest.bytes().any(|b| b <= b' ' || b == 0x7f) {
             return None;
         }
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
+        let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
+        let (authority, path) = match without_fragment.find(['/', '?']) {
+            Some(i) if without_fragment.as_bytes()[i] == b'?' => (
+                &without_fragment[..i],
+                SmolStr::from(format!("/{}", &without_fragment[i..])),
+            ),
+            Some(i) => (
+                &without_fragment[..i],
+                SmolStr::from(&without_fragment[i..]),
+            ),
+            None => (without_fragment, SmolStr::new_static("/")),
         };
         if authority.is_empty() {
             return None;
         }
-        // IPv6 literals wrap in `[...]`.
         let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
             let end = rest.find(']')?;
             let host = &rest[..end];
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return None;
+            }
             let tail = &rest[end + 1..];
             let port = if let Some(p) = tail.strip_prefix(':') {
                 p.parse().ok()?
-            } else if https {
-                443
+            } else if tail.is_empty() {
+                if https {
+                    443
+                } else {
+                    80
+                }
             } else {
-                80
+                return None;
             };
             (SmolStr::from(host), port)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            (SmolStr::from(h), p.parse().ok()?)
         } else {
-            (SmolStr::from(authority), if https { 443 } else { 80 })
+            let (h, port) = match authority.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse().ok()?),
+                None => (authority, if https { 443 } else { 80 }),
+            };
+            if h.contains(':') || !meow_common::is_valid_host(h) {
+                return None;
+            }
+            (SmolStr::from(h), port)
         };
         Some(Self {
             https,
             host,
             port,
-            path: SmolStr::from(path),
+            path,
         })
     }
 }
@@ -1499,6 +1555,13 @@ mod tests {
             ),
             ("http://example.com:8080", false, "example.com", 8080, "/"),
             ("http://[::1]:8080/x", false, "::1", 8080, "/x"),
+            (
+                "http://203.0.113.10?ping=1#frag",
+                false,
+                "203.0.113.10",
+                80,
+                "/?ping=1",
+            ),
         ];
         // CTL/whitespace bytes would inject raw request lines or headers
         // into the probe request (issue #648).
@@ -1515,6 +1578,13 @@ mod tests {
             // still parse (valid host + port) without the guard.
             "http://vic\ntim:8080/",
             "http://vic\rtim:8080/",
+            "http://:8080/",
+            "http://[]/",
+            "http://[not-an-ip]:8080/",
+            "http://[::1]extra/",
+            "http://2001:db8::10/generate_204",
+            "http://[127.0.0.1]:8080/",
+            "http://user@example.com/",
         ];
 
         // Collect instead of asserting inline so one bad input does not hide
@@ -2260,6 +2330,88 @@ mod tests {
             assert_eq!(
                 diagnose(&serverless, &members).await,
                 Err(ChainDiagnosisError::NoServer)
+            );
+        }
+
+        #[test]
+        fn resolve_chain_probe_url_avoids_self_target_and_resets_expected_status() {
+            let v4_target = ChainTarget::from_server_addr("203.0.113.10:23302").unwrap();
+            let v6_target = ChainTarget::from_server_addr("[2001:db8::10]:23302").unwrap();
+            let host_target = ChainTarget::from_server_addr("landing.example:23302").unwrap();
+
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://203.0.113.10:18999/",
+                    None,
+                    Some("200"),
+                    &v4_target,
+                ),
+                (meow_common::DEFAULT_HEALTH_CHECK_URL, None, true)
+            );
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://[::ffff:203.0.113.10]:18999/health",
+                    None,
+                    Some("404"),
+                    &v4_target,
+                ),
+                (meow_common::DEFAULT_HEALTH_CHECK_URL, None, true)
+            );
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://[2001:DB8:0:0::10]:18999/",
+                    None,
+                    Some("200"),
+                    &v6_target,
+                ),
+                (meow_common::DEFAULT_HEALTH_CHECK_URL, None, true)
+            );
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "https://LANDING.EXAMPLE.:8443/ping",
+                    None,
+                    Some("200"),
+                    &host_target,
+                ),
+                (meow_common::DEFAULT_HEALTH_CHECK_URL, None, true)
+            );
+
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://probe.example/generate_204",
+                    None,
+                    Some("204"),
+                    &v4_target,
+                ),
+                ("http://probe.example/generate_204", Some("204"), false)
+            );
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "https://landing.example:8443/",
+                    None,
+                    Some("200"),
+                    &v4_target,
+                ),
+                ("https://landing.example:8443/", Some("200"), false)
+            );
+
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://203.0.113.10:18999/",
+                    Some("http://probe.example/generate_204"),
+                    Some("404"),
+                    &v4_target,
+                ),
+                ("http://probe.example/generate_204", None, false)
+            );
+            assert_eq!(
+                resolve_chain_probe_url(
+                    "http://203.0.113.10:18999/",
+                    Some("http://203.0.113.10:18999/"),
+                    Some("200"),
+                    &v4_target,
+                ),
+                ("http://203.0.113.10:18999/", Some("200"), false)
             );
         }
     }
