@@ -316,6 +316,7 @@ async fn a_chained_outbound_its_dials_take_down_is_in_the_logbook() {
         std::slice::from_ref(&fast),
         "http://probe.example/generate_204",
         None,
+        None,
         Duration::from_secs(5),
         1,
         Duration::from_secs(600),

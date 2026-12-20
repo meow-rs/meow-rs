@@ -201,6 +201,7 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -215,6 +216,7 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -229,6 +231,7 @@ fn parse_proxy_group_inner(
                             .clone()
                             .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
                     )
+                    .with_chain_url(config.chain_url.clone())
                     .with_expected_status(config.expected_status.clone().unwrap_or_default())
                     .with_display(group_display(config)),
             ))

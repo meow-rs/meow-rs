@@ -66,7 +66,7 @@ static files instead.
 | `DELETE` | `/proxies/{name}` | Unfix a manually pinned member in a URLTest or Fallback group → 204 |
 | `GET` | `/proxies/{name}/delay` | Probe delay — query `url`, `timeout`, `expected`; also probes a provider node |
 | `GET` | `/group/{name}/delay` | Probe every member of a group — same query; `{ "member": delay }` for the members that passed within `timeout`, 504 when none did |
-| `GET` | `/proxies/{name}/chain-health` | Probe a proxy chained through each member of `dialer` (a group, or one proxy) — query `dialer`, `url`, `timeout`, `expected`; see [Chain health](#chain-health) |
+| `GET` | `/proxies/{name}/chain-health` | Probe a proxy chained through each member of `dialer` (a group, or one proxy) — query `dialer`, `url`, `timeout`, `expected`, `chain-url`; see [Chain health](#chain-health) |
 
 Every proxy object carries `provider-name`: the name of the proxy-provider
 that supplied the node, or `""` for `proxies:` entries, groups and the
@@ -85,10 +85,18 @@ reaches each of them.
 ### Chain health
 
 `GET /proxies/{name}/chain-health?dialer=Airport&url=…&timeout=5000`
-dials proxy `name` through each member of `dialer`, the way `dialer-proxy`
-chains it, whether or not `name` sets one, and probes each member alone
-too, 16 members at a time. It records nothing: no delay, no chain verdict,
-no logbook entry. The answer keeps the group's order:
+(optional `expected` and `chain-url` / `chain_url`) dials proxy `name`
+through each member of `dialer`, the way `dialer-proxy` chains it, whether
+or not `name` sets one, and probes each member alone too, 16 members at a
+time. Each member's single-hop probe tests `url` (and `expected`) directly;
+the two-hop `[member, name]` leg uses `chain-url` when supplied in the query
+or configured on `dialer` (`url-test`, `fallback`, `load-balance`), or falls
+back to `https://www.gstatic.com/generate_204` whenever `url` targets
+`name`'s own `server` host (resetting status matching to `2xx` whenever the
+two-hop URL differs from `url`), so a transit group whose `url` probes an
+endpoint on the landing server itself does not ask `name` to self-dial its
+own host. It records nothing: no delay, no chain verdict, no logbook entry.
+The answer keeps the group's order:
 
 ```json
 {
@@ -106,17 +114,18 @@ no logbook entry. The answer keeps the group's order:
 
 | Verdict | Meaning |
 | --- | --- |
-| `reached` | The chain through the member reached `url`: `delay`, and `member-delay` when the member alone did too |
+| `reached` | The chain through the member reached its probe target (`chain-url`, the self-target fallback, or `url`): `delay`, and `member-delay` when the member alone reached `url` too |
 | `failed` | The member reached `url` alone and another member carried the chain, but this one did not: it blocks the proxy's server |
 | `inconclusive` | The member reached `url` alone but not through the chain, and no member carried it: the proxy's own server is the likelier fault |
 | `down` | The member failed alone too, so it says nothing about the chain |
 | `skipped` | Not probed: a group, or the proxy itself |
 
 `reason` is the failure: the chain's for `failed` and `inconclusive`, the
-member's own for `down`. 400 for a missing `dialer`, `url` or `timeout`, a
-group, or a proxy with no server (`DIRECT`); 404 for an unknown proxy or
-dialer; 422 for a proxy that cannot run over another proxy's stream, like
-hysteria2, found once a member reaches its server. TCP only.
+member's own for `down`. 400 for a missing `dialer`, `url` or `timeout`, an
+empty or invalid `chain-url`, a group, or a proxy with no server (`DIRECT`);
+404 for an unknown proxy or dialer; 422 for a proxy that cannot run over
+another proxy's stream, like hysteria2, found once a member reaches its
+server. TCP only.
 
 ## Rules
 

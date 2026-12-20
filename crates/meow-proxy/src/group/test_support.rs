@@ -228,6 +228,25 @@ impl ProxyConn for DuplexConn {}
 /// stream: an HTTP 204, after which it keeps the stream open.
 pub const REPLY: &[u8] = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
 
+pub const REPLY_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+fn metadata_targets_server(metadata: &Metadata, server_addr: &str) -> bool {
+    let Some(target) = meow_common::ChainTarget::from_server_addr(server_addr) else {
+        return false;
+    };
+    if let Some(ip) = metadata
+        .dst_ip
+        .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
+    {
+        return matches!(target, meow_common::ChainTarget::Addr(addr) if ip.to_canonical() == addr.ip().to_canonical());
+    }
+    matches!(
+        target,
+        meow_common::ChainTarget::Host { host, .. }
+            if metadata.host.trim_end_matches('.').eq_ignore_ascii_case(host.trim_end_matches('.'))
+    )
+}
+
 /// Leaf whose TCP dials succeed at once, like a lazy front: the server
 /// reads the first request, then answers [`REPLY`], or, for a stream to
 /// the port it audits, closes without a byte. `connect_over` passes the
@@ -238,6 +257,9 @@ pub struct StreamProxy {
     health: ProxyHealth,
     serves: Serves,
     relays: bool,
+    refuses_self_dial: bool,
+    status_200_port: Option<u16>,
+    relayed_targets: parking_lot::Mutex<Vec<(String, u16)>>,
     pub dial_count: AtomicUsize,
 }
 
@@ -255,39 +277,77 @@ enum Serves {
 
 impl StreamProxy {
     pub fn new(name: &str, addr: &str) -> Arc<Self> {
-        Self::build(name, addr, Serves::Everything, true)
+        Self::build(name, addr, Serves::Everything, true, false, None)
+    }
+
+    pub fn self_isolated(name: &str, addr: &str) -> Arc<Self> {
+        Self::build(name, addr, Serves::Everything, true, true, None)
+    }
+
+    pub fn with_200_on_port(name: &str, addr: &str, port_200: u16) -> Arc<Self> {
+        Self::build(name, addr, Serves::Everything, true, false, Some(port_200))
+    }
+
+    pub fn auditing_with_200_on_port(
+        name: &str,
+        addr: &str,
+        audited_port: u16,
+        port_200: u16,
+    ) -> Arc<Self> {
+        Self::build(
+            name,
+            addr,
+            Serves::ClosesPort(audited_port),
+            true,
+            false,
+            Some(port_200),
+        )
     }
 
     /// Member that closes every stream to `port` after its first request.
     pub fn auditing(name: &str, addr: &str, port: u16) -> Arc<Self> {
-        Self::build(name, addr, Serves::ClosesPort(port), true)
+        Self::build(name, addr, Serves::ClosesPort(port), true, false, None)
     }
 
     /// Member that black-holes `port`: it takes every stream there and
     /// never answers.
     pub fn black_holing(name: &str, addr: &str, port: u16) -> Arc<Self> {
-        Self::build(name, addr, Serves::SilencesPort(port), true)
+        Self::build(name, addr, Serves::SilencesPort(port), true, false, None)
     }
 
     /// Member whose dials hang.
     pub fn hanging(name: &str, addr: &str) -> Arc<Self> {
-        Self::build(name, addr, Serves::Nothing, true)
+        Self::build(name, addr, Serves::Nothing, true, false, None)
     }
 
     /// Outbound whose `connect_over` is unsupported, like hysteria2.
     pub fn without_relay(name: &str, addr: &str) -> Arc<Self> {
-        Self::build(name, addr, Serves::Everything, false)
+        Self::build(name, addr, Serves::Everything, false, false, None)
     }
 
-    fn build(name: &str, addr: &str, serves: Serves, relays: bool) -> Arc<Self> {
+    fn build(
+        name: &str,
+        addr: &str,
+        serves: Serves,
+        relays: bool,
+        refuses_self_dial: bool,
+        status_200_port: Option<u16>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name: name.to_string(),
             addr: addr.to_string(),
             health: ProxyHealth::new(),
             serves,
             relays,
+            refuses_self_dial,
+            status_200_port,
+            relayed_targets: parking_lot::Mutex::new(Vec::new()),
             dial_count: AtomicUsize::new(0),
         })
+    }
+
+    pub fn relayed_targets(&self) -> Vec<(String, u16)> {
+        self.relayed_targets.lock().clone()
     }
 
     /// See [`MockProxy::set_delay`].
@@ -324,6 +384,11 @@ impl ProxyAdapter for StreamProxy {
             Serves::SilencesPort(audited) => (false, port == audited),
             Serves::Nothing => return std::future::pending().await,
         };
+        let reply = if self.status_200_port == Some(port) {
+            REPLY_200
+        } else {
+            REPLY
+        };
         let (client, mut server) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
@@ -334,7 +399,7 @@ impl ProxyAdapter for StreamProxy {
                 while matches!(server.read(&mut buf).await, Ok(n) if n > 0) {}
                 return;
             }
-            if server.write_all(REPLY).await.is_err() {
+            if server.write_all(reply).await.is_err() {
                 return;
             }
             while matches!(server.read(&mut buf).await, Ok(n) if n > 0) {}
@@ -347,13 +412,21 @@ impl ProxyAdapter for StreamProxy {
     async fn connect_over(
         &self,
         stream: Box<dyn ProxyConn>,
-        _metadata: &Metadata,
+        metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
         if !self.relays {
             return Err(MeowError::NotSupported(format!(
                 "{}: connect_over not supported",
                 self.name
             )));
+        }
+        self.relayed_targets
+            .lock()
+            .push((metadata.host.to_string(), metadata.dst_port));
+        if self.refuses_self_dial && metadata_targets_server(metadata, &self.addr) {
+            return Err(MeowError::Proxy(
+                "direct dial to self blocked (disallow-private policy)".into(),
+            ));
         }
         Ok(stream)
     }
@@ -391,6 +464,8 @@ pub struct ChainedProxy {
     /// Send a header and wait for the server's reply in the dial, as Snell
     /// and SOCKS5 do.
     handshake: bool,
+    refuses_self_dial: bool,
+    dialed_targets: parking_lot::Mutex<Vec<(String, u16)>>,
 }
 
 impl ChainedProxy {
@@ -402,7 +477,7 @@ impl ChainedProxy {
         front: &str,
         registry: &crate::dialer::ProxyRegistry,
     ) -> Arc<Self> {
-        Self::build(name, addr, front, registry, false)
+        Self::build(name, addr, front, registry, false, false)
     }
 
     /// Like [`Self::new`], with a handshake in the dial: a header, then the
@@ -414,7 +489,16 @@ impl ChainedProxy {
         front: &str,
         registry: &crate::dialer::ProxyRegistry,
     ) -> Arc<Self> {
-        Self::build(name, addr, front, registry, true)
+        Self::build(name, addr, front, registry, true, false)
+    }
+
+    pub fn self_isolated(
+        name: &str,
+        addr: &str,
+        front: &str,
+        registry: &crate::dialer::ProxyRegistry,
+    ) -> Arc<Self> {
+        Self::build(name, addr, front, registry, false, true)
     }
 
     fn build(
@@ -423,6 +507,7 @@ impl ChainedProxy {
         front: &str,
         registry: &crate::dialer::ProxyRegistry,
         handshake: bool,
+        refuses_self_dial: bool,
     ) -> Arc<Self> {
         let target = crate::dialer::DialerTarget::new(front, registry);
         Arc::new(Self {
@@ -431,7 +516,13 @@ impl ChainedProxy {
             dialer: crate::dialer::NamedProxyDialer::new(target).owned_by(name),
             health: ProxyHealth::new(),
             handshake,
+            refuses_self_dial,
+            dialed_targets: parking_lot::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn dialed_targets(&self) -> Vec<(String, u16)> {
+        self.dialed_targets.lock().clone()
     }
 }
 
@@ -449,14 +540,25 @@ impl ProxyAdapter for ChainedProxy {
     fn support_udp(&self) -> bool {
         false
     }
-    async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+    async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         use crate::dialer::TcpDialer as _;
         let (host, port) = self.addr.rsplit_once(':').expect("host:port");
         let mut stream = self
             .dialer
-            .dial(host, port.parse().expect("port"), false)
+            .dial(host, port.parse().expect("port"), metadata.is_internal())
             .await
             .map_err(MeowError::Io)?;
+        self.dialed_targets
+            .lock()
+            .push((metadata.host.to_string(), metadata.dst_port));
+        if self.refuses_self_dial && metadata_targets_server(metadata, &self.addr) {
+            use tokio::io::AsyncWriteExt;
+            let _ = stream.write_all(b"self-dial-request").await;
+            drop(stream);
+            let (client, server) = tokio::io::duplex(64);
+            drop(server);
+            return Ok(Box::new(DuplexConn(client)));
+        }
         if self.handshake {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             stream.write_all(b"chained header").await?;
@@ -476,9 +578,23 @@ impl ProxyAdapter for ChainedProxy {
     async fn connect_over(
         &self,
         stream: Box<dyn ProxyConn>,
-        _metadata: &Metadata,
+        metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
+        self.dialed_targets
+            .lock()
+            .push((metadata.host.to_string(), metadata.dst_port));
+        if self.refuses_self_dial && metadata_targets_server(metadata, &self.addr) {
+            return Err(MeowError::Proxy(
+                "direct dial to self blocked (disallow-private policy)".into(),
+            ));
+        }
         Ok(stream)
+    }
+    fn has_configured_dialer(&self) -> bool {
+        true
+    }
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        crate::dialer::TcpDialer::front_proxy(&self.dialer)
     }
     fn health(&self) -> &ProxyHealth {
         &self.health
