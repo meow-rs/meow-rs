@@ -1578,7 +1578,6 @@ mod tests {
             "pinned.test",
             meow_dns::HostEntry::Addresses(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))]),
         );
-        trie.seal();
         let resolver = meow_dns::Resolver::new(
             vec![blackhole_addr],
             vec![],

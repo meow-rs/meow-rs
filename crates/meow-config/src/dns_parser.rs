@@ -1931,7 +1931,6 @@ fn build_hosts_trie(
 ) -> Result<DomainTrie<HostEntry>, anyhow::Error> {
     let mut trie: DomainTrie<HostEntry> = DomainTrie::new();
     let Some(hosts) = hosts else {
-        trie.seal();
         return Ok(trie);
     };
     let mut aliases = Vec::new();
@@ -1992,7 +1991,6 @@ fn build_hosts_trie(
         }
     }
     reject_host_alias_cycles(&trie, &aliases)?;
-    trie.seal();
     Ok(trie)
 }
 

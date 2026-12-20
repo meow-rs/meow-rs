@@ -34,7 +34,7 @@ Built-in `DIRECT`, built-in `COMPATIBLE`, `TunnelInner` (`pre_resolve`, `resolve
 
 1. **Static `hosts:` Lookup**:
    - Evaluate `lookup_hosts_entry(host)` when `use_hosts` is `true`.
-   - `HostEntry::Addresses(ips)`: if at least one address matches `self.ipv6`, return those addresses immediately; if all static entries belong to a disabled family (e.g., IPv6-only entry when `ipv6: false`), fall through to step 2 using the original `host`.
+   - `HostEntry::Addresses(ips)`: if at least one address matches `self.ipv6`, return those addresses immediately; if all static entries belong to a disabled family (e.g., IPv6-only entry when `ipv6: false`), fall through to step 2 using the terminal alias target (or original `host` when unaliased).
    - `HostEntry::Alias(target)`: continue to step 2 with `lookup_host = target`.
 2. **System / Protected Platform DNS**:
    - Check `must_use_protected_system_dns()`:

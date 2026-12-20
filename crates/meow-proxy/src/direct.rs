@@ -3061,7 +3061,6 @@ mod tests {
 
         let mut hosts = meow_trie::DomainTrie::new();
         hosts.insert("alias.test", meow_dns::HostEntry::Alias("localhost".into()));
-        hosts.seal();
 
         let mut custom = Resolver::new(
             vec![blackhole_addr],
@@ -3071,13 +3070,11 @@ mod tests {
             true,
             false,
         );
-        let mut empty_hosts = meow_trie::DomainTrie::new();
-        empty_hosts.seal();
         custom.set_direct_resolver(Arc::new(Resolver::new(
             vec![blackhole_addr],
             vec![],
             meow_common::DnsMode::Normal,
-            empty_hosts,
+            meow_trie::DomainTrie::new(),
             false,
             false,
         )));

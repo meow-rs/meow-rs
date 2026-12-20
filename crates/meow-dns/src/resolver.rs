@@ -450,8 +450,25 @@ fn is_os_name_not_found(e: &io::Error) -> bool {
             e.kind(),
             io::ErrorKind::NotConnected | io::ErrorKind::Unsupported
         )
-        && !meow_common::MeowError::Io(meow_common::rebuild_io_error_preserving_type(e))
-            .is_local_resource_error()
+        && !meow_common::MeowError::io_local_resource_error(e)
+}
+
+type DnsIpsFuture<'a> = std::pin::Pin<
+    &'a mut (dyn std::future::Future<Output = io::Result<Option<Vec<IpAddr>>>> + Send + 'a),
+>;
+
+#[inline(never)]
+async fn await_dns_ips(fut: DnsIpsFuture<'_>) -> io::Result<Option<Vec<IpAddr>>> {
+    fut.await
+}
+
+#[inline(never)]
+async fn await_global_dns_ips(fut: DnsIpsFuture<'_>) -> io::Result<Option<Vec<IpAddr>>> {
+    meow_common::dialer_opts_scope(
+        meow_common::DialerOpts::global_only(),
+        meow_common::brutal_carrier_scope(None, fut),
+    )
+    .await
 }
 
 pub struct Resolver {
@@ -1909,6 +1926,11 @@ impl Resolver {
     /// `is_local_resource_error` intact instead of decaying into a
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let fut = std::pin::pin!(self.resolve_ips_inner(host));
+        await_dns_ips(fut).await
+    }
+
+    async fn resolve_ips_inner(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial()
             && !(self.os_fallback && !must_use_protected_system_dns())
         {
@@ -1961,6 +1983,11 @@ impl Resolver {
     /// `hosts:` first, then delegates to the OS stub resolver or protected
     /// `DnsClient::system` without ever contacting custom `self.main` upstreams.
     pub async fn resolve_ips_system(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let fut = std::pin::pin!(self.resolve_ips_system_inner(host));
+        await_dns_ips(fut).await
+    }
+
+    async fn resolve_ips_system_inner(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         let lookup_host = match self.resolve_hosts_step(host) {
             Ok(enabled) => return Ok(Some(enabled)),
             Err(lookup_host) => lookup_host,
@@ -1971,24 +1998,23 @@ impl Resolver {
         if !must_use_protected_system_dns() {
             return self.resolve_ips_via_os(lookup_host).await;
         }
+        let fut = std::pin::pin!(self.query_system_pool_ips(lookup_host));
+        await_global_dns_ips(fut).await
+    }
+
+    async fn query_system_pool_ips(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         let required = if self.ipv6 {
             QueryFamilies::BOTH
         } else {
             QueryFamilies::IPV4
         };
         let system_pool = [Arc::new(DnsClient::system())];
-        let (set, err) = meow_common::dialer_opts_scope(
-            meow_common::DialerOpts::global_only(),
-            meow_common::brutal_carrier_scope(
-                None,
-                query_pool_set(
-                    &system_pool,
-                    lookup_host,
-                    required,
-                    self.ipv6,
-                    UpstreamRouting::UnproxiedOnly,
-                ),
-            ),
+        let (set, err) = query_pool_set(
+            &system_pool,
+            lookup_host,
+            required,
+            self.ipv6,
+            UpstreamRouting::UnproxiedOnly,
         )
         .await;
         match collapse_outcome(set, err, required) {
@@ -2021,7 +2047,8 @@ impl Resolver {
             Ok(enabled) => return Ok(Some(enabled)),
             Err(lookup_host) => lookup_host,
         };
-        self.resolve_ips_unfenced_after_hosts(lookup_host).await
+        let fut = std::pin::pin!(self.resolve_ips_unfenced_after_hosts(lookup_host));
+        await_dns_ips(fut).await
     }
 
     async fn resolve_ips_unfenced_after_hosts(
@@ -2032,16 +2059,11 @@ impl Resolver {
             if !must_use_protected_system_dns() {
                 return self.resolve_ips_via_os(lookup_host).await;
             }
-            return meow_common::dialer_opts_scope(
-                meow_common::DialerOpts::global_only(),
-                meow_common::brutal_carrier_scope(
-                    None,
-                    self.resolve_ips_protected_pipeline(lookup_host),
-                ),
-            )
-            .await;
+            let fut = std::pin::pin!(self.resolve_ips_protected_pipeline(lookup_host));
+            return await_global_dns_ips(fut).await;
         }
-        self.resolve_ips_protected_pipeline(lookup_host).await
+        let fut = std::pin::pin!(self.resolve_ips_protected_pipeline(lookup_host));
+        await_dns_ips(fut).await
     }
 
     async fn resolve_ips_protected_pipeline(
@@ -2180,6 +2202,14 @@ impl Resolver {
     }
 
     async fn resolve_ips_after_hosts(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let fut = std::pin::pin!(self.resolve_ips_after_hosts_inner(lookup_host));
+        await_dns_ips(fut).await
+    }
+
+    async fn resolve_ips_after_hosts_inner(
+        &self,
+        lookup_host: &str,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial()
             && !(self.os_fallback && !must_use_protected_system_dns())
         {
@@ -7270,7 +7300,6 @@ mod bootstrap_transport_tests {
             "localhost",
             HostEntry::Addresses(vec!["2001:db8::1".parse().unwrap()]),
         );
-        hosts.seal();
         let hosts = Arc::new(hosts);
 
         let v4_only = Resolver::new_system(Arc::clone(&hosts), true, false);
@@ -7371,9 +7400,7 @@ mod bootstrap_transport_tests {
 
         crate::update_system_nameservers(Some(vec![system_addr]));
 
-        let mut empty_hosts = DomainTrie::new();
-        empty_hosts.seal();
-        let empty_hosts = Arc::new(empty_hosts);
+        let empty_hosts = Arc::new(DomainTrie::new());
         let sys_resolver = Resolver::new_system(Arc::clone(&empty_hosts), true, false);
         assert_eq!(
             sys_resolver.resolve_ips("app.internal.test").await.unwrap(),

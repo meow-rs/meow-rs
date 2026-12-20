@@ -10623,10 +10623,8 @@ async fn build_config_inner(
     )
     .await?;
 
-    let mut empty_hosts = meow_trie::DomainTrie::new();
-    empty_hosts.seal();
     let stub_resolver = Arc::new(meow_dns::Resolver::new_system(
-        empty_hosts,
+        meow_trie::DomainTrie::new(),
         false,
         general.ipv6,
     ));
