@@ -17,18 +17,93 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info};
 
+/// Last real use of one lazy provider, shared across all its group views.
+/// The origin belongs to the provider so paused runtimes have independent clocks.
+#[doc(hidden)]
+pub struct ProviderUsage {
+    origin: tokio::time::Instant,
+    last: AtomicU,
+}
+
+impl Default for ProviderUsage {
+    fn default() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            last: AtomicU::new(0),
+        }
+    }
+}
+
+impl ProviderUsage {
+    // Reserve zero for "never". Use 100 ms units without 64-bit atomics
+    // to cover the ten-year interval ceiling with subsecond precision.
+    fn stamp(&self, now: tokio::time::Instant, ceil_subtick: bool) -> meow_common::atomic::Uint {
+        let elapsed = now.saturating_duration_since(self.origin);
+        #[cfg(target_has_atomic = "64")]
+        let ticks = {
+            let _ = ceil_subtick;
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX - 1)
+        };
+        #[cfg(not(target_has_atomic = "64"))]
+        let ticks = {
+            let millis = elapsed.as_millis();
+            let units = if ceil_subtick {
+                millis.div_ceil(100)
+            } else {
+                millis / 100
+            };
+            u32::try_from(units).unwrap_or(u32::MAX - 1)
+        };
+        ticks.saturating_add(1)
+    }
+
+    pub fn used_within(&self, interval: Duration) -> bool {
+        let last = self.last.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let age = self
+            .stamp(tokio::time::Instant::now(), false)
+            .saturating_sub(last);
+        #[cfg(target_has_atomic = "64")]
+        let age = Duration::from_nanos(age);
+        #[cfg(not(target_has_atomic = "64"))]
+        let age = Duration::from_millis(u64::from(age) * 100);
+        age < interval
+    }
+}
+
+fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
+    if providers.is_empty() || metadata.is_internal() {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    for provider in providers {
+        // Concurrent dials may publish their timestamps out of order.
+        provider
+            .last
+            .fetch_max(provider.stamp(now, true), Ordering::Relaxed);
+    }
+}
+
 /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
 /// health-check loop remembers the last generation it probed and sleeps until
 /// another dial increments this counter.
-pub(super) struct UsageTracker(AtomicU);
+pub(super) struct UsageTracker {
+    generation: AtomicU,
+    providers: Vec<Arc<ProviderUsage>>,
+}
 
 impl UsageTracker {
     pub(super) fn new() -> Self {
-        Self(AtomicU::new(0))
+        Self {
+            generation: AtomicU::new(0),
+            providers: Vec::new(),
+        }
     }
 
     pub(super) fn touch(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a use, but only for real user traffic.
@@ -45,6 +120,7 @@ impl UsageTracker {
             return;
         }
         self.touch();
+        touch_providers(&self.providers, metadata);
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -52,7 +128,7 @@ impl UsageTracker {
             clippy::useless_conversion,
             reason = "identity on 64-bit; u32→u64 widening on targets without 64-bit atomics"
         )]
-        u64::from(self.0.load(Ordering::Relaxed))
+        u64::from(self.generation.load(Ordering::Relaxed))
     }
 }
 

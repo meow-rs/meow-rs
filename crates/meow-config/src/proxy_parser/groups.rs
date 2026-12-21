@@ -120,9 +120,15 @@ fn parse_proxy_group_inner(
     // members bypass it — upstream never filters compatible providers).
     let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
         .map_err(|e| format!("group '{}': {e}", config.name))?;
-    let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
-        Some(f) => p.derived_slot(f),
-        None => Arc::clone(&p.slot),
+    // Collect usage before filtering: even a view with no matching members
+    // touches its source provider on a real dial (mihomo GroupBase).
+    let mut usage = Vec::new();
+    let mut provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| {
+        usage.extend(p.usage.iter().cloned());
+        match &group_filter {
+            Some(f) => p.derived_slot(f),
+            None => Arc::clone(&p.slot),
+        }
     };
 
     // Collect provider slots: include_all wires every provider; use: wires
@@ -183,6 +189,7 @@ fn parse_proxy_group_inner(
             // warn on the inert probe fields instead of ignoring silently.
             warn_inert_health_fields("select", &config.name, config);
             let mut group = SelectorGroup::new_with_providers(&config.name, proxies, slots)
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             if let Some(store) = selector_store {
                 group = group.with_store(store.clone());
@@ -202,6 +209,7 @@ fn parse_proxy_group_inner(
                     selector_store.cloned(),
                 )
                 .with_chain_url(config.chain_url.clone())
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -217,6 +225,7 @@ fn parse_proxy_group_inner(
                     selector_store.cloned(),
                 )
                 .with_chain_url(config.chain_url.clone())
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -233,6 +242,7 @@ fn parse_proxy_group_inner(
                     )
                     .with_chain_url(config.chain_url.clone())
                     .with_expected_status(config.expected_status.clone().unwrap_or_default())
+                    .with_provider_usage(usage)
                     .with_display(group_display(config)),
             ))
         }

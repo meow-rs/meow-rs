@@ -14,6 +14,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- **Proxy provider health checks:** `health-check.lazy: true` now skips periodic checks while a provider is idle. Startup and member replacement still trigger a sweep, with a single check for the initial population. Omitting `lazy` keeps periodic checks eager (#1207).
+
 - **`chain-health` diagnostics and chained-outbound sweeps colliding with landing-server self-dial isolation:** `GET /proxies/{name}/chain-health` (`diagnose_chain`, now also accepting `chain-url` / `chain_url` and inheriting `dialer`'s group `chain-url`) and `sweep_members` / `sweep_member` on `dialer-proxy`-chained group members now apply `resolve_chain_probe_url` on two-hop `[member, owner]` legs while keeping single-hop member probes on `(url, expected)` verbatim, preventing landing-targeted probe URLs from triggering `disallow-inbound-private` self-dial rejections, false `inconclusive` verdicts, or passive dead-mark strikes (#1210).
 
 - **Host interface self-IP blocking under `disallow-inbound-private` and `listeners[].disallow-private` when `allow-inbound-loopback: true`:** `LocalTargetGuard::check` in `DirectAdapter` now unconditionally rejects host-owned interface addresses (`HostAddrCache::contains`, including public/global NIC IPv4, IPv4-mapped IPv6, and IPv6 addresses) across TCP and UDP whenever private/self-dial isolation is active, preventing inbound flows from reaching services bound to the host's public interface IPs on hybrid gateways that set `allow-inbound-loopback: true` (#1209).
