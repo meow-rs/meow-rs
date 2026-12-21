@@ -526,6 +526,31 @@ Patch 20 — noise/mod.rs + handshake.rs: re-arm a stale in-flight
   and the post-resend dedup; `encapsulate_dedups_fresh_in_flight_
   initiation` pins the inside-REKEY_TIMEOUT `Done` on every feature
   set.
+
+Patch 21 — noise/timers.rs: downgrade session-expiry log levels (#1219)
+  Motivation: upstream logged both `CONNECTION_EXPIRED(REJECT_AFTER_TIME
+  * 3)` (540 s passive key-zeroing expiry) and
+  `CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)` (90 s of unanswered active
+  initiation retries) at `tracing::error!`. On an inbound WireGuard
+  responder (`listeners: - type: wireguard`), `REJECT_AFTER_TIME * 3`
+  fires routinely whenever a peer disconnects or sleeps (and once at
+  t = 540 s for configured peers that have not connected yet), emitting
+  context-free `ERROR` noise under `log-level: warn|error`. Meanwhile,
+  `REKEY_ATTEMPT_TIME` represents an unreachable peer during active
+  handshake retries and matches `HANDSHAKE(REKEY_TIMEOUT)`'s `warn`
+  severity rather than an internal daemon `error`.
+  Files:
+  * noise/timers.rs: `REJECT_AFTER_TIME` and `REKEY_ATTEMPT_TIME` made
+    `pub(crate)` for in-crate timer tests; `CONNECTION_EXPIRED(
+    REJECT_AFTER_TIME * 3)` changed from `tracing::error!` to
+    `tracing::debug!`; `CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)` changed
+    from `tracing::error!` to `tracing::warn!`. State transitions
+    (`set_expired()`, `clear_all()`, `Err(ConnectionExpired)`) are
+    unchanged.
+  Tests: `idle_reject_after_time_x3_expiry_logs_at_debug` and
+  `unanswered_rekey_attempt_time_expiry_logs_at_warn` (`mock-instant`,
+  in `noise/mod.rs`) pin both expiry transitions and their exact
+  `tracing::Level` verdicts.
 ```
 
 Notes on what did NOT need patching
