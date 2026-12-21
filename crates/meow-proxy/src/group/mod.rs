@@ -37,12 +37,23 @@ impl Default for ProviderUsage {
 impl ProviderUsage {
     // Reserve zero for "never". Use 100 ms units without 64-bit atomics
     // to cover the ten-year interval ceiling with subsecond precision.
-    fn stamp(&self, now: tokio::time::Instant) -> meow_common::atomic::Uint {
-        let elapsed = now.duration_since(self.origin);
+    fn stamp(&self, now: tokio::time::Instant, ceil_subtick: bool) -> meow_common::atomic::Uint {
+        let elapsed = now.saturating_duration_since(self.origin);
         #[cfg(target_has_atomic = "64")]
-        let ticks = elapsed.as_nanos() as u64;
+        let ticks = {
+            let _ = ceil_subtick;
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX - 1)
+        };
         #[cfg(not(target_has_atomic = "64"))]
-        let ticks = (elapsed.as_millis() / 100) as u32;
+        let ticks = {
+            let millis = elapsed.as_millis();
+            let units = if ceil_subtick {
+                millis.div_ceil(100)
+            } else {
+                millis / 100
+            };
+            u32::try_from(units).unwrap_or(u32::MAX - 1)
+        };
         ticks.saturating_add(1)
     }
 
@@ -51,7 +62,9 @@ impl ProviderUsage {
         if last == 0 {
             return false;
         }
-        let age = self.stamp(tokio::time::Instant::now()).saturating_sub(last);
+        let age = self
+            .stamp(tokio::time::Instant::now(), false)
+            .saturating_sub(last);
         #[cfg(target_has_atomic = "64")]
         let age = Duration::from_nanos(age);
         #[cfg(not(target_has_atomic = "64"))]
@@ -69,7 +82,7 @@ fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
         // Concurrent dials may publish their timestamps out of order.
         provider
             .last
-            .fetch_max(provider.stamp(now), Ordering::Relaxed);
+            .fetch_max(provider.stamp(now, true), Ordering::Relaxed);
     }
 }
 

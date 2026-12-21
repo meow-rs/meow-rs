@@ -21,8 +21,9 @@
 //! only for `enable: true` plus a non-empty `url` — upstream's `auto()`
 //! (`NewHealthCheck` zeroes the interval when either is missing) —
 //! and between ticks the loop also wakes on member commits, like
-//! upstream's `setProxies` → `hc.check()`. meow tracks no per-provider
-//! traffic, so `lazy` does not skip ticks here.
+//! upstream's `setProxies` → `hc.check()`. With `lazy: true`, periodic
+//! ticks are skipped unless an attached group dialed real user traffic
+//! within the last `interval`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -44,6 +45,18 @@ use crate::raw::RawProxyProvider;
 /// non-refreshable instead.
 const MAX_REFRESH_INTERVAL_SECS: u64 = meow_common::MAX_DURATION_SECS;
 
+#[derive(Clone)]
+struct HealthTaskKey {
+    provider: Weak<ProxyProvider>,
+    interval: u64,
+}
+
+impl PartialEq for HealthTaskKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.interval == other.interval && self.provider.ptr_eq(&other.provider)
+    }
+}
+
 /// Tracks the live refresh task per provider name. Cheap to share via
 /// `Arc`; all mutation goes through [`reconcile`](Self::reconcile), which
 /// diffs the wanted set against the running set — spawn what's missing,
@@ -51,8 +64,11 @@ const MAX_REFRESH_INTERVAL_SECS: u64 = meow_common::MAX_DURATION_SECS;
 #[derive(Default)]
 pub struct ProxyProviderRefreshSupervisor {
     tasks: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
-    /// `health-check` loops, keyed like `tasks` on (name, interval secs).
-    health: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
+    /// `health-check` loops, keyed on `(Weak<ProxyProvider>, interval)` so
+    /// a rebuilt provider under the same interval immediately rebinds to
+    /// the new `Notify` and `ProviderUsage` while reused `Arc`s keep their
+    /// countdown.
+    health: Mutex<HashMap<String, (HealthTaskKey, JoinHandle<()>)>>,
 }
 
 impl ProxyProviderRefreshSupervisor {
@@ -114,7 +130,7 @@ impl ProxyProviderRefreshSupervisor {
             })
             .collect();
 
-        reconcile_map(&self.tasks, wanted, |name, interval| {
+        reconcile_map(&self.tasks, wanted, |name, &interval| {
             tokio::spawn(refresh_loop(
                 name.to_string(),
                 interval,
@@ -127,7 +143,7 @@ impl ProxyProviderRefreshSupervisor {
         // it again on an empty url — both must hold, or there is nothing
         // scheduled to probe. The block's url/timeout/expected-status
         // still feed the manual endpoint and the API echo either way.
-        let wanted_health: HashMap<String, u64> = registry
+        let wanted_health: HashMap<String, HealthTaskKey> = registry
             .iter()
             .filter_map(|e| {
                 let hc = e.value().health_check.as_ref()?;
@@ -146,13 +162,19 @@ impl ProxyProviderRefreshSupervisor {
                     );
                     return None;
                 }
-                Some((e.key().clone(), hc.interval))
+                Some((
+                    e.key().clone(),
+                    HealthTaskKey {
+                        provider: Arc::downgrade(e.value()),
+                        interval: hc.interval,
+                    },
+                ))
             })
             .collect();
-        reconcile_map(&self.health, wanted_health, |name, interval| {
+        reconcile_map(&self.health, wanted_health, |name, key| {
             tokio::spawn(health_check_loop(
                 name.to_string(),
-                interval,
+                key.interval,
                 Arc::downgrade(registry),
             ))
         });
@@ -161,7 +183,12 @@ impl ProxyProviderRefreshSupervisor {
     /// Interval of a running health-check task (test introspection).
     #[cfg(test)]
     fn health_interval(&self, name: &str) -> Option<u64> {
-        self.health.lock().get(name).map(|(iv, _)| *iv)
+        self.health.lock().get(name).map(|(k, _)| k.interval)
+    }
+
+    #[cfg(test)]
+    fn health_task_id(&self, name: &str) -> Option<tokio::task::Id> {
+        self.health.lock().get(name).map(|(_, t)| t.id())
     }
 
     /// `AbortHandle` of a running health-check task (test introspection) —
@@ -224,24 +251,25 @@ impl Drop for ProxyProviderRefreshSupervisor {
 /// Shared by the refresh-`interval` and `health-check.interval` task
 /// sets — they differ only in their wanted-set source and the loop they
 /// spawn.
-fn reconcile_map(
-    map: &Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
-    wanted: HashMap<String, u64>,
-    spawn: impl Fn(&str, u64) -> JoinHandle<()>,
+fn reconcile_map<K: PartialEq>(
+    map: &Mutex<HashMap<String, (K, JoinHandle<()>)>>,
+    wanted: HashMap<String, K>,
+    spawn: impl Fn(&str, &K) -> JoinHandle<()>,
 ) {
     let mut tasks = map.lock();
-    tasks.retain(|name, (interval, task)| {
-        let keep = wanted.get(name) == Some(interval) && !task.is_finished();
+    tasks.retain(|name, (key, task)| {
+        let keep = wanted.get(name) == Some(key) && !task.is_finished();
         if !keep {
             task.abort();
         }
         keep
     });
-    for (name, interval) in wanted {
+    for (name, key) in wanted {
         if tasks.contains_key(&name) {
             continue;
         }
-        tasks.insert(name.clone(), (interval, spawn(&name, interval)));
+        let task = spawn(&name, &key);
+        tasks.insert(name, (key, task));
     }
 }
 
@@ -907,6 +935,41 @@ health-check:
                 assert_eq!(counts(), (before.0 + 1, before.1 + 1), "{kind} idle");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_rebinds_rebuilt_provider_at_same_interval_without_churning_reused() {
+        let sup = ProxyProviderRefreshSupervisor::default();
+        let registry = Arc::new(DashMap::new());
+
+        let p1 = provider("p", "lazy: true");
+        p1.members_changed().notify_one();
+        registry.insert("p".to_string(), Arc::clone(&p1));
+        sup.reconcile(&registry, None);
+        let first_id = sup.health_task_id("p").unwrap();
+        let first_abort = sup.health_abort_handle("p").unwrap();
+        step(0).await;
+        assert_eq!(sweeps(&p1), 1);
+
+        step(3).await;
+        sup.reconcile(&registry, None);
+        assert_eq!(sup.health_task_id("p"), Some(first_id));
+        step(0).await;
+        assert_eq!(sweeps(&p1), 1);
+
+        let p2 = provider("p", "lazy: false");
+        p2.members_changed().notify_one();
+        registry.insert("p".to_string(), Arc::clone(&p2));
+        sup.reconcile(&registry, None);
+        assert_ne!(sup.health_task_id("p"), Some(first_id));
+        step(0).await;
+        assert!(first_abort.is_finished());
+        assert_eq!(sweeps(&p1), 1);
+        assert_eq!(sweeps(&p2), 1);
+
+        step(10).await;
+        assert_eq!(sweeps(&p1), 1);
+        assert_eq!(sweeps(&p2), 2);
     }
 
     #[test]
