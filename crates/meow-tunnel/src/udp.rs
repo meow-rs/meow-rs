@@ -342,6 +342,7 @@ impl TunnelInner {
         self.dial_udp_tracked(proxy, metadata, None, rule_name, rule_payload)
             .await
             .map(|(conn, _)| conn)
+            .map_err(|(e, _)| e)
     }
 
     /// Dial a hosts override after the listener has pinned the group picks.
@@ -364,6 +365,7 @@ impl TunnelInner {
         )
         .await
         .map(|(conn, _)| conn)
+        .map_err(|(e, _)| e)
     }
 
     async fn dial_udp_tracked(
@@ -373,7 +375,10 @@ impl TunnelInner {
         request: Option<&Metadata>,
         rule_name: &str,
         rule_payload: &str,
-    ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, Option<uuid::Uuid>)> {
+    ) -> std::result::Result<
+        (Box<dyn ProxyPacketConn>, Option<uuid::Uuid>),
+        (MeowError, Option<Arc<dyn meow_common::Proxy>>),
+    > {
         let counted = udp_leaf(proxy, metadata);
         // The member carrying the leaf's dialer-proxy hop is peeked before
         // the dial, as the leaf is: the dial commits the front's pick, and
@@ -393,7 +398,10 @@ impl TunnelInner {
             let (result, path) = meow_proxy::group::watch_dial_chain(dial).await;
             (result, path.last().cloned(), path)
         };
-        let conn = dial?;
+        let conn = match dial {
+            Ok(conn) => conn,
+            Err(e) => return Err((e, pick)),
+        };
         // The peeks behind `counted`/`via` guessed the leaf the dial would
         // take; the dial commits its own picks — a concurrent dial moves a
         // round-robin group past the member the peek named, and a leaf
@@ -751,8 +759,14 @@ pub async fn handle_udp(
                 }
             }
         }
-        Err(e) => {
-            warn!("UDP dial error for {} -> {}: {}", src, dst_addr, e);
+        Err((e, pick)) => {
+            warn!(
+                "UDP dial error for {} -> {} using {}: {}",
+                src,
+                dst_addr,
+                crate::tcp::DialVia::new(proxy.as_ref(), pick, &metadata),
+                e
+            );
         }
     }
 }
@@ -2443,5 +2457,263 @@ mod tests {
             err,
             meow_common::MeowError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::ConnectionAborted
         ));
+    }
+
+    struct FailingUdpTestProxy {
+        name: &'static str,
+        health: meow_common::ProxyHealth,
+        on_dial: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl FailingUdpTestProxy {
+        fn arc(name: &'static str) -> Arc<dyn meow_common::Proxy> {
+            Arc::new(Self {
+                name,
+                health: meow_common::ProxyHealth::new(),
+                on_dial: None,
+            })
+        }
+
+        fn with_hook(
+            name: &'static str,
+            hook: impl Fn() + Send + Sync + 'static,
+        ) -> Arc<dyn meow_common::Proxy> {
+            Arc::new(Self {
+                name,
+                health: meow_common::ProxyHealth::new(),
+                on_dial: Some(Box::new(hook)),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl meow_common::ProxyAdapter for FailingUdpTestProxy {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Socks5
+        }
+        fn addr(&self) -> &str {
+            "127.0.0.1:1"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> MeowResult<Box<dyn meow_common::ProxyConn>> {
+            Err(MeowError::Proxy("dial refused".into()))
+        }
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            if let Some(hook) = &self.on_dial {
+                hook();
+            }
+            Err(MeowError::Proxy("udp dial refused".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for FailingUdpTestProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    struct EmptyUdpGroupProxy {
+        name: &'static str,
+        health: meow_common::ProxyHealth,
+    }
+
+    #[async_trait]
+    impl meow_common::ProxyAdapter for EmptyUdpGroupProxy {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::LoadBalance
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> MeowResult<Box<dyn meow_common::ProxyConn>> {
+            Err(MeowError::NoProxyAvailable)
+        }
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            Err(MeowError::NoProxyAvailable)
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for EmptyUdpGroupProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn handle_udp_dial_error_names_outbound_and_committed_group_member() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for headless in [false, true] {
+            let ((), logs) = crate::capture_warns(|| {
+                rt.block_on(async {
+                    let resolver = Arc::new(meow_dns::Resolver::new(
+                        vec![],
+                        vec![],
+                        meow_common::DnsMode::Normal,
+                        meow_trie::DomainTrie::new(),
+                        false,
+                        false,
+                    ));
+                    let tunnel = crate::Tunnel::new(resolver);
+                    if headless {
+                        tunnel.statistics().set_headless();
+                    }
+
+                    let hk = FailingUdpTestProxy::arc("HK-01");
+                    let jp = FailingUdpTestProxy::arc("JP-01");
+                    let auto: Arc<dyn meow_common::Proxy> =
+                        Arc::new(meow_proxy::FallbackGroup::new(
+                            "Auto",
+                            vec![Arc::clone(&hk), Arc::clone(&jp)],
+                        ));
+                    let proxy_group: Arc<dyn meow_common::Proxy> =
+                        Arc::new(meow_proxy::SelectorGroup::new(
+                            "Proxy",
+                            vec![Arc::clone(&auto), Arc::clone(&jp)],
+                        ));
+
+                    let flip_holder: Arc<std::sync::OnceLock<Arc<meow_proxy::SelectorGroup>>> =
+                        Arc::new(std::sync::OnceLock::new());
+                    let flip_holder_cb = Arc::clone(&flip_holder);
+                    let flip_fail = FailingUdpTestProxy::with_hook("flip-fail", move || {
+                        if let Some(group) = flip_holder_cb.get() {
+                            assert!(group.select("JP-01"));
+                        }
+                    });
+                    let flip_group = Arc::new(meow_proxy::SelectorGroup::new(
+                        "FlipGroup",
+                        vec![flip_fail, Arc::clone(&jp)],
+                    ));
+                    let _ = flip_holder.set(Arc::clone(&flip_group));
+                    let flip_group_dyn: Arc<dyn meow_common::Proxy> = flip_group;
+
+                    let empty_lb: Arc<dyn meow_common::Proxy> = Arc::new(EmptyUdpGroupProxy {
+                        name: "EmptyLB",
+                        health: meow_common::ProxyHealth::new(),
+                    });
+
+                    let mut proxies = std::collections::HashMap::new();
+                    proxies.insert("HK-01".into(), hk);
+                    proxies.insert("JP-01".into(), jp);
+                    proxies.insert("Auto".into(), auto);
+                    proxies.insert("Proxy".into(), proxy_group);
+                    proxies.insert("FlipGroup".into(), flip_group_dyn);
+                    proxies.insert("EmptyLB".into(), empty_lb);
+                    tunnel.update_proxies(proxies, Default::default());
+                    tunnel.update_rules(vec![
+                        meow_rules::parse_rule(
+                            "IP-CIDR,198.51.100.11/32,JP-01,no-resolve",
+                            &Default::default(),
+                        )
+                        .unwrap(),
+                        meow_rules::parse_rule(
+                            "IP-CIDR,198.51.100.12/32,FlipGroup,no-resolve",
+                            &Default::default(),
+                        )
+                        .unwrap(),
+                        meow_rules::parse_rule(
+                            "IP-CIDR,198.51.100.13/32,EmptyLB,no-resolve",
+                            &Default::default(),
+                        )
+                        .unwrap(),
+                        Box::new(meow_rules::final_rule::FinalRule::new("Proxy")),
+                    ]);
+
+                    let src: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+                    for ip in [
+                        "198.51.100.10",
+                        "198.51.100.11",
+                        "198.51.100.12",
+                        "198.51.100.13",
+                    ] {
+                        let dst: SocketAddr = format!("{ip}:5353").parse().unwrap();
+                        let meta = Metadata {
+                            network: meow_common::Network::Udp,
+                            src_ip: Some(src.ip()),
+                            src_port: src.port(),
+                            dst_ip: Some(dst.ip()),
+                            dst_port: dst.port(),
+                            ..Default::default()
+                        };
+                        handle_udp(tunnel.inner(), b"ping", src, meta).await;
+                    }
+                });
+            });
+
+            assert!(
+                logs.contains(
+                    "UDP dial error for 127.0.0.1:45678 -> 198.51.100.10:5353 using Proxy → HK-01: Proxy error: udp dial refused"
+                ),
+                "headless={headless}: expected nested group pick in warn log, got: {logs}"
+            );
+            assert!(
+                logs.contains(
+                    "UDP dial error for 127.0.0.1:45678 -> 198.51.100.11:5353 using JP-01: Proxy error: udp dial refused"
+                ),
+                "headless={headless}: expected leaf name in warn log, got: {logs}"
+            );
+            assert!(
+                logs.contains(
+                    "UDP dial error for 127.0.0.1:45678 -> 198.51.100.12:5353 using FlipGroup → flip-fail: Proxy error: udp dial refused"
+                ),
+                "headless={headless}: expected committed pre-flip member in warn log, got: {logs}"
+            );
+            assert!(
+                logs.contains(
+                    "UDP dial error for 127.0.0.1:45678 -> 198.51.100.13:5353 using EmptyLB: no proxy available"
+                ),
+                "headless={headless}: expected bare group name when no member was picked, got: {logs}"
+            );
+        }
     }
 }
