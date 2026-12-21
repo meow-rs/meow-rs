@@ -198,6 +198,135 @@ fn servable_gate_applies_the_api_tls_build_flag() {
 }
 
 #[test]
+fn effective_cli_persistence_matrix() {
+    assert!(!effective_cli_persistence(None, false));
+    assert!(effective_cli_persistence(Some(true), false));
+    assert!(!effective_cli_persistence(Some(false), false));
+    assert!(effective_cli_persistence(None, true));
+    assert!(effective_cli_persistence(Some(true), true));
+    assert!(!effective_cli_persistence(Some(false), true));
+}
+
+#[test]
+fn parse_cli_ext_ctl_accepts_socket_addrs_and_rejects_malformed() {
+    assert_eq!(parse_cli_ext_ctl(None).unwrap(), None);
+    assert_eq!(
+        parse_cli_ext_ctl(Some("127.0.0.1:9090")).unwrap(),
+        Some("127.0.0.1:9090".parse().unwrap())
+    );
+    assert_eq!(
+        parse_cli_ext_ctl(Some("[::1]:9090")).unwrap(),
+        Some("[::1]:9090".parse().unwrap())
+    );
+    for invalid in ["", ":9090", "not-a-socket-addr", "127.0.0.1:99999"] {
+        let err = parse_cli_ext_ctl(Some(invalid)).unwrap_err();
+        assert!(err.to_string().contains("--ext-ctl"), "{invalid}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn raw_controller_servable_matches_built_api_endpoint_servable() {
+    let cases: &[(&str, &[&str], bool)] = &[
+        ("rules: ['MATCH,DIRECT']\n", &["meow"], false),
+        (
+            "external-controller: ''\nexternal-controller-tls: ''\nexternal-controller-unix: ''\nexternal-controller-pipe: ''\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            false,
+        ),
+        (
+            "external-controller: 127.0.0.1:9090\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            true,
+        ),
+        (
+            "external-controller: ':9090'\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            true,
+        ),
+        (
+            "rules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl", "127.0.0.1:9090"],
+            true,
+        ),
+        (
+            "external-controller-tls: 127.0.0.1:9443\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            cfg!(feature = "api-tls"),
+        ),
+        (
+            "rules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-tls", "127.0.0.1:9443"],
+            cfg!(feature = "api-tls"),
+        ),
+        (
+            "external-controller-tls: 127.0.0.1:9443\nrules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-tls", ""],
+            cfg!(feature = "api-tls"),
+        ),
+        (
+            "external-controller-unix: api.sock\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            cfg!(unix),
+        ),
+        (
+            "rules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-unix", "cli.sock"],
+            cfg!(unix),
+        ),
+        (
+            "external-controller-unix: api.sock\nrules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-unix", ""],
+            cfg!(unix),
+        ),
+        (
+            "external-controller-pipe: '\\\\.\\pipe\\meow'\nrules: ['MATCH,DIRECT']\n",
+            &["meow"],
+            cfg!(windows),
+        ),
+        (
+            "rules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-pipe", r"\\.\pipe\meow"],
+            cfg!(windows),
+        ),
+        (
+            "external-controller-pipe: '\\\\.\\pipe\\meow'\nrules: ['MATCH,DIRECT']\n",
+            &["meow", "--ext-ctl-pipe", ""],
+            cfg!(windows),
+        ),
+    ];
+
+    for &(yaml, argv, expected) in cases {
+        let args = Args::try_parse_from(argv).unwrap();
+        let cli_ext_ctl = parse_cli_ext_ctl(args.ext_ctl.as_deref()).unwrap();
+        let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+        let pre_build = raw_controller_servable(
+            &raw,
+            cli_ext_ctl.is_some(),
+            args.ext_ctl_tls.as_deref(),
+            args.ext_ctl_unix.as_deref(),
+            args.ext_ctl_pipe.as_deref(),
+        );
+        assert_eq!(pre_build, expected, "yaml={yaml:?} argv={argv:?}");
+
+        let mut config = meow_config::build_config(raw, None).await.unwrap();
+        if let Some(addr) = cli_ext_ctl {
+            config.api.external_controller = Some(addr);
+        }
+        apply_ext_controller_overrides(
+            args.ext_ctl_tls.as_deref(),
+            args.ext_ctl_unix.as_deref(),
+            args.ext_ctl_pipe.as_deref(),
+            &mut config.api,
+        );
+        assert_eq!(
+            pre_build,
+            api_endpoint_servable(&config.api),
+            "parity drift for yaml={yaml:?} argv={argv:?}"
+        );
+    }
+}
+
+#[test]
 fn external_ui_needs_download_handles_missing_empty_populated_and_file() {
     let dir = tempfile::tempdir().unwrap();
     assert!(external_ui_needs_download(&dir.path().join("missing")));

@@ -272,11 +272,18 @@ An entry:
 
 ```yaml
 logbook:
-  enable: true   # default
+  enable: true   # default when an external-controller is configured (and for library/FFI embedders); false in headless CLI
 ```
 
-The section is read at start and on every config commit; turning it off
-closes the logbook and keeps its database. `meow -t` never opens it.
+In the standalone `meow` CLI, omitting `logbook.enable` defaults to `true`
+when at least one servable `external-controller*` endpoint is configured at
+startup (via YAML or `--ext-ctl*`) and `false` when running headless with no
+controller; setting `enable: true` or `enable: false` overrides either
+default. `meow-config` and mobile/desktop FFI embedders keep `true` by
+default because their UI processes read `logbook.db` directly without running
+an HTTP controller. The section is read at start and on every config commit;
+turning it off closes the logbook and keeps its database. `meow -t` never
+opens it.
 
 ### Embedders
 

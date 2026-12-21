@@ -161,8 +161,11 @@ The following routes are retained and do not collide with the mihomo surface:
   engine events (reloads, subscription and provider updates, group switches,
   unclean exits), newest first, kept for 7 days across restarts. Filters
   `level` (lowest returned), `kind` (a kind or its area), `subject`; pages
-  with `before=<id>`, polls with `since=<rev>`. `logbook: {enable: false}`
-  turns it off; a `minimal` build reports `enabled: false`. See
+  with `before=<id>`, polls with `since=<rev>`. Enabled by default in `full`
+  builds whenever a servable `external-controller*` endpoint is configured at
+  startup (and disabled by default in headless CLI runs unless `logbook:
+  {enable: true}` is set explicitly); `logbook: {enable: false}` turns it
+  off, and a `minimal` build reports `enabled: false`. See
   [ADR-0014](adr/0014-logbook.md) for the event kinds
 - `GET /traffic/ledger` and `DELETE /traffic/ledger`: the traffic of
   local days by host (registrable domain), app, leaf policy or interface
@@ -171,8 +174,11 @@ The following routes are retained and do not collide with the mihomo surface:
   `host`, `app`, `policy`, `interface` to drill into one group. A
   policy row counts what the node carried as a `dialer-proxy` front too
   (`via_upload`, `via_download`, `via_requests`), so `policy=` takes in
-  those flows as well. `traffic-ledger: {enable: false}` turns it off;
-  a `minimal` build reports `enabled: false`. See
+  those flows as well. Enabled by default in `full` builds whenever a
+  servable `external-controller*` endpoint is configured at startup (and
+  disabled by default in headless CLI runs unless `traffic-ledger: {enable:
+  true}` is set explicitly); `traffic-ledger: {enable: false}` turns it off,
+  and a `minimal` build reports `enabled: false`. See
   [ADR-0015](adr/0015-traffic-ledger.md)
 
 When the mihomo baseline changes, compare `hub/route` and the outbound-group

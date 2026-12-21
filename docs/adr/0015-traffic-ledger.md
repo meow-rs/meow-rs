@@ -228,16 +228,23 @@ rather than write them over the clear. The process lock leaves
 
 ```yaml
 traffic-ledger:
-  enable: true   # default
+  enable: true   # default when an external-controller is configured (and for library/FFI embedders); false in headless CLI
   hosts: true    # default; false files every flow under no host
   apps: true     # default; false files every flow under no app, no lookups
 ```
 
-A reload applies it, writing what was counted under the previous
-options first. A batch a failing disk held for a retry is written without
-the hosts or apps turned off since. Embedders call `traffic_ledger::apply`
-with the profile's values; the mobile FFIs also call `set_interface` and
-`set_time_zone`.
+In the standalone `meow` CLI, omitting `traffic-ledger.enable` defaults to
+`true` when at least one servable `external-controller*` endpoint is
+configured at startup (via YAML or `--ext-ctl*`) and `false` when running
+headless with no controller, avoiding unintended multi-user destination
+logging on headless proxy nodes; setting `enable: true` or `enable: false`
+overrides either default. `meow-config` and mobile/desktop FFI embedders keep
+`true` by default because their UI processes read `traffic.db` directly across
+process boundaries. A reload applies it, writing what was counted under the
+previous options first. A batch a failing disk held for a retry is written
+without the hosts or apps turned off since. Embedders call
+`traffic_ledger::apply` with the profile's values; the mobile FFIs also call
+`set_interface` and `set_time_zone`.
 
 ### Builds
 
