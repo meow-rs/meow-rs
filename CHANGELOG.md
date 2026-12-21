@@ -16,6 +16,10 @@ the canonical, in-repo source a release is cut from.
 
 - **Headless CLI defaults `logbook` and `traffic-ledger` to disabled when no `external-controller` is configured:** When `logbook.enable` or `traffic-ledger.enable` is omitted in the standalone `meow` CLI, each store now defaults independently to `true` only when at least one servable `external-controller*` endpoint is configured at startup (via YAML or `--ext-ctl*`, accounting for platform gates and `api-tls`) and `false` when running headless, preventing unintended 62-day multi-user destination logging, read-only filesystem startup warnings under hardened `systemd` units, and idle SQLite writer / app-lookup threads on headless server nodes while preserving explicit `enable: true|false` overrides and library / mobile FFI embedder defaults (#1218).
 
+### Fixed
+
+- **WireGuard session-expiry timer log levels:** Downgraded passive 540-second idle session key expiry (`CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)`) in `meow-wireguard` from `ERROR` to `DEBUG` so idle or disconnected inbound peers no longer emit false-positive error logs under `log-level: warn` or `log-level: error`, and downgraded unanswered 90-second handshake retry exhaustion (`CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)`) from `ERROR` to `WARN` to match `HANDSHAKE(REKEY_TIMEOUT)` (#1219).
+
 ## [0.33.0] - 2026-12-21
 
 ### Added

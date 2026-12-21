@@ -896,7 +896,9 @@ impl Tunn {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "mock-instant")]
-    use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
+    use crate::noise::timers::{
+        REJECT_AFTER_TIME, REKEY_AFTER_TIME, REKEY_ATTEMPT_TIME, REKEY_TIMEOUT,
+    };
 
     use super::*;
     use rand_core::{OsRng, RngCore};
@@ -1088,6 +1090,138 @@ mod tests {
 
         crate::mock_instant::MockClock::advance(REKEY_TIMEOUT);
         update_timer_results_in_handshake(&mut my_tun);
+    }
+
+    #[cfg(feature = "mock-instant")]
+    #[derive(Clone, Default)]
+    struct EventRecorder(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    #[cfg(feature = "mock-instant")]
+    impl EventRecorder {
+        fn capture<R>(&self, f: impl FnOnce() -> R) -> (R, Vec<(tracing::Level, String)>) {
+            let out = tracing::subscriber::with_default(self.clone(), f);
+            let events = std::mem::take(&mut *self.0.lock());
+            (out, events)
+        }
+    }
+
+    #[cfg(feature = "mock-instant")]
+    struct MessageVisitor(String);
+
+    #[cfg(feature = "mock-instant")]
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{value:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "mock-instant")]
+    impl tracing::Subscriber for EventRecorder {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0.lock().push((*event.metadata().level(), visitor.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn idle_reject_after_time_x3_expiry_logs_at_debug() {
+        let _clock = TIMER_CLOCK_LOCK.lock();
+        let (_my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        let mut dst = [0u8; 2048];
+
+        crate::mock_instant::MockClock::advance(REJECT_AFTER_TIME * 3);
+        let recorder = EventRecorder::default();
+        let (expired, events) = recorder.capture(|| {
+            matches!(
+                their_tun.update_timers(&mut dst),
+                TunnResult::Err(WireGuardError::ConnectionExpired)
+            )
+        });
+
+        assert!(expired);
+        assert!(their_tun.is_expired());
+        assert!(
+            events
+                .iter()
+                .any(|(level, msg)| *level == tracing::Level::DEBUG
+                    && msg.contains("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)")),
+            "expected DEBUG CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3), got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(level, _)| matches!(*level, tracing::Level::WARN | tracing::Level::ERROR)),
+            "passive idle expiry must not emit WARN or ERROR: {events:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn unanswered_rekey_attempt_time_expiry_logs_at_warn() {
+        let _clock = TIMER_CLOCK_LOCK.lock();
+        let (mut my_tun, _their_tun) = create_two_tuns();
+        let mut dst = [0u8; 2048];
+
+        let _init = create_handshake_init(&mut my_tun);
+        let queued = create_ipv4_udp_packet();
+        assert!(matches!(
+            my_tun.encapsulate(&queued, &mut dst),
+            TunnResult::Done
+        ));
+        assert_eq!(my_tun.packet_queue.len(), 1);
+
+        crate::mock_instant::MockClock::advance(REKEY_ATTEMPT_TIME);
+        let recorder = EventRecorder::default();
+        let (expired, events) = recorder.capture(|| {
+            matches!(
+                my_tun.update_timers(&mut dst),
+                TunnResult::Err(WireGuardError::ConnectionExpired)
+            )
+        });
+
+        assert!(expired);
+        assert!(my_tun.is_expired());
+        assert!(my_tun.packet_queue.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|(level, msg)| *level == tracing::Level::WARN
+                    && msg.contains("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)")),
+            "expected WARN CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME), got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(level, _)| *level == tracing::Level::ERROR),
+            "rekey-attempt expiry must not emit ERROR: {events:?}"
+        );
     }
 
     /// A `HandshakeState::Expired` session is recoverable: once the
