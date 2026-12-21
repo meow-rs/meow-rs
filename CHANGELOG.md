@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **AnyTLS outbound session-pool configuration, upstream-aligned defaults, and lazy idle reaper:** `type: anytls` outbounds now parse, validate, and honor `idle-session-check-interval` (default `30`s, `0` → `30`s), `idle-session-timeout` (default `30`s, `0` → `30`s), `min-idle-session` (default `0`), and `disable-reuse` (default `false`); `SessionPoolConfig::default()` now matches upstream `anytls-go` / mihomo (`idle_timeout = 30s`, `min_idle_sessions = 0`, preventing 60-second `url-test` delay sawtooth oscillation and permanent idle socket retention); the pool cleanup timer now spawns lazily only while sessions sit in `idle` (eliminating per-node background timer tasks on standby provider nodes and `disable-reuse: true` outbounds, and removing the Tokio reactor requirement during adapter construction); and client heartbeat liveness deadlines are decoupled from `idle_timeout` so `idle-session-timeout <= idle-session-check-interval` never falsely closes active streams (#1217).
+
 ## [0.33.0] - 2026-12-21
 
 ### Added

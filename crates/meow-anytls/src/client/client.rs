@@ -152,7 +152,7 @@ impl Client {
         pool_config: crate::client::SessionPoolConfig,
     ) -> Self {
         let password_hash = hash_password(password);
-        let session_pool = Arc::new(SessionPool::with_config(pool_config.clone()));
+        let session_pool = Arc::new(SessionPool::with_config(pool_config));
 
         tracing::debug!("[Client] Creating new client for server: {}", server_addr);
 
@@ -556,16 +556,16 @@ impl Client {
         send_authentication(&mut writer, &self.password_hash, &padding).await?;
         tracing::debug!("[Client] Authentication sent successfully");
 
-        // Create session with reader and writer
-        let heartbeat_config = SessionHeartbeatConfig {
-            interval: self.pool_config.check_interval,
-            timeout: self.pool_config.idle_timeout,
-        };
+        let heartbeat_config =
+            (!self.pool_config.check_interval.is_zero()).then(|| SessionHeartbeatConfig {
+                interval: self.pool_config.check_interval,
+                timeout: self.pool_config.check_interval.saturating_mul(2),
+            });
         let session = Arc::new(Session::new_client(
             reader,
             writer,
             self.padding.clone(),
-            Some(heartbeat_config),
+            heartbeat_config,
         ));
 
         // Set sequence number for pool ordering (use timestamp-based counter)
@@ -640,6 +640,14 @@ impl Client {
     /// itself stays crate-private so callers cannot bypass checkout exclusivity.
     pub fn session_pool_counts(&self) -> (usize, usize) {
         (self.session_pool.live_len(), self.session_pool.idle_len())
+    }
+
+    pub fn pool_config(&self) -> &SessionPoolConfig {
+        &self.pool_config
+    }
+
+    pub fn has_cleanup_task(&self) -> bool {
+        self.session_pool.has_cleanup_task()
     }
 
     /// In-crate test access to pool transitions. Not public: mutable pool
@@ -2919,5 +2927,202 @@ mod tests {
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         reused.close().await;
         wait_pool(&client, 1, 1).await;
+    }
+
+    #[test]
+    fn client_constructs_outside_tokio_runtime() {
+        let client = Client::new(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PlainTls),
+            PaddingFactory::default(),
+        );
+        assert_eq!(client.session_pool_counts(), (0, 0));
+        assert!(!client.has_cleanup_task());
+    }
+
+    #[tokio::test]
+    async fn disable_reuse_dials_per_stream_closes_on_return_and_honors_reset() {
+        let stats = DialStats::new();
+        let mut client = Client::with_pool_config(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PlainTls),
+            PaddingFactory::default(),
+            SessionPoolConfig {
+                disable_reuse: true,
+                ..SessionPoolConfig::default()
+            },
+        );
+        client.set_transport_dialer(Arc::new(DuplexDialer {
+            stats: Arc::clone(&stats),
+        }));
+
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+        assert_eq!(client.session_pool_counts(), (1, 0));
+        assert!(!client.has_cleanup_task());
+
+        let shutdown = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| first.poll_shutdown(cx)),
+        )
+        .await
+        .expect("shutdown must settle");
+        assert!(shutdown.is_ok(), "clean FIN commit must succeed");
+        wait_pool(&client, 0, 0).await;
+        assert!(!client.has_cleanup_task());
+
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_ne!(second.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 2);
+        let sid = second.id();
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            write_wire_frames(
+                peer,
+                &[
+                    (crate::protocol::Command::SynAck, sid, Bytes::new()),
+                    (
+                        crate::protocol::Command::Push,
+                        sid,
+                        Bytes::from_static(b"one-shot-payload"),
+                    ),
+                    (crate::protocol::Command::Fin, sid, Bytes::new()),
+                ],
+            )
+            .await;
+        }
+        let mut reader = second.stream().read_guard().await;
+        let mut buf = [0u8; 16];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, b"one-shot-payload");
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut reader, &mut eof)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        wait_pool(&client, 0, 0).await;
+        assert!(!client.has_cleanup_task());
+
+        let active = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let active_session = Arc::clone(active.session());
+        assert_eq!(client.session_pool_counts(), (1, 0));
+        client.reset_sessions();
+        wait_pool(&client, 0, 0).await;
+        tokio::time::timeout(Duration::from_secs(2), active_session.wait_closed())
+            .await
+            .expect("reset_sessions must close active disable_reuse session");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_stream_survives_heartbeat_when_idle_timeout_at_or_below_check_interval() {
+        for idle_timeout in [Duration::from_secs(30), Duration::from_secs(5)] {
+            let (client_half, mut peer_half) = tokio::io::duplex(64 * 1024);
+            let peer_task = tokio::spawn(async move {
+                let mut auth_hdr = [0u8; 34];
+                if tokio::io::AsyncReadExt::read_exact(&mut peer_half, &mut auth_hdr)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let pad_len = u16::from_be_bytes([auth_hdr[32], auth_hdr[33]]) as usize;
+                let mut pad = vec![0u8; pad_len];
+                if tokio::io::AsyncReadExt::read_exact(&mut peer_half, &mut pad)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let mut header = [0u8; 7];
+                    if tokio::io::AsyncReadExt::read_exact(&mut peer_half, &mut header)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let cmd = crate::protocol::Command::from(header[0]);
+                    let sid = u32::from_be_bytes(header[1..5].try_into().unwrap());
+                    let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+                    let mut data = vec![0u8; len];
+                    if tokio::io::AsyncReadExt::read_exact(&mut peer_half, &mut data)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if cmd == crate::protocol::Command::HeartRequest {
+                        let mut resp = [0u8; 7];
+                        resp[0] = u8::from(crate::protocol::Command::HeartResponse);
+                        resp[1..5].copy_from_slice(&sid.to_be_bytes());
+                        if tokio::io::AsyncWriteExt::write_all(&mut peer_half, &resp)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let client = Client::with_pool_config(
+                "password",
+                "anytls.test:443".to_string(),
+                Arc::new(PlainTls),
+                PaddingFactory::default(),
+                SessionPoolConfig {
+                    check_interval: Duration::from_secs(30),
+                    idle_timeout,
+                    min_idle_sessions: 0,
+                    disable_reuse: false,
+                },
+            );
+            let (_stream, session) = client
+                .create_proxy_stream_on_tls(client_half, ("example.com".into(), 443))
+                .await
+                .unwrap();
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(30) + Duration::from_millis(25)).await;
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !session.is_closed(),
+                    "active session with idle_timeout={idle_timeout:?} must survive answered heartbeats"
+                );
+            }
+
+            peer_task.abort();
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(31)).await;
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                if session.is_closed() {
+                    break;
+                }
+            }
+            assert!(
+                session.is_closed(),
+                "unanswered heartbeats must still close a dead session"
+            );
+        }
     }
 }

@@ -185,7 +185,7 @@ pub use snell::{SnellAdapter, SnellObfs, SnellV6Mode, SnellVersion};
 #[cfg(feature = "anytls")]
 pub mod anytls_adapter;
 #[cfg(feature = "anytls")]
-pub use anytls_adapter::{AnytlsAdapter, AnytlsTlsOptions};
+pub use anytls_adapter::{AnytlsAdapter, AnytlsPoolOptions, AnytlsTlsOptions};
 
 #[cfg(feature = "hysteria2")]
 mod hysteria2;

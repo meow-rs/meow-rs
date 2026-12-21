@@ -3188,7 +3188,12 @@ impl Session {
             }
         });
 
-        if let Some(heartbeat_state) = self.heartbeat.as_ref().map(Arc::clone) {
+        if let Some(heartbeat_state) = self
+            .heartbeat
+            .as_ref()
+            .filter(|h| !h.interval.is_zero())
+            .map(Arc::clone)
+        {
             let session = Arc::clone(&self);
             tokio::spawn(async move {
                 let session_id = session.id();

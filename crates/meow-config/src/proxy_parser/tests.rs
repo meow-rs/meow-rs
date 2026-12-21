@@ -1695,17 +1695,17 @@ fn anytls_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
 }
 
-// The upstream `anytls-rs` Client constructor spawns a background pool
-// reaper task synchronously, which requires a live tokio reactor. The
-// production code path always calls parse_proxy from inside the main
-// runtime, but tests have to opt in explicitly with #[tokio::test].
-
 #[cfg(feature = "anytls")]
-#[tokio::test]
-async fn parse_anytls_minimum_fields_ok() {
+#[test]
+fn parse_anytls_minimum_fields_ok() {
     let cfg =
         anytls_config("name: jp\ntype: anytls\nserver: 1.2.3.4\nport: 443\npassword: secret\n");
     assert!(parse_proxy(&cfg).is_ok());
+    let adapter = parse_anytls("jp", &cfg, None).expect("anytls parses outside tokio");
+    assert_eq!(
+        adapter.pool_options(),
+        meow_proxy::AnytlsPoolOptions::default()
+    );
 }
 
 #[cfg(feature = "anytls")]
@@ -1798,14 +1798,100 @@ async fn parse_anytls_rejects_client_certificate() {
 }
 
 #[cfg(feature = "anytls")]
-#[tokio::test]
-async fn parse_anytls_ignored_options_still_parse() {
+#[test]
+fn parse_anytls_ignored_options_still_parse() {
     let cfg = anytls_config(&format!(
         "{ANYTLS_BASE}shadow-tls-opts: {{}}\nrestls-opts: {{}}\njls-opts: {{}}\n\
-         client-metadata: {{a: b}}\nidle-session-check-interval: 30\n\
-         idle-session-timeout: 30\nmin-idle-session: 1\ndisable-reuse: true\n"
+         client-metadata: {{a: b}}\n"
     ));
-    assert!(parse_proxy(&cfg).is_ok());
+    let (parsed, logs) = capture_warns(|| parse_proxy(&cfg));
+    assert!(parsed.is_ok());
+    for key in [
+        "shadow-tls-opts",
+        "restls-opts",
+        "jls-opts",
+        "client-metadata",
+    ] {
+        assert!(logs.contains(key), "expected warning for {key}: {logs}");
+    }
+}
+
+#[cfg(feature = "anytls")]
+#[test]
+fn parse_anytls_wires_session_pool_options_and_validates_bounds() {
+    use std::time::Duration;
+
+    let cfg = anytls_config(&format!(
+        "{ANYTLS_BASE}idle-session-check-interval: 15\nidle-session-timeout: 45\n\
+         min-idle-session: 2\ndisable-reuse: true\n"
+    ));
+    let (adapter, logs) = capture_warns(|| parse_anytls("jp", &cfg, None));
+    let adapter = adapter.expect("custom pool options must parse");
+    assert!(
+        !logs.contains("ignoring options"),
+        "wired pool options must not warn as ignored: {logs}"
+    );
+    assert_eq!(
+        adapter.pool_options(),
+        meow_proxy::AnytlsPoolOptions {
+            check_interval: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(45),
+            min_idle_sessions: 2,
+            disable_reuse: true,
+        }
+    );
+
+    let zero_and_null = anytls_config(&format!(
+        "{ANYTLS_BASE}idle-session-check-interval: 0\nidle-session-timeout: 0\n\
+         min-idle-session: null\ndisable-reuse: null\n"
+    ));
+    let adapter = parse_anytls("jp", &zero_and_null, None).expect("0 and null normalize");
+    assert_eq!(
+        adapter.pool_options(),
+        meow_proxy::AnytlsPoolOptions::default()
+    );
+
+    let ceiling = anytls_config(&format!(
+        "{ANYTLS_BASE}idle-session-check-interval: {max}\nidle-session-timeout: {max}\n",
+        max = meow_common::MAX_DURATION_SECS
+    ));
+    let adapter = parse_anytls("jp", &ceiling, None).expect("ceiling duration parses");
+    assert_eq!(
+        adapter.pool_options().check_interval,
+        Duration::from_secs(meow_common::MAX_DURATION_SECS)
+    );
+    assert_eq!(
+        adapter.pool_options().idle_timeout,
+        Duration::from_secs(meow_common::MAX_DURATION_SECS)
+    );
+
+    for (field, value) in [
+        ("idle-session-check-interval", "-1"),
+        ("idle-session-check-interval", "1.5"),
+        ("idle-session-check-interval", "'30'"),
+        ("idle-session-check-interval", "true"),
+        ("idle-session-check-interval", "315360001"),
+        ("idle-session-check-interval", "18446744073709551615"),
+        ("idle-session-timeout", "-1"),
+        ("idle-session-timeout", "30.5"),
+        ("idle-session-timeout", "'30'"),
+        ("idle-session-timeout", "false"),
+        ("idle-session-timeout", "315360001"),
+        ("idle-session-timeout", "18446744073709551615"),
+        ("min-idle-session", "-1"),
+        ("min-idle-session", "1.5"),
+        ("min-idle-session", "'1'"),
+        ("min-idle-session", "true"),
+        ("disable-reuse", "1"),
+        ("disable-reuse", "'true'"),
+        ("disable-reuse", "[]"),
+    ] {
+        let bad = anytls_config(&format!("{ANYTLS_BASE}{field}: {value}\n"));
+        let err = parse_proxy(&bad)
+            .err()
+            .unwrap_or_else(|| panic!("{field}: {value} must hard-error"));
+        assert!(err.contains(field), "{field}: {value} -> {err}");
+    }
 }
 
 #[cfg(feature = "anytls")]
