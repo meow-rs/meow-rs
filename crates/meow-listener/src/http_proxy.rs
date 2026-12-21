@@ -4,8 +4,8 @@ use meow_common::{
     with_dial_timeout, AuthConfig, ConnType, InboundRouteOverride, Metadata, Network,
 };
 use meow_tunnel::{
-    route_inbound_tcp_owned, MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy,
-    RELAY_BUF_SIZE,
+    route_inbound_tcp_owned, DialVia, MatchedRule, RelayOptions, ResolvedTarget, Tunnel,
+    UsingProxy, RELAY_BUF_SIZE,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -348,10 +348,15 @@ async fn handle_http_inner(
 
         _guard
             .run_until_closed(async {
-                let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+                let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+                    proxy.name(),
+                    proxy.dial_tcp(&metadata),
+                ))
+                .await;
                 drop(route.take());
                 match dial {
                     Ok(mut remote) => {
+                        drop(pick);
                         // Rewrite the request line: remove the absolute URI scheme+host,
                         // keep the path. Rebuild headers without Proxy-* headers while
                         // preserving all other field bytes exactly.
@@ -436,7 +441,13 @@ async fn handle_http_inner(
                         }
                     }
                     Err(e) => {
-                        warn!("{}:{} HTTP dial error: {}", host, port, e);
+                        warn!(
+                            "{} {} dial error using {}: {}",
+                            metadata.conn_type,
+                            metadata.remote_address(),
+                            DialVia::new(proxy.as_ref(), pick, &metadata),
+                            e
+                        );
                         write_bad_gateway(&mut stream).await?;
                     }
                 }
@@ -2415,5 +2426,121 @@ mod tests {
             parse_request_head(b"GET http://example.com/ HTTP/1.1\r\nX-Word: caf\xe9\r\n\r\n")
                 .unwrap();
         assert_eq!(parse_proxy_authorization(&request.headers), None);
+    }
+
+    #[test]
+    fn plain_http_dial_error_logs_post_pipeline_target_and_committed_member_and_returns_502() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let ((), logs) = crate::capture_warns(|| {
+            rt.block_on(async {
+                let resolver = Arc::new(meow_dns::Resolver::new(
+                    vec![],
+                    vec![],
+                    meow_common::DnsMode::Normal,
+                    meow_trie::DomainTrie::new(),
+                    false,
+                    false,
+                ));
+                let tunnel = Tunnel::new(resolver);
+
+                let hk = crate::FailingTestProxy::arc("HK-01");
+                let jp = crate::FailingTestProxy::arc("JP-01");
+                let auto: Arc<dyn meow_common::Proxy> = Arc::new(meow_proxy::FallbackGroup::new(
+                    "Auto",
+                    vec![Arc::clone(&hk), Arc::clone(&jp)],
+                ));
+                let proxy_group: Arc<dyn meow_common::Proxy> =
+                    Arc::new(meow_proxy::SelectorGroup::new(
+                        "Proxy",
+                        vec![Arc::clone(&auto), Arc::clone(&jp)],
+                    ));
+
+                let mut proxies = std::collections::HashMap::new();
+                proxies.insert("HK-01".into(), hk);
+                proxies.insert("JP-01".into(), jp);
+                proxies.insert("Auto".into(), auto);
+                proxies.insert("Proxy".into(), proxy_group);
+                tunnel.update_proxies(proxies, Default::default());
+                tunnel.update_rules(vec![
+                    meow_rules::parse_rule("DOMAIN,leaf.invalid,JP-01", &Default::default())
+                        .unwrap(),
+                    Box::new(meow_rules::final_rule::FinalRule::new("Proxy")),
+                ]);
+
+                let sniffer = SnifferRuntime::new(meow_common::SnifferConfig {
+                    enable: true,
+                    parse_pure_ip: true,
+                    override_destination: true,
+                    http_ports: vec![80],
+                    ..Default::default()
+                });
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listen_addr = listener.local_addr().unwrap();
+
+                let scheme = "http";
+                for (uri_target, host_hdr) in [
+                    ("group.invalid", "group.invalid"),
+                    ("leaf.invalid:8080", "leaf.invalid:8080"),
+                    ("198.51.100.20", "sniffed.invalid"),
+                ] {
+                    let req = format!(
+                        "GET {scheme}://{uri_target}/ HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n"
+                    );
+                    let mut client = TcpStream::connect(listen_addr).await.unwrap();
+                    let (server, peer) = listener.accept().await.unwrap();
+                    let tunnel_clone = tunnel.clone();
+                    let sniffer_ref = &sniffer;
+                    let (_, resp) = tokio::join!(
+                        async {
+                            handle_http(
+                                &tunnel_clone,
+                                server,
+                                peer,
+                                Some(sniffer_ref),
+                                None,
+                                "http-in",
+                                listen_addr.port(),
+                                None,
+                            )
+                            .await;
+                        },
+                        async {
+                            client.write_all(req.as_bytes()).await.unwrap();
+                            let mut buf = Vec::new();
+                            client.read_to_end(&mut buf).await.unwrap();
+                            String::from_utf8(buf).unwrap()
+                        }
+                    );
+                    assert!(
+                        resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+                        "expected 502 Bad Gateway for `{req:?}`, got: {resp:?}"
+                    );
+                }
+            });
+        });
+
+        assert!(
+            logs.contains(
+                "HTTP group.invalid:80 dial error using Proxy → HK-01: Proxy error: dial refused"
+            ),
+            "expected nested group pick in plain-HTTP warn log, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "HTTP leaf.invalid:8080 dial error using JP-01: Proxy error: dial refused"
+            ),
+            "expected leaf name in plain-HTTP warn log, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "HTTP sniffed.invalid:80 dial error using Proxy → HK-01: Proxy error: dial refused"
+            ),
+            "expected post-sniff overridden host in plain-HTTP warn log, got: {logs}"
+        );
     }
 }

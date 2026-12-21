@@ -8,8 +8,8 @@ use meow_common::{
     with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
 };
 use meow_tunnel::{
-    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, MatchedRule,
-    RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, DialVia,
+    MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -931,10 +931,15 @@ async fn handle_tproxy_flow(
 
     _guard
         .run_until_closed(async {
-            let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+                proxy.name(),
+                proxy.dial_tcp(&metadata),
+            ))
+            .await;
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    drop(pick);
                     let up = Arc::clone(_guard.counters());
                     let dn = Arc::clone(_guard.counters());
                     match RelayOptions::new()
@@ -967,7 +972,13 @@ async fn handle_tproxy_flow(
                         Err(e) => debug!("TProxy relay error: {e}"),
                     }
                 }
-                Err(e) => warn!("TProxy dial error: {e}"),
+                Err(e) => warn!(
+                    "{} {} dial error using {}: {}",
+                    metadata.conn_type,
+                    metadata.remote_address(),
+                    DialVia::new(proxy.as_ref(), pick, &metadata),
+                    e
+                ),
             }
         })
         .await;
@@ -1274,35 +1285,7 @@ mod tests {
                 self.clone()
             }
         }
-        {
-            use tracing::span::{Attributes, Id, Record};
-            use tracing::subscriber::Interest;
-            use tracing::{Event, Metadata, Subscriber};
-
-            struct Fallback;
-
-            impl Subscriber for Fallback {
-                fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
-                    Interest::sometimes()
-                }
-                fn enabled(&self, _: &Metadata<'_>) -> bool {
-                    false
-                }
-                fn new_span(&self, _: &Attributes<'_>) -> Id {
-                    Id::from_u64(1)
-                }
-                fn record(&self, _: &Id, _: &Record<'_>) {}
-                fn record_follows_from(&self, _: &Id, _: &Id) {}
-                fn event(&self, _: &Event<'_>) {}
-                fn enter(&self, _: &Id) {}
-                fn exit(&self, _: &Id) {}
-            }
-
-            static INSTALL: std::sync::Once = std::sync::Once::new();
-            INSTALL.call_once(|| {
-                let _ = tracing::subscriber::set_global_default(Fallback);
-            });
-        }
+        crate::install_capture_fallback();
         let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
@@ -1900,6 +1883,164 @@ mod tests {
         assert!(
             mapping_bare.contains(&(("DOMAIN", "REJECT".to_string()), 1)),
             "DnsMode::Mapping on TProxy must snoop cached.example, got {mapping_bare:?}"
+        );
+    }
+
+    #[test]
+    fn tproxy_dial_error_logs_target_and_committed_group_member() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let ((), logs) = crate::capture_warns(|| {
+            rt.block_on(async {
+                let pool = Arc::new(
+                    meow_dns::Pool::new(
+                        "198.18.0.0/16".parse().unwrap(),
+                        Arc::new(meow_dns::MemoryStore::new(64)),
+                    )
+                    .unwrap(),
+                );
+                let fake_ip = pool.lookup("group.invalid");
+                let mut resolver = meow_dns::Resolver::new(
+                    vec![],
+                    vec![],
+                    meow_common::DnsMode::FakeIp,
+                    meow_trie::DomainTrie::new(),
+                    false,
+                    false,
+                );
+                resolver.set_fakeip_v4(pool);
+                let resolver = Arc::new(resolver);
+                let tunnel = Tunnel::new(Arc::clone(&resolver));
+                tunnel.set_resolver(resolver, true);
+
+                let hk = crate::FailingTestProxy::arc("HK-01");
+                let jp = crate::FailingTestProxy::arc("JP-01");
+                let auto: Arc<dyn meow_common::Proxy> = Arc::new(meow_proxy::FallbackGroup::new(
+                    "Auto",
+                    vec![Arc::clone(&hk), Arc::clone(&jp)],
+                ));
+                let proxy_group: Arc<dyn meow_common::Proxy> =
+                    Arc::new(meow_proxy::SelectorGroup::new(
+                        "Proxy",
+                        vec![Arc::clone(&auto), Arc::clone(&jp)],
+                    ));
+                let rr: Arc<dyn meow_common::Proxy> = Arc::new(meow_proxy::LoadBalanceGroup::new(
+                    "RR",
+                    vec![Arc::clone(&hk), Arc::clone(&jp)],
+                    meow_proxy::LbStrategy::RoundRobin,
+                ));
+                let empty_lb: Arc<dyn meow_common::Proxy> =
+                    Arc::new(meow_proxy::LoadBalanceGroup::new(
+                        "EmptyLB",
+                        vec![],
+                        meow_proxy::LbStrategy::RoundRobin,
+                    ));
+
+                let mut proxies = std::collections::HashMap::new();
+                proxies.insert("HK-01".into(), hk);
+                proxies.insert("JP-01".into(), jp);
+                proxies.insert("Auto".into(), auto);
+                proxies.insert("Proxy".into(), proxy_group);
+                proxies.insert("RR".into(), rr);
+                proxies.insert("EmptyLB".into(), empty_lb);
+                tunnel.update_proxies(proxies, Default::default());
+                tunnel.update_rules(vec![
+                    meow_rules::parse_rule("DOMAIN,rr.invalid,RR", &Default::default()).unwrap(),
+                    meow_rules::parse_rule("DOMAIN,empty.invalid,EmptyLB", &Default::default())
+                        .unwrap(),
+                    meow_rules::parse_rule(
+                        "IP-CIDR,198.51.100.7/32,JP-01,no-resolve",
+                        &Default::default(),
+                    )
+                    .unwrap(),
+                    Box::new(meow_rules::final_rule::FinalRule::new("Proxy")),
+                ]);
+
+                let sniffer = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig {
+                    enable: true,
+                    parse_pure_ip: true,
+                    override_destination: true,
+                    tls_ports: vec![443],
+                    timeout: Duration::from_millis(80),
+                    ..Default::default()
+                }));
+
+                let listener_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listen_addr = listener_sock.local_addr().unwrap();
+
+                let drive = |orig_dst: SocketAddr, sni: Option<&'static str>| {
+                    let tunnel = tunnel.clone();
+                    let sniffer = Arc::clone(&sniffer);
+                    let listener_sock = &listener_sock;
+                    async move {
+                        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+                        let (server, peer) = listener_sock.accept().await.unwrap();
+                        let task = tokio::spawn(handle_tproxy_flow(
+                            tunnel,
+                            server,
+                            peer,
+                            orig_dst,
+                            listen_addr,
+                            true,
+                            Some(sniffer),
+                            "tp-dial-err".into(),
+                            None,
+                        ));
+                        if let Some(host) = sni {
+                            let hello = crate::sniffer::tests::build_client_hello(host);
+                            client.write_all(&hello).await.unwrap();
+                        }
+                        let _ = client.shutdown().await;
+                        drop(client);
+                        let _ = task.await.unwrap();
+                    }
+                };
+
+                // 1. Fake-IP reversed host -> nested group.
+                drive(SocketAddr::new(fake_ip, 443), None).await;
+                // 2. Bare IP -> direct leaf.
+                drive("198.51.100.7:443".parse().unwrap(), None).await;
+                // 3. TLS SNI override -> round-robin group (two consecutive picks).
+                drive("198.51.100.8:443".parse().unwrap(), Some("rr.invalid")).await;
+                drive("198.51.100.8:443".parse().unwrap(), Some("rr.invalid")).await;
+                // 4. Empty load-balance group (no member picked).
+                drive("198.51.100.9:443".parse().unwrap(), Some("empty.invalid")).await;
+            });
+        });
+
+        assert!(
+            logs.contains(
+                "TProxy group.invalid:443 dial error using Proxy → HK-01: Proxy error: dial refused"
+            ),
+            "expected Fake-IP reversed host + nested group pick, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy 198.51.100.7:443 dial error using JP-01: Proxy error: dial refused"
+            ),
+            "expected bare IP + leaf name, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy rr.invalid:443 dial error using RR → HK-01: Proxy error: dial refused"
+            ),
+            "expected first round-robin pick HK-01, got: {logs}"
+        );
+        assert!(
+            logs.contains(
+                "TProxy rr.invalid:443 dial error using RR → JP-01: Proxy error: dial refused"
+            ),
+            "expected second round-robin pick JP-01, got: {logs}"
+        );
+        assert!(
+            logs.contains("TProxy empty.invalid:443 dial error using EmptyLB: no proxy available"),
+            "expected bare group name when no member was picked, got: {logs}"
         );
     }
 }

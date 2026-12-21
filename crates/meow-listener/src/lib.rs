@@ -135,3 +135,132 @@ fn test_rule_tunnel() -> meow_tunnel::Tunnel {
     ))]);
     tunnel
 }
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+pub(crate) fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+pub(crate) fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, String) {
+    install_capture_fallback();
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let captured = sink.0.lock().unwrap();
+    (out, String::from_utf8_lossy(&captured).into_owned())
+}
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+pub(crate) struct FailingTestProxy {
+    name: &'static str,
+    health: meow_common::ProxyHealth,
+}
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+impl FailingTestProxy {
+    pub(crate) fn arc(name: &'static str) -> std::sync::Arc<dyn meow_common::Proxy> {
+        std::sync::Arc::new(Self {
+            name,
+            health: meow_common::ProxyHealth::new(),
+        })
+    }
+}
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+#[async_trait::async_trait]
+impl meow_common::ProxyAdapter for FailingTestProxy {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn adapter_type(&self) -> meow_common::AdapterType {
+        meow_common::AdapterType::Socks5
+    }
+    fn addr(&self) -> &str {
+        "127.0.0.1:1"
+    }
+    fn support_udp(&self) -> bool {
+        true
+    }
+    async fn dial_tcp(
+        &self,
+        _metadata: &meow_common::Metadata,
+    ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+        Err(meow_common::MeowError::Proxy("dial refused".into()))
+    }
+    async fn dial_udp(
+        &self,
+        _metadata: &meow_common::Metadata,
+    ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+        Err(meow_common::MeowError::Proxy("dial refused".into()))
+    }
+    fn health(&self) -> &meow_common::ProxyHealth {
+        &self.health
+    }
+}
+
+#[cfg(all(test, any(feature = "listener-http", feature = "listener-tproxy")))]
+impl meow_common::Proxy for FailingTestProxy {
+    fn alive(&self) -> bool {
+        true
+    }
+    fn alive_for_url(&self, _url: &str) -> bool {
+        true
+    }
+    fn last_delay(&self) -> u16 {
+        0
+    }
+    fn last_delay_for_url(&self, _url: &str) -> u16 {
+        0
+    }
+    fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+        Vec::new()
+    }
+}
