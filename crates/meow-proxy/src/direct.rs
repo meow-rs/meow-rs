@@ -320,7 +320,7 @@ impl DirectAdapter {
         //    dial prefers `Host` over `DstIP` for the same reason.
         if let Some(direct) = self.direct_resolver() {
             if Self::is_named(metadata) {
-                return Self::resolve_host_with(&direct, metadata).await;
+                return Self::resolve_host_with(&direct, true, metadata).await;
             }
         }
 
@@ -337,13 +337,17 @@ impl DirectAdapter {
             return Ok(vec![SocketAddr::new(ip, metadata.dst_port)]);
         }
 
-        // 3. Resolve via meow-rs's internal resolver if available. Falls back
-        //    to the OS resolver only when no resolver was injected (tests,
-        //    standalone usage).
+        // 3. Resolve via meow-rs's internal resolver when `dns.enable` is
+        //    true, or via `resolve_ips_system` (`hosts:` + OS/protected
+        //    platform DNS) when the shared slot is disabled. Falls back to
+        //    plain `lookup_host` only when no slot was injected.
         if !metadata.host.is_empty() {
-            if let Some(resolver) = &self.resolver {
-                let resolver = Arc::clone(&resolver.read().resolver);
-                return Self::resolve_host_with(&resolver, metadata).await;
+            if let Some(slot) = &self.resolver {
+                let (resolver, enabled) = {
+                    let gen = slot.read();
+                    (Arc::clone(&gen.resolver), gen.enabled)
+                };
+                return Self::resolve_host_with(&resolver, enabled, metadata).await;
             }
 
             // Legacy fallback: let tokio use getaddrinfo. Reachable whenever
@@ -377,7 +381,12 @@ impl DirectAdapter {
         self.resolver
             .as_ref()
             .or(self.direct_slot.as_ref())
-            .and_then(|slot| slot.read().resolver.direct_resolver().map(Arc::clone))
+            .and_then(|slot| {
+                let gen = slot.read();
+                gen.enabled
+                    .then(|| gen.resolver.direct_resolver().map(Arc::clone))
+                    .flatten()
+            })
     }
 
     /// `true` when `metadata` names a host (not an IP literal) that the
@@ -403,9 +412,15 @@ impl DirectAdapter {
 
     async fn resolve_host_with(
         resolver: &Resolver,
+        enabled: bool,
         metadata: &Metadata,
     ) -> Result<Vec<SocketAddr>> {
-        match resolver.resolve_ips(&metadata.host).await {
+        let lookup = if enabled {
+            resolver.resolve_ips(&metadata.host).await
+        } else {
+            resolver.resolve_ips_system(&metadata.host).await
+        };
+        match lookup {
             Ok(Some(ips)) if !ips.is_empty() => apply_ip_version(
                 ips.into_iter()
                     .map(|ip| SocketAddr::new(ip, metadata.dst_port))
@@ -3037,5 +3052,118 @@ mod tests {
             .expect("sibling listener with disallow_private=false must keep local access");
         let _ = accept.await.unwrap();
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn disabled_resolver_slot_uses_system_dns_and_preserves_local_target_guard() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert("alias.test", meow_dns::HostEntry::Alias("localhost".into()));
+
+        let mut custom = Resolver::new(
+            vec![blackhole_addr],
+            vec![],
+            meow_common::DnsMode::Normal,
+            hosts,
+            true,
+            false,
+        );
+        custom.set_direct_resolver(Arc::new(Resolver::new(
+            vec![blackhole_addr],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            false,
+        )));
+        let slot = meow_dns::new_resolver_slot_state(Arc::new(custom), false);
+
+        let direct = DirectAdapter::new().with_resolver_slot(Arc::clone(&slot));
+        let compat = DirectAdapter::compatible().with_resolver_slot(Arc::clone(&slot));
+
+        let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        for (adapter, host) in [(&direct, "localhost"), (&compat, "alias.test")] {
+            let meta = Metadata {
+                host: host.into(),
+                dst_port: tcp_port,
+                network: meow_common::Network::Tcp,
+                ..Default::default()
+            };
+            let (conn, accepted) = tokio::join!(adapter.dial_tcp(&meta), tcp_echo.accept());
+            let _conn = conn.expect("disabled slot must resolve via system DNS");
+            let _accepted = accepted.expect("loopback listener must accept");
+        }
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_echo.local_addr().unwrap().port();
+        let udp_meta = Metadata {
+            host: "localhost".into(),
+            dst_port: udp_port,
+            network: meow_common::Network::Udp,
+            ..Default::default()
+        };
+        let pkt = direct
+            .dial_udp(&udp_meta)
+            .await
+            .expect("UDP direct dial with disabled slot must resolve via system DNS");
+        assert_eq!(
+            pkt.local_udp_destination("0.0.0.0:0".parse().unwrap()),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port))
+        );
+        pkt.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mut ubuf = [0u8; 16];
+        let (n, _) = udp_echo.recv_from(&mut ubuf).await.unwrap();
+        assert_eq!(&ubuf[..n], b"ping");
+
+        // Per-node `ip-version: ipv6` must still reject an IPv4-only answer (`ipv6: false`).
+        let v6_only_scope = meow_common::DialerOpts {
+            ip_version: meow_common::IpVersion::Ipv6,
+            ..Default::default()
+        };
+        let err = meow_common::dialer_opts_scope(
+            v6_only_scope,
+            direct.dial_tcp(&Metadata {
+                host: "localhost".into(),
+                dst_port: tcp_port,
+                ..Default::default()
+            }),
+        )
+        .await
+        .err()
+        .expect("ipv6 scope over v4-only system resolution must fail");
+        assert!(err.to_string().contains("ip-version ipv6"), "{err}");
+
+        // Untrusted inbound with `disallow_private: true` must still block loopback targets.
+        for host in ["localhost", "0x7f000001"] {
+            let blocked = direct
+                .dial_tcp(&Metadata {
+                    src_ip: Some("198.51.100.20".parse().unwrap()),
+                    host: host.into(),
+                    dst_port: tcp_port,
+                    disallow_private: true,
+                    ..Default::default()
+                })
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{host} must be blocked by LocalTargetGuard"));
+            assert!(
+                blocked.to_string().contains("disallow-private")
+                    || blocked.to_string().contains("loopback")
+                    || blocked.to_string().contains("local")
+                    || blocked.to_string().contains("failed to resolve"),
+                "unexpected error for {host}: {blocked}"
+            );
+        }
+
+        let mut buf = [0u8; 64];
+        assert!(
+            blackhole.try_recv_from(&mut buf).is_err(),
+            "disabled ResolverSlot must never query its internal main or direct upstream"
+        );
     }
 }

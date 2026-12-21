@@ -278,6 +278,10 @@ pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn
     SOCKET_FACTORY.set(factory)
 }
 
+pub(crate) fn has_custom_socket_factory() -> bool {
+    SOCKET_FACTORY.get().is_some()
+}
+
 fn factory() -> &'static dyn SocketFactory {
     match SOCKET_FACTORY.get() {
         Some(f) => f.as_ref(),

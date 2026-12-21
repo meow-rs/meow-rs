@@ -16782,3 +16782,134 @@ rules:
             });
     });
 }
+
+#[tokio::test]
+async fn put_configs_toggling_dns_enable_switches_between_system_and_configured_dns() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let query_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&query_hits);
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let q = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.add_query(q.clone());
+            resp.add_answer(Record::from_rdata(
+                q.name,
+                60,
+                RData::A(A(std::net::Ipv4Addr::new(198, 51, 100, 91))),
+            ));
+            let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let disabled_doc = "\
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.90
+dns:
+  enable: false
+rules:
+  - MATCH,DIRECT
+";
+    let enabled_doc = format!(
+        "\
+ipv6: false
+dns:
+  enable: true
+  nameserver:
+    - {upstream_addr}
+rules:
+  - MATCH,DIRECT
+"
+    );
+
+    assert_eq!(
+        put_configs_payload(&state, disabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!state.tunnel.resolver_slot().read().enabled);
+
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=pinned.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let direct = state.tunnel.proxy("DIRECT").expect("DIRECT proxy");
+    let dial_meta = meow_common::Metadata {
+        host: "localhost".into(),
+        dst_port: echo_port,
+        ..Default::default()
+    };
+    let (dial1, acc1) = tokio::join!(direct.dial_tcp(&dial_meta), echo.accept());
+    dial1.expect("DIRECT must dial localhost when dns.enable is false");
+    acc1.expect("echo accept");
+
+    assert_eq!(
+        put_configs_payload(&state, &enabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(state.tunnel.resolver_slot().read().enabled);
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=hot.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["Answer"][0]["data"], "198.51.100.91");
+    let hits_after_enabled = query_hits.load(Ordering::SeqCst);
+    assert!(hits_after_enabled >= 1);
+
+    assert_eq!(
+        put_configs_payload(&state, disabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!state.tunnel.resolver_slot().read().enabled);
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=hot.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let direct_reloaded = state
+        .tunnel
+        .proxy("DIRECT")
+        .expect("DIRECT proxy after reload");
+    let (dial2, acc2) = tokio::join!(direct_reloaded.dial_tcp(&dial_meta), echo.accept());
+    dial2.expect("DIRECT must dial localhost after reloading back to dns.enable: false");
+    acc2.expect("echo accept");
+    assert_eq!(
+        query_hits.load(Ordering::SeqCst),
+        hits_after_enabled,
+        "reloading back to dns.enable: false must not contact previous upstream"
+    );
+
+    server_task.abort();
+}

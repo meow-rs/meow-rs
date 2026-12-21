@@ -75,14 +75,7 @@ async fn parse_dns_with_system_hosts(
             }
             let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Resolver::new(
-                vec!["8.8.8.8:53".parse().unwrap()],
-                vec![],
-                DnsMode::Normal,
-                hosts,
-                use_hosts,
-                crate::effective_ipv6(raw.ipv6),
-            );
+            let resolver = Resolver::new_system(hosts, use_hosts, crate::effective_ipv6(raw.ipv6));
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
                 // Disabled is published on the generation itself: a

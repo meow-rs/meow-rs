@@ -746,10 +746,10 @@ impl MasqueAdapter {
         })
     }
 
-    fn destination_resolver(&self) -> Option<Arc<meow_dns::Resolver>> {
+    fn destination_resolver(&self) -> Option<(Arc<meow_dns::Resolver>, bool)> {
         let slot = self.destination_dns.as_ref()?.read().clone()?;
-        let resolver = Arc::clone(&slot.read().resolver);
-        Some(resolver)
+        let gen = slot.read();
+        Some((Arc::clone(&gen.resolver), gen.enabled))
     }
 
     /// Resolve an inner destination through the tunnel resolver view.
@@ -757,8 +757,13 @@ impl MasqueAdapter {
     /// never the endpoint hook, whose proxy-server policy and bootstrap
     /// exemptions belong to a different namespace.
     async fn resolve_inner_checked(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        if let Some(resolver) = self.destination_resolver() {
-            return match resolver.resolve_ips(host).await {
+        if let Some((resolver, enabled)) = self.destination_resolver() {
+            let lookup = if enabled {
+                resolver.resolve_ips(host).await
+            } else {
+                resolver.resolve_ips_system(host).await
+            };
+            return match lookup {
                 Ok(Some(ips)) if !ips.is_empty() => Ok(ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
@@ -4146,5 +4151,52 @@ mod tests {
             .expect("owner expiry must seal the establishment outcome");
         assert_eq!(evidence.class, ExitClass::Network);
         assert_eq!(evidence.http_status, None);
+    }
+
+    #[tokio::test]
+    async fn disabled_destination_dns_slot_uses_system_dns_without_querying_slot_upstream() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let mut trie = meow_trie::DomainTrie::new();
+        trie.insert(
+            "pinned.test",
+            meow_dns::HostEntry::Addresses(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]),
+        );
+        let resolver = meow_dns::Resolver::new(
+            vec![blackhole_addr],
+            vec![],
+            meow_common::DnsMode::Normal,
+            trie,
+            true,
+            false,
+        );
+        let cell = meow_dns::new_dns_outbound_cell();
+        *cell.write() = Some(meow_dns::new_resolver_slot_state(Arc::new(resolver), false));
+
+        let adapter = MasqueAdapter::new(v4_only_config()).with_destination_dns_cell(cell);
+        assert_eq!(
+            adapter
+                .resolve_inner_checked("pinned.test", 443)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+                443
+            )]
+        );
+        assert_eq!(
+            adapter
+                .resolve_inner_checked("localhost", 443)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)]
+        );
+
+        let mut buf = [0u8; 64];
+        assert!(
+            blackhole.try_recv_from(&mut buf).is_err(),
+            "disabled destination_dns slot must not contact custom main upstream"
+        );
     }
 }

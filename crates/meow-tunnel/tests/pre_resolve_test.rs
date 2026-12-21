@@ -80,3 +80,47 @@ async fn pre_resolve_skips_when_no_rule_needs_ip() {
     tunnel.inner().pre_resolve(&mut md).await;
     assert!(md.dst_ip.is_none(), "no rules need ip => no resolution");
 }
+
+#[tokio::test]
+async fn disabled_dns_config_pre_resolves_ipcidr_and_udp_rules_via_system_dns() {
+    let cfg = meow_config::load_config_from_str(
+        r#"
+ipv6: false
+hosts:
+  pinned.test: 127.0.0.1
+  alias.test: pinned.test
+dns:
+  enable: false
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT
+  - MATCH,REJECT
+"#,
+    )
+    .await
+    .expect("disabled dns config must load");
+
+    let tunnel = Tunnel::new_with_policy(cfg.dns.resolver_slot, cfg.direct_policy);
+    tunnel.update_proxies(cfg.proxies, cfg.dialer_registry);
+    tunnel.update_rules(cfg.rules);
+
+    for (host, net) in [
+        ("localhost", Network::Tcp),
+        ("localhost", Network::Udp),
+        ("alias.test", Network::Udp),
+    ] {
+        let mut md = Metadata {
+            host: host.into(),
+            dst_port: 8443,
+            network: net,
+            ..Default::default()
+        };
+        let target = tunnel
+            .inner()
+            .resolve_proxy_lazy(&mut md)
+            .await
+            .expect("rule should match");
+        assert_eq!(md.dst_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(target.rule_name, "IPCIDR");
+        assert_eq!(target.adapter.name(), "DIRECT");
+    }
+}

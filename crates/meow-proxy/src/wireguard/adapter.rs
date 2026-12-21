@@ -769,10 +769,10 @@ impl WireGuardAdapter {
         self
     }
 
-    fn destination_resolver(&self) -> Option<Arc<meow_dns::Resolver>> {
+    fn destination_resolver(&self) -> Option<(Arc<meow_dns::Resolver>, bool)> {
         let slot = self.destination_dns.as_ref()?.read().clone()?;
-        let resolver = Arc::clone(&slot.read().resolver);
-        Some(resolver)
+        let gen = slot.read();
+        Some((Arc::clone(&gen.resolver), gen.enabled))
     }
 
     fn domain_host(metadata: &Metadata) -> Option<&str> {
@@ -829,11 +829,17 @@ impl WireGuardAdapter {
             ip_version: meow_common::IpVersion::Dual,
             ..meow_common::dialer_opts()
         };
-        if let Some(resolver) = self.destination_resolver() {
-            let ips = meow_common::dialer_opts_scope(unfiltered, resolver.resolve_ips(host))
-                .await
-                .map_err(MeowError::Io)?
-                .unwrap_or_default();
+        if let Some((resolver, enabled)) = self.destination_resolver() {
+            let ips = meow_common::dialer_opts_scope(unfiltered, async {
+                if enabled {
+                    resolver.resolve_ips(host).await
+                } else {
+                    resolver.resolve_ips_system(host).await
+                }
+            })
+            .await
+            .map_err(MeowError::Io)?
+            .unwrap_or_default();
             return self.core.filter_candidates(host, metadata.dst_port, &ips);
         }
         let addrs = meow_common::dialer_opts_scope(
@@ -1560,5 +1566,66 @@ mod tests {
         .await
         .expect("inner v6 destination resolves under outer ipv4 scope and proxy fence");
         assert_eq!(got, vec![SocketAddr::new(v6, 443)]);
+    }
+
+    #[tokio::test]
+    async fn disabled_destination_dns_slot_uses_system_dns_without_querying_slot_upstream() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let mut trie = meow_trie::DomainTrie::new();
+        trie.insert(
+            "pinned.test",
+            meow_dns::HostEntry::Addresses(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))]),
+        );
+        let resolver = meow_dns::Resolver::new(
+            vec![blackhole_addr],
+            vec![],
+            DnsMode::Normal,
+            trie,
+            true,
+            false,
+        );
+        let cell = meow_dns::new_dns_outbound_cell();
+        *cell.write() = Some(meow_dns::new_resolver_slot_state(Arc::new(resolver), false));
+
+        let adapter = WireGuardAdapter::new(test_config())
+            .expect("valid config")
+            .with_destination_dns_cell(cell);
+
+        let pinned = adapter
+            .resolve_candidates(&Metadata {
+                host: "pinned.test".into(),
+                dst_port: 8443,
+                ..Default::default()
+            })
+            .await
+            .expect("hosts entry must resolve when destination_dns slot is disabled");
+        assert_eq!(
+            pinned,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
+                8443
+            )]
+        );
+
+        let loopback = adapter
+            .resolve_candidates(&Metadata {
+                host: "localhost".into(),
+                dst_port: 8443,
+                ..Default::default()
+            })
+            .await
+            .expect("localhost must resolve via OS DNS when destination_dns slot is disabled");
+        assert_eq!(
+            loopback,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443)]
+        );
+
+        let mut buf = [0u8; 64];
+        assert!(
+            blackhole.try_recv_from(&mut buf).is_err(),
+            "disabled destination_dns slot must not contact custom main upstream"
+        );
     }
 }

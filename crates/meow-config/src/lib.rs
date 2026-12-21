@@ -522,10 +522,10 @@ pub struct DnsConfig {
     /// tracks `set_resolver` swaps (issue #514).
     pub resolver_slot: meow_dns::ResolverSlot,
     pub listen_addr: Option<SocketAddr>,
-    /// `dns.enable` from the config. False means `resolver` is the stub
-    /// built for `DirectAdapter` (a single hard-coded upstream), not the
-    /// user's DNS — callers that would otherwise impose it process-wide,
-    /// such as the `meow_common::HostResolver` hook, must not install it.
+    /// `dns.enable` from the config. False means `resolver` is the
+    /// system-backed fallback (`Resolver::new_system`) rather than a
+    /// user-configured DNS pipeline — desktop targets leave the
+    /// process-wide `meow_common::HostResolver` hook unset.
     pub enabled: bool,
     /// Dedicated resolver built from `dns.proxy-server-nameserver` (mihomo
     /// `ProxyServerHostResolver`). `None` when the option is unset or DNS is
@@ -10623,10 +10623,7 @@ async fn build_config_inner(
     )
     .await?;
 
-    let stub_resolver = Arc::new(meow_dns::Resolver::new(
-        vec!["8.8.8.8:53".parse().unwrap()],
-        vec![],
-        meow_common::DnsMode::Normal,
+    let stub_resolver = Arc::new(meow_dns::Resolver::new_system(
         meow_trie::DomainTrie::new(),
         false,
         general.ipv6,

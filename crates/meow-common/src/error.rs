@@ -174,6 +174,11 @@ impl MeowError {
         e.raw_os_error().is_some() || e.kind() == io::ErrorKind::OutOfMemory
     }
 
+    /// `io::Error`-level counterpart of [`Self::is_local_resource_error`].
+    pub fn io_local_resource_error(e: &io::Error) -> bool {
+        is_local_resource_io_error(e)
+    }
+
     /// True when the error still carries a preservable io payload (a
     /// live OS errno or an errno-less `OutOfMemory`) at any
     /// [`RelayHopFailed`] depth. Multi-candidate dial loops use this to

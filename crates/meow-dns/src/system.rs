@@ -69,6 +69,10 @@ pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
     *HOST.write() = servers.map(Arc::from);
 }
 
+pub(crate) fn has_explicit_system_nameservers() -> bool {
+    HOST.read().is_some()
+}
+
 /// Publish the DNS IP addresses currently injected by meow's TUN DNS guard
 /// (or pass an empty list when the guard restores).
 ///

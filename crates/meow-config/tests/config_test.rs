@@ -6934,3 +6934,96 @@ listeners:
     assert!(rd_acl.allows("192.168.1.10".parse().unwrap()));
     assert!(!rd_acl.allows("192.168.1.99".parse().unwrap()));
 }
+
+#[tokio::test]
+async fn omitted_and_disabled_dns_use_system_resolver_and_keep_dns_outbound_servfail() {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RecordType};
+    use meow_common::Metadata;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    let omitted_yaml = r#"
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.88
+  alias.test: pinned.test
+proxies:
+  - name: dns-out
+    type: dns
+rules:
+  - MATCH,DIRECT
+"#;
+    let disabled_yaml = r#"
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.88
+  alias.test: pinned.test
+dns:
+  enable: false
+  use-hosts: true
+proxies:
+  - name: dns-out
+    type: dns
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    for yaml in [omitted_yaml, disabled_yaml] {
+        let cfg = meow_config::load_config_from_str(yaml)
+            .await
+            .expect("config without enabled dns must load");
+        assert!(!cfg.dns.enabled);
+        assert!(!cfg.dns.resolver_slot.read().enabled);
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("pinned.test").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88))])
+        );
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("alias.test").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88))])
+        );
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("localhost").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        );
+
+        let direct = cfg.proxies.get("DIRECT").expect("built-in DIRECT");
+        let dial_meta = Metadata {
+            host: "localhost".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let (dial_res, accept_res) = tokio::join!(direct.dial_tcp(&dial_meta), listener.accept());
+        let _stream = dial_res.expect("built-in DIRECT must dial localhost via OS DNS");
+        let _accepted = accept_res.expect("loopback listener must accept");
+
+        // `type: dns` outbound must continue returning SERVFAIL when `dns.enable` is false.
+        let dns_out = cfg.proxies.get("dns-out").expect("dns-out proxy");
+        let pkt = dns_out
+            .dial_udp(&Metadata {
+                host: "198.51.100.53".into(),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53))),
+                dst_port: 53,
+                network: meow_common::Network::Udp,
+                ..Default::default()
+            })
+            .await
+            .expect("dns-out UDP session");
+        let mut req = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_str("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        let wire = req.to_vec().unwrap();
+        let dst: SocketAddr = "198.51.100.53:53".parse().unwrap();
+        pkt.write_packet(&wire, &dst).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = pkt.read_packet(&mut buf).await.unwrap();
+        let resp = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
+    }
+}
