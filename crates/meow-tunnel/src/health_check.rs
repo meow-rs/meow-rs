@@ -1,7 +1,7 @@
 use crate::tunnel::TunnelInner;
 use meow_common::{ChainHealth, HealthCheckSpec, Proxy};
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -91,6 +91,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // missed-tick probe storm right after system suspend.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_probed_generation = 0;
+    let mut dead_members: HashSet<SmolStr> = HashSet::new();
 
     if spec.lazy {
         ticker.tick().await;
@@ -158,6 +159,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
 
         let mut alive_count = 0u32;
         let mut total_count = 0u32;
+        let mut current_dead = HashSet::new();
         for member in meow_proxy::health::sweep_members(
             members,
             &fronts,
@@ -173,13 +175,30 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             total_count += 1;
             if member.delay > 0 {
                 alive_count += 1;
+                if dead_members.contains(member.name.as_str()) {
+                    info!(
+                        "health-check: {} / {} recovered ({}ms)",
+                        spec.group_name, member.name, member.delay
+                    );
+                }
             } else {
-                warn!(
-                    "health-check: {} / {} is dead (probe failed)",
-                    spec.group_name, member.name
-                );
+                let reason = member.error.as_deref().unwrap_or("probe failed");
+                let was_dead = dead_members.contains(member.name.as_str());
+                let first_in_tick = current_dead.insert(SmolStr::from(&member.name));
+                if !was_dead && first_in_tick {
+                    warn!(
+                        "health-check: {} / {} is dead ({})",
+                        spec.group_name, member.name, reason
+                    );
+                } else {
+                    debug!(
+                        "health-check: {} / {} is still dead ({})",
+                        spec.group_name, member.name, reason
+                    );
+                }
             }
         }
+        dead_members = current_dead;
 
         // Record the generation only now that a probe round actually ran
         // (and only the pre-probe snapshot: any use that arrived *during*
@@ -1561,5 +1580,287 @@ mod tests {
 
         sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
         assert_eq!(sup.tasks["transit"].1.id(), second);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeMode {
+        Healthy,
+        Refused,
+        Timeout,
+    }
+
+    struct SwitchableProbeMock {
+        name: String,
+        health: meow_common::ProxyHealth,
+        mode: std::sync::Mutex<ProbeMode>,
+    }
+
+    impl SwitchableProbeMock {
+        fn named(name: &str, mode: ProbeMode) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                health: meow_common::ProxyHealth::new(),
+                mode: std::sync::Mutex::new(mode),
+            })
+        }
+
+        fn set_mode(&self, mode: ProbeMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyAdapter for SwitchableProbeMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Shadowsocks
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                ProbeMode::Healthy => Ok(Box::new(Canned204Conn::new())),
+                ProbeMode::Refused => {
+                    Err(meow_common::MeowError::Proxy("connection refused".into()))
+                }
+                ProbeMode::Timeout => std::future::pending().await,
+            }
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("no udp".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for SwitchableProbeMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    #[test]
+    fn health_check_logs_dead_once_downgrades_repeats_and_logs_recovery() {
+        crate::install_capture_fallback();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let take_logs = || {
+            let mut buf = sink.0.lock().unwrap();
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            buf.clear();
+            s
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tunnel = stub_tunnel();
+                    let hk = SwitchableProbeMock::named("hk-01", ProbeMode::Healthy);
+                    let jp = SwitchableProbeMock::named("jp-01", ProbeMode::Refused);
+                    let sg = SwitchableProbeMock::named("sg-01", ProbeMode::Timeout);
+
+                    let install_group =
+                        |tunnel: &Tunnel, members: Vec<Arc<dyn Proxy>>| {
+                            let group: Arc<dyn Proxy> =
+                                Arc::new(meow_proxy::UrlTestGroup::new("auto", members, 50));
+                            let mut proxies = HashMap::new();
+                            proxies.insert("auto".into(), group);
+                            tunnel.update_proxies(proxies, Default::default());
+                        };
+
+                    install_group(
+                        &tunnel,
+                        vec![
+                            Arc::clone(&hk) as _,
+                            Arc::clone(&jp) as _,
+                            Arc::clone(&sg) as _,
+                        ],
+                    );
+
+                    let probe_url = format!("{}://probe.example/generate_204", "http");
+                    let spec = HealthCheckSpec {
+                        group_name: "auto".into(),
+                        url: probe_url,
+                        chain_url: None,
+                        interval_secs: 10,
+                        lazy: false,
+                    };
+                    let mut sup = HealthCheckSupervisor::default();
+                    sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+                    let sink_ref = &sink;
+                    let wait_for_summary = |expected_summary: &'static str| async move {
+                        until(Duration::from_secs(25), || {
+                            String::from_utf8_lossy(&sink_ref.0.lock().unwrap())
+                                .contains(expected_summary)
+                        })
+                        .await;
+                    };
+
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick1 = take_logs();
+                    let tick1_warns: Vec<_> =
+                        tick1.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick1_warns.len(),
+                        2,
+                        "expected exactly 1 WARN per newly dead member (no duplicate url_test WARN), got: {tick1}"
+                    );
+                    assert!(
+                        tick1_warns.iter().any(|l| {
+                            l.contains("health-check: auto / jp-01 is dead (dial: Proxy error: connection refused)")
+                        }),
+                        "expected transport reason on jp-01 WARN, got: {tick1}"
+                    );
+                    assert!(
+                        tick1_warns.iter().any(|l| {
+                            l.contains("health-check: auto / sg-01 is dead (timeout after 5s)")
+                        }),
+                        "expected timeout reason on sg-01 WARN, got: {tick1}"
+                    );
+                    assert!(
+                        !tick1.contains("hk-01 recovered"),
+                        "initially healthy member must not log recovered: {tick1}"
+                    );
+
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick2 = take_logs();
+                    assert!(
+                        !tick2.lines().any(|l| l.contains(" WARN ")),
+                        "persistently dead members must emit 0 WARN lines on tick 2, got: {tick2}"
+                    );
+                    assert!(
+                        tick2.contains(
+                            "health-check: auto / jp-01 is still dead (dial: Proxy error: connection refused)"
+                        ),
+                        "expected DEBUG still-dead line for jp-01, got: {tick2}"
+                    );
+                    assert!(
+                        tick2.contains(
+                            "health-check: auto / sg-01 is still dead (timeout after 5s)"
+                        ),
+                        "expected DEBUG still-dead line for sg-01, got: {tick2}"
+                    );
+
+                    let jp_rebuilt = SwitchableProbeMock::named("jp-01", ProbeMode::Refused);
+                    assert!(jp_rebuilt.alive(), "freshly built proxy starts alive=true");
+                    sg.set_mode(ProbeMode::Healthy);
+                    install_group(
+                        &tunnel,
+                        vec![
+                            Arc::clone(&hk) as _,
+                            Arc::clone(&jp_rebuilt) as _,
+                            Arc::clone(&sg) as _,
+                        ],
+                    );
+                    wait_for_summary("health-check: auto — 2/3 alive").await;
+                    let tick3 = take_logs();
+                    assert!(
+                        !tick3.lines().any(|l| l.contains(" WARN ")),
+                        "rebuilt provider Arc for same dead member must not re-warn, got: {tick3}"
+                    );
+                    assert!(
+                        tick3.lines().any(|l| {
+                            l.contains(" INFO ")
+                                && l.contains("health-check: auto / sg-01 recovered (")
+                        }),
+                        "recovered member must emit INFO recovery line, got: {tick3}"
+                    );
+
+                    wait_for_summary("health-check: auto — 2/3 alive").await;
+                    let tick4 = take_logs();
+                    assert!(
+                        !tick4.contains("sg-01 recovered"),
+                        "steady healthy ticks must not repeat recovery log, got: {tick4}"
+                    );
+
+                    sg.set_mode(ProbeMode::Refused);
+                    wait_for_summary("health-check: auto — 1/3 alive").await;
+                    let tick5 = take_logs();
+                    let tick5_warns: Vec<_> =
+                        tick5.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick5_warns.len(),
+                        1,
+                        "new outage after recovery must emit 1 WARN, got: {tick5}"
+                    );
+                    assert!(
+                        tick5_warns[0].contains(
+                            "health-check: auto / sg-01 is dead (dial: Proxy error: connection refused)"
+                        ),
+                        "expected fresh WARN for sg-01 outage, got: {tick5}"
+                    );
+
+                    install_group(&tunnel, vec![Arc::clone(&hk) as _]);
+                    wait_for_summary("health-check: auto — 1/1 alive").await;
+                    let _ = take_logs();
+                    install_group(
+                        &tunnel,
+                        vec![Arc::clone(&hk) as _, Arc::clone(&jp_rebuilt) as _],
+                    );
+                    wait_for_summary("health-check: auto — 1/2 alive").await;
+                    let tick7 = take_logs();
+                    let tick7_warns: Vec<_> =
+                        tick7.lines().filter(|l| l.contains(" WARN ")).collect();
+                    assert_eq!(
+                        tick7_warns.len(),
+                        1,
+                        "re-added dead member after removal must warn once, got: {tick7}"
+                    );
+                    assert!(tick7_warns[0].contains("health-check: auto / jp-01 is dead ("));
+                });
+        });
     }
 }
