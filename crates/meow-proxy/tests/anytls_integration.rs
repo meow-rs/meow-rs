@@ -19,7 +19,7 @@ use anytls_rs::server::Server as AnytlsServer;
 use bytes::BufMut;
 use meow_common::{Metadata, Network, ProxyAdapter, ProxyConn};
 use meow_proxy::dialer::TcpDialer;
-use meow_proxy::{AnytlsAdapter, AnytlsTlsOptions};
+use meow_proxy::{AnytlsAdapter, AnytlsPoolOptions, AnytlsTlsOptions};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1777,4 +1777,84 @@ async fn anytls_write_bytes_headroom_round_trip_exact() {
 
     assert_eq!(got, TOTAL, "echoed byte count");
     assert!(alien.is_empty(), "alien bytes at offsets {alien:?}");
+}
+
+#[tokio::test]
+async fn anytls_disable_reuse_dials_dedicated_session_per_tcp_and_udp_stream() {
+    install_crypto_provider();
+
+    let (tcp_echo, _tcp_h) = start_echo_server().await;
+    let (udp_echo, _udp_h) = start_udp_echo_server().await;
+    let (cert, key) = self_signed_cert();
+    let (server_addr, _server_h) = start_anytls_server(cert, key).await;
+
+    let dials = Arc::new(AtomicUsize::new(0));
+    let tls_opts = AnytlsTlsOptions {
+        sni: Some("localhost".into()),
+        skip_cert_verify: true,
+        ..Default::default()
+    };
+    let pool_opts = AnytlsPoolOptions {
+        disable_reuse: true,
+        ..Default::default()
+    };
+    let adapter = AnytlsAdapter::new_with_options(
+        "test-anytls-disable-reuse",
+        &server_addr.ip().to_string(),
+        server_addr.port(),
+        PASSWORD,
+        &tls_opts,
+        pool_opts,
+        true,
+    )
+    .expect("adapter must build")
+    .with_dialer(Arc::new(CountingFrontDialer {
+        dials: Arc::clone(&dials),
+    }));
+
+    let tcp_meta = Metadata {
+        network: Network::Tcp,
+        host: smol_str::SmolStr::from(tcp_echo.ip().to_string()),
+        dst_port: tcp_echo.port(),
+        ..Default::default()
+    };
+    for expected_dials in 1..=2 {
+        let mut conn = timeout(T, adapter.dial_tcp(&tcp_meta))
+            .await
+            .expect("dial_tcp timeout")
+            .expect("dial_tcp");
+        assert_eq!(dials.load(Ordering::SeqCst), expected_dials);
+        conn.write_all(b"no-reuse-tcp").await.unwrap();
+        conn.flush().await.unwrap();
+        let mut got = [0u8; 12];
+        timeout(T, conn.read_exact(&mut got))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        assert_eq!(&got, b"no-reuse-tcp");
+        conn.shutdown().await.unwrap();
+        drop(conn);
+        wait_pool(&adapter, 0, 0).await;
+    }
+
+    for expected_dials in 3..=4 {
+        let conn = timeout(T, adapter.dial_udp(&udp_metadata(udp_echo)))
+            .await
+            .expect("dial_udp timeout")
+            .expect("dial_udp");
+        assert_eq!(dials.load(Ordering::SeqCst), expected_dials);
+        timeout(T, conn.write_packet(b"no-reuse-udp", &udp_echo))
+            .await
+            .expect("write_packet timeout")
+            .expect("write_packet");
+        let mut buf = [0u8; 64];
+        let (n, from) = timeout(T, conn.read_packet(&mut buf))
+            .await
+            .expect("read_packet timeout")
+            .expect("read_packet");
+        assert_eq!(&buf[..n], b"no-reuse-udp");
+        assert_eq!(from, udp_echo);
+        drop(conn);
+        wait_pool(&adapter, 0, 0).await;
+    }
 }

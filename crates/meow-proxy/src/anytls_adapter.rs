@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+pub use anytls_rs::client::SessionPoolConfig as AnytlsPoolOptions;
 use anytls_rs::client::{Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR};
 use anytls_rs::padding::PaddingFactory;
 use anytls_rs::session::{
@@ -160,8 +161,29 @@ impl AnytlsAdapter {
         options: &AnytlsTlsOptions,
         udp: bool,
     ) -> std::result::Result<Self, String> {
+        Self::new_with_options(
+            name,
+            server,
+            port,
+            password,
+            options,
+            AnytlsPoolOptions::default(),
+            udp,
+        )
+    }
+
+    /// Build an adapter with TLS and session-pool options.
+    pub fn new_with_options(
+        name: &str,
+        server: &str,
+        port: u16,
+        password: &str,
+        options: &AnytlsTlsOptions,
+        pool: AnytlsPoolOptions,
+        udp: bool,
+    ) -> std::result::Result<Self, String> {
         let tls_config = options.tls_config(name, server)?;
-        Self::build(name, server, port, password, &tls_config, udp)
+        Self::build(name, server, port, password, &tls_config, pool, udp)
     }
 
     fn build(
@@ -170,6 +192,7 @@ impl AnytlsAdapter {
         port: u16,
         password: &str,
         tls_config: &TlsConfig,
+        pool: AnytlsPoolOptions,
         udp: bool,
     ) -> std::result::Result<Self, String> {
         // Bridge meow_common's outbound-socket hooks (resolver-aware TCP
@@ -195,7 +218,8 @@ impl AnytlsAdapter {
 
         let padding = PaddingFactory::default();
 
-        let client = AnytlsClient::new(password, server_addr.clone(), tls, padding);
+        let client =
+            AnytlsClient::with_pool_config(password, server_addr.clone(), tls, padding, pool);
 
         Ok(Self {
             name: name.to_string(),
@@ -232,6 +256,10 @@ impl AnytlsAdapter {
     /// for idle return after Drop before asserting sequential reuse.
     pub fn pool_counts(&self) -> (usize, usize) {
         self.client.session_pool_counts()
+    }
+
+    pub fn pool_options(&self) -> AnytlsPoolOptions {
+        *self.client.pool_config()
     }
 }
 

@@ -426,14 +426,17 @@ Obfuscated-TLS outbound (requires the `anytls` feature).
 | `client-fingerprint` | string | | — | uTLS profile shaping the ClientHello (`none` = default) |
 | `alpn` | list | | — | ALPN protocols, offered in order |
 | `udp` | bool | | `false` | Enable UDP relay (sing-box udp-over-tcp v2) |
+| `idle-session-check-interval` | u64 | | `30` | Seconds between idle session pool sweeps (`0` uses `30`) |
+| `idle-session-timeout` | u64 | | `30` | Seconds an idle session stays cached before closing (`0` uses `30`) |
+| `min-idle-session` | usize | | `0` | Minimum number of newest idle sessions kept past `idle-session-timeout` |
+| `disable-reuse` | bool | | `false` | Dial a dedicated TLS session per stream and close it immediately when the stream ends |
 
 Unsupported mihomo options: an enabled `ech-opts` and `certificate` /
 `private-key` (client certificate) are refused at config load, since
 ignoring them would send the SNI in the clear or skip client auth
 (`ech-opts: {enable: false}` is accepted). `shadow-tls-opts`, `restls-opts`,
-`jls-opts`, `client-metadata`, `idle-session-check-interval`,
-`idle-session-timeout`, `min-idle-session` and `disable-reuse` are ignored
-with a load-time warning naming them.
+`jls-opts` and `client-metadata` are ignored with a load-time warning
+naming them.
 
 ---
 

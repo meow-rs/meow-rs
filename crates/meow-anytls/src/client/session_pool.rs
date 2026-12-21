@@ -7,27 +7,31 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, Instant, interval};
+use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
 use tracing::{field, info_span};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPoolConfig {
     /// Interval for checking idle sessions (default: 30s)
     pub check_interval: Duration,
 
-    /// Idle timeout for sessions (default: 60s)
+    /// Idle timeout for sessions (default: 30s)
     pub idle_timeout: Duration,
 
-    /// Minimum number of idle sessions to keep (default: 1)
+    /// Minimum number of idle sessions to keep across idle timeouts (default: 0)
     pub min_idle_sessions: usize,
+
+    /// Disable session reuse so every stream dials and closes its own session (default: false)
+    pub disable_reuse: bool,
 }
 
 impl Default for SessionPoolConfig {
     fn default() -> Self {
         Self {
             check_interval: Duration::from_secs(30),
-            idle_timeout: Duration::from_secs(60),
-            min_idle_sessions: 1,
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 0,
+            disable_reuse: false,
         }
     }
 }
@@ -55,6 +59,8 @@ struct PoolState {
     closing_waiters: usize,
     next_seq: u64,
     next_checkout: u64,
+    cleanup_id: u64,
+    cleanup_task: Option<(u64, JoinHandle<()>)>,
 }
 
 impl PoolState {
@@ -71,6 +77,15 @@ impl PoolState {
             }
             e.session
         })
+    }
+
+    fn abort_cleanup_task(&mut self) -> bool {
+        if let Some((_, handle)) = self.cleanup_task.take() {
+            handle.abort();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -275,7 +290,6 @@ impl CheckoutState {
 /// SessionPool manages exclusive session checkouts with automatic idle cleanup.
 pub struct SessionPool {
     inner: Arc<PoolInner>,
-    cleanup_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for SessionPool {
@@ -299,17 +313,14 @@ impl SessionPool {
                 closing_waiters: 0,
                 next_seq: 1,
                 next_checkout: 1,
+                cleanup_id: 0,
+                cleanup_task: None,
             }),
             config,
             this: weak.clone(),
             return_notify: Notify::new(),
         });
-        let pool = Self {
-            inner,
-            cleanup_task: Mutex::new(None),
-        };
-        pool.start_cleanup_task();
-        pool
+        Self { inner }
     }
 
     pub(crate) fn inner(&self) -> &Arc<PoolInner> {
@@ -431,53 +442,22 @@ impl SessionPool {
         self.inner.live_count()
     }
 
+    pub fn has_cleanup_task(&self) -> bool {
+        self.inner.has_cleanup_task()
+    }
+
     #[cfg(test)]
     pub async fn cleanup_expired(&self) {
-        self.inner.cleanup_expired().await;
+        self.inner.sweep_expired(None);
     }
 
-    fn start_cleanup_task(&self) {
-        let inner = Arc::downgrade(&self.inner);
-        let check_interval = self.inner.config.check_interval;
-
-        let handle = tokio::spawn(async move {
-            let mut interval_timer = interval(check_interval);
-            tracing::debug!(
-                "[SessionPool] Cleanup task started (interval={:?})",
-                check_interval
-            );
-            loop {
-                interval_timer.tick().await;
-                let Some(inner) = inner.upgrade() else {
-                    break;
-                };
-                inner.cleanup_expired().await;
-            }
-            tracing::debug!("[SessionPool] Cleanup task stopped");
-        });
-
-        if let Ok(mut task) = self.cleanup_task.lock() {
-            *task = Some(handle);
-        }
-    }
-
-    /// Stop cleanup task (called on drop)
     pub async fn stop_cleanup_task(&self) {
-        let handle = self.cleanup_task.lock().unwrap().take();
-        if let Some(handle) = handle {
-            handle.abort();
-            tracing::debug!("[SessionPool] Cleanup task stopped");
-        }
+        self.inner.stop_cleanup_task();
     }
 }
 
 impl Drop for SessionPool {
     fn drop(&mut self) {
-        if let Ok(mut task) = self.cleanup_task.lock()
-            && let Some(handle) = task.take()
-        {
-            handle.abort();
-        }
         let remaining = self.inner.take_all(true);
         for session in remaining {
             spawn_close(session);
@@ -525,6 +505,9 @@ impl PoolInner {
     }
 
     fn checkout(&self) -> Result<Checkout, Uint> {
+        if self.config.disable_reuse {
+            return Err(self.state.lock().unwrap().generation);
+        }
         let mut stale = Vec::new();
         let result = {
             let mut state = self.state.lock().unwrap();
@@ -538,6 +521,9 @@ impl PoolInner {
     }
 
     fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        if self.config.disable_reuse {
+            return CheckoutAttempt::Dial(self.state.lock().unwrap().generation);
+        }
         let mut stale = Vec::new();
         let result = {
             let mut state = self.state.lock().unwrap();
@@ -557,6 +543,9 @@ impl PoolInner {
     }
 
     fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        if self.config.disable_reuse {
+            return Err(self.state.lock().unwrap().generation);
+        }
         let mut stale = Vec::new();
         let result = {
             let mut state = self.state.lock().unwrap();
@@ -609,6 +598,9 @@ impl PoolInner {
     }
 
     fn mark_closing(&self, generation: Uint, session_id: u64, checkout_id: u64) {
+        if self.config.disable_reuse {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if generation != state.generation {
             return;
@@ -624,6 +616,52 @@ impl PoolInner {
             *closing = true;
             state.closing_count += 1;
         }
+    }
+
+    fn ensure_cleanup_task_locked(&self, state: &mut PoolState, session: &Session) {
+        if self.config.disable_reuse || self.config.check_interval.is_zero() {
+            return;
+        }
+        if state
+            .cleanup_task
+            .as_ref()
+            .is_some_and(|(_, handle)| !handle.is_finished())
+        {
+            return;
+        }
+        let Some(first_tick) = Instant::now().checked_add(self.config.check_interval) else {
+            return;
+        };
+        let Some(rt) = session
+            .runtime_handle()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        state.cleanup_id = state.cleanup_id.wrapping_add(1);
+        let task_id = state.cleanup_id;
+        let inner = self.this.clone();
+        let check_interval = self.config.check_interval;
+        let handle = rt.spawn(async move {
+            let mut interval_timer = interval_at(first_tick, check_interval);
+            interval_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            tracing::debug!(
+                "[SessionPool] Cleanup task started (id={task_id}, interval={:?})",
+                check_interval
+            );
+            loop {
+                interval_timer.tick().await;
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                if !inner.sweep_expired(Some(task_id)) {
+                    break;
+                }
+            }
+            tracing::debug!("[SessionPool] Cleanup task stopped (id={task_id})");
+        });
+        state.cleanup_task = Some((task_id, handle));
     }
 
     fn return_checkout(
@@ -647,7 +685,8 @@ impl PoolInner {
             if !matches {
                 return;
             }
-            if session.is_closed()
+            if self.config.disable_reuse
+                || session.is_closed()
                 || state
                     .live
                     .get(&session_id)
@@ -673,6 +712,7 @@ impl PoolInner {
                     state.closing_count = state.closing_count.saturating_sub(1);
                 }
                 state.idle.insert(seq, session_id);
+                self.ensure_cleanup_task_locked(&mut state, session);
                 tracing::debug!(
                     "[SessionPool] Returned session to idle (id={session_id}, idle={})",
                     state.idle.len()
@@ -753,6 +793,7 @@ impl PoolInner {
     fn take_all(&self, bump_generation: bool) -> Vec<Arc<Session>> {
         let (sessions, notify) = {
             let mut state = self.state.lock().unwrap();
+            state.abort_cleanup_task();
             if bump_generation {
                 state.generation = state.generation.wrapping_add(1);
             }
@@ -770,6 +811,21 @@ impl PoolInner {
         sessions
     }
 
+    fn stop_cleanup_task(&self) {
+        if self.state.lock().unwrap().abort_cleanup_task() {
+            tracing::debug!("[SessionPool] Cleanup task stopped");
+        }
+    }
+
+    fn has_cleanup_task(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .cleanup_task
+            .as_ref()
+            .is_some_and(|(_, handle)| !handle.is_finished())
+    }
+
     fn idle_count(&self) -> usize {
         self.state.lock().unwrap().idle.len()
     }
@@ -778,14 +834,22 @@ impl PoolInner {
         self.state.lock().unwrap().live.len()
     }
 
-    async fn cleanup_expired(&self) {
+    fn sweep_expired(&self, task_id: Option<u64>) -> bool {
         let now = Instant::now();
         let timeout = self.config.idle_timeout;
         let min_idle = self.config.min_idle_sessions;
-        let to_close = {
+        let (to_close, keep_running) = {
             let mut state = self.state.lock().unwrap();
+            if let Some(expected) = task_id
+                && state.cleanup_task.as_ref().map(|(id, _)| *id) != Some(expected)
+            {
+                return false;
+            }
             if state.idle.is_empty() {
-                return;
+                if task_id.is_some() {
+                    state.cleanup_task = None;
+                }
+                return false;
             }
             let initial_count = state.idle.len();
             let cleanup_span = info_span!(
@@ -841,13 +905,18 @@ impl PoolInner {
             }
             cleanup_span.record("removed", sessions.len() as u64);
             cleanup_span.record("remaining", state.idle.len() as u64);
-            sessions
+            let keep_running = !state.idle.is_empty();
+            if task_id.is_some() && !keep_running {
+                state.cleanup_task = None;
+            }
+            (sessions, keep_running)
         };
         // Spawn each close independently so aborting the cleanup task
         // cannot drop already-evicted sessions without `Session::close`.
         for session in to_close {
             spawn_close(session);
         }
+        keep_running
     }
 }
 
@@ -865,21 +934,33 @@ mod tests {
     fn test_default_config() {
         let config = SessionPoolConfig::default();
         assert_eq!(config.check_interval, Duration::from_secs(30));
-        assert_eq!(config.idle_timeout, Duration::from_secs(60));
-        assert_eq!(config.min_idle_sessions, 1);
+        assert_eq!(config.idle_timeout, Duration::from_secs(30));
+        assert_eq!(config.min_idle_sessions, 0);
+        assert!(!config.disable_reuse);
     }
 
     #[test]
     fn test_custom_config() {
         let config = SessionPoolConfig {
             check_interval: Duration::from_secs(10),
-            idle_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(45),
             min_idle_sessions: 5,
+            disable_reuse: true,
         };
 
         assert_eq!(config.check_interval, Duration::from_secs(10));
-        assert_eq!(config.idle_timeout, Duration::from_secs(30));
+        assert_eq!(config.idle_timeout, Duration::from_secs(45));
         assert_eq!(config.min_idle_sessions, 5);
+        assert!(config.disable_reuse);
+    }
+
+    #[test]
+    fn non_tokio_construction_and_drop_spawns_no_task() {
+        let pool = SessionPool::new();
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.live_count(), 0);
+        assert!(!pool.has_cleanup_task());
+        drop(pool);
     }
 
     #[tokio::test]
@@ -887,6 +968,7 @@ mod tests {
         let pool = SessionPool::new();
         assert_eq!(pool.idle_count(), 0);
         assert_eq!(pool.live_count(), 0);
+        assert!(!pool.has_cleanup_task());
         pool.stop_cleanup_task().await;
     }
 
@@ -1060,8 +1142,10 @@ mod tests {
             .expect("busy register");
         assert_eq!(pool.live_len(), 2);
         assert_eq!(pool.idle_len(), 1);
+        assert!(pool.has_cleanup_task());
 
         pool.reset();
+        assert!(!pool.has_cleanup_task());
         assert!(
             pool.checkout().is_err(),
             "a pre-reset session is never handed out again"
@@ -1102,6 +1186,7 @@ mod tests {
             check_interval: Duration::from_secs(30),
             idle_timeout: Duration::ZERO,
             min_idle_sessions: 0,
+            disable_reuse: false,
         });
         let idle = test_session();
         register_idle(&pool, Arc::clone(&idle));
@@ -1125,13 +1210,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_cleanup_keeps_the_newest_session() {
-        let pool = SessionPool::new();
-        pool.stop_cleanup_task().await;
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(60),
+            min_idle_sessions: 1,
+            disable_reuse: false,
+        });
         let old = test_session();
         register_idle(&pool, Arc::clone(&old));
+        pool.stop_cleanup_task().await;
         tokio::time::advance(Duration::from_secs(61)).await;
         let recent = test_session();
         register_idle(&pool, Arc::clone(&recent));
+        pool.stop_cleanup_task().await;
 
         pool.cleanup_expired().await;
         assert_eq!(pool.idle_len(), 1);
@@ -1143,6 +1234,93 @@ mod tests {
         pool.cleanup_expired().await;
         let checkout = pool.checkout().expect("keep one idle session");
         assert!(Arc::ptr_eq(&checkout.session, &recent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_reaper_starts_on_idle_evicts_all_at_default_timeout_and_exits() {
+        let pool = SessionPool::new();
+        assert!(!pool.has_cleanup_task());
+
+        let first = test_session();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&first), pool.generation())
+            .expect("register");
+        assert!(
+            !pool.has_cleanup_task(),
+            "checked-out session alone must not spawn the idle reaper"
+        );
+
+        pool.return_checkout(&checkout);
+        assert_eq!(pool.idle_len(), 1);
+        assert!(pool.has_cleanup_task());
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(pool.idle_len(), 1);
+        assert!(!first.is_closed());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            if !pool.has_cleanup_task() && first.is_closed() {
+                break;
+            }
+        }
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+        assert!(first.is_closed());
+        assert!(
+            !pool.has_cleanup_task(),
+            "reaper must exit once the idle map empties"
+        );
+
+        let second = test_session();
+        register_idle(&pool, Arc::clone(&second));
+        assert_eq!(pool.idle_len(), 1);
+        assert!(
+            pool.has_cleanup_task(),
+            "returning a new session must respawn the reaper"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_reuse_bypasses_idle_and_closes_on_return() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            disable_reuse: true,
+            ..SessionPoolConfig::default()
+        });
+        assert!(!pool.has_cleanup_task());
+
+        let first = test_session();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&first), pool.generation())
+            .expect("register");
+        assert_eq!(pool.live_len(), 1);
+        assert_eq!(pool.idle_len(), 0);
+        assert!(pool.checkout().is_err());
+        assert!(matches!(
+            pool.checkout_or_claim_closing_wait(),
+            CheckoutAttempt::Dial(_)
+        ));
+
+        pool.return_checkout(&checkout);
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+        assert!(!pool.has_cleanup_task());
+        tokio::time::timeout(Duration::from_secs(2), first.wait_closed())
+            .await
+            .expect("disable_reuse return must close the session immediately");
+
+        let active = test_session();
+        let _active_checkout = pool
+            .register_checked_out(Arc::clone(&active), pool.generation())
+            .expect("register active");
+        assert_eq!(pool.live_len(), 1);
+        pool.reset();
+        assert_eq!(pool.live_len(), 0);
+        tokio::time::timeout(Duration::from_secs(2), active.wait_closed())
+            .await
+            .expect("reset must still close active disable_reuse sessions");
     }
 
     #[tokio::test]
@@ -1198,6 +1376,7 @@ mod tests {
             check_interval: Duration::from_secs(60),
             idle_timeout: Duration::ZERO,
             min_idle_sessions: 0,
+            disable_reuse: false,
         }));
         let sessions: Vec<Arc<Session>> = (0..3).map(|_| test_session()).collect();
         for session in &sessions {

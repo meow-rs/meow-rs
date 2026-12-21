@@ -2388,7 +2388,8 @@ fn parse_trusttunnel(
 ///
 /// Required fields: `server`, `port`, `password`. Optional: `sni`,
 /// `skip-cert-verify`, `fingerprint`, `name-cert-verify`, `client-fingerprint`,
-/// `alpn`, `udp`. The wire protocol itself is
+/// `alpn`, `udp`, `idle-session-check-interval`, `idle-session-timeout`,
+/// `min-idle-session`, `disable-reuse`. The wire protocol itself is
 /// provided by the `anytls-rs` crate.
 ///
 /// `udp` defaults to `false`, matching mihomo's `AnyTLSOption.UDP` (the
@@ -2398,6 +2399,7 @@ fn parse_trusttunnel(
 ///
 /// - missing `server`, `port`, or `password` — required by the protocol.
 /// - `port == 0` — never a valid endpoint.
+/// - malformed or out-of-range session-pool fields.
 ///
 /// upstream: `adapter/outbound/anytls.go`
 #[cfg(feature = "anytls")]
@@ -2444,6 +2446,51 @@ fn parse_anytls(
             .collect::<std::result::Result<Vec<_>, _>>()?,
         Some(_) => return Err(format!("anytls[{name}]: alpn must be a string list")),
     };
+    let defaults = meow_proxy::AnytlsPoolOptions::default();
+    let parse_pool_duration = |field: &str, default: std::time::Duration| match config.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => {
+            let secs = value.as_u64().ok_or_else(|| {
+                format!("anytls[{name}]: {field} must be a non-negative integer (seconds)")
+            })?;
+            if secs > meow_common::MAX_DURATION_SECS {
+                return Err(format!(
+                    "anytls[{name}]: {field} {secs}s exceeds the {}s ceiling",
+                    meow_common::MAX_DURATION_SECS
+                ));
+            }
+            if secs == 0 {
+                Ok(default)
+            } else {
+                Ok(std::time::Duration::from_secs(secs))
+            }
+        }
+    };
+    let min_idle_sessions = match config.get("min-idle-session") {
+        None | Some(serde_json::Value::Null) => defaults.min_idle_sessions,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                format!("anytls[{name}]: min-idle-session must be a non-negative integer")
+            })?;
+            usize::try_from(raw)
+                .map_err(|_| format!("anytls[{name}]: min-idle-session {raw} exceeds usize::MAX"))?
+        }
+    };
+    let disable_reuse = match config.get("disable-reuse") {
+        None | Some(serde_json::Value::Null) => defaults.disable_reuse,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("anytls[{name}]: disable-reuse must be a boolean"))?,
+    };
+    let pool = meow_proxy::AnytlsPoolOptions {
+        check_interval: parse_pool_duration(
+            "idle-session-check-interval",
+            defaults.check_interval,
+        )?,
+        idle_timeout: parse_pool_duration("idle-session-timeout", defaults.idle_timeout)?,
+        min_idle_sessions,
+        disable_reuse,
+    };
     let options = meow_proxy::AnytlsTlsOptions {
         sni: sni.map(str::to_string),
         skip_cert_verify,
@@ -2457,7 +2504,7 @@ fn parse_anytls(
         )?,
         alpn,
     };
-    meow_proxy::AnytlsAdapter::new_with_tls(name, server, port, password, &options, udp)
+    meow_proxy::AnytlsAdapter::new_with_options(name, server, port, password, &options, pool, udp)
 }
 
 /// Refuse the AnyTLS options that change security properties and that the
@@ -2495,10 +2542,6 @@ fn reject_unsupported_anytls_options(
         "restls-opts",
         "jls-opts",
         "client-metadata",
-        "idle-session-check-interval",
-        "idle-session-timeout",
-        "min-idle-session",
-        "disable-reuse",
     ]
     .into_iter()
     .filter(|key| config.get(*key).is_some_and(|v| !v.is_null()))
