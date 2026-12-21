@@ -63,6 +63,9 @@ Use it as a pre-flight check.
 | `listeners` | list | — | Explicit named listeners — [Listeners](./listeners) |
 | `tun` | block | off | TUN inbound (Wintun on Windows) — [Transparent Proxy](./transparent-proxy) |
 | `geodata` | block | — | GeoIP / ASN / GeoSite databases — [Geodata](./geodata) |
+| `connection-notes` | bool | `false` | Record per-connection handling timelines (`GET /connections/{id}`, retained in memory for the last 256 closed flows) |
+| `logbook` | block | controller-dependent | Persistent SQLite record of notable engine events (`GET\|DELETE /logbook`, `<home>/logbook/logbook.db`, 7-day retention; `full` builds). `enable` defaults to `true` when a servable `external-controller*` is configured at startup and `false` in headless CLI runs |
+| `traffic-ledger` | block | controller-dependent | Persistent per-day SQLite traffic totals by host, app, policy, and interface (`GET\|DELETE /traffic/ledger`, `<home>/traffic/traffic.db`, 62-day retention; `full` builds). `enable` defaults to `true` when a servable `external-controller*` is configured at startup and `false` in headless CLI runs; `hosts` and `apps` default to `true` |
 
 Internal HTTPS downloads (providers, subscriptions, geodata, `external-ui-url`)
 verify against bundled Mozilla roots plus the OS trust store (mihomo-like).

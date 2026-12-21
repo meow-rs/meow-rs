@@ -12,6 +12,10 @@ the canonical, in-repo source a release is cut from.
 
 - **AnyTLS outbound session-pool configuration, upstream-aligned defaults, and lazy idle reaper:** `type: anytls` outbounds now parse, validate, and honor `idle-session-check-interval` (default `30`s, `0` → `30`s), `idle-session-timeout` (default `30`s, `0` → `30`s), `min-idle-session` (default `0`), and `disable-reuse` (default `false`); `SessionPoolConfig::default()` now matches upstream `anytls-go` / mihomo (`idle_timeout = 30s`, `min_idle_sessions = 0`, preventing 60-second `url-test` delay sawtooth oscillation and permanent idle socket retention); the pool cleanup timer now spawns lazily only while sessions sit in `idle` (eliminating per-node background timer tasks on standby provider nodes and `disable-reuse: true` outbounds, and removing the Tokio reactor requirement during adapter construction); and client heartbeat liveness deadlines are decoupled from `idle_timeout` so `idle-session-timeout <= idle-session-check-interval` never falsely closes active streams (#1217).
 
+### Changed
+
+- **Headless CLI defaults `logbook` and `traffic-ledger` to disabled when no `external-controller` is configured:** When `logbook.enable` or `traffic-ledger.enable` is omitted in the standalone `meow` CLI, each store now defaults independently to `true` only when at least one servable `external-controller*` endpoint is configured at startup (via YAML or `--ext-ctl*`, accounting for platform gates and `api-tls`) and `false` when running headless, preventing unintended 62-day multi-user destination logging, read-only filesystem startup warnings under hardened `systemd` units, and idle SQLite writer / app-lookup threads on headless server nodes while preserving explicit `enable: true|false` overrides and library / mobile FFI embedder defaults (#1218).
+
 ## [0.33.0] - 2026-12-21
 
 ### Added

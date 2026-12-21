@@ -205,9 +205,9 @@ bookkeeping fields does not orphan the subscription's tracked content.
 | --- | --- | --- |
 | `GET` | `/traffic` | Live `{ up, down }` traffic stream (HTTP streaming or WS upgrade) |
 | `GET` | `/statistics` | Cumulative upload/download totals since start, per proxy (including front hops in `dialer-proxy` chains) |
-| `GET` | `/traffic/ledger` | Persistent per-day traffic totals by host, leaf policy, and interface (62-day SQLite retention; `traffic-ledger` feature, in `full`) |
+| `GET` | `/traffic/ledger` | Persistent per-day traffic totals by host, app, leaf policy, and interface (62-day SQLite retention; `traffic-ledger` feature in `full`, enabled by default when a controller is configured and disabled by default in headless CLI runs unless `traffic-ledger.enable` is set explicitly) |
 | `DELETE` | `/traffic/ledger` | Clear persisted traffic ledger entries → 204 |
-| `GET` | `/logbook` | Persistent engine event log (`?level=`, `?kind=`, `?subject=`, `?before=`, `?since=`, `?limit=`; `logbook` feature, in `full`) |
+| `GET` | `/logbook` | Persistent engine event log (`?level=`, `?kind=`, `?subject=`, `?before=`, `?since=`, `?limit=`; `logbook` feature in `full`, enabled by default when a controller is configured and disabled by default in headless CLI runs unless `logbook.enable` is set explicitly) |
 | `DELETE` | `/logbook` | Clear persisted logbook entries → 204 |
 | `GET` | `/metrics` | Prometheus exposition (traffic, active connections, proxy alive/delay, rule matches, RSS, build info) |
 

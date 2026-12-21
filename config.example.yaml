@@ -124,6 +124,20 @@ secret: ""
 # external-ui-name: dist
 # external-ui-url: https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip
 
+# Persistent event logbook (`GET|DELETE /logbook`, 7-day SQLite retention under
+# `<home>/logbook/logbook.db`) and per-day traffic ledger (`GET|DELETE
+# /traffic/ledger`, 62-day SQLite retention under `<home>/traffic/traffic.db`).
+# In the standalone `meow` CLI, each defaults to `enable: true` when at least
+# one servable `external-controller*` endpoint is configured at startup, and
+# `enable: false` when running headless (no controller). Set `enable: true` or
+# `enable: false` explicitly to override either default (`full` builds only).
+# logbook:
+#   enable: true
+# traffic-ledger:
+#   enable: true
+#   hosts: true
+#   apps: true
+
 # DNS
 dns:
   enable: true

@@ -184,8 +184,10 @@ key or non-numeric/out-of-range value:
   `MIMALLOC_ARENA_PURGE_MULT`, `MIMALLOC_MAX_SEGMENT_RECLAIM` (`0`–`1000000`)
 
 To trim baseline RAM further in `/etc/meow/config.yaml` when persistent event
-history and 62-day per-host traffic accounting are not needed, disable the two
-SQLite stores:
+history and 62-day per-host traffic accounting are not needed (the managed
+OpenWrt service passes `--ext-ctl` for LuCI/panel control, so both stores
+default to on unless disabled here; standalone headless CLI runs with no
+`external-controller*` leave both off automatically):
 
 ```yaml
 logbook:
