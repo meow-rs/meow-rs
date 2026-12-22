@@ -142,6 +142,10 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 /// heals on the first error (~1 RTT) while a forged flood is clamped
 /// to 0.2 initiations/s.
 const DESYNC_KICK_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_UNANSWERED_HANDSHAKE_RETRIES: u8 = 3;
+const WG_HANDSHAKE_INIT: u8 = 1;
+const WG_HANDSHAKE_RESP: u8 = 2;
+const WG_COOKIE_REPLY: u8 = 3;
 
 /// Messages into the pump actor.
 pub(crate) enum ActorMsg {
@@ -222,6 +226,8 @@ struct WireHalf {
     /// a flood arriving inside one handshake would push the floor's
     /// zero point past that handshake's completion.
     last_desync_kick: Option<StdInstant>,
+    handshake_in_flight: bool,
+    handshake_retries: u8,
     /// Stamp of the last `drain_wire_flood` — the RX-service heartbeat
     /// ([`RX_SERVICE_INTERVAL`]): every long synchronous loop checks it
     /// so the bridge channel is serviced at a bounded interval no
@@ -318,12 +324,26 @@ impl WireHalf {
                     self.tunn.format_handshake_initiation(dst, false)
                 {
                     self.last_desync_kick = Some(StdInstant::now());
+                    self.handshake_in_flight = true;
                     let len = b.len();
                     dst.truncate(len);
                     self.enqueue_wg(std::mem::take(dst));
                     *dst = self.take_scratch();
                 }
             }
+        }
+    }
+
+    fn note_inbound_control(&mut self, msg_type: Option<u8>) {
+        match msg_type {
+            Some(WG_HANDSHAKE_RESP) => {
+                self.handshake_in_flight = false;
+                self.handshake_retries = 0;
+            }
+            Some(WG_COOKIE_REPLY) => {
+                self.handshake_retries = 0;
+            }
+            _ => {}
         }
     }
 
@@ -358,10 +378,16 @@ impl WireHalf {
     /// everything but DATA), then the chained flush a `WriteToNetwork`
     /// mandates — `decapsulate_wire`'s non-DATA iterations verbatim.
     fn handle_verified_wire(&mut self, packet: Packet<'_>, dst: &mut Vec<u8>) {
+        let control_kind = match &packet {
+            Packet::HandshakeResponse(_) => Some(WG_HANDSHAKE_RESP),
+            Packet::PacketCookieReply(_) => Some(WG_COOKIE_REPLY),
+            _ => None,
+        };
         match self.tunn.handle_verified_packet(packet, dst) {
-            TunnResult::Done => {}
+            TunnResult::Done => self.note_inbound_control(control_kind),
             TunnResult::Err(e) => self.wire_error(&e, dst),
             TunnResult::WriteToNetwork(b) => {
+                self.note_inbound_control(control_kind);
                 let len = b.len();
                 dst.truncate(len);
                 self.enqueue_wg(std::mem::take(dst));
@@ -412,24 +438,31 @@ impl WireHalf {
         // len]` and the in-place path may not touch `slot` again after
         // that, so the produced length is carried out of the borrow
         // scope this way and the Vec moves below.
+        let first_type = (wire_len > 0).then(|| slot[0]);
+        let mut first_iter = true;
         let mut plaintext_len = None;
         {
             let mut datagram: &mut [u8] = &mut slot[..wire_len];
             loop {
+                let is_first = std::mem::take(&mut first_iter);
                 match self.tunn.decapsulate_in_place(None, datagram, &mut dst) {
-                    TunnResult::Done => break,
+                    TunnResult::Done => {
+                        if is_first {
+                            self.note_inbound_control(first_type);
+                        }
+                        break;
+                    }
                     TunnResult::Err(e) => {
                         self.wire_error(&e, &mut dst);
                         break;
                     }
                     TunnResult::WriteToNetwork(b) => {
-                        // Every `WriteToNetwork` slice starts at dst[0], so
-                        // the produced datagram is exactly the truncated
-                        // buffer — moved into the outbox, not copied.
+                        if is_first {
+                            self.note_inbound_control(first_type);
+                        }
                         let len = b.len();
                         dst.truncate(len);
                         self.enqueue_wg(dst);
-                        // Chained call with an empty datagram flushes the queue.
                         dst = self.take_scratch();
                         datagram = &mut [];
                     }
@@ -566,6 +599,7 @@ impl WireHalf {
                     *slot = pkt;
                 }
                 WireClass::CookieReply(len) => {
+                    self.handshake_retries = 0;
                     dst.truncate(len);
                     self.enqueue_wg(std::mem::take(&mut dst));
                     dst = self.take_scratch();
@@ -732,6 +766,9 @@ impl WireHalf {
                     continue;
                 }
                 if let TunnResult::WriteToNetwork(b) = self.tunn.encapsulate(&pkt, &mut dst) {
+                    if b.first() == Some(&WG_HANDSHAKE_INIT) {
+                        self.handshake_in_flight = true;
+                    }
                     let len = b.len();
                     dst.truncate(len);
                     self.enqueue_wg(dst);
@@ -808,57 +845,52 @@ impl WireHalf {
     /// boringtun's housekeeping — rekey, session expiry, persistent
     /// keepalive — all inside `update_timers` (spec §3.8's manual
     /// keepalive-deadline is subsumed by it).
-    fn tick_timers(&mut self, device: &mut ChannelDevice) {
+    fn tick_timers(&mut self, device: &mut ChannelDevice) -> bool {
+        let was_in_flight = self.handshake_in_flight;
         let mut dst = self.take_scratch();
         match self.tunn.update_timers(&mut dst) {
             TunnResult::WriteToNetwork(b) => {
+                if b.first() == Some(&WG_HANDSHAKE_INIT) {
+                    if was_in_flight {
+                        self.handshake_retries = self.handshake_retries.saturating_add(1);
+                        if self.handshake_retries >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
+                            warn!(
+                                "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
+                                self.name, self.endpoint_addr, self.handshake_retries
+                            );
+                            self.return_scratch(dst);
+                            return false;
+                        }
+                    } else {
+                        self.handshake_in_flight = true;
+                        self.handshake_retries = 0;
+                    }
+                }
                 let len = b.len();
                 dst.truncate(len);
                 self.enqueue_wg(dst);
-                // boringtun's contract: packets queued behind the handshake
-                // a rekey just triggered flush via chained empty-datagram
-                // `decapsulate` calls — the same drain loop
-                // `decapsulate_wire` runs for real datagrams. Skipping
-                // this drops every inner packet parked while the old
-                // session was rekeying. An empty slot is the empty
-                // datagram; it comes back unused.
                 let _ = self.decapsulate_wire(device, Vec::new(), 0);
+                true
             }
             TunnResult::Err(e) => {
-                // `update_timers` reports `ConnectionExpired` once the
-                // handshake has been `Expired` for good (REKEY_ATTEMPT_TIME
-                // of unanswered initiations, REJECT_AFTER_TIME * 3 of
-                // silence). An `if let` used to drop the error on the
-                // floor and leave a dead session: `encapsulate` kept
-                // queueing inner packets behind a handshake that would
-                // never retry, and every new dial ate the full handshake
-                // timeout. boringtun's own recovery is a forced
-                // initiation — the same call `update_timers` makes on a
-                // rekey timeout (`format_handshake_initiation(dst, true)`)
-                // — which moves the handshake out of `Expired` and starts
-                // a fresh one.
-                warn!(
-                    "wireguard {}: session error {e:?}; forcing re-handshake",
-                    self.name
-                );
-                match self.tunn.format_handshake_initiation(&mut dst, true) {
-                    TunnResult::WriteToNetwork(b) => {
-                        let len = b.len();
-                        dst.truncate(len);
-                        self.enqueue_wg(dst);
-                        let _ = self.decapsulate_wire(device, Vec::new(), 0);
-                    }
-                    TunnResult::Err(err) => {
-                        warn!(
-                            "wireguard {}: forced re-handshake failed: {err:?}",
-                            self.name
-                        );
-                        self.return_scratch(dst);
-                    }
-                    _ => self.return_scratch(dst),
+                if was_in_flight || self.handshake_retries > 0 {
+                    warn!(
+                        "wireguard {}: session expired during handshake ({e:?}); stopping pump",
+                        self.name
+                    );
+                } else {
+                    debug!(
+                        "wireguard {}: idle session expired ({e:?}); stopping pump",
+                        self.name
+                    );
                 }
+                self.return_scratch(dst);
+                false
             }
-            _ => self.return_scratch(dst),
+            _ => {
+                self.return_scratch(dst);
+                true
+            }
         }
     }
 
@@ -879,6 +911,7 @@ impl WireHalf {
         if let TunnResult::WriteToNetwork(b) =
             self.tunn.format_handshake_initiation(&mut dst, false)
         {
+            self.handshake_in_flight = true;
             let len = b.len();
             dst.truncate(len);
             self.enqueue_wg(dst);
@@ -1141,6 +1174,8 @@ impl WgPump {
                 scratch_pool: VecDeque::new(),
                 scratch_len: buf_size,
                 last_desync_kick: None,
+                handshake_in_flight: false,
+                handshake_retries: 0,
                 rx_last_service: StdInstant::now(),
                 service_bytes: 0,
             },
@@ -1178,8 +1213,8 @@ impl WgPump {
         self.wire.drain_device_tx(&mut self.device, run_crypto);
     }
 
-    fn tick_timers(&mut self) {
-        self.wire.tick_timers(&mut self.device);
+    fn tick_timers(&mut self) -> bool {
+        self.wire.tick_timers(&mut self.device)
     }
 
     fn kick_handshake(&mut self) {
@@ -1441,6 +1476,12 @@ impl WgPump {
             //    the livelock guard, the select's recv arm keeps the
             //    loop turning regardless.
             self.drain_wire_flood();
+            if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
+                if !self.tick_timers() {
+                    break 'outer;
+                }
+                self.last_timer = StdInstant::now();
+            }
             // 2. mailbox drain.
             loop {
                 self.rx_heartbeat();
@@ -1462,13 +1503,9 @@ impl WgPump {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
-            // 3. conn queues, smoltcp poll, tunnel egress, WG timers.
+            // 3. conn queues, smoltcp poll, tunnel egress.
             self.service_pass(|jobs| Self::offload_crypto(jobs, CryptoPool::run_tx_shared))
                 .await;
-            if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
-                self.tick_timers();
-                self.last_timer = StdInstant::now();
-            }
             self.flush_outbox();
 
             let delay = self.pass_delay(pass_bytes);
@@ -4101,5 +4138,60 @@ mod tests {
             0,
             "a dead proxy endpoint must not warn-per-packet"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handshake_response_clears_in_flight_retry_counter_across_both_wire_paths() {
+        let client_secret = x25519::StaticSecret::from([0x71; 32]);
+        let server_secret = x25519::StaticSecret::from([0x72; 32]);
+        let client_public = x25519::PublicKey::from(&client_secret);
+        let server_public = x25519::PublicKey::from(&server_secret);
+
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+        let mut server = Tunn::new(server_secret, client_public, None, None, 1, None);
+
+        pump.kick_handshake();
+        assert!(pump.wire.handshake_in_flight);
+        pump.wire.handshake_retries = 2;
+
+        let init = pump.wire.outbox.pop_front().expect("handshake init");
+        let mut resp_buf = vec![0u8; 256];
+        let resp_len = match server.decapsulate(None, &init, &mut resp_buf) {
+            TunnResult::WriteToNetwork(b) => b.len(),
+            other => panic!("expected HandshakeResponse, got {other:?}"),
+        };
+        resp_buf.truncate(resp_len);
+
+        feed_wire(&mut pump, resp_buf);
+        assert!(!pump.wire.handshake_in_flight);
+        assert_eq!(pump.wire.handshake_retries, 0);
+        assert!(pump.wire.session_up());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tick_timers_stops_pump_after_three_unanswered_handshake_retries() {
+        let client_secret = x25519::StaticSecret::from([0x81; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x82; 32]));
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+
+        pump.kick_handshake();
+        pump.wire.outbox.clear();
+        assert!(pump.wire.handshake_in_flight);
+        assert_eq!(pump.wire.handshake_retries, 0);
+
+        std::thread::sleep(Duration::from_millis(5400));
+        assert!(pump.tick_timers());
+        assert_eq!(pump.wire.handshake_retries, 1);
+        assert!(!pump.wire.outbox.is_empty());
+        pump.wire.outbox.clear();
+
+        pump.wire.handshake_retries = MAX_UNANSWERED_HANDSHAKE_RETRIES - 1;
+        std::thread::sleep(Duration::from_millis(5400));
+        assert!(!pump.tick_timers());
+        assert_eq!(
+            pump.wire.handshake_retries,
+            MAX_UNANSWERED_HANDSHAKE_RETRIES
+        );
+        assert!(pump.wire.outbox.is_empty());
     }
 }
