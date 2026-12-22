@@ -143,9 +143,6 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 /// to 0.2 initiations/s.
 const DESYNC_KICK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_UNANSWERED_HANDSHAKE_RETRIES: u8 = 3;
-const WG_HANDSHAKE_INIT: u8 = 1;
-const WG_HANDSHAKE_RESP: u8 = 2;
-const WG_COOKIE_REPLY: u8 = 3;
 
 /// Messages into the pump actor.
 pub(crate) enum ActorMsg {
@@ -226,8 +223,6 @@ struct WireHalf {
     /// a flood arriving inside one handshake would push the floor's
     /// zero point past that handshake's completion.
     last_desync_kick: Option<StdInstant>,
-    handshake_in_flight: bool,
-    handshake_retries: u8,
     /// Stamp of the last `drain_wire_flood` — the RX-service heartbeat
     /// ([`RX_SERVICE_INTERVAL`]): every long synchronous loop checks it
     /// so the bridge channel is serviced at a bounded interval no
@@ -324,26 +319,12 @@ impl WireHalf {
                     self.tunn.format_handshake_initiation(dst, false)
                 {
                     self.last_desync_kick = Some(StdInstant::now());
-                    self.handshake_in_flight = true;
                     let len = b.len();
                     dst.truncate(len);
                     self.enqueue_wg(std::mem::take(dst));
                     *dst = self.take_scratch();
                 }
             }
-        }
-    }
-
-    fn note_inbound_control(&mut self, msg_type: Option<u8>) {
-        match msg_type {
-            Some(WG_HANDSHAKE_RESP) => {
-                self.handshake_in_flight = false;
-                self.handshake_retries = 0;
-            }
-            Some(WG_COOKIE_REPLY) => {
-                self.handshake_retries = 0;
-            }
-            _ => {}
         }
     }
 
@@ -378,16 +359,10 @@ impl WireHalf {
     /// everything but DATA), then the chained flush a `WriteToNetwork`
     /// mandates — `decapsulate_wire`'s non-DATA iterations verbatim.
     fn handle_verified_wire(&mut self, packet: Packet<'_>, dst: &mut Vec<u8>) {
-        let control_kind = match &packet {
-            Packet::HandshakeResponse(_) => Some(WG_HANDSHAKE_RESP),
-            Packet::PacketCookieReply(_) => Some(WG_COOKIE_REPLY),
-            _ => None,
-        };
         match self.tunn.handle_verified_packet(packet, dst) {
-            TunnResult::Done => self.note_inbound_control(control_kind),
+            TunnResult::Done => {}
             TunnResult::Err(e) => self.wire_error(&e, dst),
             TunnResult::WriteToNetwork(b) => {
-                self.note_inbound_control(control_kind);
                 let len = b.len();
                 dst.truncate(len);
                 self.enqueue_wg(std::mem::take(dst));
@@ -438,28 +413,17 @@ impl WireHalf {
         // len]` and the in-place path may not touch `slot` again after
         // that, so the produced length is carried out of the borrow
         // scope this way and the Vec moves below.
-        let first_type = (wire_len > 0).then(|| slot[0]);
-        let mut first_iter = true;
         let mut plaintext_len = None;
         {
             let mut datagram: &mut [u8] = &mut slot[..wire_len];
             loop {
-                let is_first = std::mem::take(&mut first_iter);
                 match self.tunn.decapsulate_in_place(None, datagram, &mut dst) {
-                    TunnResult::Done => {
-                        if is_first {
-                            self.note_inbound_control(first_type);
-                        }
-                        break;
-                    }
+                    TunnResult::Done => break,
                     TunnResult::Err(e) => {
                         self.wire_error(&e, &mut dst);
                         break;
                     }
                     TunnResult::WriteToNetwork(b) => {
-                        if is_first {
-                            self.note_inbound_control(first_type);
-                        }
                         let len = b.len();
                         dst.truncate(len);
                         self.enqueue_wg(dst);
@@ -599,7 +563,6 @@ impl WireHalf {
                     *slot = pkt;
                 }
                 WireClass::CookieReply(len) => {
-                    self.handshake_retries = 0;
                     dst.truncate(len);
                     self.enqueue_wg(std::mem::take(&mut dst));
                     dst = self.take_scratch();
@@ -766,9 +729,6 @@ impl WireHalf {
                     continue;
                 }
                 if let TunnResult::WriteToNetwork(b) = self.tunn.encapsulate(&pkt, &mut dst) {
-                    if b.first() == Some(&WG_HANDSHAKE_INIT) {
-                        self.handshake_in_flight = true;
-                    }
                     let len = b.len();
                     dst.truncate(len);
                     self.enqueue_wg(dst);
@@ -846,25 +806,28 @@ impl WireHalf {
     /// keepalive — all inside `update_timers` (spec §3.8's manual
     /// keepalive-deadline is subsumed by it).
     fn tick_timers(&mut self, device: &mut ChannelDevice) -> bool {
-        let was_in_flight = self.handshake_in_flight;
+        if self.tunn.unanswered_handshake_retries() >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
+            warn!(
+                "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
+                self.name,
+                self.endpoint_addr,
+                self.tunn.unanswered_handshake_retries()
+            );
+            return false;
+        }
+        let was_in_flight = self.tunn.handshake_in_progress();
         let mut dst = self.take_scratch();
         match self.tunn.update_timers(&mut dst) {
             TunnResult::WriteToNetwork(b) => {
-                if b.first() == Some(&WG_HANDSHAKE_INIT) {
-                    if was_in_flight {
-                        self.handshake_retries = self.handshake_retries.saturating_add(1);
-                        if self.handshake_retries >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
-                            warn!(
-                                "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
-                                self.name, self.endpoint_addr, self.handshake_retries
-                            );
-                            self.return_scratch(dst);
-                            return false;
-                        }
-                    } else {
-                        self.handshake_in_flight = true;
-                        self.handshake_retries = 0;
-                    }
+                if self.tunn.unanswered_handshake_retries() >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
+                    warn!(
+                        "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
+                        self.name,
+                        self.endpoint_addr,
+                        self.tunn.unanswered_handshake_retries()
+                    );
+                    self.return_scratch(dst);
+                    return false;
                 }
                 let len = b.len();
                 dst.truncate(len);
@@ -873,7 +836,7 @@ impl WireHalf {
                 true
             }
             TunnResult::Err(e) => {
-                if was_in_flight || self.handshake_retries > 0 {
+                if was_in_flight {
                     warn!(
                         "wireguard {}: session expired during handshake ({e:?}); stopping pump",
                         self.name
@@ -911,7 +874,6 @@ impl WireHalf {
         if let TunnResult::WriteToNetwork(b) =
             self.tunn.format_handshake_initiation(&mut dst, false)
         {
-            self.handshake_in_flight = true;
             let len = b.len();
             dst.truncate(len);
             self.enqueue_wg(dst);
@@ -1174,8 +1136,6 @@ impl WgPump {
                 scratch_pool: VecDeque::new(),
                 scratch_len: buf_size,
                 last_desync_kick: None,
-                handshake_in_flight: false,
-                handshake_retries: 0,
                 rx_last_service: StdInstant::now(),
                 service_bytes: 0,
             },
@@ -1455,6 +1415,7 @@ impl WgPump {
     async fn run(mut self) {
         self.kick_handshake();
         self.flush_outbox();
+        let mut parked_msg: Option<ActorMsg> = None;
         'outer: loop {
             // Progress guard for the pass-end park — see `pass_delay`.
             // Snapshot before `drain_wire`, the pass's first byte mover;
@@ -1483,6 +1444,12 @@ impl WgPump {
                 self.last_timer = StdInstant::now();
             }
             // 2. mailbox drain.
+            if let Some(msg) = parked_msg.take() {
+                if self.rx.is_closed() {
+                    break 'outer;
+                }
+                self.handle_msg(msg);
+            }
             loop {
                 self.rx_heartbeat();
                 match self.rx.try_recv() {
@@ -1517,7 +1484,7 @@ impl WgPump {
                     // path: queued items that outlive the last sender
                     // are refused, not serviced.
                     Some(_) if self.rx.is_closed() => break 'outer,
-                    Some(m) => self.handle_msg(m),
+                    Some(m) => parked_msg = Some(m),
                 },
                 r = self.wire.endpoint.recv(&mut self.wire.recv_buf) => match r {
                     Ok(n) => {
@@ -4151,10 +4118,19 @@ mod tests {
         let mut server = Tunn::new(server_secret, client_public, None, None, 1, None);
 
         pump.kick_handshake();
-        assert!(pump.wire.handshake_in_flight);
-        pump.wire.handshake_retries = 2;
+        pump.wire.outbox.clear();
+        let mut scratch = vec![0u8; 256];
+        let TunnResult::WriteToNetwork(b) = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, true)
+        else {
+            panic!("forced retry must emit HandshakeInit");
+        };
+        let init = b.to_vec();
+        assert!(pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 1);
 
-        let init = pump.wire.outbox.pop_front().expect("handshake init");
         let mut resp_buf = vec![0u8; 256];
         let resp_len = match server.decapsulate(None, &init, &mut resp_buf) {
             TunnResult::WriteToNetwork(b) => b.len(),
@@ -4163,8 +4139,8 @@ mod tests {
         resp_buf.truncate(resp_len);
 
         feed_wire(&mut pump, resp_buf);
-        assert!(!pump.wire.handshake_in_flight);
-        assert_eq!(pump.wire.handshake_retries, 0);
+        assert!(!pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 0);
         assert!(pump.wire.session_up());
     }
 
@@ -4176,22 +4152,85 @@ mod tests {
 
         pump.kick_handshake();
         pump.wire.outbox.clear();
-        assert!(pump.wire.handshake_in_flight);
-        assert_eq!(pump.wire.handshake_retries, 0);
+        assert!(pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 0);
 
         std::thread::sleep(Duration::from_millis(5400));
         assert!(pump.tick_timers());
-        assert_eq!(pump.wire.handshake_retries, 1);
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 1);
         assert!(!pump.wire.outbox.is_empty());
         pump.wire.outbox.clear();
 
-        pump.wire.handshake_retries = MAX_UNANSWERED_HANDSHAKE_RETRIES - 1;
+        let mut scratch = vec![0u8; 256];
+        let _ = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, true);
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 2);
+
         std::thread::sleep(Duration::from_millis(5400));
-        assert!(!pump.tick_timers());
+        pump.device.tx_queue.push_back(vec![
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ]);
+        pump.drain_device_tx(CryptoPool::run_tx_shared);
         assert_eq!(
-            pump.wire.handshake_retries,
+            pump.wire.tunn.unanswered_handshake_retries(),
             MAX_UNANSWERED_HANDSHAKE_RETRIES
         );
-        assert!(pump.wire.outbox.is_empty());
+        assert!(!pump.tick_timers());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parked_pump_exits_on_expired_timers_before_answering_wakeup_udp_bind() {
+        let client_secret = x25519::StaticSecret::from([0x91; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x92; 32]));
+        let cfg = test_config(&client_secret, &server_public);
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind test socket");
+        let endpoint_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let mut pump = WgPump::new(
+            &cfg,
+            test_endpoint(std_sock, endpoint_addr),
+            endpoint_addr,
+            rx,
+        );
+
+        let mut scratch = vec![0u8; 256];
+        let _ = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, false);
+        for _ in 0..MAX_UNANSWERED_HANDSHAKE_RETRIES {
+            let _ = pump
+                .wire
+                .tunn
+                .format_handshake_initiation(&mut scratch, true);
+        }
+        assert_eq!(
+            pump.wire.tunn.unanswered_handshake_retries(),
+            MAX_UNANSWERED_HANDSHAKE_RETRIES
+        );
+
+        let join = tokio::spawn(pump.run());
+        tokio::task::yield_now().await;
+
+        std::thread::sleep(WG_TIMER_INTERVAL + Duration::from_millis(20));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ActorMsg::UdpBind {
+            allowed: Arc::new(vec!["0.0.0.0/0".parse().unwrap()]),
+            has_v4: true,
+            has_v6: false,
+            reply: reply_tx,
+        })
+        .expect("enqueue wakeup udp bind");
+
+        tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("pump exits promptly")
+            .expect("pump task ok");
+        assert!(
+            reply_rx.await.is_err(),
+            "expired pump must drop wakeup UdpBind before answering so adapter respawns"
+        );
     }
 }

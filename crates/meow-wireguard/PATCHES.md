@@ -551,6 +551,22 @@ Patch 21 — noise/timers.rs: downgrade session-expiry log levels (#1219)
   `unanswered_rekey_attempt_time_expiry_logs_at_warn` (`mock-instant`,
   in `noise/mod.rs`) pin both expiry transitions and their exact
   `tracing::Level` verdicts.
+
+PATCH(22) — In-flight handshake and unanswered retry queries on `Tunn`
+  Problem: the outbound pump needs to exit and rebind its UDP socket /
+  re-resolve DNS once consecutive `REKEY_TIMEOUT` handshake retries go
+  unanswered, including retries driven by `PATCH(20)`'s packet-pressure
+  `encapsulate` path (`is_init_stale()`). Mirroring handshake state
+  outside `Tunn` can drift across `encapsulate` resends and simultaneous
+  inbound `HandshakeInit` completions.
+  Files:
+  * noise/mod.rs: `handshake_retries: u8` on `Tunn`, reset to `0` on a
+    fresh initiation (`!self.handshake.is_in_progress()`) and on
+    completed `handle_handshake_init` / `handle_handshake_response`, and
+    incremented (`saturating_add(1)`) on forced re-initiations while
+    `is_in_progress()`; `pub fn handshake_in_progress(&self) -> bool` and
+    `pub fn unanswered_handshake_retries(&self) -> u8`.
+  * noise/timers.rs: `clear_all` resets `self.handshake_retries = 0`.
 ```
 
 Notes on what did NOT need patching

@@ -62,6 +62,7 @@ impl<'a> From<WireGuardError> for TunnResult<'a> {
 pub struct Tunn {
     /// The handshake currently in progress
     handshake: handshake::Handshake,
+    handshake_retries: u8,
     /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
     sessions: [Option<session::Session>; N_SESSIONS],
     /// Index of most recently used session
@@ -278,6 +279,18 @@ impl Tunn {
         self.handshake.is_expired()
     }
 
+    pub fn handshake_in_progress(&self) -> bool {
+        self.handshake.is_in_progress()
+    }
+
+    pub fn unanswered_handshake_retries(&self) -> u8 {
+        if self.handshake.is_in_progress() {
+            self.handshake_retries
+        } else {
+            0
+        }
+    }
+
     pub fn dst_address(packet: &[u8]) -> Option<IpAddr> {
         if packet.is_empty() {
             return None;
@@ -321,6 +334,7 @@ impl Tunn {
                 index << 8,
                 preshared_key,
             ),
+            handshake_retries: 0,
             sessions: Default::default(),
             current: Default::default(),
             tx_bytes: Default::default(),
@@ -573,6 +587,7 @@ impl Tunn {
         );
 
         let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
+        self.handshake_retries = 0;
 
         // Store new session in ring buffer
         let index = session.local_index();
@@ -599,6 +614,7 @@ impl Tunn {
         );
 
         let session = self.handshake.receive_handshake_response(p)?;
+        self.handshake_retries = 0;
 
         let keepalive_packet = session.format_packet_data(&[], dst);
         // Store new session in ring buffer
@@ -758,7 +774,10 @@ impl Tunn {
                 tracing::debug!("Sending handshake_initiation");
 
                 if starting_new_handshake {
+                    self.handshake_retries = 0;
                     self.timer_tick(TimerName::TimeLastHandshakeStarted);
+                } else {
+                    self.handshake_retries = self.handshake_retries.saturating_add(1);
                 }
                 self.timer_tick(TimerName::TimeLastPacketSent);
                 TunnResult::WriteToNetwork(packet)

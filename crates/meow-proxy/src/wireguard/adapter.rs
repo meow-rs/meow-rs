@@ -276,21 +276,15 @@ impl WireGuardCore {
         })
     }
 
-    async fn dial_tcp_addr(&self, remote: SocketAddr, display: &str) -> Result<Box<dyn ProxyConn>> {
-        self.check_tunnel_target(remote)?;
+    async fn request_pump<T>(
+        &self,
+        op: &str,
+        mut make_msg: impl FnMut(oneshot::Sender<Result<T>>) -> ActorMsg,
+    ) -> Result<T> {
         for _ in 0..2 {
             let (handle, reused) = self.ensure_pump_state().await?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            if handle
-                .tx
-                .send(ActorMsg::DialTcp {
-                    remote,
-                    display: display.to_string(),
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
+            if handle.tx.send(make_msg(reply_tx)).await.is_err() {
                 self.evict_pump_if_same(&handle);
                 if reused {
                     continue;
@@ -298,7 +292,7 @@ impl WireGuardCore {
                 return Err(Self::dead_pump());
             }
             return match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-                Ok(Ok(conn)) => conn,
+                Ok(Ok(res)) => res,
                 Ok(Err(_)) => {
                     self.evict_pump_if_same(&handle);
                     if reused {
@@ -307,12 +301,22 @@ impl WireGuardCore {
                     Err(Self::dead_pump())
                 }
                 Err(_) => Err(MeowError::Proxy(format!(
-                    "wireguard {}: dial timed out after {DIAL_TIMEOUT:?}",
+                    "wireguard {}: {op} timed out after {DIAL_TIMEOUT:?}",
                     self.config.name
                 ))),
             };
         }
         Err(Self::dead_pump())
+    }
+
+    async fn dial_tcp_addr(&self, remote: SocketAddr, display: &str) -> Result<Box<dyn ProxyConn>> {
+        self.check_tunnel_target(remote)?;
+        self.request_pump("dial", |reply| ActorMsg::DialTcp {
+            remote,
+            display: display.to_string(),
+            reply,
+        })
+        .await
     }
 
     async fn dial_tcp_candidates(
@@ -343,42 +347,13 @@ impl WireGuardCore {
     }
 
     async fn bind_udp_raw(&self) -> Result<Box<dyn ProxyPacketConn>> {
-        for _ in 0..2 {
-            let (handle, reused) = self.ensure_pump_state().await?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if handle
-                .tx
-                .send(ActorMsg::UdpBind {
-                    allowed: Arc::clone(&self.allowed),
-                    has_v4: self.config.ip.is_some(),
-                    has_v6: self.config.ipv6.is_some(),
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                self.evict_pump_if_same(&handle);
-                if reused {
-                    continue;
-                }
-                return Err(Self::dead_pump());
-            }
-            return match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(_)) => {
-                    self.evict_pump_if_same(&handle);
-                    if reused {
-                        continue;
-                    }
-                    Err(Self::dead_pump())
-                }
-                Err(_) => Err(MeowError::Proxy(format!(
-                    "wireguard {}: udp bind timed out after {DIAL_TIMEOUT:?}",
-                    self.config.name
-                ))),
-            };
-        }
-        Err(Self::dead_pump())
+        self.request_pump("udp bind", |reply| ActorMsg::UdpBind {
+            allowed: Arc::clone(&self.allowed),
+            has_v4: self.config.ip.is_some(),
+            has_v6: self.config.ipv6.is_some(),
+            reply,
+        })
+        .await
     }
 
     fn reset_pump(&self) {

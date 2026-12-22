@@ -1341,7 +1341,6 @@ impl BridgedEndpoint {
                 | io::ErrorKind::AddrNotAvailable
                 | io::ErrorKind::NotConnected
                 | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::PermissionDenied
         ) {
             return true;
         }
@@ -1366,9 +1365,7 @@ impl BridgedEndpoint {
         #[cfg(windows)]
         if matches!(
             e.raw_os_error(),
-            Some(
-                10009 | 10013 | 10049 | 10050 | 10051 | 10052 | 10057 | 10064 | 10065 | 1231 | 1232
-            )
+            Some(10009 | 10049 | 10050 | 10051 | 10052 | 10057 | 10064 | 10065 | 1231 | 1232)
         ) {
             return true;
         }
@@ -3298,7 +3295,6 @@ mod tests {
             io::ErrorKind::AddrNotAvailable,
             io::ErrorKind::NotConnected,
             io::ErrorKind::BrokenPipe,
-            io::ErrorKind::PermissionDenied,
         ] {
             assert!(
                 BridgedEndpoint::is_terminal_connected_udp_send_error(&io::Error::from(kind)),
@@ -3310,6 +3306,7 @@ mod tests {
             io::ErrorKind::Interrupted,
             io::ErrorKind::ConnectionRefused,
             io::ErrorKind::ConnectionReset,
+            io::ErrorKind::PermissionDenied,
         ] {
             assert!(
                 !BridgedEndpoint::is_terminal_connected_udp_send_error(&io::Error::from(kind)),

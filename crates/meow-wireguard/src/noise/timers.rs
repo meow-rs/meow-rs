@@ -144,6 +144,7 @@ impl Tunn {
             *session = None;
         }
 
+        self.handshake_retries = 0;
         self.packet_queue.clear();
 
         self.timers.clear();
