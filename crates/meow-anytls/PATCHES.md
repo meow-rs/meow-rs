@@ -117,6 +117,17 @@ D8 — Unused custom DNS resolver pruned & workspace deps unified
   and shared dependencies from `[workspace.dependencies]`.
   Files: Cargo.toml, src/util/dns_cache.rs, src/util/tls.rs,
          src/padding/factory.rs, src/session/session.rs
+
+D9 — Late SYNACK for locally closed client streams logs at DEBUG (issue #1226)
+  Because client stream opens return before SYNACK (D4 / issue #535),
+  a caller timeout or cancellation closes and evicts `stream_id` from
+  `Session::streams` while the peer's `Command::SynAck` is still in
+  flight. `Session::log_unmatched_synack` checks the sequential client
+  stream-ID watermark (`1..self.stream_id.load(Ordering::Acquire)`) on
+  both empty-payload and error-payload misses: previously allocated
+  already-closed stream IDs log at `debug!`, while `stream_id == 0`
+  and unallocated IDs `>= next_id` retain `warn!`.
+  Files: src/session/session.rs
 ```
 
 Invariants every refresh must keep:
