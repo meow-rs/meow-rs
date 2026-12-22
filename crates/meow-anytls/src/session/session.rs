@@ -1964,6 +1964,24 @@ impl Session {
         Ok(())
     }
 
+    // (meow-rs issue #1226)
+    fn log_unmatched_synack(&self, session_id: u64, stream_id: u32) {
+        let next_id = self.stream_id.load(std::sync::atomic::Ordering::Acquire);
+        if (1..next_id).contains(&stream_id) {
+            tracing::debug!(
+                session_id = session_id,
+                "[Session] Received late SYNACK for closed stream {}",
+                stream_id
+            );
+        } else {
+            tracing::warn!(
+                session_id = session_id,
+                "[Session] Received SYNACK for unknown stream {}",
+                stream_id
+            );
+        }
+    }
+
     /// Handle an incoming frame from connection
     #[cfg(test)]
     async fn handle_frame(&self, frame: Frame) -> Result<Option<ClientDeliveryGuard>> {
@@ -2254,11 +2272,7 @@ impl Session {
                             }
                         } else {
                             drop(orphan);
-                            tracing::warn!(
-                                session_id = session_id,
-                                "[Session] Received SYNACK for unknown stream {}",
-                                frame.stream_id
-                            );
+                            self.log_unmatched_synack(session_id, frame.stream_id);
                         }
                     } else {
                         let stream = self.streams.read().await.get(&frame.stream_id).cloned();
@@ -2286,11 +2300,7 @@ impl Session {
                                 let _ = tx.send(result);
                             }
                         } else {
-                            tracing::warn!(
-                                session_id = session_id,
-                                "[Session] Received SYNACK for unknown stream {}",
-                                frame.stream_id
-                            );
+                            self.log_unmatched_synack(session_id, frame.stream_id);
                         }
                     }
                 } else {
@@ -11339,5 +11349,180 @@ mod client_backpressure_tests {
             heartbeat_response_blocked_scenario(Duration::from_millis(160)).await;
         assert!(long_closed);
         assert!(long_zero);
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedEvents(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{:?}", value);
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_owned();
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CapturedEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    impl CapturedEvents {
+        fn drain(&self) -> Vec<(tracing::Level, String)> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_synack_for_closed_stream_logs_at_debug_while_unallocated_sid_warns() {
+        use tracing::instrument::WithSubscriber;
+
+        let events = CapturedEvents::default();
+        let dispatch = tracing::Dispatch::new(events.clone());
+
+        async {
+            let session = Arc::new(Session::new_client(
+                tokio::io::empty(),
+                tokio::io::sink(),
+                PaddingFactory::default().into_shared(),
+                None,
+            ));
+            let writer_session = Arc::clone(&session);
+            let _writer = tokio::spawn(async move { writer_session.process_stream_data().await });
+            session
+                .peer_version
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+
+            for bad_sid in [0, 1] {
+                events.drain();
+                session
+                    .handle_frame(Frame::control(Command::SynAck, bad_sid))
+                    .await
+                    .unwrap();
+                let batch = events.drain();
+                assert!(
+                    batch.iter().any(|(lvl, msg)| {
+                        *lvl == tracing::Level::WARN
+                            && msg
+                                == &format!(
+                                    "[Session] Received SYNACK for unknown stream {}",
+                                    bad_sid
+                                )
+                    }),
+                    "expected WARN for unallocated sid {bad_sid}, got {batch:?}"
+                );
+            }
+
+            let (s1, _a1) = session.open_stream().await.unwrap();
+            let (s2, _a2) = session.open_stream().await.unwrap();
+            assert_eq!((s1.id(), s2.id()), (1, 2));
+            assert!(session.syn_watchdog.is_armed());
+
+            s1.close();
+            s2.close();
+            yield_turns(8).await;
+            assert!(!session.streams.read().await.contains_key(&1));
+            assert!(!session.streams.read().await.contains_key(&2));
+
+            events.drain();
+            session
+                .handle_frame(Frame::control(Command::SynAck, 1))
+                .await
+                .unwrap();
+            assert!(!session.syn_watchdog.is_armed());
+            let late_ok = events.drain();
+            assert!(
+                !late_ok.iter().any(|(lvl, _)| *lvl <= tracing::Level::WARN),
+                "expected no WARN/ERROR on late empty SYNACK, got {late_ok:?}"
+            );
+            assert!(late_ok.iter().any(|(lvl, msg)| {
+                *lvl == tracing::Level::DEBUG
+                    && msg == "[Session] Received late SYNACK for closed stream 1"
+            }));
+
+            session
+                .handle_frame(Frame::with_data(
+                    Command::SynAck,
+                    2,
+                    Bytes::from_static(b"refused"),
+                ))
+                .await
+                .unwrap();
+            let late_err = events.drain();
+            assert!(
+                !late_err.iter().any(|(lvl, _)| *lvl == tracing::Level::WARN),
+                "expected no WARN on late error SYNACK, got {late_err:?}"
+            );
+            assert!(late_err.iter().any(|(lvl, msg)| {
+                *lvl == tracing::Level::DEBUG
+                    && msg == "[Session] Received late SYNACK for closed stream 2"
+            }));
+
+            for bad_sid in [0, 3, 999] {
+                events.drain();
+                session
+                    .handle_frame(Frame::control(Command::SynAck, bad_sid))
+                    .await
+                    .unwrap();
+                let batch = events.drain();
+                assert!(
+                    batch.iter().any(|(lvl, msg)| {
+                        *lvl == tracing::Level::WARN
+                            && msg
+                                == &format!(
+                                    "[Session] Received SYNACK for unknown stream {}",
+                                    bad_sid
+                                )
+                    }),
+                    "expected WARN for unallocated sid {bad_sid}, got {batch:?}"
+                );
+            }
+
+            session
+                .handle_frame(Frame::with_data(
+                    Command::SynAck,
+                    3,
+                    Bytes::from_static(b"refused"),
+                ))
+                .await
+                .unwrap();
+            let unalloc_err = events.drain();
+            assert!(unalloc_err.iter().any(|(lvl, msg)| {
+                *lvl == tracing::Level::WARN
+                    && msg == "[Session] Received SYNACK for unknown stream 3"
+            }));
+        }
+        .with_subscriber(dispatch)
+        .await;
     }
 }
