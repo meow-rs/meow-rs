@@ -10,6 +10,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- **Deduplicate and downgrade repeated `WARN` logs for persistently dead health-check members:** Demoted per-probe `url_test` and `check_chain` failure logs from `WARN` to `DEBUG`, propagated probe failure reasons through `SweptMember::error`, and tracked per-group member liveness transitions in `run_health_check_loop` so a dead member logs `WARN` (`health-check: <group> / <member> is dead (<reason>)`) once on transition to dead, `DEBUG` on consecutive dead ticks (including across `proxy-provider` node rebuilds), and `INFO` (`health-check: <group> / <member> recovered (<delay>ms)`) upon recovery (#1225).
 - **Target and outbound/picked-member context in TProxy, plain-HTTP, and UDP dial-error warnings:** Unified the remaining `WARN`-level outbound dial-error logs across `handle_tproxy_flow` (`TProxy <dst> dial error using <outbound / group → member>: <err>`), plain-HTTP `handle_http` (`HTTP <dst> dial error using <outbound / group → member>: <err>`, using post-pipeline `metadata.remote_address()`), and `handle_udp` (`UDP dial error for <src> -> <dst> using <outbound / group → member>: <err>`) via `watch_dial_pick` and `meow_tunnel::DialVia`, matching `route_inbound_tcp` under `log-level: warn` (#1224).
 
 ## [0.33.1] - 2026-12-21

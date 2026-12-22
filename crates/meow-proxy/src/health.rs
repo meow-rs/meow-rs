@@ -31,10 +31,20 @@ pub struct NamedProbeResult {
 /// Outcome of a single [`url_test`] probe. Callers distinguish transport
 /// failure from deadline expiry to pick the right HTTP status code
 /// (upstream: 503 vs 504 — see `docs/specs/api-delay-endpoints.md`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlTestError {
     Timeout,
     Transport(String),
+}
+
+impl UrlTestError {
+    /// Human-readable summary of a failed probe against `timeout`.
+    pub fn describe(&self, timeout: Duration) -> String {
+        match self {
+            Self::Timeout => format!("timeout after {timeout:?}"),
+            Self::Transport(e) => e.clone(),
+        }
+    }
 }
 
 static UNIFIED_DELAY: AtomicBool = AtomicBool::new(false);
@@ -133,11 +143,11 @@ async fn url_test_with(
             Ok(delay)
         }
         Ok(Err(e)) => {
-            warn!("{} URL test transport error: {}", adapter.name(), e);
+            debug!("{} URL test transport error: {}", adapter.name(), e);
             Err(UrlTestError::Transport(e))
         }
         Err(_) => {
-            warn!("{} URL test timeout after {:?}", adapter.name(), timeout);
+            debug!("{} URL test timeout after {:?}", adapter.name(), timeout);
             Err(UrlTestError::Timeout)
         }
     }
@@ -573,6 +583,8 @@ pub struct SweptMember {
     pub name: String,
     /// The delay recorded, `0` when the member is down.
     pub delay: u16,
+    /// Human-readable failure detail when `delay == 0`.
+    pub error: Option<String>,
 }
 
 /// Probe the members of a group being swept and record each delay, like
@@ -681,8 +693,8 @@ async fn sweep_member(
         ))
         .await
     };
-    let delay = match result {
-        Ok(delay) => delay,
+    let (delay, error) = match result {
+        Ok(delay) => (delay, None),
         Err(error) => {
             let reason = url_test_reason(&error);
             match chain_of(fronts, &name) {
@@ -704,9 +716,12 @@ async fn sweep_member(
                         unified,
                         tried,
                     };
-                    check_chain(&round, &name, reason).await
+                    match check_chain(&round, &name, reason).await {
+                        (0, None) => (0, Some(error.describe(timeout))),
+                        other => other,
+                    }
                 }
-                None => 0,
+                None => (0, Some(error.describe(timeout))),
             }
         }
     };
@@ -714,7 +729,7 @@ async fn sweep_member(
     if delay > 0 {
         record_passing(&name, None);
     }
-    SweptMember { name, delay }
+    SweptMember { name, delay, error }
 }
 
 /// The automatic group among `fronts` that `owner` dials through, with the
@@ -748,19 +763,23 @@ fn active_chain_front(mut front: Arc<dyn Proxy>) -> Option<Arc<dyn Proxy>> {
 }
 
 /// [`sweep_members`]' chain check of `owner`, whose health check failed
-/// for `reason`: the delay to record.
-async fn check_chain(round: &ChainRound<'_>, owner: &str, reason: &'static str) -> u16 {
+/// for `reason`: `(delay, failure_detail)`.
+async fn check_chain(
+    round: &ChainRound<'_>,
+    owner: &str,
+    reason: &'static str,
+) -> (u16, Option<String>) {
     let front = round.group.name();
     let report = round.run(1, CHAIN_CHECK_LIMIT, true).await;
     let Some(report) = report else {
-        return 0;
+        return (0, None);
     };
     if let Some((member, delay)) = report.reached.first() {
         info!(
             "health-check: '{owner}' failed its probe ({reason}) but reached its server \
              through '{member}' of '{front}'; keeping it up"
         );
-        return *delay;
+        return (*delay, None);
     }
     let tried = report.failed.len();
     let why = if tried == 0 {
@@ -768,7 +787,7 @@ async fn check_chain(round: &ChainRound<'_>, owner: &str, reason: &'static str) 
     } else {
         format!("{reason}; unreachable through {tried} members of '{front}' tried")
     };
-    warn!("health-check: '{owner}' is down: {why}");
+    debug!("health-check: '{owner}' is down: {why}");
     let message = if tried == 0 {
         format!("'{owner}' failed its health check ({reason}) and no member of '{front}' was left to try")
     } else {
@@ -784,7 +803,7 @@ async fn check_chain(round: &ChainRound<'_>, owner: &str, reason: &'static str) 
         .field("tried", tried)
         .coalesce()
         .record();
-    0
+    (0, Some(why))
 }
 
 /// What [`diagnose_chain`] found for one member: whether it can carry a
@@ -2394,6 +2413,163 @@ mod tests {
                 vec![("probe.example".to_string(), 80)],
             );
             assert!(!blocked(&transit_pool, &landing_dyn, "HK-01"));
+        }
+
+        struct StalledProxy {
+            health: ProxyHealth,
+        }
+
+        #[async_trait]
+        impl ProxyAdapter for StalledProxy {
+            fn name(&self) -> &str {
+                "stalled-01"
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                "127.0.0.1:1"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meow_common::Result<Box<dyn ProxyConn>> {
+                std::future::pending().await
+            }
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+                Err(MeowError::NotSupported("no udp".into()))
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+
+        impl Proxy for StalledProxy {
+            fn alive(&self) -> bool {
+                self.health.alive()
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                self.health.alive()
+            }
+            fn last_delay(&self) -> u16 {
+                self.health.last_delay()
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                self.health.last_delay()
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                self.health.delay_history()
+            }
+        }
+
+        #[test]
+        fn failed_probes_and_sweeps_emit_no_warn_and_return_failure_detail() {
+            crate::install_capture_fallback();
+            #[derive(Clone)]
+            struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Sink {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+                type Writer = Sink;
+                fn make_writer(&'a self) -> Sink {
+                    self.clone()
+                }
+            }
+
+            let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let stalled: Arc<dyn Proxy> = Arc::new(StalledProxy {
+                            health: ProxyHealth::new(),
+                        });
+                        let timeout_err =
+                            url_test(stalled.as_ref(), URL, None, Duration::from_secs(5))
+                                .await
+                                .unwrap_err();
+                        assert_eq!(timeout_err, UrlTestError::Timeout);
+                        assert_eq!(
+                            timeout_err.describe(Duration::from_secs(5)),
+                            "timeout after 5s"
+                        );
+
+                        let refused = StreamProxy::auditing("refused-01", "10.0.0.1:443", 80);
+                        let transport_err =
+                            url_test(refused.as_ref(), URL, None, Duration::from_secs(5))
+                                .await
+                                .unwrap_err();
+                        assert!(matches!(transport_err, UrlTestError::Transport(_)));
+
+                        let first = StreamProxy::auditing("SG-01", "10.0.0.1:443", 8443);
+                        first.set_delay(10);
+                        let second = StreamProxy::auditing("JP-01", "10.0.0.3:443", 8443);
+                        second.set_delay(30);
+                        let (fast, chained_down, _registry) =
+                            chained("chained-down", &[&first, &second]);
+
+                        let swept = sweep_members(
+                            vec![
+                                ("stalled-01".to_string(), Arc::clone(&stalled)),
+                                ("refused-01".to_string(), Arc::clone(&refused) as _),
+                                ("chained-down".to_string(), Arc::clone(&chained_down)),
+                            ],
+                            std::slice::from_ref(&fast),
+                            URL,
+                            None,
+                            None,
+                            Duration::from_secs(5),
+                            4,
+                            Duration::from_secs(600),
+                        )
+                        .await;
+                        assert_eq!(swept.len(), 3);
+                        let by_name: std::collections::HashMap<_, _> =
+                            swept.into_iter().map(|m| (m.name.clone(), m)).collect();
+                        assert_eq!(by_name["stalled-01"].delay, 0);
+                        assert_eq!(
+                            by_name["stalled-01"].error.as_deref(),
+                            Some("timeout after 5s")
+                        );
+                        assert_eq!(by_name["refused-01"].delay, 0);
+                        assert!(by_name["refused-01"]
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| !e.is_empty()));
+                        assert_eq!(by_name["chained-down"].delay, 0);
+                        assert!(by_name["chained-down"].error.as_deref().is_some_and(|e| {
+                            e.contains("unreachable through 2 members of 'fast' tried")
+                        }));
+                    });
+            });
+
+            let warns = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+            assert!(
+                warns.is_empty(),
+                "low-level probes and sweeps must not emit WARN directly, got: {warns}"
+            );
         }
     }
 
