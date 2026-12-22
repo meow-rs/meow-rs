@@ -204,7 +204,22 @@ impl WireGuardCore {
         Ok(handle)
     }
 
+    fn evict_pump_if_same(&self, stale: &Arc<PumpHandle>) {
+        let mut guard = self
+            .pump
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, stale)) {
+            guard.take();
+        }
+    }
+
+    #[cfg(test)]
     async fn ensure_pump(&self) -> Result<Arc<PumpHandle>> {
+        self.ensure_pump_state().await.map(|(h, _)| h)
+    }
+
+    async fn ensure_pump_state(&self) -> Result<(Arc<PumpHandle>, bool)> {
         {
             let guard = self
                 .pump
@@ -212,7 +227,7 @@ impl WireGuardCore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(h) = guard.as_ref() {
                 if !h.is_dead() {
-                    return Ok(Arc::clone(h));
+                    return Ok((Arc::clone(h), true));
                 }
             }
         }
@@ -225,7 +240,7 @@ impl WireGuardCore {
             match guard.take() {
                 Some(h) if !h.is_dead() => {
                     *guard = Some(Arc::clone(&h));
-                    return Ok(h);
+                    return Ok((h, true));
                 }
                 _ => {}
             }
@@ -236,7 +251,7 @@ impl WireGuardCore {
         if let Some(dialer) = &dialer {
             let (endpoint, addr) = self.bind_via_dialer(dialer).await?;
             let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-            return self.install_pump(gen, tx, task);
+            return self.install_pump(gen, tx, task).map(|h| (h, false));
         }
 
         let endpoints = self
@@ -247,7 +262,7 @@ impl WireGuardCore {
             match self.bind_endpoint(addr).await {
                 Ok(endpoint) => {
                     let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-                    return self.install_pump(gen, tx, task);
+                    return self.install_pump(gen, tx, task).map(|h| (h, false));
                 }
                 Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
             }
@@ -261,27 +276,47 @@ impl WireGuardCore {
         })
     }
 
+    async fn request_pump<T>(
+        &self,
+        op: &str,
+        mut make_msg: impl FnMut(oneshot::Sender<Result<T>>) -> ActorMsg,
+    ) -> Result<T> {
+        for _ in 0..2 {
+            let (handle, reused) = self.ensure_pump_state().await?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if handle.tx.send(make_msg(reply_tx)).await.is_err() {
+                self.evict_pump_if_same(&handle);
+                if reused {
+                    continue;
+                }
+                return Err(Self::dead_pump());
+            }
+            return match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    self.evict_pump_if_same(&handle);
+                    if reused {
+                        continue;
+                    }
+                    Err(Self::dead_pump())
+                }
+                Err(_) => Err(MeowError::Proxy(format!(
+                    "wireguard {}: {op} timed out after {DIAL_TIMEOUT:?}",
+                    self.config.name
+                ))),
+            };
+        }
+        Err(Self::dead_pump())
+    }
+
     async fn dial_tcp_addr(&self, remote: SocketAddr, display: &str) -> Result<Box<dyn ProxyConn>> {
         self.check_tunnel_target(remote)?;
-        let handle = self.ensure_pump().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        handle
-            .tx
-            .send(ActorMsg::DialTcp {
-                remote,
-                display: display.to_string(),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Self::dead_pump())?;
-        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(_)) => Err(Self::dead_pump()),
-            Err(_) => Err(MeowError::Proxy(format!(
-                "wireguard {}: dial timed out after {DIAL_TIMEOUT:?}",
-                self.config.name
-            ))),
-        }
+        self.request_pump("dial", |reply| ActorMsg::DialTcp {
+            remote,
+            display: display.to_string(),
+            reply,
+        })
+        .await
     }
 
     async fn dial_tcp_candidates(
@@ -312,26 +347,13 @@ impl WireGuardCore {
     }
 
     async fn bind_udp_raw(&self) -> Result<Box<dyn ProxyPacketConn>> {
-        let handle = self.ensure_pump().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        handle
-            .tx
-            .send(ActorMsg::UdpBind {
-                allowed: Arc::clone(&self.allowed),
-                has_v4: self.config.ip.is_some(),
-                has_v6: self.config.ipv6.is_some(),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Self::dead_pump())?;
-        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(_)) => Err(Self::dead_pump()),
-            Err(_) => Err(MeowError::Proxy(format!(
-                "wireguard {}: udp bind timed out after {DIAL_TIMEOUT:?}",
-                self.config.name
-            ))),
-        }
+        self.request_pump("udp bind", |reply| ActorMsg::UdpBind {
+            allowed: Arc::clone(&self.allowed),
+            has_v4: self.config.ip.is_some(),
+            has_v6: self.config.ipv6.is_some(),
+            reply,
+        })
+        .await
     }
 
     fn reset_pump(&self) {
@@ -1627,5 +1649,97 @@ mod tests {
             blackhole.try_recv_from(&mut buf).is_err(),
             "disabled destination_dns slot must not contact custom main upstream"
         );
+    }
+
+    struct RotatingResolver {
+        addrs: Mutex<Vec<IpAddr>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::HostResolver for RotatingResolver {
+        async fn resolve(&self, _host: &str) -> io::Result<IpAddr> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.addrs.lock().unwrap()[0])
+        }
+
+        async fn resolve_all(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.addrs.lock().unwrap().clone())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_preexisting_pump_respawns_once_and_reresolves_endpoint() {
+        let wire_a = fake_wire();
+        let mut wire_b = fake_wire();
+        let dialer = Arc::new(FakeDialer {
+            conns: Mutex::new(VecDeque::from([wire_a.proxy_conn(), wire_b.proxy_conn()])),
+            dial_count: AtomicUsize::new(0),
+        });
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "Arc<FakeDialer> -> Arc<dyn TcpDialer> unsize coercion"
+        )]
+        let dialer_dyn: Arc<dyn TcpDialer> = dialer.clone();
+        let adapter = WireGuardAdapter::new(test_config())
+            .expect("valid config")
+            .with_dialer(dialer_dyn);
+
+        let h1 = adapter.ensure_pump().await.expect("initial pump");
+        assert_eq!(dialer.dial_count.load(Ordering::Relaxed), 1);
+
+        let _ = h1.tx.try_send(ActorMsg::Shutdown);
+        let udp = adapter
+            .core
+            .bind_udp_raw()
+            .await
+            .expect("reused stopping pump must respawn transparently on first bind");
+        assert_eq!(dialer.dial_count.load(Ordering::Relaxed), 2);
+
+        let (pkt, addr) = tokio::time::timeout(Duration::from_secs(5), wire_b.out_rx.recv())
+            .await
+            .expect("fresh pump emits handshake")
+            .expect("wire_b open");
+        assert_eq!(addr, TEST_ENDPOINT);
+        assert_eq!(pkt.first(), Some(&1));
+        let _ = udp.close();
+        adapter.reset_sessions();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_pump_re_resolves_endpoint_when_recreated_after_pump_exit() {
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let port = peer_sock.local_addr().expect("addr").port();
+        let resolver = Arc::new(RotatingResolver {
+            addrs: Mutex::new(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = test_config();
+        cfg.server = "wg.example.com".into();
+        cfg.port = port;
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "Arc<RotatingResolver> -> Arc<dyn HostResolver> unsize coercion"
+        )]
+        let resolver_dyn: Arc<dyn meow_common::HostResolver> = resolver.clone();
+        let adapter = WireGuardAdapter::new(cfg)
+            .expect("valid config")
+            .with_resolver(resolver_dyn);
+
+        let h1 = adapter.ensure_pump().await.expect("first pump");
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+
+        let _ = h1.tx.try_send(ActorMsg::Shutdown);
+        wait_until(|| h1.is_dead(), "first pump stops").await;
+
+        let h2 = adapter.ensure_pump().await.expect("second pump");
+        assert!(!Arc::ptr_eq(&h1, &h2));
+        assert_eq!(
+            resolver.calls.load(Ordering::Relaxed),
+            2,
+            "pump rebuild must re-query HostResolver for DDNS updates"
+        );
+        adapter.reset_sessions();
     }
 }

@@ -142,6 +142,7 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 /// heals on the first error (~1 RTT) while a forged flood is clamped
 /// to 0.2 initiations/s.
 const DESYNC_KICK_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_UNANSWERED_HANDSHAKE_RETRIES: u8 = 3;
 
 /// Messages into the pump actor.
 pub(crate) enum ActorMsg {
@@ -423,13 +424,9 @@ impl WireHalf {
                         break;
                     }
                     TunnResult::WriteToNetwork(b) => {
-                        // Every `WriteToNetwork` slice starts at dst[0], so
-                        // the produced datagram is exactly the truncated
-                        // buffer — moved into the outbox, not copied.
                         let len = b.len();
                         dst.truncate(len);
                         self.enqueue_wg(dst);
-                        // Chained call with an empty datagram flushes the queue.
                         dst = self.take_scratch();
                         datagram = &mut [];
                     }
@@ -808,57 +805,55 @@ impl WireHalf {
     /// boringtun's housekeeping — rekey, session expiry, persistent
     /// keepalive — all inside `update_timers` (spec §3.8's manual
     /// keepalive-deadline is subsumed by it).
-    fn tick_timers(&mut self, device: &mut ChannelDevice) {
+    fn tick_timers(&mut self, device: &mut ChannelDevice) -> bool {
+        if self.tunn.unanswered_handshake_retries() >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
+            warn!(
+                "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
+                self.name,
+                self.endpoint_addr,
+                self.tunn.unanswered_handshake_retries()
+            );
+            return false;
+        }
+        let was_in_flight = self.tunn.handshake_in_progress();
         let mut dst = self.take_scratch();
         match self.tunn.update_timers(&mut dst) {
             TunnResult::WriteToNetwork(b) => {
+                if self.tunn.unanswered_handshake_retries() >= MAX_UNANSWERED_HANDSHAKE_RETRIES {
+                    warn!(
+                        "wireguard {}: handshake to {} unanswered after {} retries; stopping pump",
+                        self.name,
+                        self.endpoint_addr,
+                        self.tunn.unanswered_handshake_retries()
+                    );
+                    self.return_scratch(dst);
+                    return false;
+                }
                 let len = b.len();
                 dst.truncate(len);
                 self.enqueue_wg(dst);
-                // boringtun's contract: packets queued behind the handshake
-                // a rekey just triggered flush via chained empty-datagram
-                // `decapsulate` calls — the same drain loop
-                // `decapsulate_wire` runs for real datagrams. Skipping
-                // this drops every inner packet parked while the old
-                // session was rekeying. An empty slot is the empty
-                // datagram; it comes back unused.
                 let _ = self.decapsulate_wire(device, Vec::new(), 0);
+                true
             }
             TunnResult::Err(e) => {
-                // `update_timers` reports `ConnectionExpired` once the
-                // handshake has been `Expired` for good (REKEY_ATTEMPT_TIME
-                // of unanswered initiations, REJECT_AFTER_TIME * 3 of
-                // silence). An `if let` used to drop the error on the
-                // floor and leave a dead session: `encapsulate` kept
-                // queueing inner packets behind a handshake that would
-                // never retry, and every new dial ate the full handshake
-                // timeout. boringtun's own recovery is a forced
-                // initiation — the same call `update_timers` makes on a
-                // rekey timeout (`format_handshake_initiation(dst, true)`)
-                // — which moves the handshake out of `Expired` and starts
-                // a fresh one.
-                warn!(
-                    "wireguard {}: session error {e:?}; forcing re-handshake",
-                    self.name
-                );
-                match self.tunn.format_handshake_initiation(&mut dst, true) {
-                    TunnResult::WriteToNetwork(b) => {
-                        let len = b.len();
-                        dst.truncate(len);
-                        self.enqueue_wg(dst);
-                        let _ = self.decapsulate_wire(device, Vec::new(), 0);
-                    }
-                    TunnResult::Err(err) => {
-                        warn!(
-                            "wireguard {}: forced re-handshake failed: {err:?}",
-                            self.name
-                        );
-                        self.return_scratch(dst);
-                    }
-                    _ => self.return_scratch(dst),
+                if was_in_flight {
+                    warn!(
+                        "wireguard {}: session expired during handshake ({e:?}); stopping pump",
+                        self.name
+                    );
+                } else {
+                    debug!(
+                        "wireguard {}: idle session expired ({e:?}); stopping pump",
+                        self.name
+                    );
                 }
+                self.return_scratch(dst);
+                false
             }
-            _ => self.return_scratch(dst),
+            _ => {
+                self.return_scratch(dst);
+                true
+            }
         }
     }
 
@@ -1178,8 +1173,8 @@ impl WgPump {
         self.wire.drain_device_tx(&mut self.device, run_crypto);
     }
 
-    fn tick_timers(&mut self) {
-        self.wire.tick_timers(&mut self.device);
+    fn tick_timers(&mut self) -> bool {
+        self.wire.tick_timers(&mut self.device)
     }
 
     fn kick_handshake(&mut self) {
@@ -1420,6 +1415,7 @@ impl WgPump {
     async fn run(mut self) {
         self.kick_handshake();
         self.flush_outbox();
+        let mut parked_msg: Option<ActorMsg> = None;
         'outer: loop {
             // Progress guard for the pass-end park — see `pass_delay`.
             // Snapshot before `drain_wire`, the pass's first byte mover;
@@ -1441,7 +1437,19 @@ impl WgPump {
             //    the livelock guard, the select's recv arm keeps the
             //    loop turning regardless.
             self.drain_wire_flood();
+            if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
+                if !self.tick_timers() {
+                    break 'outer;
+                }
+                self.last_timer = StdInstant::now();
+            }
             // 2. mailbox drain.
+            if let Some(msg) = parked_msg.take() {
+                if self.rx.is_closed() {
+                    break 'outer;
+                }
+                self.handle_msg(msg);
+            }
             loop {
                 self.rx_heartbeat();
                 match self.rx.try_recv() {
@@ -1462,13 +1470,9 @@ impl WgPump {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
-            // 3. conn queues, smoltcp poll, tunnel egress, WG timers.
+            // 3. conn queues, smoltcp poll, tunnel egress.
             self.service_pass(|jobs| Self::offload_crypto(jobs, CryptoPool::run_tx_shared))
                 .await;
-            if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
-                self.tick_timers();
-                self.last_timer = StdInstant::now();
-            }
             self.flush_outbox();
 
             let delay = self.pass_delay(pass_bytes);
@@ -1480,7 +1484,7 @@ impl WgPump {
                     // path: queued items that outlive the last sender
                     // are refused, not serviced.
                     Some(_) if self.rx.is_closed() => break 'outer,
-                    Some(m) => self.handle_msg(m),
+                    Some(m) => parked_msg = Some(m),
                 },
                 r = self.wire.endpoint.recv(&mut self.wire.recv_buf) => match r {
                     Ok(n) => {
@@ -4100,6 +4104,133 @@ mod tests {
             warns.load(Ordering::Relaxed),
             0,
             "a dead proxy endpoint must not warn-per-packet"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handshake_response_clears_in_flight_retry_counter_across_both_wire_paths() {
+        let client_secret = x25519::StaticSecret::from([0x71; 32]);
+        let server_secret = x25519::StaticSecret::from([0x72; 32]);
+        let client_public = x25519::PublicKey::from(&client_secret);
+        let server_public = x25519::PublicKey::from(&server_secret);
+
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+        let mut server = Tunn::new(server_secret, client_public, None, None, 1, None);
+
+        pump.kick_handshake();
+        pump.wire.outbox.clear();
+        let mut scratch = vec![0u8; 256];
+        let TunnResult::WriteToNetwork(b) = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, true)
+        else {
+            panic!("forced retry must emit HandshakeInit");
+        };
+        let init = b.to_vec();
+        assert!(pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 1);
+
+        let mut resp_buf = vec![0u8; 256];
+        let resp_len = match server.decapsulate(None, &init, &mut resp_buf) {
+            TunnResult::WriteToNetwork(b) => b.len(),
+            other => panic!("expected HandshakeResponse, got {other:?}"),
+        };
+        resp_buf.truncate(resp_len);
+
+        feed_wire(&mut pump, resp_buf);
+        assert!(!pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 0);
+        assert!(pump.wire.session_up());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tick_timers_stops_pump_after_three_unanswered_handshake_retries() {
+        let client_secret = x25519::StaticSecret::from([0x81; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x82; 32]));
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+
+        pump.kick_handshake();
+        pump.wire.outbox.clear();
+        assert!(pump.wire.tunn.handshake_in_progress());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 0);
+
+        std::thread::sleep(Duration::from_millis(5400));
+        assert!(pump.tick_timers());
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 1);
+        assert!(!pump.wire.outbox.is_empty());
+        pump.wire.outbox.clear();
+
+        let mut scratch = vec![0u8; 256];
+        let _ = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, true);
+        assert_eq!(pump.wire.tunn.unanswered_handshake_retries(), 2);
+
+        std::thread::sleep(Duration::from_millis(5400));
+        pump.device.tx_queue.push_back(vec![
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1,
+        ]);
+        pump.drain_device_tx(CryptoPool::run_tx_shared);
+        assert_eq!(
+            pump.wire.tunn.unanswered_handshake_retries(),
+            MAX_UNANSWERED_HANDSHAKE_RETRIES
+        );
+        assert!(!pump.tick_timers());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parked_pump_exits_on_expired_timers_before_answering_wakeup_udp_bind() {
+        let client_secret = x25519::StaticSecret::from([0x91; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0x92; 32]));
+        let cfg = test_config(&client_secret, &server_public);
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind test socket");
+        let endpoint_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let mut pump = WgPump::new(
+            &cfg,
+            test_endpoint(std_sock, endpoint_addr),
+            endpoint_addr,
+            rx,
+        );
+
+        let mut scratch = vec![0u8; 256];
+        let _ = pump
+            .wire
+            .tunn
+            .format_handshake_initiation(&mut scratch, false);
+        for _ in 0..MAX_UNANSWERED_HANDSHAKE_RETRIES {
+            let _ = pump
+                .wire
+                .tunn
+                .format_handshake_initiation(&mut scratch, true);
+        }
+        assert_eq!(
+            pump.wire.tunn.unanswered_handshake_retries(),
+            MAX_UNANSWERED_HANDSHAKE_RETRIES
+        );
+
+        let join = tokio::spawn(pump.run());
+        tokio::task::yield_now().await;
+
+        std::thread::sleep(WG_TIMER_INTERVAL + Duration::from_millis(20));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ActorMsg::UdpBind {
+            allowed: Arc::new(vec!["0.0.0.0/0".parse().unwrap()]),
+            has_v4: true,
+            has_v6: false,
+            reply: reply_tx,
+        })
+        .expect("enqueue wakeup udp bind");
+
+        tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("pump exits promptly")
+            .expect("pump task ok");
+        assert!(
+            reply_rx.await.is_err(),
+            "expired pump must drop wakeup UdpBind before answering so adapter respawns"
         );
     }
 }

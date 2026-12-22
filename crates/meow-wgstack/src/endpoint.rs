@@ -1332,6 +1332,46 @@ impl BridgedEndpoint {
         Self::spawn(BatchEndpoint::unconnected(socket), None)
     }
 
+    fn is_terminal_connected_udp_send_error(e: &io::Error) -> bool {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::NetworkDown
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::BrokenPipe
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        if matches!(
+            e.raw_os_error(),
+            Some(
+                libc::ENETDOWN
+                    | libc::ENETUNREACH
+                    | libc::EHOSTUNREACH
+                    | libc::EHOSTDOWN
+                    | libc::EADDRNOTAVAIL
+                    | libc::ENETRESET
+                    | libc::ENOTCONN
+                    | libc::EPIPE
+                    | libc::EBADF
+                    | libc::ENXIO
+            )
+        ) {
+            return true;
+        }
+        #[cfg(windows)]
+        if matches!(
+            e.raw_os_error(),
+            Some(10009 | 10049 | 10050 | 10051 | 10052 | 10057 | 10064 | 10065 | 1231 | 1232)
+        ) {
+            return true;
+        }
+        false
+    }
+
     /// Build the channel pair and spawn both bridge tasks. Must be
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
@@ -1395,6 +1435,16 @@ impl BridgedEndpoint {
                                 if w.is_err() {
                                     break 'outer;
                                 }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e)
+                                if ep.is_connected()
+                                    && Self::is_terminal_connected_udp_send_error(&e) =>
+                            {
+                                tracing::debug!(
+                                    "wireguard connected endpoint send failed ({e}); closing bridge"
+                                );
+                                break 'outer;
                             }
                             Err(e) => {
                                 tracing::debug!(
@@ -3234,5 +3284,87 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), shutdown_tx.notified())
             .await
             .expect("drop must pulse the tx edge");
+    }
+
+    #[test]
+    fn connected_udp_send_error_classification_separates_route_death_from_datagram_noise() {
+        for kind in [
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(
+                BridgedEndpoint::is_terminal_connected_udp_send_error(&io::Error::from(kind)),
+                "{kind:?} must be terminal on connected UDP"
+            );
+        }
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                !BridgedEndpoint::is_terminal_connected_udp_send_error(&io::Error::from(kind)),
+                "{kind:?} must remain non-terminal"
+            );
+        }
+        #[cfg(unix)]
+        {
+            for raw in [
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+                libc::EHOSTUNREACH,
+                libc::EHOSTDOWN,
+                libc::EADDRNOTAVAIL,
+                libc::ENETRESET,
+                libc::ENOTCONN,
+                libc::EPIPE,
+                libc::EBADF,
+                libc::ENXIO,
+            ] {
+                assert!(
+                    BridgedEndpoint::is_terminal_connected_udp_send_error(
+                        &io::Error::from_raw_os_error(raw)
+                    ),
+                    "errno {raw} must be terminal on connected UDP"
+                );
+            }
+            for raw in [
+                libc::EMSGSIZE,
+                libc::ENOBUFS,
+                libc::ECONNREFUSED,
+                libc::ECONNRESET,
+            ] {
+                assert!(
+                    !BridgedEndpoint::is_terminal_connected_udp_send_error(
+                        &io::Error::from_raw_os_error(raw)
+                    ),
+                    "errno {raw} must drop single datagram without tearing down bridge"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridged_unconnected_send_error_keeps_bridge_alive() {
+        let ep_sock = std_sock();
+        let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
+        let ep = BridgedEndpoint::unconnected(sock);
+        let receiver = std_sock();
+        let valid_peer = receiver.local_addr().expect("receiver addr");
+
+        let unroutable: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        ep.try_send_to(b"bad-dest", unroutable)
+            .expect("enqueue bad");
+        ep.try_send_to(b"still-alive", valid_peer)
+            .expect("enqueue valid");
+
+        let got = drain_peer(&receiver, 1).await;
+        assert_eq!(got, vec![b"still-alive".to_vec()]);
     }
 }
