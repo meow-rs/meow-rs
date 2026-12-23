@@ -65,6 +65,11 @@ anytls = ["dep:meow-anytls", "dep:hex"]
 # `meow-transport/datagram` provides `SocketIo` — the injected
 # `dialer-proxy` UDP endpoint the QUIC driver can run on.
 hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:hex", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+# TUIC v5 outbound (`type: tuic`) on the same quiche + BoringSSL stack as
+# `hysteria2` (no rustls, no second crypto library). `boring-sys` /
+# `foreign-types` are needed only to call `SSL_export_keying_material` with
+# the raw 16-byte UUID label.
+tuic = ["dep:quiche", "dep:boring", "dep:boring-sys", "dep:foreign-types", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -146,6 +151,9 @@ quiche = { workspace = true, optional = true }
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.
 boring = { workspace = true, optional = true }
+# Raw TLS exporter FFI for the TUIC v5 auth token (non-UTF-8 UUID label).
+boring-sys = { workspace = true, optional = true }
+foreign-types = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }

@@ -53,7 +53,7 @@ pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
 /// Only the opt-in `anytls` adapter writes the domain form — kcptun's UoT
 /// target is always the `SocketAddr` magic — so without the feature this
 /// serializer has no production caller and would trip `-D warnings`.
-#[cfg(any(feature = "anytls", test))]
+#[cfg(any(feature = "anytls", feature = "tuic", test))]
 pub(crate) fn encode_uot_addr_domain(buf: &mut Vec<u8>, host: &str, port: u16) {
     let host_bytes = host.as_bytes();
     debug_assert!(

@@ -74,6 +74,7 @@ pub(crate) fn install_capture_fallback() {
     any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     )
@@ -98,6 +99,7 @@ mod test_socket_errno {
     any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     )
@@ -171,7 +173,7 @@ pub mod v2ray_plugin;
 
 /// `uot.AddrParser` per-packet address headers — shared by the anytls and
 /// kcptun UDP-over-TCP relays.
-#[cfg(any(feature = "anytls", feature = "kcptun"))]
+#[cfg(any(feature = "anytls", feature = "kcptun", feature = "tuic"))]
 mod uot;
 
 #[cfg(feature = "trojan")]
@@ -197,6 +199,12 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
+#[cfg(feature = "tuic")]
+pub mod tuic;
+#[cfg(feature = "tuic")]
+pub mod tuic_adapter;
+#[cfg(feature = "tuic")]
+pub use tuic_adapter::{TuicAdapter, TuicOptions};
 /// Cloudflare WARP MASQUE outbound (`type: masque`) — cf-connect-ip inner
 /// IP packets as QUIC DATAGRAM payloads; opt-in feature `masque`
 /// (issue #1043).

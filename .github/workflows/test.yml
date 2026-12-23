@@ -138,7 +138,7 @@ jobs:
       # URL, the cache key and the install step, so a version bump can
       # never leave a stale key behind. Keep in sync with cache-warmup.yml,
       # coverage.yml, and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # crates/meow-app/tests/{smux,tuic}_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
       SSSERVER_VERSION: "1.25.0"
@@ -214,11 +214,12 @@ jobs:
           path: ${{ runner.temp }}/ci-peers/sing-box
           key: sing-box-${{ env.SINGBOX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
-      # Real-server smux E2E (smux_singbox_integration) runs against this
-      # pinned sing-box and REFUSES to silently skip when it is missing,
-      # so a green run always means real-server smux was exercised. The
-      # version pin lives in this job's env (see above).
-      - name: Install sing-box (real-server smux E2E)
+      # Real-server smux and TUIC E2E (smux_singbox_integration,
+      # tuic_singbox_integration) run against this pinned sing-box and
+      # REFUSE to silently skip when it is missing, so a green run always
+      # means the real-server paths were exercised. The version pin lives
+      # in this job's env (see above).
+      - name: Install sing-box (real-server smux/TUIC E2E)
         run: |
           set -euo pipefail
           # On a cache hit the staged binary is already in place — skip
@@ -377,7 +378,8 @@ jobs:
             --test crate_publish_metadata_test \
             --test yaml_backend_test \
             --test yaml_boundary_test \
-            --test smux_singbox_integration --retries 2 --no-fail-fast
+            --test smux_singbox_integration \
+            --test tuic_singbox_integration --retries 2 --no-fail-fast
 
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
       # `full` never enters the graph), so the `cfg(not(feature =

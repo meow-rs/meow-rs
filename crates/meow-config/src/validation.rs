@@ -388,6 +388,42 @@ const HYSTERIA2_NODE_KEYS: &[&str] = &[
     "bbr-profile",
 ];
 
+const TUIC_NODE_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "uuid",
+    "password",
+    "token",
+    "sni",
+    "disable-sni",
+    "skip-cert-verify",
+    "alpn",
+    "udp",
+    "udp-relay-mode",
+    "congestion-controller",
+    "heartbeat-interval",
+    "reduce-rtt",
+    "udp-over-stream",
+    "udp-over-stream-version",
+    // Accepted for mihomo parity; rejected or warn-ignored by the parser.
+    "ip",
+    "bbr-profile",
+    "request-timeout",
+    "fast-open",
+    "max-open-streams",
+    "cwnd",
+    "max-udp-relay-packet-size",
+    "name-cert-verify",
+    "fingerprint",
+    "certificate",
+    "private-key",
+    "recv-window-conn",
+    "recv-window",
+    "disable-mtu-discovery",
+    "max-datagram-frame-size",
+    "ech-opts",
+];
+
 const WIREGUARD_NODE_KEYS: &[&str] = &[
     "server",
     "port",
@@ -477,6 +513,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "trusttunnel" => TRUSTTUNNEL_NODE_KEYS,
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
+        "tuic" => TUIC_NODE_KEYS,
         "vmess" => VMESS_NODE_KEYS,
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
@@ -742,6 +779,41 @@ mod masque_validation_tests {
             assert!(
                 keys.contains(&expected),
                 "MASQUE_NODE_KEYS missing '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn known_node_keys_covers_tuic() {
+        let keys = known_node_keys("tuic").expect("tuic must be in known_node_keys");
+        for expected in [
+            "server",
+            "port",
+            "uuid",
+            "password",
+            "token",
+            "sni",
+            "disable-sni",
+            "skip-cert-verify",
+            "alpn",
+            "udp-relay-mode",
+            "congestion-controller",
+            "heartbeat-interval",
+            "reduce-rtt",
+            "udp-over-stream",
+            "udp-over-stream-version",
+            "fast-open",
+            "max-open-streams",
+            "cwnd",
+            "max-udp-relay-packet-size",
+            "bbr-profile",
+            "request-timeout",
+            "fingerprint",
+            "ech-opts",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "TUIC_NODE_KEYS missing '{expected}'"
             );
         }
     }
