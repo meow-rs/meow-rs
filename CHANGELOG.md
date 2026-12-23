@@ -8,9 +8,13 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-23
+
+This release ships the prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.33.2` engine and security updates (`maxminddb` `0.31.0` for `RUSTSEC-2026-0712`, WireGuard outbound sleep/resume & DDNS endpoint recovery `#1230`, AnyTLS late `SYNACK` log downgrade `#1226`, health-check dead-member log deduplication `#1225`, and TProxy/HTTP/UDP dial-error outbound context `#1224`), whose `v0.33.2` GitHub Release artifact assembly was skipped due to the Alpine CDN `apk-tools-static` rotation fixed below.
+
 ### Fixed
 
-- **Eliminate rolling-CDN 404 failures in OpenWrt `.apk` (`apk-tools` v3) release and CI packaging:** Replaced the hardcoded per-revision `apk-tools-static` filename pin in `openwrt/install-apk-tools.sh` (which broke GitHub Release binary/package assembly for `v0.33.2` when Alpine `v3.24` rotated `3.0.12-r0` off its CDN) with dynamic resolution via `APKINDEX.tar.gz` backed by end-to-end RSA signature, control-stream checksum, and `.PKGINFO` `datahash` verification against pinned official Alpine `x86_64` and `aarch64` signing keys across redundant mirrors, and widened `offline_config_test` subprocess completion headroom for `llvm-cov` parallel cold starts.
+- **Eliminate rolling-CDN 404 failures in OpenWrt `.apk` (`apk-tools` v3) release and CI packaging:** Replaced the hardcoded per-revision `apk-tools-static` filename pin in `openwrt/install-apk-tools.sh` (which broke GitHub Release binary/package assembly for `v0.33.2` when Alpine `v3.24` rotated `3.0.12-r0` off its CDN) with dynamic resolution via `APKINDEX.tar.gz` backed by end-to-end RSA signature, control-stream checksum, and `.PKGINFO` `datahash` verification against pinned official Alpine `x86_64` and `aarch64` signing keys across redundant mirrors, and widened `offline_config_test` subprocess completion headroom for `llvm-cov` parallel cold starts (#1234).
 
 ## [0.33.2] - 2026-12-23
 
