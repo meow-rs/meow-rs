@@ -10,6 +10,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [0.33.2] - 2026-12-23
 
+### Security
+
+- **Upgrade `maxminddb` from `0.27.3` to `0.31.0` (`RUSTSEC-2026-0712` / `GHSA-hj94-g986-h9r7`):** Bounds decoded value counts and string/byte expansion when parsing GeoIP / GeoLite2-ASN `.mmdb` databases so a crafted database with cyclic or amplification pointer graphs fails closed with `MaxMindDbError::ResourceLimit` instead of exhausting CPU or memory during `CountryIndex` / `AsnIndex` builds or `fallback-filter.geoip` lookups.
+
 ### Fixed
 
 - **Recover WireGuard outbound endpoints automatically after sleep/resume, interface migration, or DDNS rotation:** Connected `BridgedEndpoint` sockets now terminate their TX/RX bridge on local route/interface/socket-death send errors (`ENETDOWN`, `ENETUNREACH`, `EHOSTUNREACH`, `EHOSTDOWN`, `EADDRNOTAVAIL`, `ENETRESET`, `ENOTCONN`, `EPIPE`, `EBADF`, `ENXIO`, and Windows `WSA*` equivalents) while keeping unconnected server listeners and per-datagram `EMSGSIZE`/`ENOBUFS`/ICMP/`PermissionDenied` errors non-terminal; `WgPump` now exits cleanly on `ConnectionExpired` and after three consecutive unanswered `REKEY_TIMEOUT` handshake retries (tracked across both timer and packet-pressure resends) before servicing parked wake-up mailbox requests so `ensure_pump()` re-resolves `server` and binds a fresh UDP socket on the active interface; and `WireGuardCore` transparently respawns once when a reused pre-sleep pump stops before answering a concurrent wake-up dial or UDP bind (#1230).
