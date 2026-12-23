@@ -636,7 +636,10 @@ async fn wait_api(port: u16, child: &mut tokio::process::Child) {
             use tokio::io::AsyncReadExt;
             let _ = pipe.read_to_string(&mut stderr).await;
         }
-        panic!("api server did not come up within 15s; daemon stderr: {stderr}");
+        panic!(
+            "api server did not come up within {}s; daemon stderr: {stderr}",
+            OFFLINE_CMD_TIMEOUT.as_secs()
+        );
     }
 }
 
@@ -1291,7 +1294,6 @@ async fn config_test_never_leaks_node_credentials() {
 ))]
 mod headless_persistence_defaults {
     use std::path::Path;
-    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     struct RunningDaemon {
@@ -1369,7 +1371,7 @@ mod headless_persistence_defaults {
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
-            tokio::time::timeout(Duration::from_secs(10), daemon.child.wait())
+            tokio::time::timeout(std::time::Duration::from_secs(10), daemon.child.wait())
                 .await
                 .expect("daemon must exit cleanly on SIGTERM")
                 .expect("wait on daemon");
