@@ -82,6 +82,7 @@ fn parse_link(line: &str) -> Result<HashMap<String, Value>, String> {
         "trojan" => parse_trojan(rest),
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "anytls" => parse_anytls(rest),
+        "tuic" => parse_tuic(rest),
         other => Err(format!("scheme '{other}' is not supported")),
     }
 }
@@ -796,6 +797,156 @@ fn parse_anytls(rest: &str) -> Result<HashMap<String, Value>, String> {
     Ok(map)
 }
 
+fn parse_tuic(rest: &str) -> Result<HashMap<String, Value>, String> {
+    let (body, fragment) = split_fragment(rest);
+    let (authority, query) = split_query(body);
+    let params = query_map(query);
+    let normalized: HashMap<String, String> = params
+        .iter()
+        .map(|(key, value)| (key.replace('-', "_"), value.clone()))
+        .collect();
+    let (userinfo, hostport) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| "tuic link has no '@'".to_string())?;
+    let (uuid, password) = userinfo
+        .split_once(':')
+        .ok_or_else(|| "tuic link needs uuid:password userinfo".to_string())?;
+    let uuid = percent_decode(uuid);
+    let password = percent_decode(password);
+    if uuid.is_empty() || password.is_empty() {
+        return Err("tuic link has an empty uuid or password".to_string());
+    }
+    let (server, port) = split_host_port(hostport)?;
+    let mut map = node(
+        "tuic",
+        &display_name(fragment, &server, port),
+        &server,
+        port,
+    );
+    insert_str(&mut map, "uuid", &uuid);
+    insert_str(&mut map, "password", &password);
+    if let Some(sni) = normalized
+        .get("sni")
+        .or_else(|| normalized.get("peer"))
+        .or_else(|| normalized.get("servername"))
+        .filter(|v| !v.is_empty())
+    {
+        insert_str(&mut map, "sni", sni);
+    }
+    if truthy(normalized.get("allowinsecure"))
+        || truthy(normalized.get("allow_insecure"))
+        || truthy(normalized.get("insecure"))
+    {
+        insert_bool(&mut map, "skip-cert-verify", true);
+    }
+    if truthy(normalized.get("disable_sni")) {
+        insert_bool(&mut map, "disable-sni", true);
+        if !truthy(normalized.get("allowinsecure"))
+            && !truthy(normalized.get("allow_insecure"))
+            && !truthy(normalized.get("insecure"))
+        {
+            // mihomo parity: disable-sni also skips verification.
+        }
+    }
+    if let Some(alpn) = normalized.get("alpn") {
+        let values: Vec<Value> = alpn
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| Value::String(item.to_string()))
+            .collect();
+        if !values.is_empty() {
+            map.insert("alpn".to_string(), Value::Array(values));
+        }
+    }
+    if cert_pin_param(&normalized).is_some()
+        || normalized
+            .get("fingerprint")
+            .is_some_and(|v| !v.trim().is_empty())
+        || normalized
+            .get("pin_sha256")
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(
+            "share link requests a certificate pin this adapter cannot enforce \
+             (mihomo would pin; refusing rather than dropping it)"
+                .to_string(),
+        );
+    }
+    for key in ["certificate", "private_key", "name_cert_verify"] {
+        if normalized.get(key).is_some_and(|v| !v.trim().is_empty()) {
+            return Err(format!(
+                "share link requests '{key}', which this adapter cannot enforce \
+                 (mihomo would apply it; refusing rather than dropping it)"
+            ));
+        }
+    }
+    if normalized
+        .get("ech_opts")
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(
+            "share link requests 'ech-opts', which this adapter cannot enforce \
+             (refusing rather than leaking SNI)"
+                .to_string(),
+        );
+    }
+    if let Some(ip) = normalized.get("ip").filter(|v| !v.trim().is_empty()) {
+        insert_str(&mut map, "ip", ip.trim());
+    }
+    if let Some(cc) = normalized
+        .get("congestion_control")
+        .or_else(|| normalized.get("congestion_controller"))
+        .filter(|v| !v.is_empty())
+    {
+        insert_str(&mut map, "congestion-controller", cc);
+    }
+    if let Some(mode) = normalized.get("udp_relay_mode").filter(|v| !v.is_empty()) {
+        let lowered = mode.trim().to_ascii_lowercase();
+        if lowered == "udp-over-stream" || lowered == "udp_over_stream" {
+            return Err(
+                "tuic link must use udp_over_stream=1&udp_over_stream_version=2, not \
+                 udp_relay_mode=udp-over-stream"
+                    .to_string(),
+            );
+        }
+        insert_str(&mut map, "udp-relay-mode", mode.trim());
+    }
+    if truthy(normalized.get("reduce_rtt")) {
+        insert_bool(&mut map, "reduce-rtt", true);
+    }
+    if let Some(heartbeat) = normalized
+        .get("heartbeat_interval")
+        .filter(|v| !v.is_empty())
+    {
+        let ms = heartbeat
+            .parse::<u64>()
+            .map_err(|_| "tuic heartbeat_interval must be integer milliseconds".to_string())?;
+        if ms == 0 {
+            return Err("tuic heartbeat_interval must be positive".to_string());
+        }
+        map.insert("heartbeat-interval".to_string(), Value::Number(ms.into()));
+    }
+    if truthy(normalized.get("udp_over_stream")) {
+        let version = normalized.get("udp_over_stream_version").ok_or_else(|| {
+            "tuic udp_over_stream link must set udp_over_stream_version=2 \
+                 (mihomo defaults to legacy v1, which is not supported)"
+                .to_string()
+        })?;
+        let version = version
+            .parse::<u64>()
+            .map_err(|_| "tuic udp_over_stream_version must be an integer".to_string())?;
+        if version != 2 {
+            return Err("only TUIC udp-over-stream version 2 is supported".to_string());
+        }
+        insert_bool(&mut map, "udp-over-stream", true);
+        map.insert(
+            "udp-over-stream-version".to_string(),
+            Value::Number(version.into()),
+        );
+    }
+    Ok(map)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,5 +1421,148 @@ mod tests {
             tr_ok.get("alpn"),
             Some(&serde_json::json!(["h2", "http/1.1"]))
         );
+    }
+
+    #[test]
+    fn tuic_link_maps_v5_fields() {
+        let link = "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+                    ?sni=edge.example.com&congestion_control=bbr&udp_relay_mode=quic\
+                    &heartbeat_interval=10000&reduce_rtt=1&disable_sni=1&alpn=h3\
+                    &udp_over_stream=1&udp_over_stream_version=2#TUIC";
+        let node = single(link);
+        assert_eq!(string(&node, "type"), "tuic");
+        assert_eq!(
+            string(&node, "uuid"),
+            "3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40"
+        );
+        assert_eq!(string(&node, "password"), "pw");
+        assert_eq!(string(&node, "sni"), "edge.example.com");
+        assert_eq!(string(&node, "congestion-controller"), "bbr");
+        assert_eq!(string(&node, "udp-relay-mode"), "quic");
+        assert_eq!(
+            node.get("heartbeat-interval").and_then(Value::as_u64),
+            Some(10000)
+        );
+        assert_eq!(node.get("reduce-rtt").and_then(Value::as_bool), Some(true));
+        assert_eq!(node.get("disable-sni").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            node.get("udp-over-stream").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            node.get("udp-over-stream-version").and_then(Value::as_u64),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn tuic_link_normalizes_hyphenated_query_keys() {
+        let link = "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+                    ?allow-insecure=1&disable-sni=1&congestion-control=bbr\
+                    &udp-relay-mode=quic&heartbeat-interval=5000&reduce-rtt=1\
+                    &udp-over-stream=1&udp-over-stream-version=2&ip=203.0.113.7#T";
+        let node = single(link);
+        assert_eq!(
+            node.get("skip-cert-verify").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(node.get("disable-sni").and_then(Value::as_bool), Some(true));
+        assert_eq!(string(&node, "congestion-controller"), "bbr");
+        assert_eq!(string(&node, "udp-relay-mode"), "quic");
+        assert_eq!(
+            node.get("heartbeat-interval").and_then(Value::as_u64),
+            Some(5000)
+        );
+        assert_eq!(node.get("reduce-rtt").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            node.get("udp-over-stream").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            node.get("udp-over-stream-version").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(string(&node, "ip"), "203.0.113.7");
+    }
+
+    #[test]
+    fn tuic_link_filters_empty_alpn_and_maps_ip() {
+        let link = "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+                    ?alpn=h3,,&ip=203.0.113.7#T";
+        let node = single(link);
+        assert_eq!(
+            node.get("alpn").and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(string(&node, "ip"), "203.0.113.7");
+    }
+
+    #[test]
+    fn tuic_fingerprint_query_and_uot_mode_bypass_are_rejected() {
+        let pin = parse_link(
+            "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+             ?fingerprint=abcd#T",
+        )
+        .unwrap_err();
+        assert!(pin.contains("pin"), "{pin}");
+        let bypass = parse_link(
+            "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+             ?udp_relay_mode=udp-over-stream&udp_over_stream_version=2#T",
+        )
+        .unwrap_err();
+        assert!(bypass.contains("udp_relay_mode"), "{bypass}");
+    }
+
+    #[test]
+    fn tuic_pin_is_rejected_rather_than_dropped() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let err = parse_link(&format!(
+            "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+             ?pinSHA256={pin}#T"
+        ))
+        .unwrap_err();
+        assert!(err.contains("pin"), "{err}");
+    }
+
+    #[test]
+    fn tuic_share_link_rejects_unenforceable_security_options() {
+        for query in [
+            "certificate=cert.pem",
+            "private-key=key.pem",
+            "private_key=key.pem",
+            "name-cert-verify=1",
+            "name_cert_verify=1",
+            "ech-opts=abc",
+            "ech_opts=abc",
+            "pin-sha256=abcd",
+            "pin_sha256=abcd",
+        ] {
+            let link = format!(
+                "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443?{query}#T"
+            );
+            let err = parse_link(&link)
+                .err()
+                .unwrap_or_else(|| panic!("{query} must be rejected"));
+            assert!(
+                err.contains("pin") || err.contains("enforce"),
+                "{query}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuic_udp_over_stream_link_requires_version_2() {
+        let missing = parse_link(
+            "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+             ?udp_over_stream=1#T",
+        )
+        .unwrap_err();
+        assert!(missing.contains("version"), "{missing}");
+        let v1 = parse_link(
+            "tuic://3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40:pw@tuic.example.com:443\
+             ?udp_over_stream=1&udp_over_stream_version=1#T",
+        )
+        .unwrap_err();
+        assert!(v1.contains("version 2"), "{v1}");
     }
 }

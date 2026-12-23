@@ -541,6 +541,48 @@ rules:
     drop(dialer_registry);
 }
 
+/// TUIC's server hop is a QUIC/UDP association even for a TCP flow, so its
+/// `dialer-proxy` front must resolve a UDP hop on every connection class.
+#[cfg(feature = "tuic")]
+#[test]
+fn tuic_chains_over_udp_on_every_flow() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+proxies:
+  - {name: tuic, type: tuic, server: 192.0.2.31, port: 443, uuid: 3c7b0f6e-2f19-4e7a-9f3b-5a1c8d2e6b40, password: quic-hop, dialer-proxy: lb}
+  - {name: HK-TCP, type: trojan, server: 127.0.0.1, port: 1, password: quic-hop, udp: false}
+  - {name: HK-UDP, type: trojan, server: 127.0.0.1, port: 2, password: quic-hop, udp: true}
+proxy-groups:
+  - {name: lb, type: load-balance, strategy: round-robin, proxies: [HK-TCP, HK-UDP]}
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let meow_config::RebuildResult {
+        proxies,
+        dialer_registry,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).expect("tuic with dialer-proxy must build");
+    for network in [Network::Tcp, Network::Udp] {
+        let metadata = Metadata {
+            network,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            proxies["tuic"]
+                .dialer_hop(&metadata)
+                .unwrap_or_else(|| panic!("tuic names no hop over {network:?}"))
+                .name(),
+            "HK-UDP",
+            "tuic's whole hop is UDP-shaped, {network:?} flow included"
+        );
+    }
+    drop(dialer_registry);
+}
+
 /// The TrustTunnel `quic: true` transport is the same shape: HTTP/3
 /// carries its whole server hop as QUIC datagrams, so the front's hop is
 /// UDP on TCP flows too. An H2 (`quic` absent) node still chains over TCP.

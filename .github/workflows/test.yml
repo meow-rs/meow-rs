@@ -138,7 +138,7 @@ jobs:
       # URL, the cache key and the install step, so a version bump can
       # never leave a stale key behind. Keep in sync with cache-warmup.yml,
       # coverage.yml, and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # crates/meow-app/tests/{smux,tuic}_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
       SSSERVER_VERSION: "1.25.0"
@@ -214,11 +214,12 @@ jobs:
           path: ${{ runner.temp }}/ci-peers/sing-box
           key: sing-box-${{ env.SINGBOX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
-      # Real-server smux E2E (smux_singbox_integration) runs against this
-      # pinned sing-box and REFUSES to silently skip when it is missing,
-      # so a green run always means real-server smux was exercised. The
-      # version pin lives in this job's env (see above).
-      - name: Install sing-box (real-server smux E2E)
+      # Real-server smux and TUIC E2E (smux_singbox_integration,
+      # tuic_singbox_integration) run against this pinned sing-box and
+      # REFUSE to silently skip when it is missing, so a green run always
+      # means the real-server paths were exercised. The version pin lives
+      # in this job's env (see above).
+      - name: Install sing-box (real-server smux/TUIC E2E)
         run: |
           set -euo pipefail
           # On a cache hit the staged binary is already in place — skip
@@ -377,7 +378,8 @@ jobs:
             --test crate_publish_metadata_test \
             --test yaml_backend_test \
             --test yaml_boundary_test \
-            --test smux_singbox_integration --retries 2 --no-fail-fast
+            --test smux_singbox_integration \
+            --test tuic_singbox_integration --retries 2 --no-fail-fast
 
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
       # `full` never enters the graph), so the `cfg(not(feature =
@@ -526,6 +528,23 @@ jobs:
           mindeps="$(cargo tree -p meow-app --no-default-features --features minimal --edges normal)"
           if grep -wE 'meow-wireguard|meow-wgstack|smoltcp' <<<"$mindeps"; then
             echo "::error::minimal feature tree pulled the WG stack"
+            exit 1
+          fi
+
+      # TUIC v5 outbound (#1236) is opt-in behind `tuic` (meow-app `full`
+      # only, never `minimal`): the quiche driver, adapter, parser legs and
+      # both config contracts compile only under explicit feature runs.
+      - name: TUIC v5 outbound opt-in protocol and configuration tests
+        run: |
+          cargo clippy -p meow-proxy --no-default-features --features tuic --all-targets -- -D warnings
+          cargo clippy -p meow-config --features tuic --all-targets -- -D warnings
+          cargo nextest run -p meow-proxy --no-default-features --features tuic \
+            --lib --test tuic_zero_rtt_rejection --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --features tuic --test tuic_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --no-default-features --test tuic_config_test --retries 2 --no-fail-fast
+          tqmdeps="$(cargo tree -p meow-app --no-default-features --features minimal --edges normal)"
+          if grep -wE 'quiche' <<<"$tqmdeps"; then
+            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE)"
             exit 1
           fi
 

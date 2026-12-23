@@ -9,6 +9,58 @@ pub(crate) const UOT_ATYP_IPV4: u8 = 0x00;
 pub(crate) const UOT_ATYP_IPV6: u8 = 0x01;
 pub(crate) const UOT_ATYP_DOMAIN: u8 = 0x02;
 
+/// SOCKS5 address-family bytes — the **one-shot UoT request** header only
+/// (the per-packet header uses the uot family table above).
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_IPV4: u8 = 0x01;
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) const SOCKS5_ATYP_IPV6: u8 = 0x04;
+
+/// Encode the one-shot UoT bind request: `isConnect = 0` followed by the
+/// session's nominal destination in SOCKS5 form. Shared by AnyTLS and TUIC
+/// `udp-over-stream` (both target `sp.v2.udp-over-tcp.arpa`). In non-connect
+/// mode the server ignores this address (it routes per packet), but upstream
+/// still sends it and its serializer rejects an empty address, so mirror
+/// mihomo and send the resolved destination — falling back to the hostname
+/// when the metadata has no IP yet.
+#[cfg(any(feature = "anytls", feature = "tuic"))]
+pub(crate) fn encode_uot_bind_request(metadata: &meow_common::Metadata) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(24);
+    buf.push(0); // isConnect = false
+    match metadata.dst_ip {
+        Some(IpAddr::V4(v4)) => {
+            buf.push(SOCKS5_ATYP_IPV4);
+            buf.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => {
+                buf.push(SOCKS5_ATYP_IPV4);
+                buf.extend_from_slice(&v4.octets());
+            }
+            None => {
+                buf.push(SOCKS5_ATYP_IPV6);
+                buf.extend_from_slice(&v6.octets());
+            }
+        },
+        None => {
+            let host = metadata.host.as_bytes();
+            if host.is_empty() || host.len() > 255 {
+                buf.push(SOCKS5_ATYP_IPV4);
+                buf.extend_from_slice(&Ipv4Addr::UNSPECIFIED.octets());
+            } else {
+                buf.push(SOCKS5_ATYP_DOMAIN);
+                buf.push(host.len() as u8);
+                buf.extend_from_slice(host);
+            }
+        }
+    }
+    buf.extend_from_slice(&metadata.dst_port.to_be_bytes());
+    buf
+}
+
+/// Append a per-packet uot address header (`uot.AddrParser` bytes).
 pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(v4) => {
@@ -30,8 +82,8 @@ pub(crate) fn encode_uot_addr(buf: &mut Vec<u8>, addr: &SocketAddr) {
     buf.extend_from_slice(&addr.port().to_be_bytes());
 }
 
-/// Encodes a domain target (`host.len() <= 255`); only `anytls` emits this form.
-#[cfg(any(feature = "anytls", test))]
+/// Encodes a domain target (`host.len() <= 255`); anytls and TUIC emit it.
+#[cfg(any(feature = "anytls", feature = "tuic", test))]
 pub(crate) fn encode_uot_addr_domain(buf: &mut Vec<u8>, host: &str, port: u16) {
     let host_bytes = host.as_bytes();
     debug_assert!(

@@ -22,7 +22,7 @@ hero:
 features:
   - icon: 🧭
     title: Proxy protocols
-    details: Shadowsocks, Trojan, VLESS (REALITY / XTLS-Vision / PQ Encryption), VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, HTTP & SOCKS5 — TCP and UDP relay.
+    details: Shadowsocks, Trojan, VLESS (REALITY / XTLS-Vision / PQ Encryption), VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, MASQUE, HTTP & SOCKS5 — TCP and UDP relay.
     link: /guide/proxies
   - icon: 📋
     title: Rule engine

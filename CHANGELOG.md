@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **TUIC v5 outbound (`type: tuic`, #1236):** mihomo-compatible TUIC v5 client over quiche + the existing vendored BoringSSL (no second TLS stack), behind the opt-in `tuic` Cargo feature in the `full` bundle (excluded from `minimal`; a feature-off build reports the named build-gap error). Supports `uuid` + `password`, TLS 1.3 exporter auth, TCP streams, UDP in `native` / `quic` / `udp-over-stream` (UoT v2), `reduce-rtt` 0-RTT resumption, heartbeat datagrams, `alpn`, `sni` / `disable-sni` (mihomo parity: also skips certificate verification) / `skip-cert-verify`, `congestion-controller` (`cubic`, `new_reno`, `bbr`, `bbr_meta_v1`, `bbr_meta_v2`), `udp-relay-mode`, `ip` dial-address override, `dialer-proxy` UDP association, and `tuic://` share-link parsing. `heartbeat-interval` is integer milliseconds (default `10000`). TUIC v4 (`token`) nodes fail with an explicit unsupported-version error; `udp-over-stream` requires `udp-over-stream-version: 2`. Unsupported TLS security options (`ech-opts` enabled, `fingerprint`, `name-cert-verify`, `certificate`/`private-key`) hard-error per ADR-0002; tuning keys (`fast-open`, `cwnd`, `max-open-streams`, `max-udp-relay-packet-size`, `bbr-profile`, `request-timeout`, receive-window/MTU knobs) are accepted and warn-ignored for now.
+
 ## [0.33.3] - 2026-12-23
 
 This release ships the prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.33.2` engine and security updates (`maxminddb` `0.31.0` for `RUSTSEC-2026-0712`, WireGuard outbound sleep/resume & DDNS endpoint recovery `#1230`, AnyTLS late `SYNACK` log downgrade `#1226`, health-check dead-member log deduplication `#1225`, and TProxy/HTTP/UDP dial-error outbound context `#1224`), whose `v0.33.2` GitHub Release artifact assembly was skipped due to the Alpine CDN `apk-tools-static` rotation fixed below.

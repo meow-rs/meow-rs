@@ -71,7 +71,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG, Cloudflare WARP `reserved`, and per-node in-tunnel `dns`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
 | `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
-| `proxies:` — TUIC / SSH | ✗ | Not implemented. |
+| `proxies:` — TUIC | ✓ | TUIC v5 outbound (`uuid` + `password`; v4 `token` is an explicit error), UDP `native` / `quic` / `udp-over-stream` v2, 0-RTT, heartbeat. In `full`, excluded from `minimal` — see [tuic.md](tuic.md). |
+| `proxies:` — SSH | ✗ | Not implemented. |
 | `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
 | `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meow's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
@@ -542,8 +543,12 @@ The following protocols are not available in the default app build. Using them
 in `proxies:` will produce a hard parse error unless a feature note says
 otherwise:
 
-- **TUIC** — not implemented.
 - **SSH** — niche; deferred.
+- **TUIC** — supported behind the `tuic` Cargo feature. Part of the `full`
+  bundle, so the published release binaries carry it; `minimal` builds leave
+  it out and a `type: tuic` node there fails to parse with an error naming
+  the feature (ADR-0007 binary-size caps). TUIC v5 only — a v4 `token` node
+  is an explicit error.
 - **WireGuard** — supported behind the `wireguard` Cargo feature. Part of the
   `full` bundle, so the published release binaries carry it; `minimal` builds
   leave it out and a `type: wireguard` node there fails to parse with an error
@@ -899,7 +904,7 @@ using them will produce a clear error at startup.
 
 | Feature | Reason | Alternative |
 |---------|--------|-------------|
-| TUIC, SSH protocols | Protocol scope and dependency budget | Revisit in M2+ if users need them |
+| SSH protocol | Protocol scope and dependency budget | Revisit in M2+ if users need it |
 
 ---
 
@@ -1016,11 +1021,12 @@ cargo build --release --no-default-features -p meow-dns
 
 Most common format from public providers. Typical issues:
 
-1. **Unsupported proxy types** — TUIC, SSH, ShadowsocksR, and other niche
-   upstream protocols still need replacement or removal. AnyTLS and WireGuard
-   work out of the box in the release binaries (the `full` bundle); a
-   `minimal` build needs `--features anytls` for AnyTLS and the `wireguard`
-   feature for WireGuard.
+1. **Unsupported proxy types** — SSH, ShadowsocksR, and other niche
+   upstream protocols still need replacement or removal. TUIC (v5), AnyTLS and
+   WireGuard work out of the box in the release binaries (the `full` bundle);
+   a `minimal` build needs the `tuic`, `anytls` or `wireguard` feature.
+   TUIC v4 (`token`) nodes are rejected with an explicit error — only v5
+   (`uuid` + `password`) is supported.
 2. **`enhanced-mode: fake-ip`** — supported. Migration from a prior
    meow-rs release that warned-and-fell-back to `normal` is automatic;
    no config change required.
@@ -1146,7 +1152,8 @@ The following are unsupported or intentionally rejected:
 - **Encrypted DNS (`tls://`, `https://`, `quic://`) in a `minimal` build** —
   hard error (`tls://`/`https://` name `encrypted`; `quic://` names `quic-dns`;
   `prefer-h3`/`?h3=` names `dns-quic`); supported in `full` / release binaries.
-- **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
+- **SSH / ShadowsocksR proxies** — hard error; no adapter.
+- **TUIC v4 (`token`) proxies** — hard error; use TUIC v5 (`uuid` + `password`).
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.

@@ -15,7 +15,7 @@ inbound). No runtime, no sidecar, no telemetry.
 - **Routes traffic by rules.** Each connection is matched against an ordered rule list
   (domain, IP, GeoIP, process, port, logic compositions, …) and dispatched to a proxy,
   a group, or `DIRECT` / `REJECT`. [→ Rules](./rules)
-- **Speaks many proxy protocols.** Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell,
+- **Speaks many proxy protocols.** Shadowsocks, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell,
   AnyTLS, WireGuard, MASQUE, HTTP and SOCKS5 outbounds (plus opt-in TrustTunnel), over
   TCP and UDP. [→ Proxies](./proxies)
 - **Composes transports.** BoringSSL TLS (with ECH and uTLS), REALITY, WebSocket, gRPC,

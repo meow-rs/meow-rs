@@ -29,6 +29,11 @@ pub enum AdapterType {
     /// feature. The variant exists unconditionally so a feature-off build
     /// can still classify the node type (#1047 build-gap diagnostics).
     Masque,
+    /// TUIC v5 outbound over QUIC (TLS exporter auth, QUIC streams for TCP
+    /// and QUIC datagram/stream UDP relay), behind meow-proxy's `tuic`
+    /// feature. Like `Masque`, the variant exists unconditionally so a
+    /// feature-off build can still classify the node type.
+    Tuic,
     /// Built-in nop adapter (`PASS`) — a matched rule is skipped silently
     /// by the match loop (upstream `C.Pass`).
     Pass,
@@ -76,6 +81,7 @@ impl fmt::Display for AdapterType {
             AdapterType::Snell => write!(f, "Snell"),
             AdapterType::WireGuard => write!(f, "WireGuard"),
             AdapterType::Masque => write!(f, "Masque"),
+            AdapterType::Tuic => write!(f, "Tuic"),
             AdapterType::Pass => write!(f, "Pass"),
             AdapterType::PassRule => write!(f, "PassRule"),
             AdapterType::Compatible => write!(f, "Compatible"),
