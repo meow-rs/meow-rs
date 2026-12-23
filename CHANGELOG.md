@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Eliminate rolling-CDN 404 failures in OpenWrt `.apk` (`apk-tools` v3) release and CI packaging:** Replaced the hardcoded per-revision `apk-tools-static` filename pin in `openwrt/install-apk-tools.sh` (which broke GitHub Release binary/package assembly for `v0.33.2` when Alpine `v3.24` rotated `3.0.12-r0` off its CDN) with dynamic resolution via `APKINDEX.tar.gz` backed by end-to-end RSA signature, control-stream checksum, and `.PKGINFO` `datahash` verification against pinned official Alpine `x86_64` and `aarch64` signing keys across redundant mirrors, and widened `offline_config_test` subprocess completion headroom for `llvm-cov` parallel cold starts.
+
 ## [0.33.2] - 2026-12-23
 
 ### Security
