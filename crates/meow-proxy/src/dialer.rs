@@ -1670,6 +1670,7 @@ impl ProxyDialer {
     ///   `disallow_private`, …) while replacing only the destination with
     ///   `remote`, so a direct-class front enforces `allow-inbound-loopback`
     ///   and `disallow-inbound-private` identically to the TCP relay path.
+    #[inline(never)]
     fn udp_dial_metadata(
         remote: &UdpTarget,
         internal: bool,
@@ -2267,67 +2268,71 @@ where
     DIALER_CHAIN_DEPTH.scope(depth + 1, f).await
 }
 
+fn chain_depth_io_error(name: &str) -> io::Error {
+    io::Error::other(format!(
+        "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
+         a provider member or group is routing the dial back into itself"
+    ))
+}
+
 impl NamedProxyDialer {
+    /// Shared UDP dispatch for both non-transparent injected chains
+    /// (`client_context == None`, scoping `FRONT_HOP` on the fixed proxy server
+    /// target so repeated failures converge to `Blame::Target`) and transparent
+    /// `DialerProxyAdapter` flows (`client_context == Some(client)`, preserving
+    /// client origin/SSRF policy fields without scoping `FRONT_HOP` on arbitrary
+    /// client UDP destinations so `ChainHealth`'s bounded LRU is never polluted).
+    #[inline(never)]
+    async fn dial_udp_inner(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+        client_context: Option<&Metadata>,
+    ) -> io::Result<UdpDialDispatch> {
+        scoped_chain_dial(self.target.name(), chain_depth_io_error, async {
+            let hop = client_context.is_none().then(|| FrontHop {
+                target: remote.to_chain_target(),
+                network: Network::Udp,
+                owner: self.owner.clone(),
+                last_resort: Cell::new(false),
+            });
+            scoped_front_hop(hop, async {
+                let result = self
+                    .front()?
+                    .dial_udp_conn_dispatch_with_context(remote, internal, client_context)
+                    .await;
+                self.judge_front(&result);
+                result
+            })
+            .await
+        })
+        .await
+    }
+
     /// Transparent UDP dispatch for `DialerProxyAdapter` over a direct-class
     /// inner: preserves the client's origin and SSRF/private-target policy
     /// fields (`conn_type`, `src_ip`, `local_origin`, `disallow_private`) so
     /// a direct front enforces `allow-inbound-loopback` and
     /// `disallow-inbound-private` identically to the TCP relay path.
-    ///
-    /// Deliberately does NOT scope `FRONT_HOP` for `remote`: end-user UDP
-    /// destinations are arbitrary and unbounded, so feeding them into
-    /// `ChainHealth` would pollute and evict real configured proxy-server
-    /// entries from its bounded LRU table. When called inside a nested chain
-    /// (e.g. a QUIC/WireGuard outbound dialing its fixed server through a
-    /// transparent `dialer-proxy` leaf), the outer `FRONT_HOP` is inherited.
     pub(crate) async fn dial_udp_conn_dispatch_transparent(
         &self,
         remote: UdpTarget,
         client_meta: &Metadata,
     ) -> io::Result<UdpDialDispatch> {
-        scoped_chain_dial(
-            self.target.name(),
-            |name| {
-                io::Error::other(format!(
-                    "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
-                     a provider member or group is routing the dial back into itself"
-                ))
-            },
-            async {
-                let result = self
-                    .front()?
-                    .dial_udp_conn_dispatch_with_context(
-                        remote,
-                        client_meta.is_internal(),
-                        Some(client_meta),
-                    )
-                    .await;
-                self.judge_front(&result);
-                result
-            },
-        )
-        .await
+        self.dial_udp_inner(remote, client_meta.is_internal(), Some(client_meta))
+            .await
     }
 
     async fn dial_inner(&self, meta: Metadata) -> io::Result<Box<dyn Stream>> {
-        scoped_chain_dial(
-            self.target.name(),
-            |name| {
-                io::Error::other(format!(
-                    "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
-                     a provider member or group is routing the dial back into itself"
-                ))
-            },
-            async {
-                let hop = ChainTarget::from_metadata(&meta).map(|target| FrontHop {
-                    target,
-                    network: Network::Tcp,
-                    owner: self.owner.clone(),
-                    last_resort: Cell::new(false),
-                });
-                scoped_front_hop(hop, self.dial_front(meta)).await
-            },
-        )
+        scoped_chain_dial(self.target.name(), chain_depth_io_error, async {
+            let hop = ChainTarget::from_metadata(&meta).map(|target| FrontHop {
+                target,
+                network: Network::Tcp,
+                owner: self.owner.clone(),
+                last_resort: Cell::new(false),
+            });
+            scoped_front_hop(hop, self.dial_front(meta)).await
+        })
         .await
     }
 }
@@ -2376,30 +2381,7 @@ impl TcpDialer for NamedProxyDialer {
         // setup calls this through the injected dialer, so
         // `node → group → node` cycles recurse here without ever touching
         // `dial`/`dial_addr`.
-        scoped_chain_dial(
-            self.target.name(),
-            |name| {
-                io::Error::other(format!(
-                    "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
-                     a provider member or group is routing the dial back into itself"
-                ))
-            },
-            async {
-                let hop = FrontHop {
-                    target: remote.to_chain_target(),
-                    network: Network::Udp,
-                    owner: self.owner.clone(),
-                    last_resort: Cell::new(false),
-                };
-                scoped_front_hop(Some(hop), async {
-                    let result = self.front()?.dial_udp_conn_dispatch(remote, internal).await;
-                    self.judge_front(&result);
-                    result
-                })
-                .await
-            },
-        )
-        .await
+        self.dial_udp_inner(remote, internal, None).await
     }
 
     fn supports_udp(&self) -> bool {
@@ -2423,16 +2405,9 @@ impl TcpDialer for NamedProxyDialer {
         // Same guard as `dial_inner`: a kcptun node's session setup calls
         // this through the injected dialer, so `node → group → node` cycles
         // recurse here without ever touching `dial`/`dial_addr`.
-        scoped_chain_dial(
-            self.target.name(),
-            |name| {
-                io::Error::other(format!(
-                    "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
-                     a provider member or group is routing the dial back into itself"
-                ))
-            },
-            async { self.front()?.dial_udp_endpoint(remote).await },
-        )
+        scoped_chain_dial(self.target.name(), chain_depth_io_error, async {
+            self.front()?.dial_udp_endpoint(remote).await
+        })
         .await
     }
 }

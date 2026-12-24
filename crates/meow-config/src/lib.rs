@@ -4024,7 +4024,14 @@ fn insert_parsed_leaves_with_edges(
     direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<InsertedLeaves, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
-    let mut winning_edges: HashMap<SmolStr, SmolStr> = HashMap::new();
+    let mut effective_edges: Vec<(SmolStr, SmolStr)> = Vec::new();
+    let set_winning_edge = |edges: &mut Vec<(SmolStr, SmolStr)>, key: SmolStr, dialer: SmolStr| {
+        if let Some((_, existing)) = edges.iter_mut().find(|(k, _)| k == &key) {
+            *existing = dialer;
+        } else {
+            edges.push((key, dialer));
+        }
+    };
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
         // Only a block with a usable string name may bind — the same
         // determination [`collect_dialer_edges`] and the declared-side
@@ -4142,7 +4149,7 @@ fn insert_parsed_leaves_with_edges(
                 slot.insert(proxy);
                 placeholder_names.insert(key.clone());
                 if let Some(dialer) = dialer_edges.get(&index) {
-                    winning_edges.insert(key, dialer.clone());
+                    set_winning_edge(&mut effective_edges, key, dialer.clone());
                 }
             } else if repeated {
                 warn!(
@@ -4160,15 +4167,13 @@ fn insert_parsed_leaves_with_edges(
             // placeholder and leave it unwrapped.
             placeholder_names.remove(&key);
             if let Some(dialer) = dialer_edges.get(&index) {
-                winning_edges.insert(key.clone(), dialer.clone());
+                set_winning_edge(&mut effective_edges, key.clone(), dialer.clone());
             } else {
-                winning_edges.remove(&key);
+                effective_edges.retain(|(k, _)| k != &key);
             }
             proxies.insert(key, proxy);
         }
     }
-    let mut effective_edges: Vec<(SmolStr, SmolStr)> = winning_edges.into_iter().collect();
-    effective_edges.sort_by(|(a, _), (b, _)| a.cmp(b));
     Ok(InsertedLeaves {
         placeholder_names,
         effective_edges,
@@ -4531,18 +4536,15 @@ fn build_proxy_layer(
     // Mihomo expands `include-all-proxies` from the top-level `proxies:`
     // entries only. Capture those adapters after dialer chaining but before
     // any groups enter the registry, and keep mihomo's name-sorted order.
-    let mut include_all_proxies: Vec<(SmolStr, Arc<dyn Proxy>)> = static_proxy_names
+    let mut include_all_names: Vec<&str> = static_proxy_names
         .iter()
-        .filter_map(|name| {
-            proxies
-                .get(name.as_str())
-                .map(|proxy| (name.clone(), Arc::clone(proxy)))
-        })
+        .map(SmolStr::as_str)
+        .filter(|name| proxies.contains_key(*name))
         .collect();
-    include_all_proxies.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_proxies
+    include_all_names.sort_unstable();
+    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_names
         .into_iter()
-        .map(|(_, proxy)| proxy)
+        .map(|name| Arc::clone(&proxies[name]))
         .collect();
 
     // A statically known `type: rematch` or `type: dns` hop can never

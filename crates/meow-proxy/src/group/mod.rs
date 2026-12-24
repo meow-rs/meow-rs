@@ -506,23 +506,19 @@ async fn scope_fresh_udp_front_lease<T>(
     state: RefCell<UdpFrontLeaseState>,
     future: impl Future<Output = T>,
 ) -> (T, RefCell<UdpFrontLeaseState>) {
-    if dns_pick_outside_payload_lease() {
-        let scoped = UDP_FRONT_LEASE.scope(state, DNS_UDP_SELECTION.scope((), future));
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        let state = scoped
-            .take_value()
-            .expect("UDP dial scope retains its lease");
-        (result, state)
-    } else {
-        let scoped = UDP_FRONT_LEASE.scope(state, future);
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        let state = scoped
-            .take_value()
-            .expect("UDP dial scope retains its lease");
-        (result, state)
-    }
+    let scoped = UDP_FRONT_LEASE.scope(state, async {
+        if dns_pick_outside_payload_lease() {
+            DNS_UDP_SELECTION.scope((), future).await
+        } else {
+            future.await
+        }
+    });
+    tokio::pin!(scoped);
+    let result = scoped.as_mut().await;
+    let state = scoped
+        .take_value()
+        .expect("UDP dial scope retains its lease");
+    (result, state)
 }
 
 #[derive(Default)]
@@ -782,17 +778,7 @@ pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec
 /// The scope is what turns group selection into dispatch evidence; without
 /// it callers would have to re-read mutable round-robin state afterwards.
 pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
-    if dns_pick_outside_payload_lease() {
-        // DNS-via-proxy is independent housekeeping traffic. Give its own
-        // chained-UDP preparation a fresh lease even when the query happens
-        // inside another association's name→literal retry dial; otherwise a
-        // consistent-hashing group would replay the payload member rather
-        // than hashing the nameserver destination itself.
-        return scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
-            .await
-            .0;
-    }
-    if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
+    if use_active_outer_udp_lease() {
         f.await
     } else {
         scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
@@ -1040,23 +1026,35 @@ impl<'a> DialAttempt<'a> {
             })
             .await;
         self.deadline = None;
-        match &result {
-            Ok(_) => self.tracker.on_success(),
-            Err(err) if front_failed => debug!(
-                "proxy-group '{}': not counting a failed dial of '{}' against it: its \
-                 dialer-proxy front hop failed ({err})",
-                self.group_name,
-                self.member.name()
-            ),
-            Err(err) => record_dial_failure(
-                self.group_name,
-                self.tracker,
-                self.member,
-                err,
-                chain.as_ref(),
-            ),
-        }
+        settle_dial_attempt(
+            self.group_name,
+            self.tracker,
+            self.member,
+            result.as_ref().err(),
+            front_failed,
+            chain.as_ref(),
+        );
         result
+    }
+}
+
+#[inline(never)]
+fn settle_dial_attempt(
+    group_name: &str,
+    tracker: &DialFailureTracker,
+    member: &Arc<dyn Proxy>,
+    err: Option<&MeowError>,
+    front_failed: bool,
+    chain: Option<&ChainedDial>,
+) {
+    match err {
+        None => tracker.on_success(),
+        Some(err) if front_failed => debug!(
+            "proxy-group '{group_name}': not counting a failed dial of '{}' against it: its \
+             dialer-proxy front hop failed ({err})",
+            member.name()
+        ),
+        Some(err) => record_dial_failure(group_name, tracker, member, err, chain),
     }
 }
 
@@ -1134,6 +1132,7 @@ pub(super) fn note_front_hop_member(
 /// (e.g. HTTP 403, SOCKS5 ruleset denied, non-refused timeout) accumulate
 /// passive strikes for `target` without having to fail enough times to get
 /// globally dead-marked.
+#[inline(never)]
 fn record_front_hop_dial_failure(
     group_name: &str,
     health: &ChainHealth,
@@ -1170,6 +1169,7 @@ fn record_front_hop_dial_failure(
 /// `front_hop`, tracks dial failure escalation, records passive chain-health
 /// strikes on active front-hop dial errors, and wraps successful front-hop
 /// streams in [`FrontHopConn`].
+#[inline(never)]
 pub(super) async fn dial_group_member_tcp(
     group_name: &str,
     tracker: &DialFailureTracker,

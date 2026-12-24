@@ -139,9 +139,12 @@ fn parse_proxy_group_inner(
     let include_all_providers =
         config.include_all.unwrap_or(false) || config.include_all_providers.unwrap_or(false);
     let slots: Vec<meow_common::ProviderSlot> = if include_all_providers {
-        let mut sorted: Vec<_> = providers.iter().collect();
-        sorted.sort_by_key(|(name, _)| name.as_str());
-        sorted.into_iter().map(|(_, p)| provider_slot(p)).collect()
+        let mut names: Vec<&str> = providers.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+            .into_iter()
+            .map(|name| provider_slot(&providers[name]))
+            .collect()
     } else {
         // Dedupe `use:` entries: listing the same provider twice would
         // double-count its members in a load-balance pick space (and show

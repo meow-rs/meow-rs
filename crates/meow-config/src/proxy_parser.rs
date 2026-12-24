@@ -159,6 +159,22 @@ impl WrappedProxy {
     }
 }
 
+/// Outlined constructor shared by every parsed leaf arm in
+/// `parse_proxy_with_dialer_and_fp_typed` so `WrappedProxy` setup and
+/// `Arc<dyn Proxy>` coercion are compiled once instead of per protocol.
+#[inline(never)]
+fn wrap_leaf(
+    adapter: Box<dyn ProxyAdapter>,
+    node_opts: meow_common::NodeDialerOpts,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> Arc<dyn Proxy> {
+    Arc::new(
+        WrappedProxy::new(adapter)
+            .with_node_dialer_opts(node_opts)
+            .dialing_through(dialer),
+    )
+}
+
 #[async_trait]
 impl ProxyAdapter for WrappedProxy {
     fn name(&self) -> &str {
@@ -953,11 +969,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "trojan")]
         "trojan" => {
@@ -1042,36 +1054,20 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vless")]
         "vless" => {
             let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "http" => {
             let adapter = parse_http(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "socks5" => {
             let adapter = parse_socks5(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
@@ -1096,11 +1092,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "hysteria2")]
         "hysteria2" => {
@@ -1113,29 +1105,17 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // fails `dial_udp_conn` at runtime, closed like any other
             // endpoint bind error.
             let adapter = parse_hysteria2(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "snell")]
         "snell" => {
             let adapter = parse_snell(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         // WireGuard accepts the mihomo spellings "wireguard" and
         // "WireGuard" (docs/wireguard.md field table).
@@ -1156,11 +1136,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "trusttunnel"))]
         "trusttunnel" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1207,11 +1183,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "masque"))]
         "masque" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -2194,11 +2166,7 @@ fn parse_trusttunnel(
         Arc::clone(dialer),
     )
     .map_err(|error| error.to_string())?;
-    Ok(Arc::new(
-        WrappedProxy::new(Box::new(adapter))
-            .with_node_dialer_opts(node_opts)
-            .dialing_through(dialer),
-    ))
+    Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
 }
 
 /// Parse a `type: anytls` proxy block into an [`AnytlsAdapter`].

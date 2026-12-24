@@ -1001,79 +1001,6 @@ fn quoted(names: &[String]) -> String {
         .join(", ")
 }
 
-/// Thin wrapper around `owner` inside [`ChainProbe`] that attributes
-/// capability refusals strictly to `owner.connect_over` — never to hop 0
-/// (`member`) or an intermediate hop inside a nested `RelayGroup` member.
-struct ProbeOwner {
-    inner: Arc<dyn Proxy>,
-    unsupported: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl ProxyAdapter for ProbeOwner {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn adapter_type(&self) -> AdapterType {
-        self.inner.adapter_type()
-    }
-
-    fn addr(&self) -> &str {
-        self.inner.addr()
-    }
-
-    fn support_udp(&self) -> bool {
-        self.inner.support_udp()
-    }
-
-    async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
-        self.inner.dial_tcp(metadata).await
-    }
-
-    async fn dial_udp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.inner.dial_udp(metadata).await
-    }
-
-    async fn connect_over(
-        &self,
-        stream: Box<dyn ProxyConn>,
-        metadata: &Metadata,
-    ) -> meow_common::Result<Box<dyn ProxyConn>> {
-        let result = self.inner.connect_over(stream, metadata).await;
-        if result.as_ref().is_err_and(MeowError::is_capability_error) {
-            self.unsupported.store(true, Ordering::Relaxed);
-        }
-        result
-    }
-
-    fn health(&self) -> &ProxyHealth {
-        self.inner.health()
-    }
-}
-
-impl Proxy for ProbeOwner {
-    fn alive(&self) -> bool {
-        self.inner.alive()
-    }
-
-    fn alive_for_url(&self, url: &str) -> bool {
-        self.inner.alive_for_url(url)
-    }
-
-    fn last_delay(&self) -> u16 {
-        self.inner.last_delay()
-    }
-
-    fn last_delay_for_url(&self, url: &str) -> u16 {
-        self.inner.last_delay_for_url(url)
-    }
-
-    fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
-        self.inner.delay_history()
-    }
-}
-
 /// `[member, owner]` as one adapter for [`url_test`]. The relay dials the
 /// owner's protocol fresh over a front hop through `member`, so no pooled
 /// or multiplexed session of the owner's, which may ride another member,
@@ -1082,21 +1009,16 @@ struct ChainProbe {
     name: String,
     hops: [Arc<dyn Proxy>; 2],
     /// `owner.connect_over` refused the chain for a capability, not health.
-    unsupported: Arc<AtomicBool>,
+    unsupported: AtomicBool,
     health: ProxyHealth,
 }
 
 impl ChainProbe {
     fn new(member: &Arc<dyn Proxy>, owner: &Arc<dyn Proxy>) -> Self {
-        let unsupported = Arc::new(AtomicBool::new(false));
-        let owner_hop: Arc<dyn Proxy> = Arc::new(ProbeOwner {
-            inner: Arc::clone(owner),
-            unsupported: Arc::clone(&unsupported),
-        });
         Self {
             name: format!("{} via {}", owner.name(), member.name()),
-            hops: [Arc::clone(member), owner_hop],
-            unsupported,
+            hops: [Arc::clone(member), Arc::clone(owner)],
+            unsupported: AtomicBool::new(false),
             health: ProxyHealth::new(),
         }
     }
@@ -1121,7 +1043,13 @@ impl ProxyAdapter for ChainProbe {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
-        crate::group::relay::relay_tcp(&self.hops, metadata, None).await
+        crate::group::relay::relay_tcp_with_final_hop_flag(
+            &self.hops,
+            metadata,
+            None,
+            Some(&self.unsupported),
+        )
+        .await
     }
 
     async fn dial_udp(

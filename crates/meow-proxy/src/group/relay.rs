@@ -340,6 +340,19 @@ pub(crate) async fn relay_tcp(
     final_target: &Metadata,
     first_hop_traffic: Option<&dyn ProxyTrafficSource>,
 ) -> Result<Box<dyn ProxyConn>> {
+    relay_tcp_with_final_hop_flag(proxies, final_target, first_hop_traffic, None).await
+}
+
+/// Like [`relay_tcp`], optionally recording into `final_hop_unsupported` when
+/// the final hop's `connect_over` itself refuses with a capability error —
+/// never attributing hop-0 or intermediate-hop capability errors to the owner.
+#[inline(never)]
+pub(crate) async fn relay_tcp_with_final_hop_flag(
+    proxies: &[Arc<dyn Proxy>],
+    final_target: &Metadata,
+    first_hop_traffic: Option<&dyn ProxyTrafficSource>,
+    final_hop_unsupported: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Box<dyn ProxyConn>> {
     debug_assert!(
         proxies.len() >= 2,
         "relay chain must have at least 2 proxies"
@@ -403,9 +416,16 @@ pub(crate) async fn relay_tcp(
     conn = proxies[last]
         .connect_over(conn, final_target)
         .await
-        .map_err(|e| MeowError::RelayHopFailed {
-            hop: last,
-            source: Box::new(e),
+        .map_err(|e| {
+            if let Some(flag) = final_hop_unsupported {
+                if e.is_capability_error() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            MeowError::RelayHopFailed {
+                hop: last,
+                source: Box::new(e),
+            }
         })?;
 
     Ok(conn)
