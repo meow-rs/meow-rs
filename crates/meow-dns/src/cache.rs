@@ -1547,7 +1547,9 @@ mod tests {
             size, 72,
             "CacheEntry grew on macOS: it sat exactly at the 72 B cap with no headroom"
         );
-        #[cfg(target_os = "linux")]
+        // The exact 72 B layout assumes 64-bit pointers and 16 B Instants;
+        // 32-bit targets are smaller (the <= 72 B cap above still applies).
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         assert_eq!(
             size, 72,
             "CacheEntry grew on Linux (expected 72 B with 16 B Instants)"

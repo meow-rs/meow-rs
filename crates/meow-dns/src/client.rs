@@ -4063,15 +4063,23 @@ mod tests {
     #[cfg(feature = "encrypted")]
     #[tokio::test]
     async fn doh_response_chunk_size_overflow_is_rejected() {
-        for raw in [
+        // Build target-width-aware `usize::MAX` declarations: hard-coded
+        // 16-hex-digit values overflow the parser on 32-bit targets before
+        // reaching the `size > MAX_DOH_RESPONSE_BYTES` arithmetic guards.
+        let max = format!("{:x}", usize::MAX);
+        let max_minus_1 = format!("{:x}", usize::MAX - 1);
+        let cases = [
             // First chunk declares usize::MAX.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{max}\r\nB"),
             // A prior chunk makes `body.len() + size` the wrap site.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\nB"[..],
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max}\r\nB"),
             // usize::MAX - 1 keeps `size + 2` on the wrap boundary too.
-            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nfffffffffffffffe\r\nB"[..],
-        ] {
-            match doh_response(raw).await {
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n{max_minus_1}\r\nB"
+            ),
+        ];
+        for raw in cases {
+            match doh_response(raw.as_bytes()).await {
                 Err(ClientError::Protocol("doh: response exceeds maximum size")) => {}
                 other => panic!("expected oversized-chunk rejection, got {other:?}"),
             }

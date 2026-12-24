@@ -59,10 +59,38 @@ fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {
             .block_on(emfile_child());
         return;
     }
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "ulimit -n 96; exec \"$1\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture", "dns-emfile"])
-        .arg(std::env::current_exe().unwrap()).env(CHILD, "1")
-        .spawn().unwrap();
+    // Under a configured Cargo target runner (for example qemu-user sets
+    // CARGO_TARGET_*_RUNNER), exec the child through that runner; native test
+    // runs execute current_exe directly.
+    let runner = std::env::vars_os().find_map(|(key, value)| {
+        let key = key.to_string_lossy();
+        (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER")).then_some(value)
+    });
+    let exe = std::env::current_exe().unwrap();
+    let mut child = if let Some(runner) = runner {
+        std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -n 96; exec \"$1\" \"$2\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture",
+                "dns-emfile",
+            ])
+            .arg(runner)
+            .arg(exe)
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap()
+    } else {
+        std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -n 96; exec \"$1\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture",
+                "dns-emfile",
+            ])
+            .arg(exe)
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap()
+    };
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
