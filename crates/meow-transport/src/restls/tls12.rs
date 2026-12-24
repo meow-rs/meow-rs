@@ -1,12 +1,3 @@
-//! restls over TLS 1.2 — the `version-hint=tls12` path: eager ECDHE keys for
-//! X25519/P-256/P-384 committed into the session_id (`restls12ClientAuthLayout3`),
-//! a real ECDHE+AES-GCM cover handshake, then tagged data records.
-//!
-//! Upstream never resumes (`sessionTicket` is empty), so only layout3 is
-//! implemented. The record protection is RFC 5288 AES-GCM with explicit
-//! nonces; the restls tagged-record layer rides the nonce slot
-//! (`restls12WithGCM` / `restls12GCMServerDisableCtr`).
-
 use std::collections::VecDeque;
 
 use tokio::io::AsyncWriteExt;
@@ -41,23 +32,17 @@ const GROUP_X25519: u16 = 0x001d;
 const GROUP_P256: u16 = 0x0017;
 const GROUP_P384: u16 = 0x0018;
 
-/// `restls12ClientAuthLayout3` — 32-byte session_id split across three eager
-/// ECDHE public keys: tag spans `[0..11]`, `[11..22]`, `[22..32]`.
+/// `restls12ClientAuthLayout3`: slices 32-byte `session_id` across 3 eager ECDHE key tags.
 const AUTH_LAYOUT3: [usize; 4] = [0, 11, 22, 32];
 
-/// Bound on the server flight before ServerHelloDone.
 const MAX_SERVER_FLIGHT: usize = 1 << 20;
 
-/// restls TLS 1.2 configuration — resolved options.
 pub(crate) struct Tls12Config {
-    /// Cover SNI (`host`).
     pub(crate) server_name: String,
-    /// Certificate verification policy.
     pub(crate) cert: CertPolicy,
 }
 
-/// TLS 1.2 cipher suite (ECDHE + AES-GCM only — covers without GCM cannot
-/// carry the restls nonce-slot protocol anyway).
+/// ECDHE + AES-GCM only: restls12 rides the explicit GCM nonce slot.
 #[derive(Clone, Copy)]
 enum Cipher12 {
     RsaAes128,
@@ -79,7 +64,6 @@ impl Cipher12 {
         }
     }
 
-    /// PRF hash — TLS 1.2 GCM suites bind it to the cipher.
     fn hash(self) -> HashAlg {
         match self {
             Self::RsaAes128 | Self::EcdsaAes128 => HashAlg::Sha256,
@@ -99,7 +83,6 @@ impl Cipher12 {
     }
 }
 
-/// TLS 1.2 PRF — P_hash(secret, label || seed).
 fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
     let mut full_seed = Vec::with_capacity(label.len() + seed.len());
     full_seed.extend_from_slice(label);
@@ -116,7 +99,6 @@ fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) 
     out
 }
 
-/// TLS 1.2 AEAD record key — RFC 5288 AES-GCM with an 8-byte explicit nonce.
 pub(crate) enum CachedCipher {
     Aes128(Box<Aes128Gcm>),
     Aes256(Box<Aes256Gcm>),
@@ -124,11 +106,8 @@ pub(crate) enum CachedCipher {
 
 struct GcmAead {
     cipher: CachedCipher,
-    /// 4-byte salt from the key block (prepended to the explicit nonce).
     salt: [u8; 4],
-    /// Record sequence number (drives the AAD).
     seq: u64,
-    /// Explicit nonce counter for sealing.
     write_ctr: u64,
 }
 
@@ -159,8 +138,7 @@ impl GcmAead {
         nonce
     }
 
-    /// TLS 1.2 AEAD additional data — upstream uses the record's own
-    /// version bytes (`record[1..3]`), not a hardcoded 0x0303.
+    /// Uses `record[1..3]` in AAD rather than hardcoded `0x0303` to match upstream.
     fn aad(&self, seq: u64, typ: u8, version: [u8; 2], len: usize) -> [u8; 13] {
         let mut aad = [0u8; 13];
         aad[..8].copy_from_slice(&seq.to_be_bytes());
@@ -171,7 +149,6 @@ impl GcmAead {
         aad
     }
 
-    /// Seal one plaintext as a TLS 1.2 record of type `typ`.
     fn seal(&mut self, typ: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
         let explicit = self.write_ctr;
         self.write_ctr += 1;
@@ -199,8 +176,6 @@ impl GcmAead {
         Ok(out)
     }
 
-    /// Open a record — `record` includes the 5-byte header. The explicit
-    /// nonce may be rewritten by the restls layer before this call.
     fn open(&mut self, record: &[u8]) -> Result<Vec<u8>> {
         if record.len() < 5 + 8 + 16 {
             return Err(TransportError::Tls("restls12: short record".into()));
@@ -232,17 +207,14 @@ impl GcmAead {
         Ok(body)
     }
 
-    /// Post-handshake sequence — the next nonce a seq-derived cover will
-    /// emit. The restls layer seeds its real-record counter from this so
-    /// covers that sent NewSessionTicket before Finished rewrite correctly.
+    /// Seeds the tagged-record nonce counter (e.g. if NewSessionTicket incremented `seq`).
     fn seq(&self) -> u64 {
         self.seq
     }
 }
 
 impl CoverCipher for GcmAead {
-    /// Post-handshake cover records: the record's nonce slot already carries
-    /// the running counter rewritten by `accept_cover_record` — decrypt as-is.
+    /// Nonce slot already carries the counter rewritten by `accept_cover_record`; decrypt as-is.
     fn open(&mut self, record: &mut [u8]) -> Option<(u8, Vec<u8>)> {
         let typ = record.first().copied()?;
         self.open(record).ok().map(|body| (typ, body))
@@ -260,14 +232,11 @@ impl CoverCipher for GcmAead {
     }
 
     fn seal_close_notify(&mut self) -> Vec<u8> {
-        // [warning, close_notify] — a real alert-typed TLS 1.2 record.
         self.seal(wire::TLS_RECORD_ALERT, &[0x01, 0x00])
             .unwrap_or_default()
     }
 }
 
-/// Eager ECDHE keys — generated before the ClientHello so their public keys
-/// commit into the session_id (`generateSessionIDForTLS12`). One per group.
 fn generate_eager_keys() -> Result<Vec<tls13::KeyShare>> {
     [GROUP_X25519, GROUP_P256, GROUP_P384]
         .into_iter()
@@ -275,8 +244,6 @@ fn generate_eager_keys() -> Result<Vec<tls13::KeyShare>> {
         .collect()
 }
 
-/// TLS 1.2 ClientHello — `supported_versions` is absent (this is a real 1.2
-/// hello); the session_id carries the layout3 eager-key tags.
 fn build_client_hello(
     cfg: &Tls12Config,
     random: &[u8; 32],
@@ -300,7 +267,7 @@ fn build_client_hello(
     ];
 
     let mut body = Vec::with_capacity(256);
-    body.extend_from_slice(&[0x03, 0x03]); // client_version
+    body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
     body.push(session_id.len() as u8);
     body.extend_from_slice(&session_id);
@@ -308,28 +275,24 @@ fn build_client_hello(
     for c in ciphers {
         put_u16(c, &mut body);
     }
-    body.extend_from_slice(&[1, 0]); // null compression
+    body.extend_from_slice(&[1, 0]);
 
-    // Extension set + order mirrors Go's clientHelloMsg.marshal for a
-    // TLS 1.2 hello (upstream's native path): SNI, status_request,
-    // supported_groups, ec_point_formats, signature_algorithms,
-    // renegotiation_info, ALPN, SCT, session_ticket, EMS.
+    // Extension set and order mirror Go's TLS 1.2 `clientHelloMsg.marshal`.
     let mut exts = Vec::new();
     tls13::push_ext(&mut exts, 0, &tls13::server_name_ext(&cfg.server_name)?);
-    // status_request — OCSP stapling, empty responder/extensions lists.
     tls13::push_ext(&mut exts, 5, &[1, 0, 0, 0, 0]);
     tls13::push_ext(
         &mut exts,
         10,
         &tls13::u16_list_ext(&[GROUP_X25519, GROUP_P256, GROUP_P384]),
     );
-    tls13::push_ext(&mut exts, 11, &[1, 0]); // uncompressed points
+    tls13::push_ext(&mut exts, 11, &[1, 0]);
     tls13::push_ext(&mut exts, 13, &tls13::u16_list_ext(&tls13::SIG_ALGS));
-    tls13::push_ext(&mut exts, 0xff01, &[0]); // secure renegotiation (empty)
+    tls13::push_ext(&mut exts, 0xff01, &[0]);
     tls13::push_ext(&mut exts, 16, &tls13::alpn_ext(&["h2", "http/1.1"])?);
-    tls13::push_ext(&mut exts, 18, &[]); // SCT
-    tls13::push_ext(&mut exts, 35, &[]); // session_ticket capability
-    tls13::push_ext(&mut exts, 23, &[]); // extended_master_secret
+    tls13::push_ext(&mut exts, 18, &[]);
+    tls13::push_ext(&mut exts, 35, &[]);
+    tls13::push_ext(&mut exts, 23, &[]);
     if exts.len() > usize::from(u16::MAX) {
         return Err(TransportError::Tls(
             "restls12: ClientHello extensions too large".into(),
@@ -410,12 +373,9 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello12> {
     })
 }
 
-/// ServerKeyExchange for ECDHE: `curve_type(1) group(2) pubkey(1+len)
-/// sig_scheme(2) sig_len(2) sig`.
 struct ParsedSke {
     group: u16,
     public: Vec<u8>,
-    /// `client_random || server_random || params` — the signed content.
     signed_params: Vec<u8>,
     scheme: u16,
     signature: Vec<u8>,
@@ -458,8 +418,6 @@ fn parse_server_key_exchange(
     })
 }
 
-/// TLS 1.2 `Certificate` body → DER list (`u24` list length, `u24` per
-/// cert, no per-cert extensions — unlike TLS 1.3).
 fn parse_certificate_list12(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut pos = 0;
     let list_len = take_u24(body, &mut pos)?;
@@ -483,7 +441,6 @@ fn parse_certificate_list12(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(certs)
 }
 
-/// Run the restls TLS 1.2 handshake. Returns the post-handshake state.
 pub(crate) async fn dial<S>(
     mut inner: S,
     cfg: &Tls12Config,
@@ -500,11 +457,9 @@ where
         .await?;
     inner.flush().await?;
 
-    // Handshake transcript (plain handshake messages, headers included).
     let mut transcript = Vec::with_capacity(4096);
     transcript.extend_from_slice(&hello);
 
-    // ── server flight (plaintext records) ────────────────────────────
     let mut server_hello: Option<ParsedServerHello12> = None;
     let mut certs: Vec<Vec<u8>> = Vec::new();
     let mut ske: Option<ParsedSke> = None;
@@ -555,11 +510,7 @@ where
                     certs = parse_certificate_list12(&msg.body)?;
                 }
                 HS_CERTIFICATE_STATUS => {
-                    // RFC 6066: the staple rides between Certificate and
-                    // SKE. We offered `status_request` (mirroring the
-                    // upstream parrot), so a stapling cover legitimately
-                    // sends this — the staple itself carries nothing we
-                    // need, but it counts toward the transcript.
+                    // RFC 6066: stapled OCSP arrives between Certificate and SKE and counts toward transcript.
                     if certs.is_empty() || ske.is_some() || cert_status || got_done {
                         return Err(TransportError::Tls(
                             "restls12: unexpected CertificateStatus".into(),
@@ -586,8 +537,7 @@ where
                     )?);
                 }
                 HS_CERTIFICATE_REQUEST => {
-                    // TLS 1.2 flight order is SH → Cert → SKE → [CR] →
-                    // SHD — a CR before SKE or after SHD is malformed.
+                    // Flight order: SH -> Cert -> [Status] -> SKE -> [CR] -> SHD.
                     if cert_request || ske.is_none() || got_done {
                         return Err(TransportError::Tls("restls12: unexpected CR".into()));
                     }
@@ -613,8 +563,6 @@ where
                     )))
                 }
             }
-            // Cap the accumulated server-flight transcript at the same bar
-            // tls13 applies (`MAX_PRE_AUTH_TRANSCRIPT_LEN`).
             if transcript.len() + msg.raw.len() > MAX_SERVER_FLIGHT {
                 return Err(TransportError::Tls(
                     "restls12: oversized server transcript".into(),
@@ -634,12 +582,10 @@ where
     let cipher = Cipher12::try_from(sh.cipher)?;
     let hash = cipher.hash();
 
-    // Certificate verification — same policy as TLS 1.3.
     let name = cfg.cert.verify_name.as_deref().unwrap_or(&cfg.server_name);
     tls13::verify_certificate_chain(&cfg.cert, name, &certs)?;
 
-    // Verify leaf public-key type matches the negotiated ECDHE_RSA vs
-    // ECDHE_ECDSA cipher suite (RFC 5246 §7.4.2 / RFC 4492 §5.4).
+    // Leaf public-key type must match ECDHE_RSA vs ECDHE_ECDSA (RFC 5246 §7.4.2).
     {
         let leaf = boring::x509::X509::from_der(&certs[0])
             .map_err(|e| TransportError::Tls(format!("restls12: bad leaf cert: {e}")))?;
@@ -658,10 +604,7 @@ where
         }
     }
 
-    // ServerKeyExchange signature over client_random || server_random || params.
-    // Only schemes we offered in `signature_algorithms` are acceptable —
-    // upstream's `isSupportedSignatureAlgorithm` gate (v1.5 stays legal
-    // here: TLS 1.2 RSA SKE needs it, unlike TLS 1.3 CV).
+    // Only offered schemes are valid; PKCS#1 v1.5 remains legal for TLS 1.2 SKE.
     if !tls13::SIG_ALGS.contains(&ske.scheme) {
         return Err(TransportError::Tls(format!(
             "restls12: unoffered SKE scheme 0x{:04x}",
@@ -670,16 +613,11 @@ where
     }
     tls13::verify_signature(ske.scheme, &ske.signature, &ske.signed_params, &certs[0])?;
 
-    // ── client flight ────────────────────────────────────────────────
-    // The eager key matching the server's chosen curve becomes the
-    // ClientKeyExchange public key — this is what the session_id tag
-    // committed to.
     let eager = keys
         .iter()
         .find(|k| k.group == ske.group)
         .ok_or_else(|| TransportError::Tls("restls12: server chose unoffered curve".into()))?;
     if cert_request {
-        // No client cert — TLS 1.2 sends an empty Certificate message.
         let empty = [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0];
         inner
             .write_all(&wrap_record_with_version(
@@ -704,7 +642,6 @@ where
         .await?;
     transcript.extend_from_slice(&cke);
 
-    // Key schedule.
     let pre_master = eager.agree(&ske.public)?;
     let master_secret = if sh.extended_master_secret {
         let session_hash = hash.digest(&transcript);
@@ -734,7 +671,6 @@ where
     let mut client_write = GcmAead::new(cipher, client_key, client_salt);
     let mut server_read = GcmAead::new(cipher, server_key, server_salt);
 
-    // CCS + encrypted client Finished.
     inner
         .write_all(&[
             wire::TLS_RECORD_CHANGE_CIPHER_SPEC,
@@ -761,15 +697,10 @@ where
     inner.write_all(&client_fin_record).await?;
     inner.flush().await?;
 
-    // ── server [NST] + CCS + Finished ────────────────────────────────
-    // The server-auth mask applies to the first *encrypted* record — the
-    // Finished. A ticket-issuing cover's NewSessionTicket is a plaintext
-    // handshake record preceding the CCS (RFC 5077 order).
+    // Mask hits the first encrypted record; RFC 5077 NewSessionTicket may arrive in plaintext before CCS.
     let mut saw_ccs = false;
     let mut authed: Option<bool> = None;
     let mut gcm_ctr_disabled = false;
-    // Persistent across records — a handshake message may straddle a
-    // record boundary (RFC 5246 §6.2.1).
     let mut msgs: VecDeque<u8> = VecDeque::new();
     loop {
         let record = tls13::read_record(&mut inner)
@@ -791,8 +722,6 @@ where
             continue;
         }
         if !saw_ccs {
-            // RFC 5077 order: a ticket-issuing cover sends NewSessionTicket
-            // as a *plaintext* handshake record before its CCS.
             if record.typ != wire::TLS_RECORD_HANDSHAKE {
                 return Err(TransportError::Tls("restls12: record before CCS".into()));
             }
@@ -809,7 +738,6 @@ where
                         msg.typ
                     )));
                 }
-                // NST precedes the server Finished in the transcript.
                 if transcript.len() + msg.raw.len() > MAX_SERVER_FLIGHT {
                     return Err(TransportError::Tls(
                         "restls12: oversized server transcript".into(),
@@ -830,15 +758,10 @@ where
                 record.typ
             )));
         }
-        // TLS 1.2 keeps real content types under encryption — Finished/NST
-        // arrive as `handshake` (22) records, not opaque `application_data`.
         let mut full = record.header.to_vec();
         full.extend_from_slice(&record.payload);
         let post_buf;
-        // First encrypted record: try the server-auth mask, then raw.
-        // `open` consumes the sequence only on success, so a failed masked
-        // probe leaves the raw retry at the correct nonce — and a masked
-        // success (e.g. an NST preceding Finished) counts the record.
+        // Probe mask first; `open` only increments `seq` on Ok, leaving the raw retry at the right nonce.
         if authed.is_none() {
             let (unmasked, disable) = wire::unmask_server_auth(&full, secret, &sh.random, true);
             gcm_ctr_disabled = disable;
@@ -855,7 +778,6 @@ where
         } else {
             post_buf = server_read.open(&full)?;
         }
-        // The decrypted record may carry NewSessionTicket(4) and/or Finished.
         msgs.extend(post_buf.iter().copied());
         if msgs.len() > MAX_SERVER_FLIGHT {
             return Err(TransportError::Tls(
@@ -865,8 +787,7 @@ where
         while let Some(msg) = tls13::pop_handshake_message(&mut msgs) {
             match msg.typ {
                 HS_NEW_SESSION_TICKET => {
-                    // Transcript: NST counts toward the *server* Finished
-                    // hash — and it precedes it.
+                    // NST feeds the server Finished transcript hash.
                     if transcript.len() + msg.raw.len() > MAX_SERVER_FLIGHT {
                         return Err(TransportError::Tls(
                             "restls12: oversized server transcript".into(),
@@ -888,12 +809,11 @@ where
                             "restls12: server Finished mismatch".into(),
                         ));
                     }
-                    // Done — hand off to the tagged-record layer.
                     let gcm_next_seq = server_read.seq();
                     return Ok(RestlsUpgraded {
                         inner,
                         server_random: sh.random,
-                        client_finished: None, // upstream: full tls12 has no fin binding
+                        client_finished: None, // upstream tls12 has no fin binding
                         authed: authed.unwrap_or(false),
                         cover_read: Some(Box::new(server_read)),
                         cover_write: Some(Box::new(client_write)),
@@ -918,8 +838,7 @@ fn wrap_record(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
     wrap_record_with_version(typ, payload, [0x03, 0x01])
 }
 
-/// Upstream writes the CH at `0x0301` (compat) but post-ServerHello
-/// records at `c.vers = 0x0303`.
+/// ClientHello uses `0x0301` (compat); post-ServerHello handshake records use `0x0303`.
 fn wrap_record_with_version(typ: u8, payload: &[u8], version: [u8; 2]) -> Result<Vec<u8>> {
     if payload.len() > u16::MAX as usize {
         return Err(TransportError::Tls("restls12: record too large".into()));

@@ -1,15 +1,3 @@
-//! restls over TLS 1.3 — a record-level client handshake plus the tagged
-//! data path, adapted from `reality_tls.rs` (which proved the record-level
-//! TLS 1.3 client pattern in this crate) to upstream `restls-client-go`
-//! semantics.
-//!
-//! Differences from `reality_tls`: the session_id carries the restls auth tag
-//! `blake3(secret, keyshares)[:16]`; the cover certificate is verified for
-//! real (Mozilla roots + hostname, or the configured pin); and the first
-//! encrypted record may carry the server-auth mask, which decides whether the
-//! connection continues as tagged restls or degrades to transparent TLS
-//! (upstream `expectServerAuth`).
-
 use std::collections::VecDeque;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -31,8 +19,6 @@ pub(crate) const HS_CERTIFICATE: u8 = 11;
 pub(crate) const HS_CERTIFICATE_REQUEST: u8 = 13;
 pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const HS_FINISHED: u8 = 20;
-// Used by the jls post-handshake walker (`crate::jls`); dead under a
-// restls-only build.
 #[cfg_attr(not(feature = "jls"), allow(dead_code))]
 pub(crate) const HS_KEY_UPDATE: u8 = 24;
 
@@ -43,9 +29,7 @@ pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub(crate) const GROUP_X25519: u16 = 0x001d;
 pub(crate) const GROUP_P256: u16 = 0x0017;
 pub(crate) const GROUP_P384: u16 = 0x0018;
-/// IANA X25519MLKEM768. Client share is the ML-KEM-768 encapsulation key
-/// concatenated with an X25519 public key. Server share is the ciphertext
-/// concatenated with an X25519 public key.
+/// Client share: ML-KEM-768 ek || X25519 pubkey; server share: ct || X25519 pubkey.
 pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
 fn x25519_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
@@ -76,10 +60,7 @@ fn tls13_group_name(group: u16) -> &'static str {
     }
 }
 
-/// Shares offered by restls and jls. The hybrid group is first so a peer
-/// that implements X25519MLKEM768 can select it. X25519, P-256 and P-384
-/// stay, so a peer that does not know the hybrid group still completes
-/// without a HelloRetryRequest.
+/// Hybrid first so ML-KEM peers pick it; classic groups avoid HelloRetryRequest.
 pub(crate) fn hybrid_client_shares() -> Result<Vec<KeyShare>> {
     Ok(vec![
         KeyShare::generate(GROUP_X25519_MLKEM768)?,
@@ -89,17 +70,14 @@ pub(crate) fn hybrid_client_shares() -> Result<Vec<KeyShare>> {
     ])
 }
 
-/// RFC 8446 §4.1.3 — `SHA-256("HelloRetryRequest")`.
 const HRR_RANDOM_MAGIC: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
-/// Bound on the pre-Finished server flight (same bar as `reality_tls`).
 const MAX_PRE_AUTH_HS_MESSAGES: usize = 32;
 const MAX_PRE_AUTH_TRANSCRIPT_LEN: usize = 1 << 20;
 
-/// CCS record BoringSSL/utls-style clients send for middlebox compat.
 const DUMMY_CCS: [u8; 6] = [
     wire::TLS_RECORD_CHANGE_CIPHER_SPEC,
     0x03,
@@ -109,39 +87,25 @@ const DUMMY_CCS: [u8; 6] = [
     0x01,
 ];
 
-/// Cover-certificate verification policy — shared by the TLS 1.3 and 1.2
-/// record-level handshakes (upstream `ca` verifier semantics).
 #[derive(Default)]
 pub(crate) struct CertPolicy {
-    /// Skip verification entirely (`skip-cert-verify`).
     pub(crate) skip_cert_verify: bool,
-    /// DNS name to check — `name-cert-verify` override or SNI.
     pub(crate) verify_name: Option<String>,
-    /// SHA-256 fingerprint of the cover cert (leaf or CA pin).
     pub(crate) cert_pin: Option<[u8; 32]>,
-    /// Extra CA roots (DER) on top of the Mozilla bundle.
     pub(crate) additional_roots: Vec<Vec<u8>>,
 }
 
-/// Shared TLS 1.3 driver configuration — resolved options (restls's
-/// `RestlsConfig`, jls's `JlsConfig`).
 pub(crate) struct Tls13Config {
-    /// Cover SNI (`host`).
     pub(crate) server_name: String,
-    /// Certificate verification policy.
     pub(crate) cert: CertPolicy,
 }
 
-/// One ephemeral key share — one per advertised group so the cover never
-/// needs HelloRetryRequest (which the restls server cannot relay; upstream
-/// has the same constraint).
+/// One key share per advertised group because restls cannot relay HelloRetryRequest.
 pub(crate) enum Ecdhe {
     X25519(Zeroizing<[u8; 32]>),
     P256(boring::ec::EcKey<boring::pkey::Private>),
     P384(boring::ec::EcKey<boring::pkey::Private>),
-    /// ML-KEM-768 decapsulation key plus the hybrid's own X25519 scalar.
-    /// The two halves stay separate so a server that selects X25519 does
-    /// not reuse this scalar.
+    /// Separate X25519 scalar from the standalone share so fallback does not reuse keys.
     Hybrid {
         mlkem: boring::mlkem::MlKemPrivateKey,
         x25519: Zeroizing<[u8; 32]>,
@@ -151,7 +115,6 @@ pub(crate) enum Ecdhe {
 pub(crate) struct KeyShare {
     pub(crate) group: u16,
     pub(crate) key: Ecdhe,
-    /// Uncompressed public bytes as sent in the `key_share` extension.
     pub(crate) public: Vec<u8>,
 }
 
@@ -219,7 +182,6 @@ impl KeyShare {
         }
     }
 
-    /// ECDHE shared secret with the cover's key share.
     pub(crate) fn agree(&self, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         match &self.key {
             Ecdhe::X25519(private) => {
@@ -272,30 +234,17 @@ impl KeyShare {
     }
 }
 
-/// Offset of `random` inside a serialized ClientHello/ServerHello wire
-/// message: type(1) ‖ length(3) ‖ legacy_version(2).
 #[cfg(feature = "jls")]
 pub(crate) const HELLO_RANDOM_OFFSET: usize = 6;
-/// TLS hello `random` field length.
 #[cfg(feature = "jls")]
 pub(crate) const HELLO_RANDOM_LEN: usize = 32;
-/// The ClientHello we sent plus the handshake facts the driver must
-/// enforce: the verbatim session-id echo (RFC 8446 §4.1.3) and that the
-/// server picked a suite we actually offered.
 pub(crate) struct SentClientHello {
-    /// Serialized hello — the exact bytes hashed into the transcript.
     pub(crate) hello: Vec<u8>,
-    /// Compat `legacy_session_id` we sent.
     pub(crate) session_id: Vec<u8>,
-    /// Cipher suites we offered.
     pub(crate) ciphers: &'static [u16],
 }
 
-/// Build a Chrome-parity middlebox-compat TLS 1.3 ClientHello shared by
-/// restls and jls. `random`/`session_id`/`ciphers`/`alpn` are the
-/// protocol-specific inputs; `offer_session_ticket` controls the empty
-/// `session_ticket` extension (jls omits it — resumption cannot recompute
-/// PSK binders over the patched random).
+/// `offer_session_ticket` is false for jls because resumption cannot recompute PSK binders over a patched random.
 pub(crate) fn build_client_hello(
     server_name: &str,
     random: &[u8; 32],
@@ -411,18 +360,13 @@ pub(crate) fn build_client_hello(
     })
 }
 
-/// Cipher suites the restls ClientHello offers — shared with the driver
-/// so an unoffered suite in ServerHello is rejected.
 const RESTLS_CIPHERS: [u16; 3] = [
     TLS_AES_128_GCM_SHA256,
     TLS_AES_256_GCM_SHA384,
     TLS_CHACHA20_POLY1305_SHA256,
 ];
 
-/// Build the restls TLS 1.3 ClientHello. The session_id carries the auth tag
-/// `blake3(secret, Σ(group‖share))[:16]` over the offered key shares —
-/// upstream `generateSessionIDForTLS13` (psk identities are empty: no
-/// resumption).
+/// Commits `blake3(secret, Σ(group‖share))[:16]` into `session_id[..16]` (upstream `generateSessionIDForTLS13`).
 fn build_restls_client_hello(
     cfg: &Tls13Config,
     random: &[u8; 32],
@@ -450,21 +394,10 @@ fn build_restls_client_hello(
     )
 }
 
-/// Compat-CCS records tolerated while the cover's handshake flight is
-/// in progress — middlebox noise is legal but unbounded CCS spam is not
-/// (upstream bounds it via `maxUselessRecords`).
 const MAX_FLIGHT_CCS: u32 = 32;
 
-/// Signature algorithms offered for the cover's CertificateVerify.
 pub(crate) const SIG_ALGS: [u16; 8] = [
-    0x0403, // ecdsa_secp256r1_sha256
-    0x0804, // rsa_pss_rsae_sha256
-    0x0401, // rsa_pkcs1_sha256
-    0x0503, // ecdsa_secp384r1_sha384
-    0x0805, // rsa_pss_rsae_sha384
-    0x0501, // rsa_pkcs1_sha384
-    0x0807, // ed25519
-    0x0806, // rsa_pss_rsae_sha512
+    0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0807, 0x0806,
 ];
 
 pub(crate) fn server_name_ext(server_name: &str) -> Result<Vec<u8>> {
@@ -568,9 +501,6 @@ pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<Optio
     }))
 }
 
-/// Read one plaintext handshake message with the expected type, skipping
-/// CCS (bounded by `MAX_FLIGHT_CCS`). Handshake messages may be
-/// fragmented across records — reassemble to the message boundary.
 async fn read_plain_handshake<R: AsyncRead + Unpin>(
     r: &mut R,
     expected: u8,
@@ -700,12 +630,7 @@ pub(crate) fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
                 key_share_group = group;
                 key_share = Some(bytes.to_vec());
             }
-            // Extensions forbidden in a TLS 1.3 ServerHello — upstream
-            // `checkServerHelloOrHRR` alerts `unsupported_extension` on
-            // these (they moved to EncryptedExtensions/Certificate or are
-            // 1.2-only): status_request(5), alpn(16), sct(18),
-            // extended_master_secret(23), session_ticket(35),
-            // renegotiation_info(0xff01).
+            // TLS 1.3 forbids these 1.2/EE extensions in ServerHello (status_request, alpn, sct, ems, ticket, reneg).
             5 | 16 | 18 | 23 | 35 | 0xff01 => {
                 return Err(TransportError::Tls(format!(
                     "tls13: forbidden ServerHello extension {typ}"
@@ -753,17 +678,12 @@ pub(crate) fn pop_handshake_message(buf: &mut VecDeque<u8>) -> Option<HandshakeM
     })
 }
 
-/// Bounds-checked server flight — same bar as `reality_tls`'s guard, plus
-/// the Certificate/CertificateVerify bodies are retained for verification.
 #[derive(Default)]
 struct ServerFlightGuard {
     message_count: usize,
     saw_encrypted_extensions: bool,
     saw_certificate: bool,
     saw_certificate_verify: bool,
-    /// Server asked for a client certificate — we answer with an empty one.
-    /// The request's `certificate_request_context` is echoed back per
-    /// RFC 8446 §4.4.2 (always empty for server-initiated requests).
     saw_certificate_request: bool,
     cr_context: Vec<u8>,
     certificates: Vec<Vec<u8>>,
@@ -820,8 +740,7 @@ impl ServerFlightGuard {
                 }
             }
             HS_CERTIFICATE_REQUEST => {
-                // Server flight order is EE → [CR] → Cert → CV → Fin —
-                // a CR outside that slot is malformed.
+                // Server flight order: EE -> [CR] -> Cert -> CV -> Fin.
                 if !self.saw_encrypted_extensions
                     || self.saw_certificate
                     || self.saw_certificate_verify
@@ -850,11 +769,10 @@ impl ServerFlightGuard {
     }
 }
 
-/// TLS 1.3 `Certificate` body → DER list (context byte + u24 list + entries).
 pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut pos = 0;
     let ctx_len = take_u8(body, &mut pos)? as usize;
-    take(body, &mut pos, ctx_len)?; // request_context
+    take(body, &mut pos, ctx_len)?;
     let list_len = take_u24(body, &mut pos)?;
     let list = take(body, &mut pos, list_len)?;
     if pos != body.len() {
@@ -868,7 +786,7 @@ pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         let clen = take_u24(list, &mut lp)?;
         certs.push(take(list, &mut lp, clen)?.to_vec());
         let ext_len = take_u16(list, &mut lp)? as usize;
-        take(list, &mut lp, ext_len)?; // per-cert extensions
+        take(list, &mut lp, ext_len)?;
     }
     if certs.is_empty() {
         return Err(TransportError::Tls("tls13: empty certificate list".into()));
@@ -876,14 +794,9 @@ pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(certs)
 }
 
-/// CV schemes legal in TLS 1.3 — `SIG_ALGS` minus PKCS#1 v1.5
-/// (`0x0401`/`0x0501`), which RFC 8446 §4.4.3 forbids in
-/// CertificateVerify even when offered in `signature_algorithms`.
-/// Anything never offered is rejected the same way — matching
-/// upstream's `isSupportedSignatureAlgorithm` gate.
+/// Offered schemes minus PKCS#1 v1.5 (forbidden in TLS 1.3 CertificateVerify per RFC 8446 §4.4.3).
 const TLS13_CV_SCHEMES: [u16; 6] = [0x0403, 0x0804, 0x0503, 0x0805, 0x0807, 0x0806];
 
-/// Verify the cover's CertificateVerify over the running transcript.
 fn verify_certificate_verify(
     cipher: CipherSuite,
     scheme: u16,
@@ -896,7 +809,6 @@ fn verify_certificate_verify(
             "restls: CV scheme 0x{scheme:04x} unoffered or illegal in TLS 1.3"
         )));
     }
-    // TLS 1.3 CV content: 64×0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || transcript_hash.
     let mut content = Vec::with_capacity(64 + 34 + 64);
     content.extend_from_slice(&[0x20u8; 64]);
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
@@ -904,9 +816,6 @@ fn verify_certificate_verify(
     verify_signature(scheme, signature, &content, leaf_der)
 }
 
-/// Verify a TLS `SignatureScheme` signature over `content` with the leaf
-/// cert's public key — shared by TLS 1.3 CertificateVerify and the TLS 1.2
-/// ServerKeyExchange signature.
 pub(crate) fn verify_signature(
     scheme: u16,
     signature: &[u8],
@@ -923,9 +832,7 @@ pub(crate) fn verify_signature(
     use boring::pkey::Id;
     use boring::sign::Verifier;
 
-    // Bind SignatureScheme strictly to the leaf certificate's public-key type
-    // (and EC curve NID for ECDSA) so an RSA key cannot be verified under an
-    // ECDSA scheme (which would bypass RFC 8446 §4.4.3's PKCS#1 v1.5 ban).
+    // Bind SignatureScheme to leaf key type and EC curve to block cross-algorithm PKCS#1 v1.5 bypass.
     let expected_curve = match scheme {
         0x0804 | 0x0805 | 0x0806 | 0x0401 | 0x0501 | 0x0601 => {
             if pkey.id() != Id::RSA {
@@ -969,15 +876,12 @@ pub(crate) fn verify_signature(
     }
 
     let (md, pss) = match scheme {
-        // RSA-PSS with digest-length salt.
         0x0804 => (Some(boring::hash::MessageDigest::sha256()), true),
         0x0805 => (Some(boring::hash::MessageDigest::sha384()), true),
         0x0806 => (Some(boring::hash::MessageDigest::sha512()), true),
-        // RSA PKCS#1 v1.5 and ECDSA share the plain-digest path.
         0x0401 | 0x0403 => (Some(boring::hash::MessageDigest::sha256()), false),
         0x0501 | 0x0503 => (Some(boring::hash::MessageDigest::sha384()), false),
         0x0601 | 0x0603 => (Some(boring::hash::MessageDigest::sha512()), false),
-        // Ed25519 — no digest.
         0x0807 => (None, false),
         _ => unreachable!("checked above"),
     };
@@ -1013,8 +917,6 @@ pub(crate) fn verify_signature(
     Ok(())
 }
 
-/// Verify the cover certificate chain per `policy` — `cert_pin` (leaf or CA
-/// pin) → `skip_cert_verify` → Mozilla roots + `name` check.
 pub(crate) fn verify_certificate_chain(
     policy: &CertPolicy,
     name: &str,
@@ -1035,9 +937,7 @@ pub(crate) fn verify_certificate_chain(
             .map_err(|e| TransportError::Tls(format!("tls13: chain push: {e}")))?;
     }
 
-    // Fingerprint pin — upstream `ca.NewFingerprintVerifier` semantics:
-    // a pin matching the leaf accepts directly; a pin matching a chain
-    // cert verifies the chain up to the pinned CA plus the name check.
+    // Leaf pin accepts directly; chain pin verifies the leaf up to that pinned CA + hostname.
     if let Some(pin) = &policy.cert_pin {
         for (i, der) in certs.iter().enumerate() {
             use subtle::ConstantTimeEq;
@@ -1050,9 +950,6 @@ pub(crate) fn verify_certificate_chain(
                         "tls13: missing server name for certificate verification".into(),
                     ));
                 }
-                // CA pin: verify leaf against a store holding the pinned cert
-                // using the shared SSL-server X.509 verifier (PARTIAL_CHAIN,
-                // X509_PURPOSE_SSL_SERVER, NO_PARTIAL_WILDCARDS, IP SAN).
                 let pinned = boring::x509::X509::from_der(der)
                     .map_err(|e| TransportError::Tls(format!("tls13: pinned cert DER: {e}")))?;
                 let mut builder = boring::x509::store::X509StoreBuilder::new()
@@ -1128,9 +1025,6 @@ pub(crate) fn verify_certificate_chain(
     Ok(())
 }
 
-// ---- key schedule -------------------------------------------------------
-
-/// TLS 1.3 hash algorithm — SHA-256 or SHA-384 depending on the suite.
 #[derive(Clone, Copy)]
 pub(crate) enum HashAlg {
     Sha256,
@@ -1271,9 +1165,7 @@ impl CachedAead {
     }
 }
 
-/// AEAD record key — TLS 1.3 traffic keys with implicit sequence numbers.
-/// The traffic secret is retained (zeroized on drop) so a post-handshake
-/// KeyUpdate can derive the next generation (`application_traffic_secret_N+1`).
+/// Retains `secret` so post-handshake KeyUpdate can derive `application_traffic_secret_N+1`.
 pub(crate) struct RecordKey {
     cipher: CipherSuite,
     secret: Zeroizing<Vec<u8>>,
@@ -1302,8 +1194,6 @@ impl RecordKey {
         }
     }
 
-    /// `HKDF-Expand-Label(secret, "traffic upd", "", Hash.length)` — RFC
-    /// 8446 §7.2 key update; resets the record sequence.
     pub(crate) fn rekey(&mut self) {
         self.secret = Zeroizing::new(self.cipher.hash().expand_label(
             &self.secret,
@@ -1327,8 +1217,7 @@ impl RecordKey {
         self.seq = 0;
     }
 
-    /// Seal a `key_update_not_requested` response, then rekey — per RFC
-    /// 8446 the responder updates its sending keys after sending.
+    /// RFC 8446: send KeyUpdate response under old key before rekeying.
     pub(crate) fn seal_key_update_response(&mut self) -> Option<Vec<u8>> {
         const KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [24, 0, 0, 1, 0];
         let record = self
@@ -1348,8 +1237,7 @@ impl RecordKey {
         nonce
     }
 
-    /// Current nonce without consuming the sequence (the restls server-auth
-    /// probe opens the first record twice — once masked, once raw).
+    /// Peek without advancing `seq` because the server-auth probe opens record 0 twice (masked then raw).
     fn peek_nonce(&self) -> [u8; 12] {
         let mut nonce = *self.iv;
         let seq = self.seq.to_be_bytes();
@@ -1359,7 +1247,6 @@ impl RecordKey {
         nonce
     }
 
-    /// Seal `body` as one TLS 1.3 record (inner content type appended).
     pub(crate) fn seal(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
         let record_len = plaintext.len() + 1 + 16;
         if record_len > u16::MAX as usize {
@@ -1378,7 +1265,6 @@ impl RecordKey {
         Ok(out)
     }
 
-    /// Open one TLS 1.3 record; returns `(inner_type, plaintext)`.
     pub(crate) fn open(&mut self, header: &[u8; 5], ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
         if ciphertext.len() < 16 {
             return Err(TransportError::Tls("tls13: short ciphertext".into()));
@@ -1459,8 +1345,6 @@ impl CoverCipher for RecordKey {
     }
 
     fn seal(&mut self, body: &[u8]) -> std::io::Result<Vec<u8>> {
-        // Fragment at the TLS plaintext limit — a >64KiB write would
-        // otherwise overflow the record length field.
         let mut out = Vec::new();
         for chunk in body.chunks(wire::MAX_PLAINTEXT) {
             let rec = self
@@ -1472,7 +1356,6 @@ impl CoverCipher for RecordKey {
     }
 
     fn seal_close_notify(&mut self) -> Vec<u8> {
-        // [warning, close_notify] — inner alert type under a data record.
         self.seal(wire::TLS_RECORD_ALERT, &[0x01, 0x00])
             .unwrap_or_default()
     }
@@ -1557,8 +1440,6 @@ fn finished_verify_data(cipher: CipherSuite, secret: &[u8], transcript: &[u8]) -
         .hmac(&finished_key, &cipher.hash().digest(transcript))
 }
 
-// ---- byte helpers --------------------------------------------------------
-
 pub(crate) fn take<'a>(input: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
     let end = pos
         .checked_add(len)
@@ -1595,47 +1476,22 @@ pub(crate) fn put_u24(value: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(&[(value >> 16) as u8, (value >> 8) as u8, value as u8]);
 }
 
-// ---- handshake driver ----------------------------------------------------
-
-/// Post-handshake state produced by [`drive_tls13`] — each protocol
-/// (`restls`, `jls`) wraps it in its own stream type.
 pub(crate) struct Tls13Outcome<S> {
     pub(crate) inner: S,
     pub(crate) server_random: [u8; 32],
-    /// The sealed client-Finished record (restls mixes it into the first
-    /// tagged-record MAC).
+    /// RestLS mixes this into the first tagged-record MAC.
     pub(crate) client_finished: Vec<u8>,
-    /// `Some(authed)` when restls server-auth mask detection ran; `None`
-    /// when `mask_secret` was not supplied (jls authenticates via the
-    /// ServerHello random instead).
     pub(crate) masked_auth: Option<bool>,
-    /// The `check_sh` verdict — `true` means the peer authenticated via
-    /// its hello random and certificate checks were skipped (jls).
-    /// Always `false` for restls, where auth is orthogonal to PKI.
+    /// `true` when `check_sh` authenticated via ServerHello random and skipped PKI (jls).
     pub(crate) random_authed: bool,
     pub(crate) cipher: CipherSuite,
     pub(crate) client_ap_secret: Zeroizing<Vec<u8>>,
     pub(crate) server_ap_secret: Zeroizing<Vec<u8>>,
-    /// Undecoded handshake bytes buffered past the server Finished — a
-    /// record may coalesce post-handshake messages (NST, KeyUpdate) after
-    /// Finished, or end mid-message. Consumers that reassemble post-
-    /// handshake messages (jls) must seed their buffer with this.
+    /// Buffered post-Finished handshake bytes (e.g. NST/KeyUpdate) for jls to consume.
     pub(crate) leftover_handshake: Vec<u8>,
 }
 
-/// Shared record-level TLS 1.3 handshake driver used by restls and jls.
-///
-/// The caller builds the ClientHello (`sent` — `sent.hello` is hashed
-/// into the transcript and must be exactly what is sent; the driver
-/// enforces the RFC 8446 §4.1.3 session-id echo and rejects a suite
-/// outside `sent.ciphers` — both protocol-agnostic), and supplies
-/// `check_sh`, which inspects the parsed ServerHello plus its raw wire
-/// form for the protocol's auth scheme and returns whether the session
-/// is authenticated-by-hello-random — when `true` the certificate chain
-/// and CertificateVerify signature checks are skipped (upstream
-/// `jlsAuthenticated()` semantics: the camouflage cert is a throwaway).
-/// `mask_secret` enables the restls `expectServerAuth` probe on the
-/// first encrypted flight record.
+/// `sent.hello` must match the wire ClientHello hashed into the transcript; `check_sh` returning `true` skips PKI checks (jls).
 pub(crate) async fn drive_tls13<S>(
     mut inner: S,
     cfg: &Tls13Config,
@@ -1647,7 +1503,6 @@ pub(crate) async fn drive_tls13<S>(
 where
     S: Stream,
 {
-    // Chrome-parity compat CCS follows the ClientHello immediately.
     inner
         .write_all(&wrap_plain_record(wire::TLS_RECORD_HANDSHAKE, &sent.hello)?)
         .await?;
@@ -1657,13 +1512,9 @@ where
     let mut transcript = Vec::with_capacity(4096);
     transcript.extend_from_slice(&sent.hello);
 
-    // Stray pre-handshake CCS is legal middlebox noise — count it only
-    // to bound the streak.
     let mut server_ccs = 0u32;
     let server_hello = read_plain_handshake(&mut inner, HS_SERVER_HELLO, &mut server_ccs).await?;
     let parsed = parse_server_hello(&server_hello)?;
-    // RFC 8446 §4.1.3: middlebox-compat mode requires the server to echo
-    // the client's legacy_session_id verbatim.
     if parsed.session_id != sent.session_id {
         return Err(TransportError::Tls(
             "tls13: server did not echo the session_id".into(),
@@ -1720,11 +1571,7 @@ where
         if let (None, Some(secret)) = (authed, mask_secret) {
             let mut full = record.header.to_vec();
             full.extend_from_slice(&record.payload);
-            // Upstream probes the mask on the first encrypted record
-            // whenever the server installed its handshake cipher exactly
-            // once (`numCipherChange` counts cipher installations — not
-            // CCS records). Probe unconditionally: a cover emitting zero
-            // or several compat CCS records must not skip it.
+            // Probe unconditionally on first encrypted record: upstream checks cipher change, not CCS count.
             let (unmasked, _) = wire::unmask_server_auth(&full, secret, &server_random, false);
             let (typ, body) =
                 match server_hs.open(&unmasked[..5].try_into().expect("header"), &unmasked[5..]) {
@@ -1754,8 +1601,7 @@ where
             }
             handshake_buf.extend(body);
         }
-        // A dribbled 16 MiB (u24) message must not grow the reassembly
-        // buffer without bound — the transcript cap alone doesn't reach it.
+        // Bound reassembly buffer directly so a dribbled oversized message cannot bypass the transcript cap.
         if handshake_buf.len() > MAX_PRE_AUTH_TRANSCRIPT_LEN {
             return Err(TransportError::Tls("tls13: server flight too large".into()));
         }
@@ -1799,10 +1645,7 @@ where
     }
 
     if random_authed {
-        // Upstream still *parses* every certificate DER on the
-        // authenticated path (malformed → handshake error) even though
-        // the chain verify and CV signature are skipped — a jls server
-        // presenting garbage certs fails there, so fail here too.
+        // Even when PKI checks are skipped, parse every DER cert to match upstream jls failure behavior.
         for der in &flight.certificates {
             boring::x509::X509::from_der(der)
                 .map_err(|e| TransportError::Tls(format!("tls13: malformed certificate: {e}")))?;
@@ -1812,8 +1655,6 @@ where
         verify_certificate_chain(&cfg.cert, name, &flight.certificates)?;
     }
 
-    // Transcript now runs through the server Finished: derive the
-    // application secrets, then compute and send the client Finished.
     let hash = cipher.hash();
     let flight_hash = hash.digest(&transcript);
     let client_ap_secret =
@@ -1821,9 +1662,7 @@ where
     let server_ap_secret =
         Zeroizing::new(hash.derive_secret(&hs.master_secret, b"s ap traffic", &flight_hash));
 
-    // A CertificateRequest obliges a client Certificate message — empty
-    // since we never carry client certs. It precedes Finished both on the
-    // wire and in the transcript (its hash feeds verify_data).
+    // RFC 8446: empty client Certificate precedes Finished on wire and in transcript.
     if flight.saw_certificate_request {
         let ctx = &flight.cr_context;
         let mut cert_msg = Vec::with_capacity(4 + 4 + ctx.len());
@@ -1831,7 +1670,7 @@ where
         put_u24(1 + ctx.len() + 3, &mut cert_msg);
         cert_msg.push(ctx.len() as u8);
         cert_msg.extend_from_slice(ctx);
-        cert_msg.extend_from_slice(&[0, 0, 0]); // empty certificate_list
+        cert_msg.extend_from_slice(&[0, 0, 0]);
         transcript.extend_from_slice(&cert_msg);
         let sealed = client_hs.seal(wire::TLS_RECORD_HANDSHAKE, &cert_msg)?;
         inner.write_all(&sealed).await?;
@@ -1863,13 +1702,6 @@ where
     })
 }
 
-/// Run the restls TLS 1.3 handshake on `inner` and return the post-handshake
-/// state for [`crate::restls::conn::RestlsStream`].
-///
-/// The first encrypted record decides `authed`: if `unmask_server_auth`
-/// produces a record the negotiated cipher opens, the peer is a restls
-/// server; if the raw record opens instead, it is a plain relay and the
-/// stream degrades to transparent cover TLS (upstream `expectServerAuth`).
 pub(crate) async fn dial<S>(
     inner: S,
     cfg: &Tls13Config,
@@ -1882,13 +1714,7 @@ where
     let client_random: [u8; 32] = rand::random();
     let sent = build_restls_client_hello(cfg, &client_random, &shares, secret)?;
 
-    let out = drive_tls13(inner, cfg, sent, shares, Some(secret), |_, _| {
-        // restls always verifies the cover certificate — auth is
-        // orthogonal to PKI here (the driver's session-id echo check is
-        // the gate, and the masked-record probe carries the restls auth).
-        Ok(false)
-    })
-    .await?;
+    let out = drive_tls13(inner, cfg, sent, shares, Some(secret), |_, _| Ok(false)).await?;
     debug_assert!(!out.random_authed);
 
     Ok(RestlsUpgraded {
@@ -1900,7 +1726,6 @@ where
         cover_write: Some(Box::new(RecordKey::new(out.cipher, &out.client_ap_secret))),
         tls12_gcm: false,
         gcm_ctr_disabled: false,
-        // TLS 1.3 nonces are IV-derived — no explicit slot to rewrite.
         gcm_next_seq: 0,
         cover_hs_pending: out.leftover_handshake,
     })
@@ -1937,9 +1762,6 @@ mod tests {
         assert!(share.agree(&peer[..peer.len() - 1]).is_err());
     }
 
-    /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
-    /// v1.5 schemes — stricter than upstream's default-list check, and
-    /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
     #[test]
     fn cv_schemes_are_offered_minus_v15() {
         for s in TLS13_CV_SCHEMES {
@@ -1977,8 +1799,6 @@ mod tests {
 
     #[test]
     fn verify_signature_binds_scheme_to_key_type_and_empty_name_rejected() {
-        // Generate an RSA leaf cert and verify that claiming an ECDSA scheme
-        // (0x0403) fails closed before BoringSSL runs PKCS#1 v1.5 verification.
         let rsa = boring::rsa::Rsa::generate(2048).unwrap();
         let pkey = boring::pkey::PKey::from_rsa(rsa).unwrap();
         let mut x509 = boring::x509::X509Builder::new().unwrap();
@@ -2003,7 +1823,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Empty server name must fail closed when certificate verification is enabled.
         let err = verify_certificate_chain(&CertPolicy::default(), "", &[der]).unwrap_err();
         assert!(
             err.to_string().contains("missing server name"),
