@@ -965,6 +965,51 @@ fn pinned_chain_decision(
     Err(boring::error::ErrorStack::get())
 }
 
+/// Configures `X509_VERIFY_PARAM` for TLS server-cert verification (shared by pin checks and `restls`/`jls`).
+pub(crate) fn configure_ssl_server_verify_param(
+    param: &mut boring::x509::verify::X509VerifyParamRef,
+    check_name: &str,
+    partial_chain: bool,
+) -> std::result::Result<(), boring::error::ErrorStack> {
+    use boring::x509::verify::{X509CheckFlags, X509VerifyFlags};
+    use foreign_types::ForeignTypeRef;
+
+    let name = unbracket_ip_literal(check_name.trim());
+    if name.is_empty() {
+        return Err(boring::error::ErrorStack::get());
+    }
+    // PARTIAL_CHAIN anchors on non-self-signed intermediates; TRUSTED_FIRST prefers the store copy.
+    let flags = if partial_chain {
+        X509VerifyFlags::PARTIAL_CHAIN | X509VerifyFlags::TRUSTED_FIRST
+    } else {
+        X509VerifyFlags::TRUSTED_FIRST
+    };
+    param.set_flags(flags);
+    // Enforce ssl_server purpose + trust (boring omits safe bindings) so clientAuth-only certs fail.
+    // SAFETY: `param` is a live `X509_VERIFY_PARAM`; writes a scalar field.
+    if unsafe {
+        boring_sys::X509_VERIFY_PARAM_set_purpose(
+            param.as_ptr(),
+            boring_sys::X509_PURPOSE_SSL_SERVER,
+        )
+    } != 1
+    {
+        return Err(boring::error::ErrorStack::get());
+    }
+    // SAFETY: same live `X509_VERIFY_PARAM`; writes a scalar field.
+    if unsafe {
+        boring_sys::X509_VERIFY_PARAM_set_trust(param.as_ptr(), boring_sys::X509_TRUST_SSL_SERVER)
+    } != 1
+    {
+        return Err(boring::error::ErrorStack::get());
+    }
+    param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+    match name.parse::<std::net::IpAddr>() {
+        Ok(ip) => param.set_ip(ip)?,
+        Err(_) => param.set_host(name)?,
+    }
+    Ok(())
+}
 fn verify_leaf_under_pinned_cert(
     chain: &boring::stack::StackRef<boring::x509::X509>,
     pin_idx: usize,
@@ -972,13 +1017,8 @@ fn verify_leaf_under_pinned_cert(
 ) -> std::result::Result<(), boring::error::ErrorStack> {
     use boring::{
         stack::Stack,
-        x509::{
-            store::X509StoreBuilder,
-            verify::{X509CheckFlags, X509VerifyFlags},
-            X509StoreContext,
-        },
+        x509::{store::X509StoreBuilder, X509StoreContext},
     };
-    use foreign_types::ForeignTypeRef;
     let mut store_b = X509StoreBuilder::new()?;
     store_b.add_cert(&chain[pin_idx])?;
     let store = store_b.build();
@@ -988,36 +1028,7 @@ fn verify_leaf_under_pinned_cert(
     }
     let mut ctx = X509StoreContext::new()?;
     let ok = ctx.init(&store, &chain[0], &untrusted, |ctx| {
-        let param = ctx.verify_param_mut();
-        // PARTIAL_CHAIN anchors on non-self-signed intermediates; TRUSTED_FIRST prefers the store copy.
-        param.set_flags(X509VerifyFlags::PARTIAL_CHAIN | X509VerifyFlags::TRUSTED_FIRST);
-        // Enforce ssl_server purpose + trust (boring omits safe bindings) so clientAuth-only certs fail.
-        // SAFETY: `param` is the live `X509_VERIFY_PARAM` owned by this
-        // context; the call only writes a scalar field on it.
-        if unsafe {
-            boring_sys::X509_VERIFY_PARAM_set_purpose(
-                param.as_ptr(),
-                boring_sys::X509_PURPOSE_SSL_SERVER,
-            )
-        } != 1
-        {
-            return Err(boring::error::ErrorStack::get());
-        }
-        // SAFETY: same live `X509_VERIFY_PARAM`, scalar field write.
-        if unsafe {
-            boring_sys::X509_VERIFY_PARAM_set_trust(
-                param.as_ptr(),
-                boring_sys::X509_TRUST_SSL_SERVER,
-            )
-        } != 1
-        {
-            return Err(boring::error::ErrorStack::get());
-        }
-        param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
-        match check_name.parse::<std::net::IpAddr>() {
-            Ok(ip) => param.set_ip(ip)?,
-            Err(_) => param.set_host(check_name)?,
-        }
+        configure_ssl_server_verify_param(ctx.verify_param_mut(), check_name, true)?;
         ctx.verify_cert()
     })?;
     if ok {

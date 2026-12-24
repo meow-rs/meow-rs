@@ -1,31 +1,3 @@
-//! In-process `jls` SIP003 plugin for Shadowsocks (mihomo
-//! `transport/jls` parity — the record-level TLS client and random-field
-//! authentication live in [`meow_transport::jls`]).
-//!
-//! `plugin: jls` with `plugin-opts` keys:
-//!
-//! | opt | meaning | default |
-//! |-----|---------|---------|
-//! | `host` | camouflage server name — TLS SNI | *(required)* |
-//! | `username` | jls user — feeds the auth nonce (`user_iv`) | *(required)* |
-//! | `password` | jls password — feeds the auth key (`user_pwd`) | *(required)* |
-//! | `alpn` | comma-separated ALPN list for the handshake | `h2,http/1.1` |
-//!
-//! `host`/`username`/`password` are non-`omitempty` upstream
-//! (`jlsOption`), so all three are required here.
-//!
-//! Unlike `shadow-tls`/`restls` there is no `skip-cert-verify` option:
-//! jls's authentication *is* the certificate check — when the ServerHello
-//! random opens under the credentials the camouflage certificate is not
-//! PKI-verified (upstream `jlsAuthenticated()` skips it); when it does
-//! not, the full chain and CertificateVerify checks run against `host`
-//! before the connection is rejected.
-//!
-//! The node-level `client-fingerprint` option selects a uTLS ClientHello
-//! profile upstream; this client crafts its own ClientHello, so the
-//! option has no effect here. UDP relay is rejected (upstream jls is
-//! TCP-only).
-
 use meow_common::error::{MeowError, Result};
 use meow_transport::{jls::JlsConfig, Stream};
 use tracing::{debug, warn};
@@ -35,16 +7,11 @@ use crate::transport_to_proxy_err;
 
 const PLUGIN: &str = "jls";
 
-/// Parsed `jls` client options.
 #[derive(Clone)]
 pub struct JlsPluginConfig {
-    /// Camouflage server name — the TLS handshake's SNI.
     pub host: String,
-    /// jls username (`user_iv` in rustls-jls terms).
     pub username: String,
-    /// jls password (`user_pwd`).
     pub password: String,
-    /// ALPN protocol list; defaults to `h2,http/1.1`.
     pub alpn: Vec<String>,
 }
 
@@ -59,12 +26,6 @@ impl std::fmt::Debug for JlsPluginConfig {
     }
 }
 
-/// Parse a flattened SIP003 opts string for `jls`
-/// (`host=cover.example.com;username=…;password=…;alpn=h2,http/1.1`).
-///
-/// `host`, `username` and `password` are required (upstream marks all
-/// three non-`omitempty`). Unknown keys are logged at `warn` level and
-/// ignored.
 pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
     let mut cfg = JlsPluginConfig {
         host: String::new(),
@@ -88,9 +49,6 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
                     .map(str::to_string)
                     .collect();
             }
-            // jls's random authentication *is* the certificate check —
-            // silently swallowing a request to weaken it would lie to the
-            // user (upstream has no such option either).
             "skip-cert-verify" | "skip_cert_verify" => {
                 return Err(MeowError::Config(format!(
                     "{PLUGIN}: 'skip-cert-verify' is not supported — jls \
@@ -101,7 +59,6 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         }
     }
 
-    // Required upstream (`obfs:"…"` non-omitempty fields).
     for (key, val) in [
         ("host", &cfg.host),
         ("username", &cfg.username),
@@ -113,8 +70,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
             )));
         }
     }
-    // `host` feeds the TLS SNI extension verbatim — reject values that
-    // could never be a server name before they reach the wire.
+    // Reject invalid SNI characters before reaching the wire.
     if cfg
         .host
         .chars()
@@ -125,15 +81,11 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
             cfg.host
         )));
     }
-    // Absent `alpn` → upstream default; `alpn=` (explicit empty) is
-    // honored as no-ALPN, matching upstream's `opt.ALPN != nil` check
-    // (and shadow-tls's identical semantics).
+    // Absent `alpn` uses default; explicit empty `alpn=` means no ALPN.
     if !alpn_seen {
         cfg.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
     }
-    // Wire bounds: each id ≤255 B (u8 length prefix) and the encoded list
-    // ≤65535 B (u16) — a pathological config would otherwise fail per-dial
-    // or truncate inside `alpn_ext`.
+    // Validate TLS ALPN wire bounds (1-byte per-id, 2-byte list) at parse time.
     let mut alpn_wire = 0usize;
     for proto in &cfg.alpn {
         if proto.len() > u8::MAX as usize {
@@ -144,7 +96,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         }
         alpn_wire += 1 + proto.len();
     }
-    if alpn_wire > u16::MAX as usize {
+    if alpn_wire > u16::MAX as usize - 2 {
         return Err(MeowError::Config(format!(
             "{PLUGIN}: ALPN list too long ({alpn_wire} bytes)"
         )));
@@ -152,8 +104,6 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
     Ok(cfg)
 }
 
-/// Dial a TCP + jls connection to `server_host:server_port` and return
-/// the TLS stream ready to be wrapped by the SS layer.
 pub async fn dial(
     cfg: &JlsPluginConfig,
     server_host: &str,
@@ -188,18 +138,14 @@ mod tests {
     #[test]
     fn parse_opts_cases() {
         let cases: &[(&str, bool)] = &[
-            // minimal — host, username and password all required
             ("host=cover.example.com;username=u;password=p", true),
             ("host=h;username=u;password=p;alpn=h2,http/1.1", true),
             ("host=h;username=u;password=p;alpn=", true),
-            // missing required opts
-            ("username=u;password=p", false),       // no host
-            ("host=h;password=p", false),           // no username
-            ("host=h;username=u", false),           // no password
-            ("host=h;username=;password=p", false), // empty username
+            ("username=u;password=p", false),
+            ("host=h;password=p", false),
+            ("host=h;username=u", false),
+            ("host=h;username=;password=p", false),
             ("", false),
-            // jls has no skip-cert-verify — the random auth is the cert
-            // check; accepting it would silently lie to the user.
             ("host=h;username=u;password=p;skip-cert-verify=true", false),
             ("host=h;username=u;password=p;skip_cert_verify=false", false),
         ];
@@ -212,8 +158,6 @@ mod tests {
         }
     }
 
-    /// `sip003_opts` lowercases keys — upstream decodes the opts map
-    /// through mapstructure, which matches case-insensitively.
     #[test]
     fn parse_opts_case_insensitive_keys() {
         let cfg = parse_opts("Host=cover.example.com;USERNAME=u;Password=p").unwrap();
