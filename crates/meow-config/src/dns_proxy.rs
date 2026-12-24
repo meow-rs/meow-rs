@@ -78,6 +78,31 @@ impl ProxyAdapter for DnsProxy {
     fn has_configured_dialer(&self) -> bool {
         self.configured_dialer
     }
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        self.target.resolve().and_then(|proxy| proxy.dialer_front())
+    }
+    fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
+        self.target
+            .resolve()
+            .map_or(meow_common::Network::Tcp, |proxy| {
+                proxy.dialer_hop_network(flow)
+            })
+    }
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.target
+            .resolve()
+            .is_some_and(|proxy| proxy.terminal_is_local_resolution(metadata))
+    }
+    fn transparent_dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        self.target
+            .resolve()
+            .and_then(|proxy| proxy.transparent_dialer_front())
+    }
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        self.target
+            .resolve()
+            .and_then(|proxy| proxy.prime_udp_selection_shape(metadata))
+    }
     fn support_udp(&self) -> bool {
         self.target.resolve().is_some_and(|p| p.support_udp())
     }
@@ -249,5 +274,37 @@ mod tests {
             "DNS wrapper formed a registry cycle"
         );
         assert!(proxy.dial_udp(&Metadata::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dns_proxy_forwards_dialer_front_and_terminal_classification() {
+        let config = crate::load_config_from_str(
+            "\
+            proxies:\n\
+            \x20 - {name: front, type: socks5, server: 127.0.0.1, port: 1080, udp: true}\n\
+            \x20 - {name: chained, type: direct, dialer-proxy: front}\n\
+            dns:\n  enable: true\n  use-system-hosts: false\n\
+            \x20 nameserver: ['udp://192.0.2.53:53#chained']\n\
+            rules: ['MATCH,chained']\n",
+        )
+        .await
+        .unwrap();
+        let proxy = config.dns.resolver.main_nameservers()[0].proxy().unwrap();
+        assert!(proxy.has_configured_dialer());
+        assert_eq!(
+            proxy
+                .dialer_front()
+                .map(|p| p.name().to_string())
+                .as_deref(),
+            Some("front")
+        );
+        assert_eq!(
+            proxy
+                .transparent_dialer_front()
+                .map(|p| p.name().to_string())
+                .as_deref(),
+            Some("front")
+        );
+        assert!(proxy.terminal_is_local_resolution(&Metadata::default()));
     }
 }
