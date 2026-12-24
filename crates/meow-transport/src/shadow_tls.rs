@@ -164,17 +164,15 @@ async fn dial_v3(
         }
         Err(ConnectTypedError::Transport(e)) => return Err(e),
         Err(ConnectTypedError::Handshake(e)) => {
-            // Surface OS/OOM io errors verbatim instead of treating them as auth failure.
+            // Surface any transport I/O error verbatim; genuine Finished/AEAD divergence is a BoringSSL SSL error (`as_io_error() == None`).
             if let Some(io_err) = e.as_io_error() {
                 if let Some(errno) = io_err.raw_os_error() {
                     return Err(TransportError::Io(io::Error::from_raw_os_error(errno)));
                 }
-                if io_err.kind() == io::ErrorKind::OutOfMemory {
-                    return Err(TransportError::Io(io::Error::new(
-                        io_err.kind(),
-                        format!("boring TLS handshake: {e}"),
-                    )));
-                }
+                return Err(TransportError::Io(io::Error::new(
+                    io_err.kind(),
+                    format!("boring TLS handshake: {e}"),
+                )));
             }
             let cert_ok = e.ssl().is_some_and(|ssl| {
                 ssl.verify_mode() == SslVerifyMode::NONE
@@ -714,7 +712,9 @@ impl AsyncWrite for HandshakeShim {
             if this.wbuf.len() < total {
                 break;
             }
-            if total > RECORD_HDR
+            // Only patch CH1/CH2 while `server_random` is unset; encrypted TLS 1.2 Finished also starts with 0x16 and may begin with 0x01 (1/256).
+            if v3.server_random.is_none()
+                && total > RECORD_HDR
                 && this.wbuf[0] == RECORD_HANDSHAKE
                 && this.wbuf[RECORD_HDR] == HANDSHAKE_CLIENT_HELLO
             {
@@ -2257,5 +2257,25 @@ mod tests {
         stored.lock().unwrap().take().expect("waker").wake();
         assert_eq!(w_cnt.0.load(Ordering::SeqCst), 1);
         assert_eq!(r_cnt.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn v3_shim_does_not_misidentify_tls12_finished_starting_with_0x01_as_client_hello() {
+        let (c, mut s) = tokio::io::duplex(256);
+        let mut shim = HandshakeShim::new(Box::new(c), 3, b"pw");
+        if let Mode::V3(v3) = &mut shim.mode {
+            v3.server_random = Some([0x22; 32]);
+            v3.authorized = true;
+            v3.client_ccs_sent = true;
+        }
+        // Simulated encrypted TLS 1.2 Finished record (type 0x16) whose first ciphertext byte is 0x01.
+        let mut rec = vec![RECORD_HANDSHAKE, 0x03, 0x03, 0x00, 0x28];
+        rec.push(HANDSHAKE_CLIENT_HELLO);
+        rec.extend_from_slice(&[0xAA; 39]);
+        shim.write_all(&rec).await.unwrap();
+        shim.flush().await.unwrap();
+        let mut got = vec![0u8; rec.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, rec, "encrypted Finished must pass through unmodified");
     }
 }

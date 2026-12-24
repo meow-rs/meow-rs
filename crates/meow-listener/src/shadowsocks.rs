@@ -31,6 +31,9 @@ type ObfsKind = Option<SsObfsMode>;
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// Caps concurrent active-probing drains independently so unauthenticated 1-byte probes cannot starve `max_connections`.
+const MAX_FAILED_HANDSHAKE_DRAINS: usize = 64;
+
 pub struct ShadowsocksListener {
     tunnel: Tunnel,
     listen_addr: SocketAddr,
@@ -385,6 +388,7 @@ impl ShadowsocksListener {
                 inner(t)
             }
         };
+        let drain_sem = Arc::new(Semaphore::new(MAX_FAILED_HANDSHAKE_DRAINS));
         let mut warned_saturated = false;
         let mut accept_backoff = meow_common::ErrorBackoff::new();
         loop {
@@ -413,7 +417,7 @@ impl ShadowsocksListener {
                 }
             }
 
-            let permit = if let Some(sem) = &sem {
+            let mut permit = if let Some(sem) = &sem {
                 let sem = Arc::clone(sem);
                 if sem.available_permits() == 0 && !warned_saturated {
                     warn!(
@@ -457,6 +461,7 @@ impl ShadowsocksListener {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
             let route_override = self.route_override.clone();
+            let drain_sem = Arc::clone(&drain_sem);
             tokio::spawn(async move {
                 match ss {
                     AcceptedStream::Upstream(mut ss) => {
@@ -466,6 +471,8 @@ impl ShadowsocksListener {
                             &name,
                             in_port,
                             route_override.as_ref(),
+                            &mut permit,
+                            &drain_sem,
                         )
                         .await
                         {
@@ -479,6 +486,8 @@ impl ShadowsocksListener {
                             &name,
                             in_port,
                             route_override.as_ref(),
+                            &mut permit,
+                            &drain_sem,
                         )
                         .await
                         {
@@ -577,6 +586,8 @@ async fn handshake_and_build_metadata<S>(
     in_name: &str,
     in_port: u16,
     route_override: Option<&meow_common::InboundRouteOverride>,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    drain_sem: &Arc<Semaphore>,
 ) -> Option<Metadata>
 where
     S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -586,8 +597,12 @@ where
         Ok(Ok(addr)) => addr,
         Ok(Err(e)) => {
             debug!("ss listener handshake from {peer} failed: {e}");
+            // Release main connection permit before draining so unauthenticated probes cannot exhaust `max_connections`.
+            drop(permit.take());
             if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                drain_failed_handshake(ss.raw_tcp_mut(), deadline).await;
+                if let Ok(_drain_permit) = Arc::clone(drain_sem).try_acquire_owned() {
+                    drain_failed_handshake(ss.raw_tcp_mut(), deadline).await;
+                }
             }
             return None;
         }

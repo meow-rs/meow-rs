@@ -1,11 +1,18 @@
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 use std::io;
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
+use std::task::Poll;
+use std::task::{Context, Wake, Waker};
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 pub(crate) const RECORD_HDR: usize = 5;
 
 struct FanoutWake(Waker, Waker);
@@ -22,12 +29,26 @@ impl Wake for FanoutWake {
     }
 }
 
+/// Returns a fan-out waker combining `cx.waker()` and `other` when distinct (`None` if same task or absent).
+pub(crate) fn fanout_waker_for(other: Option<&Waker>, cx: &Context<'_>) -> Option<Waker> {
+    let other = other?;
+    if other.will_wake(cx.waker()) {
+        return None;
+    }
+    Some(Waker::from(Arc::new(FanoutWake(
+        cx.waker().clone(),
+        other.clone(),
+    ))))
+}
+
 /// Preserves a parked write-half waker when `poll_read` opportunistically drains `outbox`.
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 #[derive(Default)]
 pub(crate) struct OutboxWaker {
     parked_write: Option<Waker>,
 }
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 impl OutboxWaker {
     pub(crate) fn park_write(&mut self, cx: &Context<'_>) {
         match &mut self.parked_write {
@@ -80,13 +101,11 @@ impl OutboxWaker {
         if outbox.is_empty() {
             return Poll::Ready(Ok(()));
         }
-        let res = match &self.parked_write {
-            Some(w) if !w.will_wake(cx.waker()) => {
-                let fanout = Waker::from(Arc::new(FanoutWake(cx.waker().clone(), w.clone())));
-                let mut fanout_cx = Context::from_waker(&fanout);
-                poll_drain_outbox(inner, outbox, &mut fanout_cx, label)
-            }
-            _ => poll_drain_outbox(inner, outbox, cx, label),
+        let res = if let Some(fanout) = fanout_waker_for(self.parked_write.as_ref(), cx) {
+            let mut fanout_cx = Context::from_waker(&fanout);
+            poll_drain_outbox(inner, outbox, &mut fanout_cx, label)
+        } else {
+            poll_drain_outbox(inner, outbox, cx, label)
         };
         if matches!(res, Poll::Ready(_)) {
             self.wake_write();
@@ -95,12 +114,14 @@ impl OutboxWaker {
     }
 }
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 pub(crate) struct RecordAssembler {
     pub(crate) rec: Vec<u8>,
     /// Target byte count (`RECORD_HDR`, then `RECORD_HDR + len`); `0` when idle.
     want: usize,
 }
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 impl RecordAssembler {
     pub(crate) fn new() -> Self {
         Self {
@@ -201,6 +222,7 @@ impl RecordAssembler {
     }
 }
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     inner: &mut W,
     outbox: &mut VecDeque<u8>,
@@ -224,6 +246,7 @@ pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     Poll::Ready(Ok(()))
 }
 
+#[cfg(any(feature = "shadow-tls", feature = "restls", feature = "jls"))]
 pub(crate) fn serve_pending(pending: &mut VecDeque<u8>, buf: &mut ReadBuf<'_>) {
     let n = pending.len().min(buf.remaining());
     let (a, b) = pending.as_slices();

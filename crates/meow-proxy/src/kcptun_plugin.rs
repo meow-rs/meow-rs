@@ -285,6 +285,45 @@ impl KcptunClient {
     }
 
     async fn dial(&self) -> Result<Arc<smux::Session>> {
+        // When behind a `dialer-proxy` with a hostname target, delegate name resolution to the front proxy.
+        if self.dialer.is_proxy() && self.server.parse::<IpAddr>().is_err() {
+            let target = crate::dialer::UdpTarget::named(&self.server, self.port);
+            let res = crate::dialer::dial_udp_with_name_fallback(
+                self.dialer.as_ref(),
+                target,
+                false,
+                false,
+                "kcptun udp",
+                || async { self.resolve().await },
+            )
+            .await;
+            let (conn, bound, _) = match res {
+                Ok(v) => v,
+                Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => return Err(e),
+                Err(crate::dialer::UdpNameFallbackError::NoCandidates) => {
+                    return Err(MeowError::Proxy("kcptun: no server address".into()));
+                }
+                Err(crate::dialer::UdpNameFallbackError::Dial { target, error }) => {
+                    if error.kind() == std::io::ErrorKind::Unsupported {
+                        return Err(MeowError::NotSupported(format!(
+                            "kcptun: udp endpoint for {target}: {error}"
+                        )));
+                    }
+                    return Err(MeowError::io_with(
+                        &format!("kcptun: udp endpoint for {target}"),
+                        error,
+                    ));
+                }
+            };
+            let socket: Box<dyn meow_transport::kcptun::SocketIo> =
+                Box::new(crate::dialer::PacketConnSocket::new_source_filtered(
+                    conn,
+                    bound.write_dst(),
+                    bound,
+                ));
+            return self.start_session(socket);
+        }
+
         let candidates = self.resolve().await?;
         let mut last_err: Option<MeowError> = None;
         for remote in candidates {
