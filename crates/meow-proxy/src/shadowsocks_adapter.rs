@@ -435,15 +435,15 @@ impl ShadowsocksAdapter {
 }
 
 impl SsCore {
-    fn ss_conn_with_write_bytes<T>(
+    // Erase transport type to `Box<dyn Stream>` so `SsConn`/`ProxyClientStream` monomorphizes once.
+    fn ss_conn_with_write_bytes(
         &self,
-        transport: T,
+        transport: Box<dyn meow_transport::Stream>,
         addr: Address,
-        wb_view: Option<crate::shadowsocks_fast::InnerWriteBytesView<T>>,
-    ) -> Box<dyn ProxyConn>
-    where
-        T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-    {
+        wb_view: Option<
+            crate::shadowsocks_fast::InnerWriteBytesView<Box<dyn meow_transport::Stream>>,
+        >,
+    ) -> Box<dyn ProxyConn> {
         let method = self.server_config.method();
         if crate::shadowsocks_fast::is_aead_v1(method) {
             let mut salt = vec![0u8; method.salt_len()];
@@ -471,10 +471,11 @@ impl SsCore {
         ))
     }
 
-    fn ss_conn<T>(&self, transport: T, addr: Address) -> Box<dyn ProxyConn>
-    where
-        T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-    {
+    fn ss_conn(
+        &self,
+        transport: Box<dyn meow_transport::Stream>,
+        addr: Address,
+    ) -> Box<dyn ProxyConn> {
         self.ss_conn_with_write_bytes(transport, addr, None)
     }
 
@@ -492,7 +493,7 @@ impl SsCore {
                     BuiltinObfs::Http { host } => {
                         let wrapped = HttpObfs::new(tcp, host, self.port)
                             .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                        let mut stream = self.ss_conn(wrapped, addr);
+                        let mut stream = self.ss_conn(Box::new(wrapped), addr);
                         use tokio::io::AsyncWriteExt;
                         // Flush the SS header as the fake HTTP body at dial time so `FirstFlight` records only the client's payload for redial.
                         let _ = stream.write(&[]).await?;
@@ -502,7 +503,7 @@ impl SsCore {
                     BuiltinObfs::Tls { server } => {
                         let wrapped = TlsObfs::new(tcp, server)
                             .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                        Ok(self.ss_conn(wrapped, addr))
+                        Ok(self.ss_conn(Box::new(wrapped), addr))
                     }
                 }
             }
@@ -605,7 +606,7 @@ impl SsCore {
                 }
                 .map_err(|e| MeowError::io_with("ss plugin tcp connect", e))?;
                 let _ = tcp.set_nodelay(true);
-                Ok(self.ss_conn(tcp, addr))
+                Ok(self.ss_conn(Box::new(tcp), addr))
             }
         }
     }
@@ -628,12 +629,12 @@ impl SsCore {
                 BuiltinObfs::Http { host } => {
                     let wrapped = HttpObfs::new(stream, host, self.port)
                         .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                    Ok(self.ss_conn(wrapped, addr))
+                    Ok(self.ss_conn(Box::new(wrapped), addr))
                 }
                 BuiltinObfs::Tls { server } => {
                     let wrapped = TlsObfs::new(stream, server)
                         .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                    Ok(self.ss_conn(wrapped, addr))
+                    Ok(self.ss_conn(Box::new(wrapped), addr))
                 }
             },
             #[cfg(feature = "ss-v2ray-plugin")]
