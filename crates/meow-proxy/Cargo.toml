@@ -27,7 +27,7 @@ ss = ["dep:shadowsocks"]
 # in. `gost-plugin` also pulls `mux` because its `mux:` option defaults
 # to true.
 ss-obfs = ["ss", "meow-transport/simple-obfs"]
-ss-v2ray-plugin = ["ss"]
+ss-v2ray-plugin = ["ss", "dep:hex"]
 shadow-tls = ["ss", "dep:hex", "meow-transport/shadow-tls"]
 restls = ["ss", "dep:hex", "meow-transport/restls"]
 jls = ["ss", "meow-transport/jls"]

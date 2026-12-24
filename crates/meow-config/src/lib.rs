@@ -1026,13 +1026,26 @@ pub(crate) fn decode_padded_short_id(s: &str) -> Result<[u8; 8], String> {
 /// `udp` defaults to `true` (matching upstream `ShadowSocksOption{UDP: true}`).
 /// `simple_obfs` enables the SIP004 HTTP/TLS obfuscation wrapper; the server
 /// codec lives in `meow_transport::simple_obfs::server`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`Debug`] is hand-rolled so `password` never lands in logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsListenerConfig {
     pub cipher: String,
     pub password: String,
     #[serde(default = "default_ss_udp")]
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsConfig>,
+}
+
+impl std::fmt::Debug for SsListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsListenerConfig")
+            .field("cipher", &self.cipher)
+            .field("password", &"[REDACTED]")
+            .field("udp", &self.udp)
+            .field("simple_obfs", &self.simple_obfs)
+            .finish()
+    }
 }
 
 fn default_ss_udp() -> bool {
@@ -7022,10 +7035,10 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
     })?;
 
     let simple_obfs = match raw_l.simple_obfs.as_ref() {
-        Some(o) if o.enable => {
-            let mode = o.mode.as_deref().unwrap_or("");
+        Some(o) if o.enable == Some(true) => {
+            let mode = o.mode.as_deref().unwrap_or("").trim().to_ascii_lowercase();
             Some(SimpleObfsConfig {
-                mode: match mode {
+                mode: match mode.as_str() {
                     "http" => ObfsMode::Http,
                     "tls" => ObfsMode::Tls,
                     other => anyhow::bail!(
@@ -7034,6 +7047,14 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
                     ),
                 },
             })
+        }
+        Some(o) if o.enable.is_none() && o.mode.is_some() => {
+            warn!(
+                "listeners[{}].simple-obfs: `mode` is set without `enable: true`, \
+                 obfs stays disabled; set `enable: true` to activate it",
+                raw_l.name
+            );
+            None
         }
         _ => None,
     };
@@ -10030,6 +10051,12 @@ fn build_named_listeners(
                 ("udp", raw_l.udp.is_some()),
                 ("cipher", raw_l.cipher.is_some()),
                 ("password", raw_l.password.is_some()),
+                ("simple-obfs", raw_l.simple_obfs.is_some()),
+                ("shadow-tls", raw_l.shadow_tls.is_some()),
+                ("res-tls", raw_l.res_tls.is_some()),
+                ("jls-config", raw_l.jls_config.is_some()),
+                ("kcp-tun", raw_l.kcp_tun.is_some()),
+                ("mux-option", raw_l.mux_option.is_some()),
                 ("private-key", raw_l.private_key.is_some()),
                 ("peers", raw_l.peers.is_some()),
                 // No inbound socket exists to mark — the ingress
@@ -10120,6 +10147,38 @@ fn build_named_listeners(
                  remove it to suppress this warning",
                 raw_l.name
             );
+        }
+        // Shadowsocks-only / opaque upstream SS listener keys set on generic
+        // socket listener types (`mixed`, `http`, `socks5`, `tproxy`) would
+        // otherwise drop silently (`redir`, `wireguard`, `anytls`, `vless`
+        // diagnose them in their own builders).
+        if !is_redir
+            && matches!(
+                spec,
+                ListenerSpec::Mixed
+                    | ListenerSpec::Http
+                    | ListenerSpec::Socks5
+                    | ListenerSpec::TProxy { .. }
+            )
+        {
+            for (key, set) in [
+                ("cipher", raw_l.cipher.is_some()),
+                ("password", raw_l.password.is_some()),
+                ("simple-obfs", raw_l.simple_obfs.is_some()),
+                ("shadow-tls", raw_l.shadow_tls.is_some()),
+                ("res-tls", raw_l.res_tls.is_some()),
+                ("jls-config", raw_l.jls_config.is_some()),
+                ("kcp-tun", raw_l.kcp_tun.is_some()),
+                ("mux-option", raw_l.mux_option.is_some()),
+            ] {
+                if set {
+                    warn!(
+                        "listeners[{}].{key}: only meaningful on `type: shadowsocks`, ignored; \
+                         remove it to suppress this warning",
+                        raw_l.name
+                    );
+                }
+            }
         }
         match (&spec, raw_l.udp_timeout) {
             // `wireguard` consumes `udp-timeout` itself (inner-UDP flow

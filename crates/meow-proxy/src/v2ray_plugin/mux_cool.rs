@@ -163,6 +163,12 @@ pub(super) struct MuxCoolStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     write: WriteState,
+    /// Waker of a write-side poll parked waiting for `write_buf` to drain;
+    /// preserved via fan-out when `poll_read` drives an opportunistic drain.
+    parked_write_waker: Option<std::task::Waker>,
+    /// Write error encountered during a read-driven opportunistic drain so
+    /// write-then-read callers do not hang silently.
+    pending_write_err: Option<io::Error>,
     read: ReadState,
     /// The frame header read so far, `header_need` bytes wanted: 2 until the
     /// metadata length is known, then the metadata, then the data length
@@ -179,6 +185,8 @@ impl<S> MuxCoolStream<S> {
             write_buf: Vec::new(),
             write_pos: 0,
             write: WriteState::Idle,
+            parked_write_waker: None,
+            pending_write_err: None,
             read: ReadState::Header,
             header: [0; HEADER_CAP],
             header_len: 0,
@@ -208,6 +216,63 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MuxCoolStream<S> {
         self.write_buf.clear();
         self.write_pos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    fn poll_drain_write_side(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(e) = self.pending_write_err.take() {
+            return Poll::Ready(Err(e));
+        }
+        match self.poll_drain(cx) {
+            Poll::Ready(res) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    if !w.will_wake(cx.waker()) {
+                        w.wake();
+                    }
+                }
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                self.parked_write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn drive_drain_from_read(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        if self.write_pos >= self.write_buf.len() {
+            return None;
+        }
+        let res = if let Some(fanout) =
+            crate::shadowsocks_fast::fanout_waker_for(self.parked_write_waker.as_ref(), cx)
+        {
+            let mut fanout_cx = Context::from_waker(&fanout);
+            self.poll_drain(&mut fanout_cx)
+        } else {
+            self.poll_drain(cx)
+        };
+        match res {
+            Poll::Ready(Ok(())) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    w.wake();
+                }
+                None
+            }
+            Poll::Ready(Err(e)) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    if self.pending_write_err.is_none() {
+                        self.pending_write_err = Some(e);
+                    }
+                    w.wake();
+                    None
+                } else {
+                    if self.pending_write_err.is_none() {
+                        self.pending_write_err = Some(io::Error::new(e.kind(), e.to_string()));
+                    }
+                    Some(e)
+                }
+            }
+            Poll::Pending => None,
+        }
     }
 
     /// Read until `header[..header_need]` is filled. `Ok(false)` is EOF
@@ -292,10 +357,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MuxCoolStream<S> {
         let this = self.get_mut();
         // A frame left queued by a busy WebSocket must not wait for the next
         // write: a caller that sent its request and now only reads would
-        // wait forever. A write error shows on the next write or flush.
-        if this.write_pos < this.write_buf.len() {
-            let _ = this.poll_drain(cx);
-        }
+        // wait forever. Preserve any parked writer's waker via fan-out and
+        // surface unowned drain errors so write-then-read callers do not stall.
+        let mut unowned_write_err = this.drive_drain_from_read(cx);
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -316,8 +380,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MuxCoolStream<S> {
                     let limit = remaining.min(buf.remaining());
                     let n = {
                         let mut data = ReadBuf::new(buf.initialize_unfilled_to(limit));
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut data))?;
-                        data.filled().len()
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut data) {
+                            Poll::Ready(Ok(())) => data.filled().len(),
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => {
+                                if let Some(e) = unowned_write_err.take() {
+                                    return Poll::Ready(Err(e));
+                                }
+                                return Poll::Pending;
+                            }
+                        }
                     };
                     if n == 0 {
                         return fail(
@@ -366,9 +438,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MuxCoolStream<S> {
                     };
                 }
                 ReadState::Header => {
-                    if !ready!(this.poll_header(cx))? {
-                        this.read = ReadState::Eof;
-                        return Poll::Ready(Ok(()));
+                    match this.poll_header(cx) {
+                        Poll::Ready(Ok(false)) => {
+                            this.read = ReadState::Eof;
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Ready(Ok(true)) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {
+                            if let Some(e) = unowned_write_err.take() {
+                                return Poll::Ready(Err(e));
+                            }
+                            return Poll::Pending;
+                        }
                     }
                     let meta_len =
                         usize::from(u16::from_be_bytes([this.header[0], this.header[1]]));
@@ -419,7 +501,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MuxCoolStream<S> {
                 )));
             }
         };
-        ready!(this.poll_drain(cx))?;
+        ready!(this.poll_drain_write_side(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -432,7 +514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MuxCoolStream<S> {
         this.write = WriteState::Open;
         // Hand the frame on now. If the WebSocket is busy it stays queued
         // for the next write, flush or read, which drain it first.
-        if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+        if let Poll::Ready(Err(e)) = this.poll_drain_write_side(cx) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
@@ -440,7 +522,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MuxCoolStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
+        ready!(this.poll_drain_write_side(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -451,12 +533,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MuxCoolStream<S> {
                 WriteState::Idle => this.write = WriteState::Unopened,
                 WriteState::Unopened => return Pin::new(&mut this.inner).poll_shutdown(cx),
                 WriteState::Open => {
-                    ready!(this.poll_drain(cx))?;
+                    ready!(this.poll_drain_write_side(cx))?;
                     this.write_buf.extend_from_slice(&END_FRAME);
                     this.write = WriteState::Ending;
                 }
                 WriteState::Ending => {
-                    ready!(this.poll_drain(cx))?;
+                    ready!(this.poll_drain_write_side(cx))?;
                     ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
                     this.write = WriteState::Ended;
                 }
@@ -882,5 +964,109 @@ mod tests {
         let wire = frame(SESSION_ID, 0x05, 0, None);
         let err = read_all(Mock::reading([wire])).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn poll_read_drain_preserves_parked_write_waker_and_propagates_write_error() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct StallThenErr {
+            fail_write: bool,
+            stored_write_waker: Option<Waker>,
+        }
+        impl AsyncRead for StallThenErr {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for StallThenErr {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_write {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom")));
+                }
+                self.stored_write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut stream = MuxCoolStream::new(StallThenErr {
+            fail_write: false,
+            stored_write_waker: None,
+        });
+        let write_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+        let read_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+        let write_waker = Waker::from(Arc::clone(&write_cnt));
+        let read_waker = Waker::from(Arc::clone(&read_cnt));
+
+        // 1. Writer queues a frame and parks on flush backpressure.
+        let mut wcx = Context::from_waker(&write_waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut wcx, b"hi"),
+            Poll::Ready(Ok(2))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut wcx),
+            Poll::Pending
+        ));
+
+        // 2. Reader polls and drives the drain: inner socket's stored waker must
+        //    fan out to BOTH reader and writer when fired.
+        let mut rcx = Context::from_waker(&read_waker);
+        let mut rbuf_mem = [0u8; 8];
+        let mut rbuf = ReadBuf::new(&mut rbuf_mem);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut rcx, &mut rbuf),
+            Poll::Pending
+        ));
+        stream
+            .inner
+            .stored_write_waker
+            .take()
+            .expect("waker stored")
+            .wake();
+        assert_eq!(write_cnt.0.load(Ordering::SeqCst), 1);
+        assert_eq!(read_cnt.0.load(Ordering::SeqCst), 1);
+
+        // 3. When the read-driven drain hits a write error, it wakes the parked
+        //    writer and surfaces the error on the next write/flush poll.
+        stream.inner.fail_write = true;
+        let mut rbuf2 = ReadBuf::new(&mut rbuf_mem);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut rcx, &mut rbuf2),
+            Poll::Pending
+        ));
+        assert_eq!(write_cnt.0.load(Ordering::SeqCst), 2);
+        match Pin::new(&mut stream).poll_flush(&mut wcx) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("expected BrokenPipe, got {other:?}"),
+        }
     }
 }

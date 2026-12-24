@@ -1523,6 +1523,17 @@ impl ProxyProvider {
                 );
                 continue;
             }
+            if is_remote_http && proxy_parser::node_has_plugin_cert_path(raw_map) {
+                let label = if raw_name.is_empty() { "?" } else { raw_name };
+                warn!(
+                    provider = %self.name,
+                    "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
+                    self.name,
+                    idx,
+                    label
+                );
+                continue;
+            }
 
             // mihomo applies `override:` after the name filters and before
             // parsing (`provider.go`: filter, then `OverrideSchema.Apply`,
@@ -1557,6 +1568,20 @@ impl ProxyProvider {
                     idx,
                     label,
                     plugin
+                );
+                continue;
+            }
+            if is_remote_http
+                && overridden.is_some()
+                && proxy_parser::node_has_plugin_cert_path(node_map)
+            {
+                let label = if node_name.is_empty() { "?" } else { node_name };
+                warn!(
+                    provider = %self.name,
+                    "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
+                    self.name,
+                    idx,
+                    label
                 );
                 continue;
             }

@@ -47,7 +47,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 use tracing::debug;
-#[cfg(any(feature = "restls", feature = "jls", feature = "ech-tls-tunnel"))]
+#[cfg(any(feature = "restls", feature = "jls"))]
 use tracing::warn;
 
 /// Built-in (native, no external process) simple-obfs configuration.
@@ -89,7 +89,11 @@ enum PluginKind {
     #[cfg(feature = "ss-obfs")]
     Obfs(BuiltinObfs),
     #[cfg(feature = "ss-v2ray-plugin")]
-    V2ray(V2rayPluginConfig, Option<TlsLayer>),
+    V2ray(
+        V2rayPluginConfig,
+        Option<TlsLayer>,
+        meow_transport::ws::WsLayer,
+    ),
     /// Native gost-plugin websocket (+ optional TLS and smux) transport.
     /// `WsLayer` is built at construction so a malformed headers/path
     /// config fails once at startup, not per dial. The TLS layer is a
@@ -118,7 +122,7 @@ enum PluginKind {
     #[cfg(feature = "kcptun")]
     Kcptun(Arc<kcptun_plugin::KcptunClient>),
     #[cfg(feature = "ech-tls-tunnel")]
-    EchTlsTunnel(EchTlsTunnelConfig, TlsLayer),
+    EchTlsTunnel(EchTlsTunnelConfig, TlsLayer, meow_transport::ws::WsLayer),
 }
 
 impl PluginKind {
@@ -223,7 +227,8 @@ impl ShadowsocksAdapter {
         // cover handshake; restls/jls warn-and-ignore) — under an `ss`-only
         // build every consumer is cfg'd out, so pin the binding.
         let _ = client_fingerprint;
-        let cipher_kind = cipher
+        let normalized_cipher = normalize_ss_cipher(cipher);
+        let cipher_kind = normalized_cipher
             .parse::<CipherKind>()
             .map_err(|_| MeowError::Config("unknown cipher".to_string()))?;
         let mut server_config =
@@ -236,40 +241,45 @@ impl ShadowsocksAdapter {
         let context = Context::new_shared(ServerType::Local);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
-        let plugin = match plugin_name.filter(|name| !name.is_empty()) {
+        let normalized_plugin = plugin_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| (name, name.to_ascii_lowercase()));
+        let plugin = match normalized_plugin
+            .as_ref()
+            .map(|(orig, lower)| (*orig, lower.as_str()))
+        {
             #[cfg(feature = "ss-obfs")]
-            Some(p) if is_builtin_obfs_plugin(p) => {
+            Some((_, p)) if is_builtin_obfs_plugin(p) => {
                 let cfg = parse_obfs_opts(plugin_opts, server)?;
                 debug!("SS '{}' using built-in simple-obfs ({:?})", name, cfg);
                 PluginKind::Obfs(cfg)
             }
             #[cfg(feature = "ss-v2ray-plugin")]
-            Some("v2ray-plugin") => {
-                let mut cfg = v2ray_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                if cfg.host.is_empty() {
-                    cfg.host = server.to_string();
-                }
+            Some((_, "v2ray-plugin")) => {
+                let cfg = v2ray_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in v2ray-plugin: tls={} host={} path={} mux={}",
                     name, cfg.tls, cfg.host, cfg.path, cfg.mux
                 );
-                let tls = v2ray_plugin::build_tls_layer(&cfg)?;
-                PluginKind::V2ray(cfg, tls)
+                let tls = v2ray_plugin::build_tls_layer(&cfg, server, client_fingerprint)?;
+                let ws = v2ray_plugin::build_ws_layer(&cfg, server)?;
+                PluginKind::V2ray(cfg, tls, ws)
             }
             #[cfg(feature = "gost-plugin")]
-            Some("gost-plugin") => {
+            Some((_, "gost-plugin")) => {
                 let cfg = gost_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in gost-plugin: tls={} host={} path={} mux={}",
                     name, cfg.tls, cfg.host, cfg.path, cfg.mux
                 );
-                let tls = gost_plugin::build_tls_layer(&cfg)?;
+                let tls = gost_plugin::build_tls_layer(&cfg, client_fingerprint)?;
                 let ws = gost_plugin::build_ws_layer(&cfg)?;
                 PluginKind::Gost(cfg, tls, ws)
             }
 
             #[cfg(feature = "shadow-tls")]
-            Some("shadow-tls") => {
+            Some((_, "shadow-tls")) => {
                 let cfg = shadow_tls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in shadow-tls: host={} version={} alpn={:?}",
@@ -280,7 +290,7 @@ impl ShadowsocksAdapter {
             }
 
             #[cfg(feature = "restls")]
-            Some("restls") => {
+            Some((_, "restls")) => {
                 let cfg = restls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in restls: host={} version-hint={}",
@@ -295,7 +305,7 @@ impl ShadowsocksAdapter {
             }
 
             #[cfg(feature = "jls")]
-            Some("jls") => {
+            Some((_, "jls")) => {
                 let cfg = jls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in jls: host={} username={}",
@@ -310,7 +320,7 @@ impl ShadowsocksAdapter {
             }
 
             #[cfg(feature = "kcptun")]
-            Some("kcptun") => {
+            Some((_, "kcptun")) => {
                 let cfg = kcptun_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in kcptun: crypt={} mode={} conn={} nocomp={}",
@@ -325,7 +335,7 @@ impl ShadowsocksAdapter {
             }
 
             #[cfg(feature = "ech-tls-tunnel")]
-            Some("ech-tls-tunnel") => {
+            Some((_, "ech-tls-tunnel")) => {
                 let cfg = ech_tls_tunnel::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
                     "SS '{}' using built-in ech-tls-tunnel: sni={} path={} ech_config_len={}",
@@ -334,16 +344,12 @@ impl ShadowsocksAdapter {
                     cfg.path,
                     cfg.ech_config.len()
                 );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
-                if client_fingerprint.is_some() {
-                    warn!("SS '{name}': client-fingerprint has no effect on ech-tls-tunnel");
-                }
-                let tls = ech_tls_tunnel::build_tls_layer(&cfg)?;
-                PluginKind::EchTlsTunnel(cfg, tls)
+                let tls = ech_tls_tunnel::build_tls_layer(&cfg, client_fingerprint)?;
+                let ws = ech_tls_tunnel::build_ws_layer(&cfg)?;
+                PluginKind::EchTlsTunnel(cfg, tls, ws)
             }
 
-            Some(pname) => {
+            Some((pname, _)) => {
                 if let Some(feature) = missing_plugin_feature(pname) {
                     return Err(MeowError::Config(format!(
                         "plugin '{pname}' is not compiled into this build; rebuild with `--features {feature}`"
@@ -594,10 +600,11 @@ impl SsCore {
                 }
             }
             #[cfg(feature = "ss-v2ray-plugin")]
-            PluginKind::V2ray(cfg, tls) => {
+            PluginKind::V2ray(cfg, tls, ws) => {
                 let transport = v2ray_plugin::dial(
                     cfg,
                     tls.as_ref(),
+                    ws,
                     &self.server,
                     self.port,
                     &*self.dialer,
@@ -654,10 +661,11 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "ech-tls-tunnel")]
-            PluginKind::EchTlsTunnel(cfg, tls) => {
+            PluginKind::EchTlsTunnel(cfg, tls, ws) => {
                 let transport = ech_tls_tunnel::dial(
                     cfg,
                     tls,
+                    ws,
                     &self.server,
                     self.port,
                     &*self.dialer,
@@ -735,10 +743,11 @@ impl SsCore {
                 }
             },
             #[cfg(feature = "ss-v2ray-plugin")]
-            PluginKind::V2ray(cfg, tls) => {
+            PluginKind::V2ray(cfg, tls, ws) => {
                 let transport = v2ray_plugin::handshake_over(
                     cfg,
                     tls.as_ref(),
+                    ws,
                     &self.server,
                     self.port,
                     stream,
@@ -747,23 +756,24 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "ech-tls-tunnel")]
-            PluginKind::EchTlsTunnel(cfg, tls) => {
+            PluginKind::EchTlsTunnel(cfg, tls, ws) => {
                 let transport =
-                    ech_tls_tunnel::handshake_over(cfg, tls, &self.server, self.port, stream)
+                    ech_tls_tunnel::handshake_over(cfg, tls, ws, &self.server, self.port, stream)
                         .await?;
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "gost-plugin")]
-            PluginKind::Gost(..) => {
-                // gost (ws+tls+smux) could terminate on a relay-supplied
-                // stream once it grows a `handshake_over` split — its `dial`
-                // currently owns the TCP dial itself. Until then, fail
-                // loudly rather than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: gost-plugin transport does not yet support \
-                     terminating on a relay-supplied stream"
-                        .into(),
-                ))
+            PluginKind::Gost(cfg, tls, ws) => {
+                let transport = gost_plugin::handshake_over(
+                    cfg,
+                    tls.as_ref(),
+                    ws,
+                    &self.server,
+                    self.port,
+                    stream,
+                )
+                .await?;
+                Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "shadow-tls")]
             PluginKind::ShadowTls(..) => {
@@ -875,39 +885,47 @@ fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
     (mode, filtered)
 }
 
+/// Normalize a Shadowsocks cipher name (trim + ASCII-lowercase + mihomo
+/// aliases `dummy` → `none` and `chacha20-poly1305` → `chacha20-ietf-poly1305`).
+/// Shared by both the outbound adapter and the inbound SS listener.
+pub fn normalize_ss_cipher(cipher: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = cipher.trim();
+    let lower = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    match lower.as_ref() {
+        "dummy" => std::borrow::Cow::Borrowed("none"),
+        "chacha20-poly1305" => std::borrow::Cow::Borrowed("chacha20-ietf-poly1305"),
+        _ => lower,
+    }
+}
+
 /// Returns true if the given plugin name selects the built-in simple-obfs.
 /// Accepts both `obfs` (Go mihomo's short name) and `simple-obfs` (the
-/// original SIP003 binary name some users still write).
+/// original SIP003 binary name some users still write), case-insensitively.
 pub fn is_builtin_obfs_plugin(name: &str) -> bool {
-    matches!(name, "obfs" | "simple-obfs")
+    let name = name.trim();
+    name.eq_ignore_ascii_case("obfs") || name.eq_ignore_ascii_case("simple-obfs")
 }
 
 /// Whether `name` resolves to an in-process plugin — anything else is
-/// spawned as an external SIP003 subprocess.  All built-in names stay
-/// listed unconditionally, even when their feature is compiled out: they
-/// remain *reserved* names that must never reach the external
-/// `Plugin::start` path — `ShadowsocksAdapter::new` reports
-/// "not compiled into this build" for them instead.
-/// `obfs-local` is deliberately *not* listed: it is the SIP003 binary
-/// name, which keeps its external-subprocess spawn wherever `ss-obfs`
-/// is compiled in and hard-errors naming the feature when it is not
-/// (see `FEATURE_GATED_PLUGINS`).
-/// Must stay in sync with the dispatch match in `ShadowsocksAdapter::new`
-/// (single source of truth for `meow-config`'s dialer-injection and
-/// external-plugin gates, which cannot see the feature-gated arms
-/// directly).
+/// spawned as an external SIP003 subprocess.
 pub fn is_builtin_sip003_plugin(name: &str) -> bool {
+    let name = name.trim();
     is_builtin_obfs_plugin(name)
-        || matches!(
-            name,
-            "v2ray-plugin"
-                | "gost-plugin"
-                | "shadow-tls"
-                | "restls"
-                | "jls"
-                | "kcptun"
-                | "ech-tls-tunnel"
-        )
+        || [
+            "v2ray-plugin",
+            "gost-plugin",
+            "shadow-tls",
+            "restls",
+            "jls",
+            "kcptun",
+            "ech-tls-tunnel",
+        ]
+        .iter()
+        .any(|p| name.eq_ignore_ascii_case(p))
 }
 
 /// Every reserved SIP003 name whose transport sits behind an opt-in cargo
@@ -980,9 +998,10 @@ pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError
 /// `select` group or explicit reference slide that traffic to a sibling or
 /// DIRECT; liveness-checked groups still skip the dead entry.
 pub fn missing_plugin_feature(name: &str) -> Option<&'static str> {
+    let name = name.trim();
     FEATURE_GATED_PLUGINS
         .iter()
-        .find(|(reserved, _, compiled)| *reserved == name && !compiled)
+        .find(|(reserved, _, compiled)| reserved.eq_ignore_ascii_case(name) && !compiled)
         .map(|(_, feature, _)| *feature)
 }
 
@@ -2296,13 +2315,16 @@ impl ProxyAdapter for ShadowsocksAdapter {
         &self.health
     }
 
-    /// Only shadow-tls's cover handshake consumes the node's
-    /// `client-fingerprint` (issue #974); the other plugins shape or skip
-    /// the ClientHello their own way.
     fn client_fingerprint(&self) -> Option<&str> {
         match &self.core.plugin {
             #[cfg(feature = "shadow-tls")]
             PluginKind::ShadowTls(_, tls) => tls.fingerprint(),
+            #[cfg(feature = "ss-v2ray-plugin")]
+            PluginKind::V2ray(_, Some(tls), _) => tls.fingerprint(),
+            #[cfg(feature = "gost-plugin")]
+            PluginKind::Gost(_, Some(tls), _) => tls.fingerprint(),
+            #[cfg(feature = "ech-tls-tunnel")]
+            PluginKind::EchTlsTunnel(_, tls, _) => tls.fingerprint(),
             _ => None,
         }
     }
@@ -3457,10 +3479,23 @@ mod tests {
     fn test_is_builtin_obfs_plugin_accepts_aliases() {
         assert!(is_builtin_obfs_plugin("obfs"));
         assert!(is_builtin_obfs_plugin("simple-obfs"));
+        assert!(is_builtin_obfs_plugin("OBFS"));
+        assert!(is_builtin_obfs_plugin("  Simple-Obfs  "));
         assert!(!is_builtin_obfs_plugin("v2ray-plugin"));
         assert!(!is_builtin_obfs_plugin("gost-plugin"));
-        assert!(!is_builtin_obfs_plugin("OBFS"));
         assert!(!is_builtin_obfs_plugin(""));
+        assert!(!is_builtin_obfs_plugin("   "));
+    }
+
+    #[test]
+    fn normalize_ss_cipher_maps_aliases_and_lowercases() {
+        assert_eq!(normalize_ss_cipher("  AES-256-GCM "), "aes-256-gcm");
+        assert_eq!(normalize_ss_cipher("dummy"), "none");
+        assert_eq!(normalize_ss_cipher("DUMMY"), "none");
+        assert_eq!(
+            normalize_ss_cipher("ChaCha20-Poly1305"),
+            "chacha20-ietf-poly1305"
+        );
     }
 
     #[cfg(feature = "ss-obfs")]

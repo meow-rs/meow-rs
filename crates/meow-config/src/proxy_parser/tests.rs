@@ -1296,19 +1296,74 @@ fn test_serialize_plugin_opts_nested_maps() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_token_smuggling_guard() {
-    // A `;`/`=`/`:` inside a serialized name or value would split into
-    // extra SIP003 tokens — entries containing them are dropped.
+    // `;`/`=`/`:` inside key/header names are still dropped, whereas `;` inside
+    // values is SIP003-escaped (`\;`) so passwords/cookies round-trip intact
+    // without smuggling an extra top-level token.
     let yaml: serde_json::Value = serde_saphyr::from_str(
-        "mode: websocket\nheaders:\n  \"x;skip-cert-verify\": true\n  Good: ok\n\
+        "mode: websocket\nheaders:\n  \"x;skip-cert-verify\": true\n  Good: ok\n  Cookie: a=1;b=2\n\
          weird;key: v\nfine: a;b\n",
     )
     .unwrap();
     let result = serialize_plugin_opts(&yaml).unwrap();
-    let mut tokens = result.split(';');
-    // BTreeMap key order: `headers` sorts before `mode`.
-    assert_eq!(tokens.next(), Some("header=Good:ok"));
-    assert_eq!(tokens.next(), Some("mode=websocket"));
-    assert!(tokens.next().is_none(), "smuggled tokens leaked: {result}");
+    assert!(
+        !result.contains("skip-cert-verify"),
+        "smuggled key leaked: {result}"
+    );
+    assert!(!result.contains("weird"), "smuggled key leaked: {result}");
+    let parsed = parse_sip003_string_opts(&result);
+    assert_eq!(
+        parsed,
+        vec![
+            ("fine".to_string(), Some("a;b".to_string())),
+            ("header".to_string(), Some("Cookie:a=1;b=2".to_string())),
+            ("header".to_string(), Some("Good:ok".to_string())),
+            ("mode".to_string(), Some("websocket".to_string())),
+        ]
+    );
+}
+
+#[cfg(feature = "ss")]
+#[test]
+fn test_ss_parse_hardening_and_cert_path_detection() {
+    let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> = Arc::new(meow_proxy::dialer::DirectDialer);
+    // Non-bool `udp` fails closed.
+    let bad_udp = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\nudp: \"yes\"\n",
+    );
+    assert!(parse_proxy_with_dialer(&bad_udp, &dialer, false).is_err());
+
+    // Whitespace-only server fails closed.
+    let empty_server = proxy_config(
+        "name: s\ntype: ss\nserver: \"   \"\nport: 8388\ncipher: aes-256-gcm\npassword: p\n",
+    );
+    assert!(parse_proxy_with_dialer(&empty_server, &dialer, false).is_err());
+
+    // Non-string/non-map `plugin-opts` fails closed when plugin is set.
+    let bad_opts = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: obfs\nplugin-opts: 12345\n",
+    );
+    assert!(parse_proxy_with_dialer(&bad_opts, &dialer, false).is_err());
+
+    // `node_has_plugin_cert_path` catches both map and string file paths,
+    // while allowing inline PEM.
+    let map_path = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts:\n  certificate: /etc/passwd\n",
+    );
+    assert!(node_has_plugin_cert_path(&map_path));
+
+    let str_path = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts: \"mode=websocket;private-key=/etc/shadow\"\n",
+    );
+    assert!(node_has_plugin_cert_path(&str_path));
+
+    let inline_pem = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts:\n  certificate: \"-----BEGIN CERTIFICATE-----\\nABC\"\n",
+    );
+    assert!(!node_has_plugin_cert_path(&inline_pem));
 }
 
 #[cfg(feature = "ss")]

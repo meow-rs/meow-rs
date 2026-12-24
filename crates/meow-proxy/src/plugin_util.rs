@@ -10,24 +10,108 @@
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",
-    feature = "kcptun"
+    feature = "kcptun",
+    feature = "ech-tls-tunnel"
 ))]
 use meow_common::error::{MeowError, Result};
 #[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]
 use tracing::warn;
 
 /// SIP003 `plugin-opts` tokenizer shared by every built-in plugin parser:
-/// `;`-separated `key=value` tokens, trimmed; a bare key parses as
-/// `key=true`.  Keys are lowercased — upstream decodes the opts map
-/// through mapstructure, which matches case-insensitively.
-pub(crate) fn sip003_opts(s: &str) -> impl Iterator<Item = (String, String)> + '_ {
-    s.split(';')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|token| match token.split_once('=') {
-            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_string()),
-            None => (token.to_ascii_lowercase(), "true".to_string()),
-        })
+/// unescaped `;`-separated `key=value` tokens, trimmed; a bare key parses as
+/// `key=true`. Recognizes SIP003 backslash escapes (`\;`, `\=`, `\\`) while
+/// preserving unescaped Windows path separators (`\` followed by other chars).
+/// Keys are lowercased — upstream decodes the opts map through mapstructure,
+/// which matches case-insensitively.
+pub(crate) fn sip003_opts(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    let mut token = String::new();
+    let mut split_eq: Option<usize> = None;
+
+    let push_token = |out: &mut Vec<(String, String)>, tok: &mut String, eq: &mut Option<usize>| {
+        if let Some(pos) = eq.take() {
+            let k = tok[..pos].trim().to_ascii_lowercase();
+            let v = tok[pos + 1..].trim().to_string();
+            if !k.is_empty() {
+                out.push((k, v));
+            }
+        } else {
+            let k = tok.trim().to_ascii_lowercase();
+            if !k.is_empty() {
+                out.push((k, "true".to_string()));
+            }
+        }
+        tok.clear();
+    };
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek().copied() {
+                Some(esc @ (';' | '=' | '\\')) => {
+                    chars.next();
+                    token.push(esc);
+                }
+                _ => token.push('\\'),
+            },
+            ';' => push_token(&mut out, &mut token, &mut split_eq),
+            '=' if split_eq.is_none() => {
+                split_eq = Some(token.len());
+                token.push('=');
+            }
+            other => token.push(other),
+        }
+    }
+    push_token(&mut out, &mut token, &mut split_eq);
+    out
+}
+
+/// Normalize and validate a WebSocket upgrade `path` option: empty becomes `"/"`,
+/// relative paths get a leading `'/'`, and control/space characters are rejected
+/// without echoing the raw path (which may carry an auth token).
+#[cfg(any(feature = "ss-v2ray-plugin", feature = "gost-plugin"))]
+pub(crate) fn normalize_ws_path(plugin: &str, value: &str) -> Result<String> {
+    if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err(MeowError::Config(format!(
+            "{plugin}: 'path' contains an invalid character"
+        )));
+    }
+    if value.is_empty() {
+        Ok("/".to_string())
+    } else if value.starts_with('/') {
+        Ok(value.to_string())
+    } else {
+        Ok(format!("/{value}"))
+    }
+}
+
+/// Validate an HTTP `Host` authority for WebSocket upgrade requests and bracket
+/// bare IPv6 literals so `ws://{host}{path}` never fails `InvalidUri` or allows
+/// path/userinfo/query smuggling (`/`, `?`, `#`, `@`, whitespace, control bytes).
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "ech-tls-tunnel"
+))]
+pub(crate) fn format_ws_authority(plugin: &str, host: &str) -> Result<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(MeowError::Config(format!(
+            "{plugin}: host/authority must not be empty"
+        )));
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(format!("[{trimmed}]"));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return Err(MeowError::Config(format!(
+            "{plugin}: host/authority contains an invalid character"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// SIP003 boolean convention: `1`/`true`/`yes`/`on` (case-insensitive).
@@ -70,13 +154,21 @@ pub(crate) fn parse_bool_strict(s: &str, plugin: &str, key: &str) -> Result<bool
 
 /// Certificate-pin parsing lives in [`crate::certificate_pin`] so the
 /// anytls adapter can share it without the `ss` feature.
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls", feature = "restls"))]
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls",
+    feature = "restls"
+))]
 pub(crate) use crate::certificate_pin::parse_cert_pin;
 
-/// PEM cert/key loading shared by the gost-plugin and shadow-tls parsers.
-/// One cfg for the whole cluster: every consumer sits behind
-/// `any(feature = "gost-plugin", feature = "shadow-tls")`.
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls"))]
+/// PEM cert/key loading shared by the v2ray-plugin, gost-plugin and shadow-tls
+/// parsers.
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls"
+))]
 mod pem {
     use meow_common::error::{MeowError, Result};
 
@@ -224,7 +316,11 @@ mod pem {
     }
 }
 
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls"))]
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls"
+))]
 pub(crate) use pem::*;
 
 #[cfg(test)]
@@ -233,7 +329,7 @@ mod tests {
 
     #[test]
     fn sip003_opts_tokenizes_and_lowercases_keys() {
-        let got: Vec<_> = sip003_opts(" Host=example.com ;TLS; path = /x ;").collect();
+        let got = sip003_opts(" Host=example.com ;TLS; path = /x ;");
         assert_eq!(
             got,
             [
@@ -244,10 +340,20 @@ mod tests {
         );
         // A value may itself contain `=` (base64, query strings).
         assert_eq!(
-            sip003_opts("k=a=b=c").collect::<Vec<_>>(),
+            sip003_opts("k=a=b=c"),
             [("k".to_string(), "a=b=c".to_string())]
         );
-        assert_eq!(sip003_opts("  ;; ").next(), None);
+        // SIP003 backslash escaping preserves `;`, `=`, `\` inside values while
+        // keeping ordinary backslash sequences (e.g. Windows paths) intact.
+        assert_eq!(
+            sip003_opts(r"password=a\;b\\c\=d;path=C:\certs\ca.pem;tls"),
+            [
+                ("password".to_string(), r"a;b\c=d".to_string()),
+                ("path".to_string(), r"C:\certs\ca.pem".to_string()),
+                ("tls".to_string(), "true".to_string()),
+            ]
+        );
+        assert!(sip003_opts("  ;; ").is_empty());
     }
 
     #[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]

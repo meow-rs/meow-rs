@@ -539,6 +539,15 @@ pub fn parse_subscription_yaml(
                 );
                 continue;
             }
+            if crate::proxy_parser::node_has_plugin_cert_path(&hm) {
+                let name = hm.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                tracing::warn!(
+                    "subscription node '{name}': dropping ss node with file-path \
+                     plugin certificate/private-key (remote subscriptions may only \
+                     supply inline PEM)"
+                );
+                continue;
+            }
             // A proxy entry without a string `name` cannot be keyed,
             // tracked in `applied-proxies`, or removed on refresh/delete —
             // it would re-append on every apply and accumulate forever

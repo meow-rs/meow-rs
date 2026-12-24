@@ -185,7 +185,8 @@ impl std::os::fd::AsRawFd for AclUdpSocket {
 type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn parse_listener_cipher(cipher: &str) -> ListenerBuildResult<CipherKind> {
-    cipher.parse::<CipherKind>().map_err(|_| {
+    let normalized = meow_proxy::shadowsocks_adapter::normalize_ss_cipher(cipher);
+    normalized.parse::<CipherKind>().map_err(|_| {
         Box::new(meow_common::MeowError::Config(
             "ss listener: unknown cipher".to_string(),
         )) as Box<dyn std::error::Error + Send + Sync>

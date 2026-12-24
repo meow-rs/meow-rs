@@ -704,6 +704,28 @@ pub fn node_selects_external_plugin(config: &HashMap<String, serde_json::Value>)
     }
 }
 
+/// Whether `config` describes an `ss` node whose `plugin-opts` supplies a
+/// filesystem path (rather than inline PEM) for `certificate` or `private-key`.
+/// Remote-controlled sources (HTTP proxy-providers, subscriptions) must not
+/// probe or read arbitrary files on the host via plugin mTLS options.
+pub fn node_has_plugin_cert_path(config: &HashMap<String, serde_json::Value>) -> bool {
+    #[cfg(feature = "ss")]
+    {
+        if config.get("type").and_then(|v| v.as_str()) != Some("ss") {
+            return false;
+        }
+        let Some(opts) = config.get("plugin-opts") else {
+            return false;
+        };
+        plugin_opts_has_cert_path(opts)
+    }
+    #[cfg(not(feature = "ss"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
 /// [`parse_proxy`] for remote-controlled input (proxy-provider payloads).
 ///
 /// Without `allow_external_plugin`, an `ss` node whose `plugin:` names an
@@ -870,6 +892,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // must not depend on which other fields happen to be deficient.
             // Same error text the adapter constructor would produce.
             if let Some(plugin_name) = config.get("plugin").and_then(|v| v.as_str()) {
+                let plugin_name = plugin_name.trim();
                 if let Some(feature) =
                     meow_proxy::shadowsocks_adapter::missing_plugin_feature(plugin_name)
                 {
@@ -881,6 +904,8 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let server = config
                 .get("server")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or("missing server")?;
             let port = required_port(config, "ss")?;
             let password = config
@@ -891,10 +916,15 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 .get("cipher")
                 .and_then(|v| v.as_str())
                 .ok_or("missing cipher")?;
-            let udp = config
-                .get("udp")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            let udp = match config.get("udp") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(StaticProxyError::invalid(
+                        "ss: `udp` must be a boolean".to_string(),
+                    ));
+                }
+            };
             // A present-but-non-string `plugin:` is a malformed node, not
             // "no plugin": silently treating it as absent would dial a
             // plain SS while the operator asked for a transport plugin.
@@ -903,9 +933,35 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // unset exactly like an absent key (mihomo parity).
             let plugin = match config.get("plugin") {
                 None | Some(serde_json::Value::Null) => None,
-                Some(value) => Some(value.as_str().ok_or("ss: `plugin` must be a string")?),
+                Some(value) => {
+                    let s = value
+                        .as_str()
+                        .ok_or("ss: `plugin` must be a string")?
+                        .trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
             };
-            let plugin_opts_str = config.get("plugin-opts").and_then(serialize_plugin_opts);
+            let raw_plugin_opts = match config.get("plugin-opts") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(opts) => {
+                    if plugin.is_none() {
+                        tracing::warn!(
+                            "ss[{name}]: `plugin-opts` is set without `plugin`, ignored"
+                        );
+                        None
+                    } else {
+                        Some(
+                            serialize_and_confine_plugin_opts(opts)
+                                .map_err(StaticProxyError::invalid)?,
+                        )
+                        .flatten()
+                    }
+                }
+            };
             let client_fingerprint =
                 resolve_node_client_fingerprint(config, "ss", global_client_fingerprint, false)?;
 
@@ -949,7 +1005,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 cipher,
                 udp,
                 plugin,
-                plugin_opts_str.as_deref(),
+                raw_plugin_opts.as_deref(),
                 client_fingerprint.as_deref(),
                 Arc::clone(dialer),
             )
@@ -1280,10 +1336,13 @@ fn plugin_spawn_suppressed() -> bool {
 /// provider gates must not mask that verdict.
 #[cfg(feature = "ss")]
 fn is_external_sip003_plugin(plugin: Option<&str>) -> bool {
-    plugin.filter(|p| !p.is_empty()).is_some_and(|p| {
-        !meow_proxy::shadowsocks_adapter::is_builtin_sip003_plugin(p)
-            && meow_proxy::shadowsocks_adapter::missing_plugin_feature(p).is_none()
-    })
+    plugin
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| {
+            !meow_proxy::shadowsocks_adapter::is_builtin_sip003_plugin(p)
+                && meow_proxy::shadowsocks_adapter::missing_plugin_feature(p).is_none()
+        })
 }
 
 /// The structural verdict on one `type: rematch` node (issue #974):
@@ -4257,6 +4316,176 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
     Ok(bytes)
 }
 
+/// Escape `\` and `;` in a SIP003 option value so values containing `;`
+/// (passwords, cookies, headers) or `\` round-trip losslessly without
+/// smuggling additional top-level SIP003 tokens.
+#[cfg(feature = "ss")]
+fn escape_sip003_value(val: &str) -> String {
+    if !val.contains(['\\', ';']) {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 4);
+    for c in val.chars() {
+        if c == '\\' || c == ';' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Split a SIP003 option string on unescaped `;`, yielding `(key, value)` pairs
+/// with `\\`, `\;`, `\=` unescaped.
+#[cfg(feature = "ss")]
+fn parse_sip003_string_opts(raw: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut split_idx: Option<usize> = None;
+    let mut chars = raw.chars();
+    let flush = |out: &mut Vec<(String, Option<String>)>,
+                 cur: &mut String,
+                 split_idx: &mut Option<usize>| {
+        if let Some(idx) = split_idx.take() {
+            let k = cur[..idx].trim().to_string();
+            let v = cur[idx + 1..].trim().to_string();
+            if !k.is_empty() {
+                out.push((k, Some(v)));
+            }
+        } else {
+            let k = cur.trim().to_string();
+            if !k.is_empty() {
+                out.push((k, None));
+            }
+        }
+        cur.clear();
+    };
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(esc @ (';' | '=' | '\\')) => cur.push(esc),
+                Some(other) => {
+                    cur.push('\\');
+                    cur.push(other);
+                }
+                None => cur.push('\\'),
+            }
+        } else if c == ';' {
+            flush(&mut out, &mut cur, &mut split_idx);
+        } else if c == '=' && split_idx.is_none() {
+            split_idx = Some(cur.len());
+            cur.push('=');
+        } else {
+            cur.push(c);
+        }
+    }
+    flush(&mut out, &mut cur, &mut split_idx);
+    out
+}
+
+#[cfg(feature = "ss")]
+fn is_plugin_cert_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("certificate") || key.eq_ignore_ascii_case("private-key")
+}
+
+#[cfg(feature = "ss")]
+fn is_inline_pem_value(val: &str) -> bool {
+    val.contains("-----BEGIN")
+}
+
+#[cfg(feature = "ss")]
+fn plugin_opts_has_cert_path(opts: &serde_json::Value) -> bool {
+    match opts {
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            is_plugin_cert_key(k)
+                && v.as_str()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !is_inline_pem_value(s))
+        }),
+        serde_json::Value::String(raw) => {
+            parse_sip003_string_opts(raw).into_iter().any(|(k, v)| {
+                is_plugin_cert_key(&k)
+                    && v.as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty() && !is_inline_pem_value(s))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Convert a YAML `plugin-opts` value to the SIP003 semicolon-separated format
+/// and enforce home-directory containment on any file-path `certificate` /
+/// `private-key` options.
+#[cfg(feature = "ss")]
+fn serialize_and_confine_plugin_opts(
+    opts: &serde_json::Value,
+) -> std::result::Result<Option<String>, String> {
+    match opts {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(raw) => {
+            if !plugin_opts_has_cert_path(opts) {
+                return Ok(Some(raw.clone()));
+            }
+            // Rewrite file-path certificate/private-key tokens to their
+            // normalized home-contained paths so the checked and opened paths
+            // cannot diverge.
+            let mut parts = Vec::new();
+            for (k, v) in parse_sip003_string_opts(raw) {
+                match v {
+                    Some(val)
+                        if is_plugin_cert_key(&k)
+                            && !val.is_empty()
+                            && !is_inline_pem_value(&val) =>
+                    {
+                        let resolved = crate::resolve_home_contained(std::path::Path::new(&val))
+                            .map_err(|_| {
+                                format!(
+                                    "ss: plugin-opts '{k}' path escapes the home / SAFE_PATHS directory"
+                                )
+                            })?;
+                        let resolved_str = resolved.to_str().ok_or_else(|| {
+                            format!("ss: plugin-opts '{k}' resolved path is not valid UTF-8")
+                        })?;
+                        parts.push(format!("{k}={}", escape_sip003_value(resolved_str)));
+                    }
+                    Some(val) => parts.push(format!("{k}={}", escape_sip003_value(&val))),
+                    None => parts.push(k),
+                }
+            }
+            Ok(if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(";"))
+            })
+        }
+        serde_json::Value::Object(map) => {
+            let mut confined = map.clone();
+            for (k, v) in &mut confined {
+                if is_plugin_cert_key(k) {
+                    if let Some(s) = v.as_str().map(str::trim) {
+                        if !s.is_empty() && !is_inline_pem_value(s) {
+                            let resolved =
+                                crate::resolve_home_contained(std::path::Path::new(s)).map_err(
+                                    |_| {
+                                        format!(
+                                            "ss: plugin-opts '{k}' path escapes the home / SAFE_PATHS directory"
+                                        )
+                                    },
+                                )?;
+                            let resolved_str = resolved.to_str().ok_or_else(|| {
+                                format!("ss: plugin-opts '{k}' resolved path is not valid UTF-8")
+                            })?;
+                            *v = serde_json::Value::String(resolved_str.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(serialize_plugin_opts(&serde_json::Value::Object(confined)))
+        }
+        _ => Err("ss: `plugin-opts` must be a mapping or string".to_string()),
+    }
+}
+
 /// Convert a YAML `plugin-opts` value to the SIP003 semicolon-separated format.
 /// Accepts either a string (passed through) or a YAML map (serialized as `key=value;...`).
 ///
@@ -4267,9 +4496,9 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
 #[cfg(feature = "ss")]
 fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
     // `;` separates tokens and `=` separates key from value, so neither may
-    // appear inside a serialized name or value — otherwise a nested map
-    // could smuggle a top-level opt token (e.g. `headers: {X: "a;tls"}`
-    // would emit a bare `tls` token).
+    // appear inside a serialized key name. Values containing `\` or `;` are
+    // SIP003-escaped (`\\`, `\;`) so passwords/headers carrying `;` round-trip
+    // intact without smuggling top-level tokens.
     fn push_scalar(parts: &mut Vec<String>, key: &str, v: &serde_json::Value) {
         let val = match v {
             serde_json::Value::String(s) => s.clone(),
@@ -4277,8 +4506,7 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
             serde_json::Value::Number(n) => n.to_string(),
             // Sequences join on `,` — not a SIP003 separator, and the list
             // opts that exist (shadow-tls `alpn`) are comma-split downstream.
-            // An element containing `,` or `;` would splice extra items or
-            // a whole extra token into the serialized value, so drop it.
+            // An element containing `,` would splice extra items, so drop it.
             serde_json::Value::Array(seq) => seq
                 .iter()
                 .filter_map(|i| {
@@ -4293,9 +4521,9 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                             return None;
                         }
                     };
-                    if s.contains([',', ';']) {
+                    if s.contains(',') {
                         tracing::warn!(
-                            "plugin-opts: dropping sequence element under '{key}' containing a separator"
+                            "plugin-opts: dropping sequence element under '{key}' containing ','"
                         );
                         return None;
                     }
@@ -4308,13 +4536,13 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                 return;
             }
         };
-        if key.contains([';', '=']) || val.contains(';') {
+        if key.contains([';', '=']) {
             tracing::warn!(
-                "plugin-opts: dropping '{key}' — ';' and '=' cannot appear in serialized opt names, nor ';' in values"
+                "plugin-opts: dropping '{key}' — ';' and '=' cannot appear in serialized opt names"
             );
             return;
         }
-        parts.push(format!("{key}={val}"));
+        parts.push(format!("{key}={}", escape_sip003_value(&val)));
     }
     match opts {
         serde_json::Value::String(s) => Some(s.clone()),
@@ -4337,13 +4565,13 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                                     continue;
                                 }
                             };
-                            if hk.contains([';', '=', ':']) || hv.contains(';') {
+                            if hk.contains([';', '=', ':']) {
                                 tracing::warn!(
-                                    "plugin-opts: dropping header '{hk}' — ';', '=' and ':' cannot appear in header names, nor ';' in values"
+                                    "plugin-opts: dropping header '{hk}' — ';', '=' and ':' cannot appear in header names"
                                 );
                                 continue;
                             }
-                            parts.push(format!("header={hk}:{hv}"));
+                            parts.push(format!("header={hk}:{}", escape_sip003_value(&hv)));
                         }
                     }
                     serde_json::Value::Object(inner) => {

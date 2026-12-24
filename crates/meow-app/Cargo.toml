@@ -70,7 +70,7 @@ mux = ["meow-config/mux", "meow-proxy/mux"]
 public-suffix = ["meow-proxy/public-suffix"]
 # In-process kcptun SS-plugin client (issue #533) — in `full`; excluded
 # from `minimal` alongside `mux` (ADR-0007 binary-size caps).
-kcptun = ["meow-config/kcptun", "meow-proxy/kcptun"]
+kcptun = ["ss", "mux", "meow-config/kcptun", "meow-proxy/kcptun"]
 # Built-in SIP003 plugin transports on the `ss` outbound — each implies
 # `ss`; in `full`/`default`. `minimal` carries `ss-obfs` only (the
 # dominant SIP003 transport); the rest stay out (ADR-0007 size caps).
@@ -79,7 +79,7 @@ ss-v2ray-plugin = ["ss", "meow-config/ss-v2ray-plugin", "meow-proxy/ss-v2ray-plu
 shadow-tls = ["ss", "meow-config/shadow-tls", "meow-proxy/shadow-tls"]
 restls = ["ss", "meow-config/restls", "meow-proxy/restls"]
 jls = ["ss", "meow-config/jls", "meow-proxy/jls"]
-gost-plugin = ["ss", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
+gost-plugin = ["ss", "mux", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
 # boringtun over smoltcp; in `full` so release binaries carry it,
 # excluded from `minimal` (ADR-0007 binary-size caps).

@@ -348,32 +348,79 @@ fn apply_ss_plugin(
     let Some(plugin) = plugin else {
         return Ok(());
     };
-    let mut parts = plugin.split(';');
-    let name = parts.next().unwrap_or("").trim();
-    let mut opts: Map<String, Value> = Map::new();
+    // Split on unescaped `;` (SIP003 backslash escaping) so values carrying
+    // `\;` or `\\` are not truncated.
+    let mut raw_parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = plugin.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(esc @ (';' | '=' | '\\')) => cur.push(esc),
+                Some(other) => {
+                    cur.push('\\');
+                    cur.push(other);
+                }
+                None => cur.push('\\'),
+            }
+        } else if c == ';' {
+            raw_parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    raw_parts.push(cur);
+
+    let mut parts = raw_parts.into_iter();
+    let name = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Ok(());
+    }
+
+    let mut opts: Vec<(String, Option<String>)> = Vec::new();
     for part in parts {
         let part = part.trim();
-        if part.eq_ignore_ascii_case("tls") {
-            opts.insert("tls".to_string(), Value::Bool(true));
+        if part.is_empty() {
             continue;
         }
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        opts.insert(
-            key.trim().to_string(),
-            Value::String(value.trim().to_string()),
-        );
+        if let Some((key, value)) = part.split_once('=') {
+            opts.push((
+                key.trim().to_ascii_lowercase(),
+                Some(value.trim().to_string()),
+            ));
+        } else {
+            opts.push((part.to_ascii_lowercase(), None));
+        }
     }
-    match name {
+
+    let parse_bool_opt = |val: Option<&str>| -> Result<bool, String> {
+        match val {
+            None => Ok(true),
+            Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => Ok(true),
+            Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => Ok(false),
+            Some(other) => Err(format!("ss plugin invalid boolean value '{other}'")),
+        }
+    };
+
+    match name.as_str() {
         "obfs-local" | "simple-obfs" | "obfs" => {
             map.insert("plugin".to_string(), Value::String("obfs".to_string()));
             let mut out = Map::new();
-            if let Some(mode) = opts.get("obfs").and_then(Value::as_str) {
-                out.insert("mode".to_string(), Value::String(mode.to_string()));
-            }
-            if let Some(host) = opts.get("obfs-host").and_then(Value::as_str) {
-                out.insert("host".to_string(), Value::String(host.to_string()));
+            for (k, v) in opts {
+                let Some(val) = v else {
+                    continue;
+                };
+                match k.as_str() {
+                    "obfs" | "mode" => {
+                        out.insert("mode".to_string(), Value::String(val));
+                    }
+                    "obfs-host" | "host" => {
+                        out.insert("host".to_string(), Value::String(val));
+                    }
+                    other => {
+                        out.insert(other.to_string(), Value::String(val));
+                    }
+                }
             }
             map.insert("plugin-opts".to_string(), Value::Object(out));
         }
@@ -384,16 +431,82 @@ fn apply_ss_plugin(
             );
             let mut out = Map::new();
             out.insert("mode".to_string(), Value::String("websocket".to_string()));
-            if let Some(host) = opts.get("host").and_then(Value::as_str) {
-                out.insert("host".to_string(), Value::String(host.to_string()));
+            let mut headers = Map::new();
+            for (k, v) in opts {
+                match k.as_str() {
+                    "tls" => {
+                        out.insert(
+                            "tls".to_string(),
+                            Value::Bool(parse_bool_opt(v.as_deref())?),
+                        );
+                    }
+                    "mux" => {
+                        out.insert(
+                            "mux".to_string(),
+                            Value::Bool(parse_bool_opt(v.as_deref())?),
+                        );
+                    }
+                    "skip-cert-verify" => {
+                        out.insert(
+                            "skip-cert-verify".to_string(),
+                            Value::Bool(parse_bool_opt(v.as_deref())?),
+                        );
+                    }
+                    "header" => {
+                        if let Some(raw_hdr) = v {
+                            if let Some((hk, hv)) = raw_hdr.split_once(':') {
+                                headers.insert(
+                                    hk.trim().to_string(),
+                                    Value::String(hv.trim().to_string()),
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(val) = v {
+                            out.insert(other.to_string(), Value::String(val));
+                        } else {
+                            out.insert(other.to_string(), Value::Bool(true));
+                        }
+                    }
+                }
             }
-            if let Some(path) = opts.get("path").and_then(Value::as_str) {
-                out.insert("path".to_string(), Value::String(path.to_string()));
-            }
-            if opts.contains_key("tls") {
-                out.insert("tls".to_string(), Value::Bool(true));
+            if !headers.is_empty() {
+                out.insert("headers".to_string(), Value::Object(headers));
             }
             map.insert("plugin-opts".to_string(), Value::Object(out));
+        }
+        "gost-plugin" | "shadow-tls" | "restls" | "jls" | "kcptun" | "ech-tls-tunnel" => {
+            map.insert("plugin".to_string(), Value::String(name));
+            let mut out = Map::new();
+            let mut headers = Map::new();
+            for (k, v) in opts {
+                if k == "header" {
+                    if let Some(raw_hdr) = v {
+                        if let Some((hk, hv)) = raw_hdr.split_once(':') {
+                            headers.insert(
+                                hk.trim().to_string(),
+                                Value::String(hv.trim().to_string()),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                match v {
+                    Some(val) => {
+                        out.insert(k, Value::String(val));
+                    }
+                    None => {
+                        out.insert(k, Value::Bool(true));
+                    }
+                }
+            }
+            if !headers.is_empty() {
+                out.insert("headers".to_string(), Value::Object(headers));
+            }
+            if !out.is_empty() {
+                map.insert("plugin-opts".to_string(), Value::Object(out));
+            }
         }
         other => return Err(format!("ss plugin '{other}' is not supported")),
     }
@@ -1189,5 +1302,44 @@ mod tests {
                 .unwrap_err()
                 .contains("unsupported security")
         );
+    }
+
+    #[test]
+    fn ss_plugin_preserves_tls_false_mux_zero_aliases_and_builtins() {
+        // v2ray-plugin with tls=false, mux=0, skip-cert-verify=true must NOT turn tls into true.
+        let v2 = single(
+            "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
+             /?plugin=v2ray-plugin%3Btls%3Dfalse%3Bmux%3D0%3Bskip-cert-verify%3Dtrue%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws#V2",
+        );
+        assert_eq!(string(&v2, "plugin"), "v2ray-plugin");
+        let opts = v2.get("plugin-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(opts.get("tls").and_then(Value::as_bool), Some(false));
+        assert_eq!(opts.get("mux").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            opts.get("skip-cert-verify").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // obfs accepts mode/host aliases as well as obfs/obfs-host.
+        let obfs = single(
+            "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
+             /?plugin=obfs%3Bmode%3Dtls%3Bhost%3Dbing.com#Obfs",
+        );
+        let oopts = obfs.get("plugin-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(oopts.get("mode").and_then(Value::as_str), Some("tls"));
+        assert_eq!(oopts.get("host").and_then(Value::as_str), Some("bing.com"));
+
+        // Built-in plugins like shadow-tls and gost-plugin are accepted.
+        let stls = single(
+            "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
+             /?plugin=shadow-tls%3Bhost%3Dcover.example.com%3Bpassword%3Dpsk%3Bversion%3D3#STLS",
+        );
+        assert_eq!(string(&stls, "plugin"), "shadow-tls");
+        let sopts = stls.get("plugin-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(
+            sopts.get("host").and_then(Value::as_str),
+            Some("cover.example.com")
+        );
+        assert_eq!(sopts.get("version").and_then(Value::as_str), Some("3"));
     }
 }

@@ -39,7 +39,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use meow_common::{MeowError, Result};
 use meow_transport::{
@@ -50,11 +50,13 @@ use meow_transport::{
 use tracing::{debug, warn};
 
 use crate::plugin_util::{
-    load_pem_or_path, parse_bool_strict, parse_cert_pin, pem_source, read_cert_file, sip003_opts,
+    format_ws_authority, load_pem_or_path, normalize_ws_path, parse_bool_strict, parse_cert_pin,
+    pem_source, read_cert_file, sip003_opts,
 };
 use crate::transport_to_proxy_err;
 
 const PLUGIN: &str = "gost-plugin";
+const RELOAD_STAT_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Parsed `gost-plugin` client options.
 #[derive(Debug, Clone)]
@@ -155,42 +157,25 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                 }
                 cfg.host = value;
             }
-            // Go's URL writer normalizes an empty request path to `/`.
-            // A `path` without a leading `/` is malformed as a request
-            // target — prepend it (upstream accepts it because the value
-            // lands in `http.Request.URL.Path` which re-escapes; our WsLayer
-            // composes the request line from the raw string).
-            "path" => {
-                if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
-                    return Err(MeowError::Config(format!(
-                        "{PLUGIN}: 'path' contains an invalid character"
-                    )));
-                }
-                cfg.path = if value.is_empty() {
-                    "/".into()
-                } else if value.starts_with('/') {
-                    value
-                } else {
-                    format!("/{value}")
-                };
-            }
+            "path" => cfg.path = normalize_ws_path(PLUGIN, &value)?,
             "tls" => cfg.tls = parse_bool_strict(&value, PLUGIN, "tls")?,
             "mux" => cfg.mux = parse_bool_strict(&value, PLUGIN, "mux")?,
             "skip-cert-verify" => {
                 cfg.skip_cert_verify = parse_bool_strict(&value, PLUGIN, "skip-cert-verify")?;
             }
-            // Upstream guards `NameCertVerify != ""` — an empty value is
-            // ignored, not an (always-failing) empty verify name.
-            "name-cert-verify" if !value.is_empty() => {
-                cfg.name_cert_verify = Some(value);
+            // Upstream guards `NameCertVerify != ""` — an empty value clears.
+            "name-cert-verify" => {
+                cfg.name_cert_verify = (!value.is_empty()).then_some(value);
             }
             // Upstream `fingerprint` is a SHA-256 certificate pin, not a
-            // uTLS profile — `NewFingerprintVerifier` rejects the uTLS
-            // names explicitly and hex-decodes the rest. Empty = ignored.
-            "fingerprint" if !value.is_empty() => {
-                cfg.cert_pin = Some(parse_cert_pin(&value, PLUGIN)?);
+            // uTLS profile — empty clears.
+            "fingerprint" => {
+                cfg.cert_pin = if value.is_empty() {
+                    None
+                } else {
+                    Some(parse_cert_pin(&value, PLUGIN)?)
+                };
             }
-            "name-cert-verify" | "fingerprint" => {}
             // Upstream `NewTLSKeyPairLoader` accepts inline PEM or file
             // paths; file paths are kept for per-dial reload.
             "certificate" => {
@@ -270,6 +255,11 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
     }
 
     if ech_enable {
+        if !cfg.tls {
+            return Err(MeowError::Config(format!(
+                "{PLUGIN}: ech-opts.enable requires tls=true"
+            )));
+        }
         match ech_config {
             Some(b64) => {
                 use base64::Engine;
@@ -280,17 +270,21 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                             "{PLUGIN}: base64 decode ech-opts.config failed: {e}"
                         ))
                     })?;
+                if list.is_empty() {
+                    return Err(MeowError::Config(format!(
+                        "{PLUGIN}: ech-opts.config decoded to zero bytes"
+                    )));
+                }
                 cfg.ech = Some(EchOpts::Config(list));
             }
             None => {
                 // Upstream falls back to a DNS HTTPS-record query; that
                 // resolver path is not implemented — declare it rather than
                 // silently running without ECH.
-                return Err(MeowError::Config(
+                return Err(MeowError::Config(format!(
                     "{PLUGIN}: ech-opts.enable without ech-opts.config \
                      (DNS-queried ECH is not supported)"
-                        .into(),
-                ));
+                )));
             }
         }
     }
@@ -314,6 +308,9 @@ struct ReloadableTlsInner {
     /// each successful reload; every other field is fixed.
     tls_config: TlsConfig,
     source: Option<ClientCertSource>,
+    /// Serializes disk reads and `TlsLayer` rebuilds so concurrent dials
+    /// neither thundering-herd nor overwrite newer reloads with stale layers.
+    reload_lock: parking_lot::Mutex<()>,
     state: parking_lot::Mutex<TlsReloadState>,
 }
 
@@ -330,6 +327,9 @@ struct TlsReloadState {
     /// (issue #621 review).
     cert_stamp: Option<FileStamp>,
     key_stamp: Option<FileStamp>,
+    /// Last time `current_async` checked file stamps, bounding blocking-pool
+    /// stat frequency on hot dial paths.
+    last_stat: Option<Instant>,
 }
 
 /// Change-detection stamp for a cert/key file. `mtime`/`len` alone miss
@@ -371,6 +371,11 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
 }
 
 impl ReloadableTlsLayer {
+    /// Effective uTLS fingerprint configured on this TLS layer.
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.inner.tls_config.fingerprint.as_deref()
+    }
+
     /// The layer to dial with, reloading cert/key files that changed since
     /// the last build. Synchronous entry point for non-async callers/tests.
     pub fn current(&self) -> Arc<TlsLayer> {
@@ -379,7 +384,7 @@ impl ReloadableTlsLayer {
 
     /// Async counterpart used by `dial()`: avoids blocking a Tokio worker on
     /// filesystem `stat`/read or BoringSSL `SSL_CTX` rebuild when file-sourced
-    /// PEMs are configured.
+    /// PEMs are configured, and rate-limits stat polls to once per second.
     pub async fn current_async(&self) -> Arc<TlsLayer> {
         let has_file_source = self
             .inner
@@ -388,6 +393,15 @@ impl ReloadableTlsLayer {
             .is_some_and(|s| s.cert_path.is_some() || s.key_path.is_some());
         if !has_file_source {
             return Arc::clone(&self.inner.state.lock().layer);
+        }
+        {
+            let st = self.inner.state.lock();
+            if st
+                .last_stat
+                .is_some_and(|t| t.elapsed() < RELOAD_STAT_COOLDOWN)
+            {
+                return Arc::clone(&st.layer);
+            }
         }
         let inner = Arc::clone(&self.inner);
         match tokio::task::spawn_blocking(move || inner.current()).await {
@@ -405,21 +419,33 @@ impl ReloadableTlsInner {
         if src.cert_path.is_none() && src.key_path.is_none() {
             return Arc::clone(&self.state.lock().layer);
         }
-        // Inline sides observe `None` forever (as stored) and never trip
-        // the change check; a missing file observes `None` and differs
-        // from a previously-good stamp exactly once.
+        // Fast unlocked stat check before contending on `reload_lock`.
+        let cert_obs = src.cert_path.as_deref().and_then(file_stamp);
+        let key_obs = src.key_path.as_deref().and_then(file_stamp);
+        {
+            let mut st = self.state.lock();
+            if cert_obs == st.cert_stamp && key_obs == st.key_stamp {
+                st.last_stat = Some(Instant::now());
+                return Arc::clone(&st.layer);
+            }
+        }
+
+        // Serialize reloads and re-stat under `reload_lock` so two concurrent
+        // dials never race out-of-order writebacks or rebuild SSL_CTX twice.
+        let _reload_guard = self.reload_lock.lock();
         let cert_obs = src.cert_path.as_deref().and_then(file_stamp);
         let key_obs = src.key_path.as_deref().and_then(file_stamp);
         let (fallback_cert, fallback_key) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
             if cert_obs == st.cert_stamp && key_obs == st.key_stamp {
+                st.last_stat = Some(Instant::now());
                 return Arc::clone(&st.layer);
             }
             (st.cert.cert_pem.clone(), st.cert.key_pem.clone())
         };
 
-        // Read files and rebuild `SSL_CTX` outside `self.state` so concurrent
-        // fast-path readers are never blocked behind disk I/O or cert parsing.
+        // Read files and rebuild `SSL_CTX` outside `self.state` so fast-path
+        // readers are never blocked behind disk I/O or cert parsing.
         let cert_pem = match &src.cert_path {
             Some(p) => match cert_obs.and_then(|_| read_cert_file(p).ok()) {
                 Some(b) => b,
@@ -431,6 +457,7 @@ impl ReloadableTlsInner {
                     let mut st = self.state.lock();
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
+                    st.last_stat = Some(Instant::now());
                     return Arc::clone(&st.layer);
                 }
             },
@@ -447,6 +474,7 @@ impl ReloadableTlsInner {
                     let mut st = self.state.lock();
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
+                    st.last_stat = Some(Instant::now());
                     return Arc::clone(&st.layer);
                 }
             },
@@ -474,13 +502,9 @@ impl ReloadableTlsInner {
             st.layer = layer;
             st.cert = ClientCert { cert_pem, key_pem };
         }
-        // Stamps record the pre-read observation either way: a rewrite
-        // landing between the stat and the read yields a stale stamp that
-        // trips once more next dial — reloading twice beats stranding an
-        // update — and a parse failure is consumed so a durably-invalid
-        // file doesn't rebuild an SSL_CTX per dial (see TlsReloadState).
         st.cert_stamp = cert_obs;
         st.key_stamp = key_obs;
+        st.last_stat = Some(Instant::now());
         Arc::clone(&st.layer)
     }
 }
@@ -491,7 +515,10 @@ impl ReloadableTlsInner {
 /// Call once at adapter construction time. Returns `None` when TLS is
 /// disabled.  SNI is `host`, overridden by a `Host` entry in `headers`
 /// (upstream: `config.Headers.Get("Host")` replaces `ServerName`).
-pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLayer>> {
+pub fn build_tls_layer(
+    cfg: &GostPluginConfig,
+    client_fingerprint: Option<&str>,
+) -> Result<Option<ReloadableTlsLayer>> {
     if !cfg.tls {
         return Ok(None);
     }
@@ -510,6 +537,7 @@ pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLay
     tls_config.cert_pin = cfg.cert_pin;
     tls_config.client_cert = cfg.client_cert.clone();
     tls_config.ech = cfg.ech.clone();
+    tls_config.fingerprint = client_fingerprint.map(str::to_string);
     let layer = TlsLayer::new(&tls_config).map_err(transport_to_proxy_err)?;
     let initial_cert_stamp = cfg.client_cert_source.as_ref().and_then(|s| s.cert_stamp);
     let initial_key_stamp = cfg.client_cert_source.as_ref().and_then(|s| s.key_stamp);
@@ -517,6 +545,7 @@ pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLay
         inner: Arc::new(ReloadableTlsInner {
             tls_config,
             source: cfg.client_cert_source.clone(),
+            reload_lock: parking_lot::Mutex::new(()),
             state: parking_lot::Mutex::new(TlsReloadState {
                 layer: Arc::new(layer),
                 cert: cfg.client_cert.clone().unwrap_or(ClientCert {
@@ -525,6 +554,7 @@ pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLay
                 }),
                 cert_stamp: initial_cert_stamp,
                 key_stamp: initial_key_stamp,
+                last_stat: Some(Instant::now()),
             }),
         }),
     }))
@@ -541,14 +571,14 @@ pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLay
 /// so it is lifted out of `extra_headers` into `host_header` instead of
 /// being sent twice.
 pub fn build_ws_layer(cfg: &GostPluginConfig) -> Result<WsLayer> {
-    let host_header = cfg
+    let raw_host = cfg
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v)
+        .map(|(_, v)| v.as_str())
         .filter(|h| !h.is_empty())
-        .cloned()
-        .unwrap_or_else(|| cfg.host.clone());
+        .unwrap_or(cfg.host.as_str());
+    let host_header = format_ws_authority(PLUGIN, raw_host)?;
     let mut extra_headers: Vec<(String, String)> = cfg
         .headers
         .iter()
@@ -577,16 +607,7 @@ pub fn build_ws_layer(cfg: &GostPluginConfig) -> Result<WsLayer> {
 /// Dial a TCP (+ optional TLS) + WebSocket (+ optional smux) connection to
 /// `server_host:server_port` and return the framed stream ready to be
 /// wrapped by the SS encryption layer.
-///
-/// When `tls_layer` is `Some`, [`ReloadableTlsLayer::current`] snapshots
-/// the current layer per dial (reloading changed cert/key files first),
-/// so the BoringSSL `SSL_CTX` and root cert store are rebuilt only when
-/// the source PEMs actually change.
-///
-/// With `mux=true` a fresh smux session wraps the WebSocket and the
-/// returned stream is its first `open_stream` — upstream
-/// `NewGostWebsocket` creates one session per dial, so the session dies
-/// when the stream drops.
+#[allow(clippy::too_many_arguments)]
 pub async fn dial(
     cfg: &GostPluginConfig,
     tls_layer: Option<&ReloadableTlsLayer>,
@@ -596,22 +617,32 @@ pub async fn dial(
     dialer: &dyn crate::dialer::TcpDialer,
     internal: bool,
 ) -> Result<Box<dyn meow_transport::Stream>> {
-    debug!(
-        "{PLUGIN}: dialing {}:{} tls={} host={} path={} mux={}",
-        server_host, server_port, cfg.tls, cfg.host, cfg.path, cfg.mux
-    );
-
     // 1) Raw TCP.
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
         .map_err(MeowError::Io)?;
 
-    // 2) Optional TLS handshake via the reloadable layer — `current()`
-    //    re-stats the cert/key files and rebuilds on change.
-    //  `connect` already returns `Box<dyn Stream>` — no double-boxing.
-    // A `tls=true` config without a layer would silently dial plaintext —
-    // refuse rather than ship an unencrypted stream (issue #621 review).
+    handshake_over(cfg, tls_layer, ws_layer, server_host, server_port, tcp).await
+}
+
+/// Apply the optional TLS handshake + WebSocket upgrade (+ optional smux) on
+/// `stream`, which must already terminate at `server_host:server_port`.
+pub async fn handshake_over(
+    cfg: &GostPluginConfig,
+    tls_layer: Option<&ReloadableTlsLayer>,
+    ws_layer: &WsLayer,
+    server_host: &str,
+    server_port: u16,
+    stream: Box<dyn meow_transport::Stream>,
+) -> Result<Box<dyn meow_transport::Stream>> {
+    debug!(
+        "{PLUGIN}: dialing {}:{} tls={} host={} path={} mux={}",
+        server_host, server_port, cfg.tls, cfg.host, cfg.path, cfg.mux
+    );
+
+    // 2) Optional TLS handshake via the reloadable layer — `current_async()`
+    //    re-stats the cert/key files (throttled) and rebuilds on change.
     if cfg.tls && tls_layer.is_none() {
         return Err(MeowError::Config(format!(
             "{PLUGIN}: tls=true but no TLS layer was built"
@@ -622,9 +653,9 @@ pub async fn dial(
         None => None,
     };
     let stream: Box<dyn meow_transport::Stream> = if let Some(tls) = tls_snapshot.as_deref() {
-        tls.connect(tcp).await.map_err(transport_to_proxy_err)?
+        tls.connect(stream).await.map_err(transport_to_proxy_err)?
     } else {
-        tcp
+        stream
     };
 
     // 3) WebSocket upgrade via the pre-built WsLayer.
@@ -634,12 +665,7 @@ pub async fn dial(
         .map_err(transport_to_proxy_err)?;
 
     // 4) Optional smux session (upstream `smux.DefaultConfig()` +
-    //    `KeepAliveDisabled` — meow's smux v1 never *sends* keepalive NOPs,
-    //    matching upstream, but inbound NOP frames from the peer are
-    //    handled: `CMD_NOP` is consumed in the session read loop).
-    //    The session is single-stream by construction, so the stream gets
-    //    the whole session receive budget (upstream: per-stream
-    //    MaxReceiveBuffer).
+    //    `KeepAliveDisabled`).
     if !cfg.mux {
         return Ok(stream);
     }
@@ -748,9 +774,19 @@ mod tests {
                 check: |r| r.is_err(),
             },
             Case {
+                name: "ech_enable_without_tls_errors",
+                input: "mode=websocket;ech-opts.enable=true;ech-opts.config=QUJD",
+                check: |r| r.is_err(),
+            },
+            Case {
+                name: "ech_empty_decoded_config_errors",
+                input: "mode=websocket;tls=true;ech-opts.enable=true;ech-opts.config=",
+                check: |r| r.is_err(),
+            },
+            Case {
                 name: "ech_config_decodes",
                 // "QUJD" = base64("ABC")
-                input: "mode=websocket;ech-opts.enable=true;ech-opts.config=QUJD",
+                input: "mode=websocket;tls=true;ech-opts.enable=true;ech-opts.config=QUJD",
                 check: |r| match r {
                     Ok(c) => matches!(&c.ech, Some(EchOpts::Config(b)) if b == b"ABC"),
                     Err(_) => false,
@@ -1048,7 +1084,7 @@ mod tests {
             "mode=websocket;tls;mux=false;host=test.example;fingerprint={pin}"
         ))
         .unwrap();
-        let tls = build_tls_layer(&cfg).unwrap();
+        let tls = build_tls_layer(&cfg, None).unwrap();
         let ws = build_ws_layer(&cfg).unwrap();
         let dialer = crate::dialer::DirectDialer;
         let mut stream = dial(&cfg, tls.as_ref(), &ws, "127.0.0.1", port, &dialer, false)
@@ -1073,7 +1109,7 @@ mod tests {
              fingerprint=0000000000000000000000000000000000000000000000000000000000000000",
         )
         .unwrap();
-        let tls = build_tls_layer(&cfg).unwrap();
+        let tls = build_tls_layer(&cfg, None).unwrap();
         let ws = build_ws_layer(&cfg).unwrap();
         let dialer = crate::dialer::DirectDialer;
         match dial(&cfg, tls.as_ref(), &ws, "127.0.0.1", port, &dialer, false).await {
@@ -1189,7 +1225,7 @@ mod tests {
         assert_eq!(src.cert_path.as_deref(), Some(cert_path.as_path()));
         assert_eq!(src.key_path.as_deref(), Some(key_path.as_path()));
 
-        let holder = build_tls_layer(&cfg).unwrap().unwrap();
+        let holder = build_tls_layer(&cfg, None).unwrap().unwrap();
         let l1 = holder.current();
         assert!(
             Arc::ptr_eq(&l1, &holder.current()),
@@ -1242,6 +1278,13 @@ mod tests {
         assert!(src.cert_path.is_none() && src.key_path.is_none());
         // `TlsLayer::new` rejects the bogus PEM at construction — the
         // parse-time validation, not the reload path, is what gates it.
-        assert!(build_tls_layer(&cfg).is_err());
+        assert!(build_tls_layer(&cfg, None).is_err());
+    }
+
+    #[test]
+    fn build_tls_layer_forwards_client_fingerprint() {
+        let cfg = parse_opts("mode=websocket;tls=true;mux=false").unwrap();
+        let holder = build_tls_layer(&cfg, Some("chrome")).unwrap().unwrap();
+        assert_eq!(holder.fingerprint(), Some("chrome"));
     }
 }

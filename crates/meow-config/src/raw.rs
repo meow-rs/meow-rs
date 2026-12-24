@@ -1767,8 +1767,8 @@ pub struct RawWgPeer {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawSimpleObfs {
-    #[serde(default)]
-    pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Unmodelled keys — warned on by `validation` (issue #974).

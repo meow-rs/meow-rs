@@ -261,6 +261,36 @@ pub fn listener_gate() -> ListenerGate {
         .unwrap_or(permissive_listener_gate)
 }
 
+/// Offline construction/material validator for parsed `listeners:` entries.
+/// Injected by the embedder (`meow-app`) because `meow-api` does not depend on
+/// `meow-listener`. Runs on `PUT /configs` before persisting/committing so
+/// invalid listener material (e.g. unknown SS cipher / bad AEAD-2022 PSK,
+/// invalid AnyTLS/VLESS PEM) is rejected identically to `meow -t`.
+pub type ListenerValidator = fn(&[meow_config::NamedListener]) -> Result<(), anyhow::Error>;
+
+/// Default validator before [`set_listener_validator`] runs.
+pub fn permissive_listener_validator(
+    _listeners: &[meow_config::NamedListener],
+) -> Result<(), anyhow::Error> {
+    Ok(())
+}
+
+static LISTENER_VALIDATOR: std::sync::OnceLock<ListenerValidator> = std::sync::OnceLock::new();
+
+/// Install the binary's offline listener construction validator (called once
+/// by `meow-app` at startup alongside [`set_listener_gate`]).
+pub fn set_listener_validator(validator: ListenerValidator) {
+    let _ = LISTENER_VALIDATOR.set(validator);
+}
+
+/// The installed validator, or [`permissive_listener_validator`] when none was.
+pub fn listener_validator() -> ListenerValidator {
+    LISTENER_VALIDATOR
+        .get()
+        .copied()
+        .unwrap_or(permissive_listener_validator)
+}
+
 /// Fail when `named` declares a listener type the running binary cannot
 /// serve, per `gate`.
 ///

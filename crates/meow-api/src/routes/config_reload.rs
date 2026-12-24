@@ -1237,16 +1237,18 @@ pub(super) async fn put_configs(
             )
         }
     };
-    // The `type: anytls`/`type: vless` feature gates are unbypassable,
-    // unlike the degradable gate below: a persisted entry this build cannot
-    // serve fails the NEXT boot's `ensure_inbounds_supported` hard-check, so
-    // committing it is a Class-A defect like malformed shape — reject it
-    // identically even under `?force`.
+    // The `type: anytls`/`type: vless`/`type: shadowsocks` feature gates are
+    // unbypassable, unlike the degradable gate below: a persisted entry this
+    // build cannot serve fails the NEXT boot's `ensure_inbounds_supported`
+    // hard-check, so committing it is a Class-A defect like malformed shape —
+    // reject it identically even under `?force`.
     let gate = state.listener_gate();
     if let Some(l) = named_listeners.iter().find(|l| {
         matches!(
             l.spec,
-            meow_config::ListenerSpec::Anytls(_) | meow_config::ListenerSpec::Vless(_)
+            meow_config::ListenerSpec::Anytls(_)
+                | meow_config::ListenerSpec::Vless(_)
+                | meow_config::ListenerSpec::Shadowsocks(_)
         ) && gate(&l.spec).is_some()
     }) {
         let feature = gate(&l.spec).expect("find() already selected a missing feature");
@@ -1274,6 +1276,12 @@ pub(super) async fn put_configs(
                 );
             }
         }
+    }
+    // Run the embedder-supplied offline listener construction validator
+    // (SS cipher/key material, AnyTLS/VLESS PEM validation) so `PUT /configs`
+    // matches `meow -t` before persisting.
+    if let Err(e) = (crate::listener_validator())(&named_listeners) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
     }
     // A `listeners[].proxy` target the document itself never declares —
     // not a `proxies:`/`proxy-groups:` name or a built-in — is a

@@ -3443,6 +3443,13 @@ async fn test_ss_listener_valid_defaults() {
     assert_eq!(ss.password, "secret");
     assert!(ss.udp, "udp should default to true");
     assert!(ss.simple_obfs.is_none());
+    // Debug must redact plaintext password.
+    let dbg = format!("{ss:?}");
+    assert!(
+        !dbg.contains("secret"),
+        "SsListenerConfig Debug leaked password: {dbg}"
+    );
+    assert!(dbg.contains("[REDACTED]"), "expected [REDACTED] in {dbg}");
 }
 
 #[tokio::test]

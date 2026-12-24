@@ -830,8 +830,10 @@ fn run_application_inner(
         // not warn-and-skip: the port would never listen (silent inbound
         // outage). Unknown type names are already fatal at parse.
         ensure_inbounds_supported(&config)?;
-        // The `PUT /configs` persistence gate checks the same feature set.
+        // The `PUT /configs` persistence gate checks the same feature set
+        // and offline listener material validity as startup / `-t`.
         meow_api::set_listener_gate(listener_feature_gate);
+        meow_api::set_listener_validator(ensure_listener_construction_valid_named);
 
         let disk_baseline = Arc::new(match startup_disk_sha256 {
             Some(sha256) => {
@@ -1091,18 +1093,15 @@ fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::
     }
 }
 
-/// `meow -t` shares the listener crates' offline construction checks. This
-/// deliberately reads referenced PEM files: key material whose syntax and
-/// cert/key match cannot be checked from YAML shape alone. It binds nothing,
-/// resolves no cover target, and makes no network connection.
-#[cfg(any(
-    feature = "listener-shadowsocks",
-    feature = "listener-anytls",
-    feature = "listener-vless"
-))]
-fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::Result<()> {
+/// `meow -t` and `PUT /configs` share the listener crates' offline construction
+/// checks. This deliberately reads referenced PEM files: key material whose
+/// syntax and cert/key match cannot be checked from YAML shape alone. It binds
+/// nothing, resolves no cover target, and makes no network connection.
+fn ensure_listener_construction_valid_named(
+    named: &[meow_config::NamedListener],
+) -> anyhow::Result<()> {
     use meow_config::ListenerSpec as S;
-    for nl in &config.listeners.named {
+    for nl in named {
         match &nl.spec {
             S::Shadowsocks(cfg) => {
                 #[cfg(feature = "listener-shadowsocks")]
@@ -1133,6 +1132,15 @@ fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::R
         }
     }
     Ok(())
+}
+
+#[cfg(any(
+    feature = "listener-shadowsocks",
+    feature = "listener-anytls",
+    feature = "listener-vless"
+))]
+fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::Result<()> {
+    ensure_listener_construction_valid_named(&config.listeners.named)
 }
 
 /// Decode a `--config-string` argument (base64-encoded YAML — mihomo
