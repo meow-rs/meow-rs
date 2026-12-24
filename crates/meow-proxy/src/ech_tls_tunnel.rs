@@ -160,11 +160,10 @@ pub async fn handshake_over(
     stream: Box<dyn meow_transport::Stream>,
 ) -> Result<Box<dyn meow_transport::Stream>> {
     debug!(
-        "ech-tls-tunnel: dialing {}:{} sni={} path={} ech_config_len={}",
+        "ech-tls-tunnel: dialing {}:{} sni={} ech_config_len={}",
         server_host,
         server_port,
         cfg.sni,
-        cfg.path,
         cfg.ech_config.len(),
     );
 

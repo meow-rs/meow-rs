@@ -417,7 +417,7 @@ pub fn parse_subscription_yaml(
     };
 
     let mut proxies = Vec::with_capacity(proxies_seq.len());
-    for proxy in proxies_seq {
+    for (idx, proxy) in proxies_seq.into_iter().enumerate() {
         if let Value::Object(map) = proxy {
             let hm: HashMap<String, Value> = map.into_iter().collect();
             // Security: drop remote nodes with external SIP003 plugins so untrusted YAML cannot trigger Command::new.
@@ -444,9 +444,9 @@ pub fn parse_subscription_yaml(
             // Nameless proxies cannot be keyed or tracked in applied-proxies and would accumulate on every refresh.
             if !hm.get("name").is_some_and(|v| v.as_str().is_some()) {
                 if strict {
+                    let kind = hm.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
                     return Err(anyhow::anyhow!(
-                        "subscription 'proxies' entry has no string 'name' \
-                         (strict mode): {hm:?}"
+                        "subscription 'proxies[{idx}]' (type={kind}) has no string 'name' (strict mode)"
                     ));
                 }
                 tracing::warn!("subscription 'proxies' entry has no string 'name'; skipping");
@@ -456,7 +456,7 @@ pub fn parse_subscription_yaml(
         } else {
             if strict {
                 return Err(anyhow::anyhow!(
-                    "subscription 'proxies' entry is not a mapping (strict mode): {proxy:?}"
+                    "subscription 'proxies[{idx}]' is not a mapping (strict mode)"
                 ));
             }
             tracing::warn!("subscription 'proxies' entry is not a mapping; skipping");
@@ -1292,6 +1292,27 @@ rules:
                 "DOMAIN,post2.example.test,DIRECT",
                 "MATCH,DIRECT",
             ]
+        );
+    }
+
+    #[test]
+    fn strict_nameless_proxy_error_redacts_credentials() {
+        let yaml = r#"
+proxies:
+  - type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: SUPER-SECRET-SS-PASSWORD
+"#;
+        let err = parse_subscription_yaml(yaml, true)
+            .err()
+            .expect("strict mode must reject nameless proxy")
+            .to_string();
+        assert!(err.contains("proxies[0]"), "{err}");
+        assert!(
+            !err.contains("SUPER-SECRET-SS-PASSWORD"),
+            "error leaked raw password: {err}"
         );
     }
 }

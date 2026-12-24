@@ -40,62 +40,50 @@ pub fn comp_stream(stream: KcpStream) -> CompStream {
 /// `mtuLimit` upstream — socket scratch sizing.
 pub(crate) use crypt::MTU_LIMIT;
 
-/// `kcptun.Config` — same field names/semantics as upstream; `fill_defaults`
-/// reproduces `FillDefaults()` including the mode-preset overrides.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KcpConfig {
-    /// PBKDF2 key material for the crypt layer.
     pub key: String,
-    /// Crypt name (`crypt` SIP003 key); `none`/`null` select plaintext modes.
     pub crypt: String,
-    /// `mode` — selects the `normal`/`fast`/`fast2`/`fast3`/`manual` preset.
     pub mode: String,
-    /// `conn` — smux sessions pooled per client.
     pub conn: u16,
-    /// `autoexpire` — seconds before a pooled session is rotated.
     pub auto_expire: u32,
-    /// `scavengettl` — parsed for upstream parity; the pool keeps live
-    /// sessions rather than upstream's per-conn scavenge list, so this is
-    /// currently advisory.
     pub scavenge_ttl: u32,
-    /// `mtu` — UDP payload ceiling; drives KCP `mss`.
     pub mtu: u32,
-    /// `ratelimit` — outbound token bucket, bytes/sec; 0 disables it.
-    /// Enforcement granularity is the KCP interval (upstream uses a
-    /// `rate.Limiter`); functional and bounded either way.
     pub rate_limit: u64,
-    /// `sndwnd` — KCP send window.
     pub snd_wnd: u32,
-    /// `rcvwnd` — KCP receive window.
     pub rcv_wnd: u32,
-    /// `datashard` — Reed-Solomon data shards (`0` disables FEC).
     pub data_shard: usize,
-    /// `parityshard` — Reed-Solomon parity shards.
     pub parity_shard: usize,
-    /// `dscp` — raw TOS byte for the underlying socket.
     pub dscp: u32,
-    /// `nocomp` — skips snappy compression.
     pub no_comp: bool,
-    /// `acknodelay` — KCP ACK pacing.
     pub ack_nodelay: bool,
-    /// `nodelay`/`interval`/`resend`/`nc` — the KCP tuning tuple, normally
-    /// set via `mode` presets.
     pub nodelay: u32,
     pub interval: u32,
     pub resend: i32,
     pub nc: u32,
-    /// `sockbuf` — OS socket buffer size (direct-socket path only).
     pub sock_buf: u32,
-    /// `smuxver` — smux protocol version; only `1` is supported.
     pub smux_ver: u16,
-    /// `smuxbuf` — smux session buffer.
     pub smux_buf: u32,
-    /// `framesize` — smux max frame size.
     pub frame_size: u32,
-    /// `streambuf` — smux per-stream buffer.
     pub stream_buf: u32,
-    /// `keepalive` — smux keepalive interval in seconds.
     pub keep_alive: u32,
+}
+
+impl std::fmt::Debug for KcpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KcpConfig")
+            .field("key", &"[redacted]")
+            .field("crypt", &self.crypt)
+            .field("mode", &self.mode)
+            .field("conn", &self.conn)
+            .field("mtu", &self.mtu)
+            .field("snd_wnd", &self.snd_wnd)
+            .field("rcv_wnd", &self.rcv_wnd)
+            .field("data_shard", &self.data_shard)
+            .field("parity_shard", &self.parity_shard)
+            .field("no_comp", &self.no_comp)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for KcpConfig {

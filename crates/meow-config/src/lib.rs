@@ -2751,67 +2751,91 @@ fn parse_dialered_leaf(
         global_client_fingerprint,
         Some(dns_cell),
         Some(direct_policy),
-    )
-    .map_err(proxy_parser::StaticProxyError::into_message)
-    {
+    ) {
         // `WrappedProxy::dialing_through` sets `chained = true` for `is_dialer_proxy_non_transparent`.
         Ok(built) => Ok(Some((built, false))),
         Err(chain_err) if strict => Err(anyhow::anyhow!(
             "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                 (strict mode): {chain_err}"
+                 (strict mode): {}",
+            chain_err.message()
         )),
-        Err(chain_err) => match proxy_parser::parse_static_proxy(
-            raw_proxy,
-            ipv6,
-            resolver,
-            global_client_fingerprint,
-            Some(dns_cell),
-            Some(direct_policy),
-        ) {
-            Ok(inner) => {
-                warn!(
-                    "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                     ({chain_err}); falling back to the relay-based wrapper"
+        Err(chain_err) if chain_err.no_relay_fallback() => {
+            let msg = chain_err.message();
+            if crate::is_offline_validate() {
+                return Err(static_leaf_terminal_error(index, name, raw_proxy, msg));
+            }
+            if proxies.contains_key(&key) {
+                debug!(
+                    "proxy '{name}': dialer-proxy '{dialer}' rejected ({msg}), leaving earlier binding untouched"
                 );
-                let wrapped: Arc<dyn Proxy> =
-                    Arc::new(meow_proxy::DialerProxyAdapter::new(inner, target));
-                Ok(Some((wrapped, false)))
+                Ok(None)
+            } else {
+                let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+                warn!(
+                    "proxies: '{name}' failed to parse ({msg}); keeping the name bound \
+                     to an unavailable node so no dial can fall back past it"
+                );
+                Ok(Some((
+                    unavailable_placeholder(name, msg, declared, chain_err.class()),
+                    true,
+                )))
             }
-            Err(parse_err) => {
-                let parse_err_display = parse_err.message();
-                if crate::is_offline_validate() {
-                    return Err(static_leaf_terminal_error(
-                        index,
-                        name,
-                        raw_proxy,
-                        parse_err_display,
-                    ));
-                }
-                if proxies.contains_key(&key) {
-                    debug!(
-                        "proxy '{name}': dialer-proxy '{dialer}' not applied; \
-                         the duplicate block failed to parse ({chain_err}; \
-                         {parse_err_display}), leaving the earlier binding untouched"
-                    );
-                    Ok(None)
-                } else {
-                    let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+        }
+        Err(chain_err) => {
+            let chain_err = chain_err.into_message();
+            match proxy_parser::parse_static_proxy(
+                raw_proxy,
+                ipv6,
+                resolver,
+                global_client_fingerprint,
+                Some(dns_cell),
+                Some(direct_policy),
+            ) {
+                Ok(inner) => {
                     warn!(
-                        "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
-                         to an unavailable node so no dial can fall back past it"
+                        "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
+                         ({chain_err}); falling back to the relay-based wrapper"
                     );
-                    Ok(Some((
-                        unavailable_placeholder(
+                    let wrapped: Arc<dyn Proxy> =
+                        Arc::new(meow_proxy::DialerProxyAdapter::new(inner, target));
+                    Ok(Some((wrapped, false)))
+                }
+                Err(parse_err) => {
+                    let parse_err_display = parse_err.message();
+                    if crate::is_offline_validate() {
+                        return Err(static_leaf_terminal_error(
+                            index,
                             name,
+                            raw_proxy,
                             parse_err_display,
-                            declared,
-                            parse_err.class(),
-                        ),
-                        true,
-                    )))
+                        ));
+                    }
+                    if proxies.contains_key(&key) {
+                        debug!(
+                            "proxy '{name}': dialer-proxy '{dialer}' not applied; \
+                             the duplicate block failed to parse ({chain_err}; \
+                             {parse_err_display}), leaving the earlier binding untouched"
+                        );
+                        Ok(None)
+                    } else {
+                        let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+                        warn!(
+                            "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
+                             to an unavailable node so no dial can fall back past it"
+                        );
+                        Ok(Some((
+                            unavailable_placeholder(
+                                name,
+                                parse_err_display,
+                                declared,
+                                parse_err.class(),
+                            ),
+                            true,
+                        )))
+                    }
                 }
             }
-        },
+        }
     }
 }
 

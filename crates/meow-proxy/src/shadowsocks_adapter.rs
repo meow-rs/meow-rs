@@ -27,7 +27,7 @@ use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
     feature = "ech-tls-tunnel"
 ))]
 use meow_transport::tls::TlsLayer;
-use shadowsocks::config::{Mode, ServerAddr, ServerConfig, ServerType};
+use shadowsocks::config::{Mode, ReplayAttackPolicy, ServerAddr, ServerConfig, ServerType};
 use shadowsocks::context::{Context, SharedContext};
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::plugin::{Plugin, PluginConfig, PluginMode};
@@ -192,7 +192,10 @@ impl ShadowsocksAdapter {
                     sanitize_server_config_error(&e)
                 ))
             })?;
-        let context = Context::new_shared(ServerType::Local);
+        let mut raw_context = Context::new(ServerType::Local);
+        // Reject replayed/reflected salts in production (AEAD-v1 uses symmetric PSK in both directions).
+        raw_context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        let context = SharedContext::new(raw_context);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
         let normalized_plugin = plugin_name
@@ -213,8 +216,8 @@ impl ShadowsocksAdapter {
             Some((_, "v2ray-plugin")) => {
                 let cfg = v2ray_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
-                    "SS '{}' using built-in v2ray-plugin: tls={} host={} path={} mux={}",
-                    name, cfg.tls, cfg.host, cfg.path, cfg.mux
+                    "SS '{}' using built-in v2ray-plugin: tls={} host={} mux={}",
+                    name, cfg.tls, cfg.host, cfg.mux
                 );
                 let tls = v2ray_plugin::build_tls_layer(&cfg, server, client_fingerprint)?;
                 let ws = v2ray_plugin::build_ws_layer(&cfg, server)?;
@@ -224,8 +227,8 @@ impl ShadowsocksAdapter {
             Some((_, "gost-plugin")) => {
                 let cfg = gost_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
-                    "SS '{}' using built-in gost-plugin: tls={} host={} path={} mux={}",
-                    name, cfg.tls, cfg.host, cfg.path, cfg.mux
+                    "SS '{}' using built-in gost-plugin: tls={} host={} mux={}",
+                    name, cfg.tls, cfg.host, cfg.mux
                 );
                 let tls = gost_plugin::build_tls_layer(&cfg, client_fingerprint)?;
                 let ws = gost_plugin::build_ws_layer(&cfg)?;
@@ -260,10 +263,7 @@ impl ShadowsocksAdapter {
             #[cfg(feature = "jls")]
             Some((_, "jls")) => {
                 let cfg = jls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
-                debug!(
-                    "SS '{}' using built-in jls: host={} username={}",
-                    name, cfg.host, cfg.username
-                );
+                debug!("SS '{}' using built-in jls: host={}", name, cfg.host);
                 // Record-level client uses a fixed ClientHello shape.
                 if client_fingerprint.is_some() {
                     warn!("SS '{name}': client-fingerprint has no effect on jls");
@@ -290,10 +290,9 @@ impl ShadowsocksAdapter {
             Some((_, "ech-tls-tunnel")) => {
                 let cfg = ech_tls_tunnel::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
-                    "SS '{}' using built-in ech-tls-tunnel: sni={} path={} ech_config_len={}",
+                    "SS '{}' using built-in ech-tls-tunnel: sni={} ech_config_len={}",
                     name,
                     cfg.sni,
-                    cfg.path,
                     cfg.ech_config.len()
                 );
                 let tls = ech_tls_tunnel::build_tls_layer(&cfg, client_fingerprint)?;
@@ -305,6 +304,11 @@ impl ShadowsocksAdapter {
                 if let Some(feature) = missing_plugin_feature(pname) {
                     return Err(MeowError::Config(format!(
                         "plugin '{pname}' is not compiled into this build; rebuild with `--features {feature}`"
+                    )));
+                }
+                if dialer.is_proxy() {
+                    return Err(MeowError::Config(format!(
+                        "ss: `dialer-proxy` is not supported with external SIP003 plugin '{pname}'"
                     )));
                 }
                 // Strip SIP003u transport `mode=` so it selects PluginMode without leaking to the plugin process.
@@ -697,38 +701,70 @@ impl SsCore {
     }
 }
 
-/// Extracts SIP003u transport `mode=` while leaving plugin-specific `mode=` values intact.
-fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
+/// Extracts SIP003u transport `mode=` while honoring `\;`/`\=`/`\\` escapes and leaving plugin-specific `mode=` intact.
+fn extract_sip003_plugin_mode<'a>(opts: Option<&'a str>) -> (Mode, Option<String>) {
     let Some(opts) = opts else {
         return (Mode::TcpOnly, None);
     };
     let mut mode = Mode::TcpOnly;
-    let mut kept: Vec<&str> = Vec::new();
-    for tok in opts.split(';') {
+    let mut kept: Vec<&'a str> = Vec::new();
+    let mut start = 0usize;
+    let bytes = opts.as_bytes();
+    let mut i = 0usize;
+    let mut process_tok = |tok: &'a str| {
         if tok.trim().is_empty() {
-            continue;
+            return;
         }
-        if let Some((k, v)) = tok.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("mode") {
-                match v.trim().to_ascii_lowercase().as_str() {
+        // Locate first unescaped `=`.
+        let mut eq_pos = None;
+        let tb = tok.as_bytes();
+        let mut j = 0usize;
+        while j < tb.len() {
+            if tb[j] == b'\\' && j + 1 < tb.len() {
+                j += 2;
+                continue;
+            }
+            if tb[j] == b'=' {
+                eq_pos = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(pos) = eq_pos {
+            let k = tok[..pos].trim();
+            let v = tok[pos + 1..].trim();
+            if k.eq_ignore_ascii_case("mode") {
+                match v.to_ascii_lowercase().as_str() {
                     "tcp_and_udp" => {
                         mode = Mode::TcpAndUdp;
-                        continue;
+                        return;
                     }
                     "udp_only" => {
                         mode = Mode::UdpOnly;
-                        continue;
+                        return;
                     }
                     "tcp_only" => {
                         mode = Mode::TcpOnly;
-                        continue;
+                        return;
                     }
                     _ => {}
                 }
             }
         }
         kept.push(tok);
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b';' {
+            process_tok(&opts[start..i]);
+            start = i + 1;
+        }
+        i += 1;
     }
+    process_tok(&opts[start..]);
     let filtered = if kept.is_empty() {
         None
     } else {
@@ -2043,6 +2079,61 @@ mod tests {
             "non-transport mode must not change Mode"
         );
         assert_eq!(o.as_deref(), Some("mode=quic;host=a.com"));
+
+        // Escaped semicolon inside a value must not split out a fake transport mode token.
+        let (m, o) = extract_sip003_plugin_mode(Some(r"password=a\;mode=udp_only;host=a.com"));
+        assert_eq!(sem(m), (true, false));
+        assert_eq!(o.as_deref(), Some(r"password=a\;mode=udp_only;host=a.com"));
+    }
+
+    #[test]
+    fn external_plugin_refuses_proxy_dialer_fail_closed() {
+        let err = ShadowsocksAdapter::new(
+            "ext",
+            "127.0.0.1",
+            8388,
+            "pw",
+            "aes-128-gcm",
+            false,
+            Some("nonexistent-external-sip003-bin"),
+            None,
+            None,
+            std::sync::Arc::new(FakeProxyDialer),
+        )
+        .err()
+        .expect("external plugin with proxy dialer must fail closed");
+        assert!(err.to_string().contains("dialer-proxy"), "{err}");
+    }
+
+    #[test]
+    fn client_context_rejects_replayed_aead_v1_salt() {
+        let adapter = ShadowsocksAdapter::new(
+            "cli",
+            "127.0.0.1",
+            8388,
+            "pw",
+            "aes-128-gcm",
+            false,
+            None,
+            None,
+            None,
+            std::sync::Arc::new(crate::dialer::DirectDialer),
+        )
+        .unwrap();
+        let salt = [0x42u8; 16];
+        adapter
+            .core
+            .context
+            .check_nonce_replay(CipherKind::AES_128_GCM, &salt)
+            .expect("first salt accepted");
+        assert!(
+            adapter
+                .core
+                .context
+                .check_nonce_replay(CipherKind::AES_128_GCM, &salt)
+                .is_err(),
+            "replayed/reflected AEAD-v1 salt must be rejected on client context"
+        );
     }
 
     struct FakeProxyDialer;

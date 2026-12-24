@@ -468,6 +468,7 @@ pub(crate) enum StaticFailureClass {
 pub(crate) struct StaticProxyError {
     class: StaticFailureClass,
     message: String,
+    no_relay_fallback: bool,
 }
 
 impl StaticProxyError {
@@ -475,6 +476,16 @@ impl StaticProxyError {
         Self {
             class: StaticFailureClass::InvalidConfiguration,
             message: message.into(),
+            no_relay_fallback: false,
+        }
+    }
+
+    #[cfg(feature = "ss")]
+    fn unchainable(message: impl Into<String>) -> Self {
+        Self {
+            class: StaticFailureClass::InvalidConfiguration,
+            message: message.into(),
+            no_relay_fallback: true,
         }
     }
 
@@ -482,7 +493,12 @@ impl StaticProxyError {
         Self {
             class: StaticFailureClass::BuildGap,
             message: message.into(),
+            no_relay_fallback: false,
         }
+    }
+
+    pub(crate) fn no_relay_fallback(&self) -> bool {
+        self.no_relay_fallback
     }
 
     pub(crate) fn class(&self) -> StaticFailureClass {
@@ -775,7 +791,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
 
             // Bail before adapter construction: external plugins spawn a local subprocess over loopback and ignore dialer-proxy.
             if dialer.is_proxy() && is_external_sip003_plugin(plugin) {
-                return Err(StaticProxyError::invalid(format!(
+                return Err(StaticProxyError::unchainable(format!(
                     "ss[{name}]: `dialer-proxy` is not supported with the external \
                      SIP003 plugin '{}' — the plugin runs as a local subprocess and \
                      is always reached over loopback",
@@ -1961,7 +1977,7 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
     }
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn ws_invalid<T>(
     protocol: &str,
     field: &str,
@@ -1977,7 +1993,7 @@ fn trojan_ws_invalid<T>(field: &str, reason: &str) -> std::result::Result<T, Sta
     ws_invalid("trojan", field, reason)
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_http_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|byte| {
@@ -2002,12 +2018,12 @@ fn valid_http_header_name(name: &str) -> bool {
         })
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_http_header_value(value: &str) -> bool {
     value.chars().all(|ch| ch == '\t' || !ch.is_control())
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_percent_escapes(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut pos = 0;
@@ -2027,7 +2043,7 @@ fn valid_percent_escapes(text: &str) -> bool {
     true
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn validate_ws_path(protocol: &str, path: &str) -> std::result::Result<(), StaticProxyError> {
     const FIELD: &str = "ws-opts.path";
     if path.is_empty() || !path.starts_with('/') || path.starts_with("//") {
@@ -2098,7 +2114,7 @@ fn validate_ws_path(protocol: &str, path: &str) -> std::result::Result<(), Stati
     Ok(())
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_reg_name(host: &str) -> bool {
     !host.is_empty()
         && valid_percent_escapes(host)
@@ -2125,14 +2141,14 @@ fn valid_reg_name(host: &str) -> bool {
         })
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_authority_port(port: &str) -> bool {
     !port.is_empty()
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok()
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn valid_http_authority(authority: &str) -> bool {
     if authority.is_empty()
         || authority
@@ -2165,7 +2181,7 @@ fn valid_http_authority(authority: &str) -> bool {
     valid_reg_name(host) && port.is_none_or(valid_authority_port)
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn bracketed_host_if_ipv6(host: &str) -> String {
     let unbracketed = host
         .strip_prefix('[')
@@ -2178,7 +2194,7 @@ fn bracketed_host_if_ipv6(host: &str) -> String {
     }
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn reserved_ws_header(name: &str) -> bool {
     matches!(
         name,
@@ -2193,7 +2209,7 @@ fn reserved_ws_header(name: &str) -> bool {
     )
 }
 
-#[cfg(any(feature = "trojan", feature = "vless"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn parse_ws_options(
     protocol: &str,
     sni_field: &str,
@@ -3558,7 +3574,7 @@ fn parse_reality_short_id(s: &str) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(feature = "vless")]
+#[cfg(any(feature = "vless", feature = "vmess"))]
 fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
@@ -3639,12 +3655,52 @@ pub(crate) fn parse_sip003_string_opts(raw: &str) -> Vec<(String, Option<String>
 
 #[cfg(feature = "ss")]
 fn is_plugin_cert_key(key: &str) -> bool {
+    let key = key.trim();
     key.eq_ignore_ascii_case("certificate") || key.eq_ignore_ascii_case("private-key")
 }
 
 #[cfg(feature = "ss")]
 fn is_inline_pem_value(val: &str) -> bool {
     val.contains("-----BEGIN")
+}
+
+#[cfg(feature = "ss")]
+fn escape_sip003_key(k: &str) -> std::borrow::Cow<'_, str> {
+    if !k.contains(['\\', ';', '=']) {
+        return std::borrow::Cow::Borrowed(k);
+    }
+    let mut out = String::with_capacity(k.len() + 4);
+    for c in k.chars() {
+        if matches!(c, '\\' | ';' | '=') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(feature = "ss")]
+fn plugin_opt_scalar_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "ss")]
+fn stringify_plugin_opt_value(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Array(seq) => Some(
+            seq.iter()
+                .filter_map(plugin_opt_scalar_to_string)
+                .filter(|s| !s.contains(','))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        other => plugin_opt_scalar_to_string(other),
+    }
 }
 
 #[cfg(feature = "ss")]
@@ -3662,19 +3718,18 @@ fn confine_plugin_cert_path(k: &str, val: &str) -> std::result::Result<String, S
 #[cfg(feature = "ss")]
 #[inline(never)]
 fn plugin_opts_has_cert_path(opts: &serde_json::Value) -> bool {
+    let is_path = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && !is_inline_pem_value(t)
+    };
     match opts {
         serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
-            is_plugin_cert_key(k)
-                && v.as_str()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty() && !is_inline_pem_value(s))
+            is_plugin_cert_key(k) && stringify_plugin_opt_value(v).is_some_and(|s| is_path(&s))
         }),
         serde_json::Value::String(raw) => {
             parse_sip003_string_opts(raw).into_iter().any(|(k, v)| {
-                is_plugin_cert_key(&k)
-                    && v.as_deref()
-                        .map(str::trim)
-                        .is_some_and(|s| !s.is_empty() && !is_inline_pem_value(s))
+                // Bare cert keys (`certificate`) map to `"true"` in `sip003_opts`, which is a non-inline path.
+                is_plugin_cert_key(&k) && v.as_deref().is_none_or(is_path)
             })
         }
         _ => false,
@@ -3700,14 +3755,6 @@ fn serialize_plugin_opts_inner(
     opts: &serde_json::Value,
     confine: bool,
 ) -> std::result::Result<Option<String>, String> {
-    fn scalar_to_string(v: &serde_json::Value) -> Option<String> {
-        match v {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Bool(b) => Some(b.to_string()),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        }
-    }
     #[inline(never)]
     fn warn_drop(detail: &str, key: &str, suffix: &str) {
         tracing::warn!("plugin-opts: dropping {detail}'{key}'{suffix}");
@@ -3718,11 +3765,20 @@ fn serialize_plugin_opts_inner(
         v: &serde_json::Value,
         confine: bool,
     ) -> std::result::Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() || key.contains([';', '=', '\\']) {
+            warn_drop(
+                "",
+                key,
+                " — ';', '=' and '\\' cannot appear in serialized opt names",
+            );
+            return Ok(());
+        }
         let mut val = match v {
             serde_json::Value::Array(seq) => seq
                 .iter()
                 .filter_map(|i| {
-                    let Some(s) = scalar_to_string(i) else {
+                    let Some(s) = plugin_opt_scalar_to_string(i) else {
                         warn_drop("non-scalar sequence element under ", key, "");
                         return None;
                     };
@@ -3734,7 +3790,7 @@ fn serialize_plugin_opts_inner(
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            other => match scalar_to_string(other) {
+            other => match plugin_opt_scalar_to_string(other) {
                 Some(s) => s,
                 None => {
                     warn_drop("non-scalar value for ", key, "");
@@ -3748,14 +3804,6 @@ fn serialize_plugin_opts_inner(
                 val = confine_plugin_cert_path(key, trimmed)?;
             }
         }
-        if key.contains([';', '=']) {
-            warn_drop(
-                "",
-                key,
-                " — ';' and '=' cannot appear in serialized opt names",
-            );
-            return Ok(());
-        }
         parts.push(format!("{key}={}", escape_sip003_value(&val)));
         Ok(())
     }
@@ -3765,9 +3813,10 @@ fn serialize_plugin_opts_inner(
             if !confine || !plugin_opts_has_cert_path(opts) {
                 return Ok(Some(raw.clone()));
             }
-            // Canonicalize and confine cert/key paths to home/SAFE_PATHS to prevent path traversal.
+            // Canonicalize and confine cert/key paths to home/SAFE_PATHS; re-escape keys so none smuggle `;` or `=`.
             let mut parts = Vec::new();
             for (k, v) in parse_sip003_string_opts(raw) {
+                let ek = escape_sip003_key(&k);
                 match v {
                     Some(val)
                         if is_plugin_cert_key(&k)
@@ -3775,10 +3824,14 @@ fn serialize_plugin_opts_inner(
                             && !is_inline_pem_value(&val) =>
                     {
                         let resolved = confine_plugin_cert_path(&k, &val)?;
-                        parts.push(format!("{k}={}", escape_sip003_value(&resolved)));
+                        parts.push(format!("{ek}={}", escape_sip003_value(&resolved)));
                     }
-                    Some(val) => parts.push(format!("{k}={}", escape_sip003_value(&val))),
-                    None => parts.push(k),
+                    None if is_plugin_cert_key(&k) => {
+                        let resolved = confine_plugin_cert_path(&k, "true")?;
+                        parts.push(format!("{ek}={}", escape_sip003_value(&resolved)));
+                    }
+                    Some(val) => parts.push(format!("{ek}={}", escape_sip003_value(&val))),
+                    None => parts.push(ek.into_owned()),
                 }
             }
             Ok((!parts.is_empty()).then(|| parts.join(";")))
@@ -3786,12 +3839,12 @@ fn serialize_plugin_opts_inner(
         serde_json::Value::Object(map) => {
             let mut parts: Vec<String> = Vec::new();
             for (k, v) in map {
-                let key = k.as_str();
+                let key = k.trim();
                 match v {
                     serde_json::Value::Object(inner) if key.eq_ignore_ascii_case("headers") => {
                         for (hk, hv) in inner {
                             let hk = hk.as_str();
-                            let Some(hv) = scalar_to_string(hv) else {
+                            let Some(hv) = plugin_opt_scalar_to_string(hv) else {
                                 warn_drop("non-scalar value for header ", hk, "");
                                 continue;
                             };
@@ -3808,7 +3861,7 @@ fn serialize_plugin_opts_inner(
                     }
                     serde_json::Value::Object(inner) => {
                         for (sk, sv) in inner {
-                            push_scalar(&mut parts, &format!("{key}.{sk}"), sv, false)?;
+                            push_scalar(&mut parts, &format!("{key}.{}", sk.trim()), sv, false)?;
                         }
                     }
                     other => push_scalar(&mut parts, key, other, confine)?,
@@ -3954,30 +4007,16 @@ fn parse_vmess(
     match network {
         "tcp" => {}
         "ws" => {
-            use meow_transport::ws::{WsConfig, WsLayer};
-            let ws_opts = config.get("ws-opts");
-            let path = ws_opts
-                .and_then(|o| o.get("path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/")
-                .to_string();
-            let host_header = ws_opts
-                .and_then(|o| o.get("headers"))
-                .and_then(|h| h.get("Host"))
-                .and_then(|v| v.as_str())
-                .map_or_else(|| server.to_string(), std::string::ToString::to_string);
-            let max_early_data = ws_max_early_data(ws_opts);
-            let early_data_header_name = ws_opts
-                .and_then(|o| o.get("early-data-header-name"))
-                .and_then(|v| v.as_str())
-                .map(std::string::ToString::to_string);
-            let ws_cfg = WsConfig {
-                path,
-                host_header: Some(host_header),
-                extra_headers: vec![],
-                max_early_data,
-                early_data_header_name,
-            };
+            use meow_transport::ws::WsLayer;
+            let ws_cfg = parse_ws_options(
+                "vmess",
+                "servername",
+                name,
+                config.get("ws-opts"),
+                server,
+                servername,
+            )
+            .map_err(StaticProxyError::into_message)?;
             let ws_layer =
                 WsLayer::new(ws_cfg).map_err(|e| format!("vmess: ws layer error: {e}"))?;
             chain.push(Box::new(ws_layer));

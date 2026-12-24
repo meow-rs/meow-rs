@@ -39,9 +39,31 @@ pub struct GostPluginConfig {
 pub struct ClientCertSource {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
+    // Anchor canonical parent dir from initial load so post-load symlink swaps cannot escape.
+    cert_dir: Option<PathBuf>,
+    key_dir: Option<PathBuf>,
     // Captured before load so the first dial reuses TlsLayer while catching concurrent rewrites.
     cert_stamp: Option<FileStamp>,
     key_stamp: Option<FileStamp>,
+}
+
+fn canonical_parent(path: &std::path::Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+}
+
+fn read_contained_cert(
+    path: &std::path::Path,
+    allowed_dir: Option<&std::path::Path>,
+) -> Option<Vec<u8>> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if let Some(dir) = allowed_dir {
+        if !canon.starts_with(dir) {
+            return None;
+        }
+    }
+    read_cert_file(&canon).ok()
 }
 
 pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
@@ -156,6 +178,8 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
         (Some(cert_pem), Some(key_pem)) => {
             cfg.client_cert = Some(ClientCert { cert_pem, key_pem });
             cfg.client_cert_source = Some(ClientCertSource {
+                cert_dir: cert_src.as_deref().and_then(canonical_parent),
+                key_dir: key_src.as_deref().and_then(canonical_parent),
                 cert_path: cert_src,
                 key_path: key_src,
                 cert_stamp,
@@ -319,11 +343,12 @@ impl ReloadableTlsInner {
         };
 
         let cert_pem = match &src.cert_path {
-            Some(p) => match cert_obs.and_then(|_| read_cert_file(p).ok()) {
+            Some(p) => match cert_obs.and_then(|_| read_contained_cert(p, src.cert_dir.as_deref()))
+            {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: cert reload missing, non-regular, or unreadable \
+                        "{PLUGIN}: cert reload missing, non-regular, escaped, or unreadable \
                          — keeping last pair"
                     );
                     let mut st = self.state.lock();
@@ -336,11 +361,11 @@ impl ReloadableTlsInner {
             None => fallback_cert,
         };
         let key_pem = match &src.key_path {
-            Some(p) => match key_obs.and_then(|_| read_cert_file(p).ok()) {
+            Some(p) => match key_obs.and_then(|_| read_contained_cert(p, src.key_dir.as_deref())) {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: key reload missing, non-regular, or unreadable \
+                        "{PLUGIN}: key reload missing, non-regular, escaped, or unreadable \
                          — keeping last pair"
                     );
                     let mut st = self.state.lock();
@@ -485,8 +510,8 @@ pub async fn handshake_over(
     stream: Box<dyn meow_transport::Stream>,
 ) -> Result<Box<dyn meow_transport::Stream>> {
     debug!(
-        "{PLUGIN}: dialing {}:{} tls={} host={} path={} mux={}",
-        server_host, server_port, cfg.tls, cfg.host, cfg.path, cfg.mux
+        "{PLUGIN}: dialing {}:{} tls={} host={} mux={}",
+        server_host, server_port, cfg.tls, cfg.host, cfg.mux
     );
 
     if cfg.tls && tls_layer.is_none() {

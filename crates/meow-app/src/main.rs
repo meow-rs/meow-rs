@@ -1279,8 +1279,10 @@ async fn run(
     // Bind eagerly so port: 0 resolves before GET /listeners snapshots named_listeners.
     use meow_config::ListenerSpec;
 
-    let mut named_listeners = config.listeners.named.clone();
-    for nl in &mut named_listeners {
+    let mut named_listeners = Vec::with_capacity(config.listeners.named.len());
+    for nl in config.listeners.named.clone() {
+        #[allow(unused_mut)]
+        let mut nl = nl;
         // Named TUN owns no socket; startup failure is fatal (no PUT rollback exists).
         if let ListenerSpec::Tun(cfg) = &nl.spec {
             #[cfg(feature = "listener-tun")]
@@ -1309,8 +1311,13 @@ async fn run(
                     "listener '{}': type tun requires feature 'listener-tun'",
                     nl.name
                 );
+                continue;
             }
-            continue;
+            #[cfg(feature = "listener-tun")]
+            {
+                named_listeners.push(nl);
+                continue;
+            }
         }
         let addr = bind_socket_addr(&nl.listen, nl.port)
             .map_err(|e| anyhow::anyhow!("listener '{}': {e}", nl.name))?;
@@ -1348,11 +1355,14 @@ async fn run(
                     });
                 }
                 #[cfg(not(feature = "listener-mixed"))]
-                tracing::warn!(
-                    "listener '{}': type {:?} requires feature 'listener-mixed'",
-                    nl.name,
-                    nl.spec
-                );
+                {
+                    tracing::warn!(
+                        "listener '{}': type {:?} requires feature 'listener-mixed'",
+                        nl.name,
+                        nl.spec
+                    );
+                    continue;
+                }
             }
             ListenerSpec::TProxy {
                 sni,
@@ -1412,6 +1422,7 @@ async fn run(
                         "listener '{}': TProxy requires feature 'listener-tproxy'",
                         nl.name
                     );
+                    continue;
                 }
             }
             ListenerSpec::Shadowsocks(cfg) => {
@@ -1477,6 +1488,7 @@ async fn run(
                         "listener '{}': shadowsocks requires feature 'listener-shadowsocks'",
                         nl.name
                     );
+                    continue;
                 }
             }
             ListenerSpec::WireGuard(cfg) => {
@@ -1524,6 +1536,7 @@ async fn run(
                         }
                         Err(e) => {
                             listener_failed(&nl.name, &format!("spawn failed: {e}"));
+                            continue;
                         }
                     }
                 }
@@ -1534,6 +1547,7 @@ async fn run(
                         "listener '{}': wireguard requires feature 'listener-wireguard'",
                         nl.name
                     );
+                    continue;
                 }
             }
             ListenerSpec::Anytls(cfg) => {
@@ -1688,6 +1702,7 @@ async fn run(
             }
             ListenerSpec::Tun(_) => {}
         }
+        named_listeners.push(nl);
     }
 
     let mut controller_file = None;

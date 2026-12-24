@@ -144,10 +144,28 @@ fn resolve_contained_impl(
             base.display()
         ));
     }
-    // A symlink already present under `base` could still redirect the I/O
-    // outside of it; compare the symlink-resolved forms as well.
-    let canon_base = canonicalize_existing_prefix(&abs_base);
-    let canon_joined = canonicalize_existing_prefix(&abs_joined);
+    // A symlink already present under `base` (even dangling) could still redirect I/O
+    // outside of it; compare symlink-resolved forms and fail closed on unreadable links/loops.
+    let canon_base = match resolve_canonical_prefix(&abs_base) {
+        Ok(p) => p,
+        Err(e) => {
+            if skip_check {
+                warn_skip_active(requested, base, " via a symlink", redact_input);
+                return Ok(abs_joined);
+            }
+            return Err(e);
+        }
+    };
+    let canon_joined = match resolve_canonical_prefix(&abs_joined) {
+        Ok(p) => p,
+        Err(e) => {
+            if skip_check {
+                warn_skip_active(requested, base, " via a symlink", redact_input);
+                return Ok(abs_joined);
+            }
+            return Err(e);
+        }
+    };
     if !canon_joined.starts_with(&canon_base) && !in_safe(&canon_joined, true) {
         if skip_check {
             warn_skip_active(requested, base, " via a symlink", redact_input);
@@ -227,31 +245,70 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Canonicalize the deepest existing ancestor of `path` (resolving symlinks)
-/// and re-append the — already lexically normalized — non-existing remainder.
-pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    let mut existing = path;
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match existing.canonicalize() {
-            Ok(canon) => {
-                let mut out = canon;
-                for c in suffix.iter().rev() {
-                    out.push(c);
-                }
-                return out;
-            }
-            Err(_) => match existing.parent() {
-                Some(parent) => {
-                    if let Some(name) = existing.file_name() {
-                        suffix.push(name.to_os_string());
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn resolve_canonical_prefix(path: &Path) -> Result<PathBuf, String> {
+    let mut current = normalize_absolute(path)?;
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let mut existing = current.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let next = loop {
+            match existing.canonicalize() {
+                Ok(mut canon) => {
+                    for c in suffix.iter().rev() {
+                        canon.push(c);
                     }
-                    existing = parent;
+                    return Ok(canon);
                 }
-                None => return path.to_path_buf(),
-            },
-        }
+                Err(canon_err) => match std::fs::symlink_metadata(existing) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(existing).map_err(|e| {
+                            format!("cannot read symlink '{}': {e}", existing.display())
+                        })?;
+                        let mut resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            existing
+                                .parent()
+                                .unwrap_or_else(|| Path::new("/"))
+                                .join(target)
+                        };
+                        for c in suffix.iter().rev() {
+                            resolved.push(c);
+                        }
+                        break normalize_absolute(&resolved)?;
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "cannot canonicalize '{}': {canon_err}",
+                            existing.display()
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => match existing.parent() {
+                        Some(parent) => {
+                            if let Some(name) = existing.file_name() {
+                                suffix.push(name.to_os_string());
+                            }
+                            existing = parent;
+                        }
+                        None => return Ok(current),
+                    },
+                    Err(e) => {
+                        return Err(format!("cannot inspect path '{}': {e}", existing.display()));
+                    }
+                },
+            }
+        };
+        current = next;
     }
+    Err(format!(
+        "path '{}' exceeded symlink resolution limit ({MAX_SYMLINK_HOPS})",
+        path.display()
+    ))
+}
+
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    resolve_canonical_prefix(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Canonicalize the deepest existing ancestor of `path`'s *parent*
@@ -544,5 +601,25 @@ mod tests {
             canonicalize_existing_prefix(elsewhere.path()).join("p.yaml"),
             "intermediate symlinks must keep resolving"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_escaping_base_and_symlink_loop_are_rejected() {
+        let outside = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let dangling_target = outside.path().join("does-not-exist-yet.pem");
+        std::os::unix::fs::symlink(&dangling_target, base.path().join("dangling.pem")).unwrap();
+        let err = resolve_contained(base.path(), Path::new("dangling.pem"))
+            .expect_err("dangling symlink outside base must be rejected");
+        assert!(err.contains("symlink"), "{err}");
+
+        let a = base.path().join("loop-a");
+        let b = base.path().join("loop-b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let loop_err = resolve_contained(base.path(), Path::new("loop-a"))
+            .expect_err("symlink loop must fail closed");
+        assert!(loop_err.contains("symlink"), "{loop_err}");
     }
 }

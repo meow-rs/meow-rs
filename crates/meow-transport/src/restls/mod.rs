@@ -45,27 +45,31 @@ pub(crate) mod wire;
 
 use crate::{Result, Stream};
 
-/// Resolved restls configuration (SIP003 `plugin-opts` in `meow-proxy`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RestlsConfig {
-    /// Cover SNI and certificate name (`host`).
     pub server_name: String,
-    /// restls password — BLAKE3-derive-keyed into the traffic secret.
     pub password: String,
-    /// Record script (`restls-script`); defaults to upstream's script.
     pub record_script: Option<String>,
-    /// `version-hint` — `"tls13"` or `"tls12"` (required by the plugin
-    /// layer; `dial` rejects anything else).
     pub version_hint: String,
-    /// Skip cover certificate verification (`skip-cert-verify`).
     pub skip_cert_verify: bool,
-    /// Override the DNS name checked in the cover cert (`name-cert-verify`).
     pub verify_name: Option<String>,
-    /// SHA-256 fingerprint pin for the cover certificate (`fingerprint`).
     pub cert_pin: Option<[u8; 32]>,
-    /// Extra CA roots (DER) — not an upstream opt; a test hook for the
-    /// e2e suite's self-signed cover CA.
     pub additional_roots: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RestlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestlsConfig")
+            .field("server_name", &self.server_name)
+            .field("password", &"[redacted]")
+            .field("record_script", &self.record_script.is_some())
+            .field("version_hint", &self.version_hint)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("verify_name", &self.verify_name)
+            .field("cert_pin", &self.cert_pin.is_some())
+            .field("additional_roots", &self.additional_roots.len())
+            .finish()
+    }
 }
 
 /// Validate a `restls-script` string — config-time check so a malformed
