@@ -1,13 +1,9 @@
-// dhat heap profiling — only active when compiled with --features dhat-heap.
-// The profiler writes dh_out.json on process exit; parse with dhat-viewer.
+// Writes dh_out.json on exit when --features dhat-heap is enabled.
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-// mimalloc global allocator — always on for Linux (musl and gnu) to avoid both
-// musl's churn-ratchet (#911) and glibc's multi-arena interior fragmentation
-// under Tokio work-stealing (#1171); opt-in on Android via --features
-// alloc-mimalloc. Mirrors the target-gated deps in Cargo.toml (RFC 2957).
+// Avoids musl churn-ratchet and glibc arena fragmentation under Tokio; mirrors Cargo.toml target gates.
 #[cfg(all(
     not(feature = "dhat-heap"),
     any(
@@ -80,10 +76,7 @@ fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer>
     }
 }
 
-/// Disable transparent huge pages for this process on Linux unless the operator
-/// explicitly requested `MIMALLOC_ALLOW_THP=1`. `mimalloc`'s `no_thp` feature
-/// suppresses `MADV_HUGEPAGE` (covering `madvise`-mode kernels), while
-/// `PR_SET_THP_DISABLE` also blocks `khugepaged` on `always`-mode kernels.
+/// Disable Linux THP by default (mimalloc no_thp only skips MADV_HUGEPAGE; prctl also blocks khugepaged).
 fn disable_linux_thp_default() {
     #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
     {
@@ -262,7 +255,6 @@ enum ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    /// Wait for the stop request; names what asked.
     async fn wait(self) -> Result<&'static str> {
         match self {
             Self::Console => {
@@ -298,12 +290,7 @@ struct Logging {
 
 type ReadyCallback = Box<dyn FnOnce() -> Result<()> + Send>;
 
-/// Install subscriber and `log` bridge manually: `tracing_subscriber`'s
-/// `init()` would register a *plain* `tracing_log::LogTracer` (and panic
-/// over an already-registered logger), but dependency frame dumps must be
-/// dropped before they ever become tracing events — see
-/// [`meow_app::log_sanitizer`]. The bridge goes in first so no record can
-/// race past it during startup.
+/// Install sanitizing log bridge before tracing subscriber so dependency frame dumps are filtered and no records race past.
 fn install_subscriber_and_log_bridge<S>(subscriber: S) -> Result<()>
 where
     S: tracing::Subscriber + Send + Sync + 'static,
@@ -316,14 +303,12 @@ where
 }
 
 fn main() -> Result<()> {
-    // dhat profiler guard — must be the first local, lives for the duration of main().
-    // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
+    // Must stay the first local in main() to profile the entire run.
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
     disable_linux_thp_default();
 
-    // nyanpasu uses -v to query version (mihomo format)
     if std::env::args_os().any(|a| a == "-v") {
         println!("Meow Meta {}", env!("MEOW_VERSION"));
         return Ok(());
@@ -332,7 +317,6 @@ fn main() -> Result<()> {
     let args = Args::parse();
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
-    // Hard-error on unsupported flags instead of silently ignoring them.
     if args.post_up.is_some() {
         anyhow::bail!("--post-up is not yet supported");
     }
@@ -342,12 +326,8 @@ fn main() -> Result<()> {
     if args.age_secret_key.is_some() {
         anyhow::bail!("--age-secret-key is not yet supported");
     }
-    // `--ext-ctl-{tls,unix,pipe}` map onto the `external-controller-*`
-    // overrides applied after config load (issue #974).
 
-    // Accepted for mihomo CLI compatibility but not implemented. Frontends may
-    // pass these blindly, so warn instead of bailing (tracing is not yet
-    // initialized here, hence eprintln).
+    // Accepted for mihomo CLI compat; tracing is not initialized yet.
     if args.geodata_mode {
         eprintln!("warning: --geodata-mode is not supported and will be ignored");
     }
@@ -364,17 +344,13 @@ fn main() -> Result<()> {
 
 #[allow(clippy::unnecessary_wraps)] // WindowsService arm uses `?`
 fn init_logging(target: &LogTarget) -> Result<Logging> {
-    // LogBroadcastLayer sits on its own TRACE filter so it receives ALL events
-    // (including DEBUG/TRACE) regardless of the fmt layer's EnvFilter. This
-    // ensures GET /logs?level=debug works even when the console/file filter is
-    // set to info. Per-connection ?level= filtering in the WS handler provides
-    // client-visible suppression.
+    // LogBroadcastLayer uses TRACE so GET /logs?level=debug works regardless of console EnvFilter.
     use meow_api::log_stream::LogBroadcastLayer;
     use tokio::sync::broadcast;
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::prelude::*;
 
-    // mihomo uses "warning"/"silent" but EnvFilter only understands "warn"/"off".
+    // mihomo uses "warning"/"silent" whereas EnvFilter expects "warn"/"off".
     let normalize_level = |level: &str| -> String {
         match level.to_ascii_lowercase().as_str() {
             "warning" => "warn".to_string(),
@@ -464,12 +440,7 @@ fn init_logging(target: &LogTarget) -> Result<Logging> {
     }
 }
 
-/// The `log` facade's max level under a console filter: DEBUG, or TRACE when
-/// the filter asks for it (RUST_LOG). `init()` leaves it at the subscriber's
-/// max level, which the broadcast layer's TRACE filter pins at TRACE, so every
-/// `log` record crossed into tracing only to be dropped there. quiche writes
-/// one per QUIC packet and frame, an eighth of a hysteria2 download's CPU. The
-/// DEBUG floor keeps `log` debug records for GET /logs?level=debug.
+/// Floors `log` facade at DEBUG (unless TRACE is requested) so per-packet quiche logs don't cross into tracing only to be dropped.
 fn log_max_level(filter: &tracing_subscriber::EnvFilter) -> log::LevelFilter {
     use tracing_subscriber::filter::LevelFilter;
     if filter
@@ -492,16 +463,12 @@ fn run_application(
     let log_tx = logging.tx.clone();
     let result = run_application_inner(args, log_tx, shutdown, on_ready);
 
-    // Keep the non-blocking file writer guard alive while recording the
-    // terminal error. Dropping it afterwards flushes the queued record before
-    // the Windows service host reports Stopped to SCM.
+    // Drop logging after recording errors so the non-blocking Windows file guard flushes before SCM Stopped.
     if let Err(error) = &result {
         error!(error = %format_args!("{error:#}"), "meow-rs stopped with an error");
         meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Failed(&format!(
             "{error:#}"
         )));
-        // The ledger opened at startup; a run that failed later still
-        // writes out what it counted and lets the directory go.
         meow_common::traffic_ledger::uninstall();
     }
     drop(logging);
@@ -512,21 +479,10 @@ fn run_application(
 const NOFILE_REMEDY: &str =
     "raise via ulimit -n / launchd SoftResourceLimits / systemd LimitNOFILE";
 
-/// Raise this process's `RLIMIT_NOFILE` soft limit toward the hard
-/// limit. Deployment vectors that already ship a large limit (systemd
-/// `LimitNOFILE`, OpenWrt procd, meow-bench's own raise) make the bare
-/// launchd/shell default of 256 the odd one out — do it in-process so
-/// every launch path benefits. Never fatal: a denied or clamped raise
-/// only warns.
 #[cfg(unix)]
 fn raise_nofile_limit() {
-    // Deliberately conservative vs. the 1M shipped in the systemd/procd
-    // vectors: 64K covers ~32K proxied conns (128× the default listener
-    // cap) while keeping fd-leak runway bounded in bare shell/launchd
-    // runs — and matches the plist + meow-bench values.
+    // 64K covers ~32K proxied conns without excessive fd-leak runway.
     const TARGET: libc::rlim_t = 65_536;
-    /// Final limits below this warn no matter which branch produced
-    /// them — a low *hard* ceiling is as real as a kernel clamp.
     const COMFORTABLE: libc::rlim_t = 4096;
     unsafe {
         let mut lim = libc::rlimit {
@@ -564,8 +520,7 @@ fn raise_nofile_limit() {
             );
             return;
         }
-        // XNU can *silently clamp* rlim_cur to kern.maxfilesperproc and
-        // still return success — re-read to confirm the raise landed.
+        // Re-read after setrlimit because macOS XNU can silently clamp to kern.maxfilesperproc.
         let mut after = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -608,16 +563,10 @@ fn run_application_inner(
         .map(read_api_secret)
         .transpose()?;
 
-    // Raise RLIMIT_NOFILE before the runtime and any listener come up —
-    // every proxied conn costs two fds (inbound + outbound), and the
-    // macOS/launchd default of 256 EMFILEs at ~120 live conns while the
-    // default 256-conn listener cap never binds (issue #670).
+    // Raise before listeners start; macOS/launchd's 256 default EMFILEs at ~120 proxied conns.
     #[cfg(unix)]
     raise_nofile_limit();
 
-    // Propagate -d to the process-wide home directory so all resource-path
-    // helpers (default_geoip_path, default_asn_path, default_geosite_path, …)
-    // resolve under that directory instead of $XDG_CONFIG_HOME/meow.
     if let Some(dir) = &args.directory {
         meow_common::set_home_dir(std::path::PathBuf::from(dir));
     }
@@ -637,17 +586,12 @@ fn run_application_inner(
     };
 
     if args.test {
-        // Validate config only — spin up a minimal runtime for the async load.
-        // Offline: a config *test* checks structure, so it must not block on a
-        // slow or unreachable subscription fetch (which also lets LuCI's
-        // pre-save `meow -t` finish inside rpcd's exec timeout).
+        // Offline mode avoids blocking `meow -t` on unreachable subscription fetches.
         meow_config::set_offline_validate(true);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            // Same source as the run path: `-t --config-string` must
-            // validate the string, not the file (issue #711).
             let config = if let Some(ref cs) = args.config_string {
                 let raw = parse_config_string(cs)?;
                 meow_config::build_config(raw, None)
@@ -656,8 +600,6 @@ fn run_application_inner(
             } else {
                 load_config(&config_path).await?
             };
-            // An inbound this build did not compile would be
-            // warn-skipped at startup — that must not pass a config test.
             ensure_inbounds_supported(&config)?;
             #[cfg(any(
                 feature = "listener-shadowsocks",
@@ -687,14 +629,7 @@ fn run_application_inner(
 
     runtime.block_on(async move {
         let early_binding: EarlyOutboundBinding;
-        // --config-string replaces the config file as the source (mihomo
-        // behavior); the flag overrides below apply on top of either source.
-        //
-        // Parse first and build second: the build is where startup network
-        // I/O begins (ECH pre-resolution, provider / geodata fetches), and a
-        // `tun.auto-route: global` config needs its outbound-interface
-        // binding in place before the first of those sockets exists
-        // (issue #695) — see `preinstall_global_route_binding`.
+        // Parse before build so global-route outbound binding covers startup ECH/provider/geodata dials.
         let (raw, startup_disk_sha256) = if let Some(ref cs) = args.config_string {
             (parse_config_string(cs)?, None)
         } else {
@@ -702,18 +637,9 @@ fn run_application_inner(
             (raw, Some(sha256))
         };
 
-        // `log-level:` is the deployment's stated level — apply it to the
-        // reloadable filter before build_config so parse/provider warnings
-        // are already at the configured level, matching mihomo's
-        // parseGeneral → SetLogLevel ordering (issue #729: the field was
-        // parsed but never applied, so a configured `debug` silently ran
-        // at `info` until a PATCH). An explicit `RUST_LOG` wins: env is
-        // the operator override, config is the baseline.
+        // Apply config log-level before build_config unless RUST_LOG overrides; validate so invalid strings don't become EnvFilter directives.
         if std::env::var_os("RUST_LOG").is_none() {
             let level = raw.log_level.as_deref().unwrap_or("info");
-            // Whitelist before reload: an invalid string would reach
-            // EnvFilter as a `target=TRACE` directive and silence all
-            // logging instead of erroring (same set PATCH enforces).
             if meow_api::log_stream::is_valid_log_level(level) {
                 if let Err(e) = meow_api::log_stream::reload_log_level(level) {
                     warn!("failed to apply log-level '{level}': {e}");
@@ -726,9 +652,7 @@ fn run_application_inner(
             }
         }
 
-        // Open persistence ahead of `build_config` so startup provider events
-        // are recorded; when `enable` is omitted in the standalone CLI, gate
-        // both stores on whether a servable external-controller exists (#1218).
+        // Open persistence before build_config to capture startup provider events; gate on controller presence when omitted.
         let controller_servable = raw_controller_servable(
             &raw,
             cli_ext_ctl.is_some(),
@@ -748,36 +672,16 @@ fn run_application_inner(
             meow_config::raw::RawTrafficLedger::options(raw.traffic_ledger.as_ref()),
         );
 
-        // mihomo's `routing-mark` marks every outbound socket, from the first
-        // provider fetch on (the deployer's rules exempt it).
+        // Install dial/HTTP globals before build_config so initial provider and geodata fetches honor them.
         meow_common::set_routing_mark(raw.routing_mark);
-        // External firewall rules may depend on the same exemption as the
-        // managed tproxy tables. Hold the pin across build, reload and shutdown.
+        // Keep routing mark pinned across build, reload, and shutdown for external firewall exemptions.
         #[cfg(target_os = "linux")]
         let _routing_mark_pin = args.pin_routing_mark.then(meow_common::pin_routing_mark);
-        // mihomo's `interface-name` (issue #974) binds every outbound
-        // socket likewise — installed before the build so the first
-        // provider fetch already takes it. A node's own `interface-name`
-        // and the loopback exemption outrank it inside the dial scope;
-        // `None`/empty clears.
         meow_common::set_global_interface_name(raw.interface_name.as_deref());
-        // `global-ua` (issue #974) — same process-wide shape as
-        // `interface-name`/`routing-mark`: validate and install before the
-        // build's first provider/geodata fetch emits a `User-Agent`.
-        // `build_config` re-asserts it ahead of those fetches.
         meow_common::set_global_ua(meow_config::validate_global_ua(raw.global_ua.as_deref())?);
-        // `tcp-concurrent` — live dial policy on the same process-global
-        // lane: installed before the build's first provider fetch dials,
-        // so those candidates already honor it. `-t` validation never
-        // reaches here; PUT/PATCH re-assert at their commit points.
         meow_common::dial::set_tcp_concurrent(meow_config::effective_tcp_concurrent(
             raw.tcp_concurrent,
         ));
-        // `keep-alive-*` — the outbound-dial keepalive policy, same
-        // lane and same ordering rationale: `connect_tcp` snapshots it
-        // per dial, so it must be installed before the build's first
-        // provider/geodata fetch opens a socket. `-t` never reaches here;
-        // PUT/PATCH re-assert at their commit points.
         meow_common::set_outbound_tcp_keepalive(meow_config::resolve_outbound_tcp_keepalive(&raw)?);
 
         let mut config = if args.config_string.is_some() {
@@ -795,8 +699,6 @@ fn run_application_inner(
             config
         };
 
-        // Global like mihomo's: every delay probe (API, groups, providers).
-        // Set once the config built; PUT /configs re-applies it on commit.
         meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
 
         if let Some(secret) = file_secret {
@@ -826,13 +728,13 @@ fn run_application_inner(
             info!("External UI overridden by --ext-ui");
         }
 
-        // A declared inbound this build cannot serve must fail startup,
-        // not warn-and-skip: the port would never listen (silent inbound
-        // outage). Unknown type names are already fatal at parse.
         ensure_inbounds_supported(&config)?;
-        // The `PUT /configs` persistence gate checks the same feature set
-        // and offline listener material validity as startup / `-t`.
         meow_api::set_listener_gate(listener_feature_gate);
+        #[cfg(any(
+            feature = "listener-shadowsocks",
+            feature = "listener-anytls",
+            feature = "listener-vless"
+        ))]
         meow_api::set_listener_validator(ensure_listener_construction_valid_named);
 
         let disk_baseline = Arc::new(match startup_disk_sha256 {
@@ -844,9 +746,7 @@ fn run_application_inner(
 
         run(
             config,
-            // A --config-string run has no backing file: persist paths
-            // (PUT/save, subscription write-back) must not invent one
-            // (issue #717).
+            // Omit config_path for --config-string so mutations never invent a backing file.
             args.config_string.is_none().then_some(config_path),
             disk_baseline,
             log_tx,
@@ -875,11 +775,7 @@ fn read_api_secret(path: &Path) -> Result<String> {
     Ok(secret)
 }
 
-/// The extended controller flags (`--ext-ctl-tls` / `-unix` / `-pipe`)
-/// override the matching raw keys verbatim (issue #974): strings,
-/// resolved at endpoint bind like the config values they replace. Like
-/// upstream, an *empty* override is not applied — `--ext-ctl-tls ''`
-/// must not erase a YAML endpoint.
+/// Empty overrides are ignored (upstream compat) so `--ext-ctl-tls ''` doesn't erase YAML config.
 fn apply_ext_controller_overrides(
     ext_ctl_tls: Option<&str>,
     ext_ctl_unix: Option<&str>,
@@ -934,12 +830,7 @@ fn effective_cli_persistence(explicit: Option<bool>, controller_servable: bool) 
     explicit.unwrap_or(controller_servable)
 }
 
-/// Whether this binary can actually serve one of the configured
-/// controller endpoints. `ApiConfig::has_servable_endpoint` reports the
-/// *configured* set; `external-controller-tls` additionally needs the
-/// `api-tls` build feature (`minimal` compiles the endpoint out,
-/// ADR-0007), so a TLS-only config on a TLS-less build is headless and
-/// must not spawn an API server that binds nothing (issue #974).
+/// True when at least one configured controller endpoint is compiled and supported on this target.
 fn api_endpoint_servable(api: &meow_config::ApiConfig) -> bool {
     api.external_controller.is_some()
         || (cfg!(feature = "api-tls") && api.external_controller_tls.is_some())
@@ -947,9 +838,6 @@ fn api_endpoint_servable(api: &meow_config::ApiConfig) -> bool {
         || (cfg!(windows) && api.external_controller_pipe.is_some())
 }
 
-/// True when `dir` does not exist yet or exists as an empty directory, so
-/// `external-ui-url` auto-download should populate it without clobbering
-/// existing files or non-directory paths.
 fn external_ui_needs_download(dir: &std::path::Path) -> bool {
     if !dir.exists() {
         return true;
@@ -960,34 +848,11 @@ fn external_ui_needs_download(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-/// Owner of the outbound-interface binding installed ahead of the config
-/// build (see [`preinstall_global_route_binding`]); handed to the TUN
-/// listener, which keeps it for as long as its routes exist.
 #[cfg(feature = "listener-tun")]
 type EarlyOutboundBinding = Option<meow_listener::OutboundBinding>;
 #[cfg(not(feature = "listener-tun"))]
 type EarlyOutboundBinding = Option<std::convert::Infallible>;
 
-/// Install the `tun.auto-route: global` outbound-interface binding before
-/// anything dials (issue #695).
-///
-/// The binding is per-socket and applied at creation, so any socket opened
-/// before it exists stays unbound for life: the config build's provider /
-/// geodata / ECH fetches, provider and subscription refreshes, health-check
-/// probes and DNS upstreams all run before the TUN listener comes up, and a
-/// session they leave open (QUIC, mux, pooled DNS TCP) re-enters the TUN as
-/// soon as the split default routes go in — looping until it times out.
-/// Installing here, between parsing the raw document and building it,
-/// precedes every one of those sockets; the TUN listener then adopts the
-/// binding instead of installing its own (`TunListener::with_outbound_binding`).
-///
-/// Shares [`meow_api::preinstall_global_route_binding`] with the config
-/// reload paths, so startup and reload agree on when a binding is due: a
-/// no-op (`None`) unless the raw config selects an enabled TUN in global
-/// route scope — TUN-off and fake-IP-scope startups are untouched.
-/// An install failure is not fatal here: the listener retries before it
-/// touches any route and fails closed with the same error, exactly as
-/// before, and until then no global route exists for a socket to loop on.
 #[cfg(feature = "listener-tun")]
 fn preinstall_global_route_binding(raw: &meow_config::raw::RawConfig) -> EarlyOutboundBinding {
     meow_api::preinstall_global_route_binding(raw, meow_api::PreinstallScope::Startup)
@@ -999,17 +864,10 @@ fn preinstall_global_route_binding(_raw: &meow_config::raw::RawConfig) -> EarlyO
     None
 }
 
-/// The cargo feature a `listeners:` entry needs when this binary did not
-/// compile it — `None` when the entry can run. Mirrors the
-/// `#[cfg(feature = …)]` arms in the listener spawn loop below: `mixed`,
-/// `http` and `socks5` are all served by `MixedListener` under
-/// `listener-mixed`; `listener-http`/`listener-socks5` do not gate named
-/// listeners. Installed into [`meow_api::set_listener_gate`] so the
-/// `PUT /configs` persistence gate enforces the same contract.
+/// Maps a ListenerSpec to its required cargo feature (`mixed`/`http`/`socks5` share `listener-mixed`).
 fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static str> {
     use meow_config::ListenerSpec as S;
-    // Exhaustive on purpose — no `_` arm: a future ListenerSpec variant
-    // must fail compile here, not silently map to "supported".
+    // Exhaustive match (no `_`) so new ListenerSpec variants fail to compile until gated.
     match spec {
         S::Mixed | S::Http | S::Socks5 => {
             (!cfg!(feature = "listener-mixed")).then_some("listener-mixed")
@@ -1025,9 +883,6 @@ fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static st
     }
 }
 
-/// All declared inbounds (`listeners:` and the top-level `tun:` section)
-/// must be servable by this build — `meow -t` and startup share the check
-/// so a config that can never listen fails identically on both paths.
 fn ensure_inbounds_supported(config: &meow_config::Config) -> anyhow::Result<()> {
     meow_api::ensure_listeners_supported(&config.listeners.named, listener_feature_gate)?;
     if let Some(feature) = tun_feature_gate(config.tun.enable) {
@@ -1093,10 +948,11 @@ fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::
     }
 }
 
-/// `meow -t` and `PUT /configs` share the listener crates' offline construction
-/// checks. This deliberately reads referenced PEM files: key material whose
-/// syntax and cert/key match cannot be checked from YAML shape alone. It binds
-/// nothing, resolves no cover target, and makes no network connection.
+#[cfg(any(
+    feature = "listener-shadowsocks",
+    feature = "listener-anytls",
+    feature = "listener-vless"
+))]
 fn ensure_listener_construction_valid_named(
     named: &[meow_config::NamedListener],
 ) -> anyhow::Result<()> {
@@ -1143,10 +999,6 @@ fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::R
     ensure_listener_construction_valid_named(&config.listeners.named)
 }
 
-/// Decode a `--config-string` argument (base64-encoded YAML — mihomo
-/// compat) into the raw config document. Shared by `-t` and the run path
-/// so both validate/run the same source (issue #711 — `-t` used to ignore
-/// the string and test the file).
 fn parse_config_string(cs: &str) -> anyhow::Result<meow_config::raw::RawConfig> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -1154,14 +1006,10 @@ fn parse_config_string(cs: &str) -> anyhow::Result<meow_config::raw::RawConfig> 
         .map_err(|e| anyhow::anyhow!("--config-string: invalid base64: {e}"))?;
     let yaml = String::from_utf8(bytes)
         .map_err(|e| anyhow::anyhow!("--config-string: invalid UTF-8: {e}"))?;
-    // Parity with `load_raw_config`: strip a leading UTF-8 BOM before YAML parsing.
     let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(&yaml);
     meow_config::parse_raw_yaml(yaml).map_err(|e| anyhow::anyhow!("--config-string: {e}"))
 }
 
-/// `tun:` isn't a `listeners:` entry so [`listener_feature_gate`] can't
-/// see it — same contract separately: enabled on a build without the
-/// feature is unservable.
 fn tun_feature_gate(enable: bool) -> Option<&'static str> {
     (enable && !cfg!(feature = "listener-tun")).then_some("listener-tun")
 }
@@ -1171,14 +1019,7 @@ mod subcommands;
 use subcommands::convert_ruleset;
 use subcommands::handle_subcommand;
 
-/// Build a listener bind address from an IP-literal `listen` string and a port.
-///
-/// Parses `listen` as an `IpAddr` and composes via `SocketAddr::new`, instead
-/// of `format!("{listen}:{port}")`. The string form produces an unparseable
-/// `:::7890` for an IPv6 listen address like `::`, which silently broke
-/// dual-stack binding (`bind-address: '::'`); `SocketAddr::new` handles IPv4
-/// and IPv6 uniformly. `listen` is always an IP literal here (`0.0.0.0`, `::`,
-/// `127.0.0.1`, or a specific address).
+/// Compose SocketAddr via IpAddr::parse rather than string formatting so IPv6 literals like `::` don't break.
 fn bind_socket_addr(listen: &str, port: u16) -> Result<SocketAddr> {
     let ip: IpAddr = listen
         .parse()
@@ -1186,12 +1027,7 @@ fn bind_socket_addr(listen: &str, port: u16) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-/// Bind ALL of one multi-address TCP listener's addresses, then apply its
-/// `routing-mark` — atomically: any failure returns the error and the
-/// already-bound sockets drop with the `Vec`, so a half-bound group is
-/// never left holding ports. `listeners[].routing-mark` applies to every
-/// socket this listener binds; a mark failure is a startup failure, not a
-/// skip: the group must not half-publish.
+/// Binds all listener addresses and applies routing-mark atomically (drops all on any failure).
 #[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
 async fn bind_multi_tcp_sockets(
     name: &str,
@@ -1250,35 +1086,7 @@ async fn run(
 
     let rule_providers = Arc::new(RwLock::new(config.rule_providers));
 
-    // Install the configured resolver as the global host-resolver hook used
-    // by `meow_common::connect_tcp_host` / `resolve_host`, so a proxy node's
-    // own server hostname is resolved by the DNS in the config — matching
-    // mihomo, and matching what `DirectAdapter` already does for destination
-    // hostnames. Without it the proxy adapters fall back to libc's
-    // `getaddrinfo`, which ignores `dns:` entirely (wrong nameserver,
-    // wrong `hosts:` entries) and, on a VPN-active device, opens DNS sockets
-    // that bypass `VpnService.protect(fd)` so the query loops back through
-    // our own tunnel. See `meow-common/src/socket_protect.rs` for the full
-    // failure mode; the Android `SocketProtector` is installed separately by
-    // the JNI bridge.
-    //
-    // On desktop this is gated on `dns.enable`: with DNS off,
-    // `config.dns.resolver` is a stub pointing at a hard-coded upstream, and
-    // forcing every proxy dial through it would be worse than the OS resolver
-    // the user asked for. Clearing otherwise keeps a config reload from
-    // leaving a stale hook installed.
-    //
-    // The VPN platforms are the exception and install it unconditionally.
-    // There the hook is not a DNS-quality choice but a correctness one: it is
-    // the only thing keeping proxy-server lookups off libc `getaddrinfo`,
-    // whose sockets bypass `VpnService.protect(fd)` / the NE tunnel's
-    // exclusion and therefore loop the query back through our own tunnel.
-    // Android installed it unconditionally before proxy-server resolution
-    // moved cross-platform; gating it on `dns.enable` there would resurrect
-    // that loop for `dns.enable: false` configs (the very case
-    // `socket_protect::resolve_addrs` warns about). With `dns.enable: false`,
-    // `config.dns.resolver` is `Resolver::new_system`, which queries platform
-    // nameservers over protected sockets instead of a hardcoded public IP.
+    // Install host-resolver hook for proxy server lookups; mandatory on Android/iOS even with dns.enable=false so lookups use protected sockets instead of libc getaddrinfo.
     const VPN_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
     if config.dns.enabled || VPN_PLATFORM {
         meow_common::set_host_resolver(Arc::new(
@@ -1291,20 +1099,12 @@ async fn run(
         meow_common::clear_host_resolver();
     }
 
-    // Share the DNS config's resolver slot so runtime `set_resolver` swaps
-    // reach the map's DIRECT adapters built from this slot (issue #514).
     let tunnel = Tunnel::new_with_policy(
         Arc::clone(&config.dns.resolver_slot),
         config.direct_policy.clone(),
     );
-    // The config-scoped `profile.store-selected` persistence owner — every
-    // rebuild lane (API PUT, subscription/geodata republish) attaches
-    // through it so groups share the startup store and enable epoch.
     tunnel.set_selection_backing(Arc::clone(&config.selection));
-    // The `ntp:` supervisor holds only a Weak at the tunnel so shutdown's
-    // drop order can't strand it; the worker starts after TUN binding
-    // settles below, and PUT reconciles it through the API lane
-    // (issue #974).
+    // Holds Weak<Tunnel> to avoid shutdown drop cycles; started after TUN settles.
     let ntp_supervisor = Arc::new(ntp::NtpSupervisor::new(&tunnel));
     meow_tunnel::nftset::install(
         &tunnel,
@@ -1316,25 +1116,13 @@ async fn run(
             .and_then(|n| n.parse().ok().flatten()),
     );
     if !api_endpoint_servable(&config.api) {
-        // No API can inspect individual connections. Keep cancellation handles
-        // for cold reloads without storing their display metadata.
         tunnel.statistics().set_headless();
     }
-    // Provider-sourced nodes resolve `dialer-proxy` names against this
-    // registry; install before the first `update_routing` so it publishes
-    // the initial route map (issue #489).
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
-    // `type: dns` leaves — static and provider-sourced alike — resolve the
-    // live resolver through this cell; `install_resolver_everywhere`
-    // republishes the tunnel's slot into it on every DNS install
-    // (issue #974).
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_mode(config.general.mode);
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
-    // `find-process-mode` — install before dispatch starts: the cell is
-    // shared with the traffic ledger's app lookup (issue #974). `-t`
-    // validation never reaches here; PUT/PATCH re-assert at commit.
     tunnel.set_process_lookup_mode(config.general.find_process_mode);
     tunnel.update_routing(
         config.proxies,
@@ -1350,8 +1138,6 @@ async fn run(
         )
     });
 
-    // `dns.respect-rules`: hand the resolver generation its rule-routed
-    // dialer directly (listeners and API routes are not yet running).
     if let Some(cell) = &config.dns.respect_rules_cell {
         meow_tunnel::rules_dialer::publish(
             cell,
@@ -1360,22 +1146,14 @@ async fn run(
         );
     }
 
-    // The health-check supervisor lives on the tunnel so config reloads can
-    // reconcile the task set (issue #514).
     tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
     ));
 
-    // The DNS server handle is shared with the API layer so `PUT /configs` can
-    // hot-swap the resolver or rebind on a `dns.listen` change (issue #514).
     let dns_server_handle = Arc::new(parking_lot::RwLock::new(None));
     if let Some(listen_addr) = config.dns.listen_addr {
         let dns_server = DnsServer::new(Arc::clone(&config.dns.resolver), listen_addr);
         let slot = dns_server.resolver_slot();
-        // Bind eagerly: a `dns.listen` failure (EADDRINUSE, sandbox deny)
-        // is a hard startup error — there is no prior listener to fall
-        // back to, and a detached `run()` would leave the process
-        // "running" with a dead DNS endpoint (issue #641).
         let bound = dns_server
             .bind()
             .await
@@ -1394,34 +1172,17 @@ async fn run(
         });
     }
 
-    // Interval-refresh loops are owned by a supervisor so commits that
-    // swap the registry (PUT /configs, subscription refresh) can spawn or
-    // abort tasks — startup reconciles the initial set (issue #543).
     let rule_provider_refresh =
         Arc::new(meow_config::rule_provider_refresh::RefreshSupervisor::default());
     rule_provider_refresh.reconcile(&rule_providers);
-    // The providers the startup build left out, recorded once now that it
-    // runs (startup builds its providers more than once).
+    // Record once here rather than during build_config, which runs multiple times.
     config.dropped_providers.record();
 
-    // Same supervision for `proxy-providers` `interval:` — reconciled
-    // against the committed declarations on every registry swap
-    // (`commit_proxy_providers`), and once here for the startup set
-    // (issue #625).
     let proxy_provider_refresh =
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default());
     proxy_provider_refresh.reconcile(&proxy_providers, config.raw.proxy_providers.as_ref());
 
-    // Providers the startup load left owing a remote fetch — served from
-    // their on-disk cache, failed, or with a `proxy:` name that could not
-    // resolve before `update_routing` populated the provider dialer
-    // registry (issue #625) — fetch now, retrying with backoff.
-    //
-    // Detached, and after the listeners are up: a provider reached through
-    // a proxy front is the flakiest thing at cold start, and awaiting it
-    // here would leave the box with no listener, no DNS and no API for as
-    // long as the fetch takes — or, if it is treated as fatal, refuse to
-    // start at all over a third-party feed being down.
+    // Detached so slow/failing proxied provider fetches never block listener/API startup.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
     {
@@ -1435,8 +1196,6 @@ async fn run(
         let rule_provider_refresh = Arc::clone(&rule_provider_refresh);
         let proxy_provider_refresh = Arc::clone(&proxy_provider_refresh);
         let provider_dialer_registry = config.provider_dialer_registry.clone();
-        // Refresh never rebinds listeners, so the startup snapshot is the
-        // right dependency set for the prospective-route sweep.
         let running_listeners = config.listeners.named.clone();
         tokio::spawn(async move {
             meow_app::subscription_refresh::run_loop(
@@ -1456,18 +1215,11 @@ async fn run(
         });
     }
 
-    // Rebuild context mirrors startup: a `--config-string` run had no
-    // backing file, so provider `path:`/fakeip resolution must see the
-    // same `cache_dir: None` here (issue #717). Geodata download targets
-    // resolve under the `-d`/XDG home independently.
     let geodata_cache_dir = config_path
         .as_deref()
         .filter(|p| !p.is_empty())
         .map(meow_config::resource_cache_dir_for_config_path);
 
-    // A referenced geosite DB that `build_config` failed to download is
-    // tolerated absent (its rules no-match); keep retrying it in the
-    // background so a transient CDN error does not last until restart.
     if config.geo_needs.geosite && !meow_config::geosite_db_present(&config.geodata) {
         let geodata = config.geodata.clone();
         let tunnel = tunnel.clone();
@@ -1476,8 +1228,6 @@ async fn run(
         let proxy_providers = Arc::clone(&proxy_providers);
         let dns_server = Arc::clone(&dns_server_handle);
         let cache_dir = geodata_cache_dir.clone();
-        // Refreshes never rebind listeners — the startup snapshot is the
-        // republish sweep's dependency set, as subscription_refresh's.
         let running_listeners = config.listeners.named.clone();
         tokio::spawn(async move {
             meow_app::geodata_fetch::missing_geosite_retry_loop(
@@ -1494,8 +1244,6 @@ async fn run(
         });
     }
 
-    // `geo_needs` is the startup snapshot of which DBs the config references —
-    // the tick refreshes only those.
     if config.geodata.auto_update {
         let geodata = config.geodata.clone();
         let geo_needs = config.geo_needs;
@@ -1524,27 +1272,16 @@ async fn run(
 
     let sniffer_runtime = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
-    // Suppress unused-variable warnings: sniffer_runtime and auth are
-    // consumed only inside feature-gated listener blocks below.
     let _ = (&sniffer_runtime, &auth);
-    // `take()`d by the TUN spawn paths below, which exist only under
-    // `listener-tun`; the not-feature build moves it once at the end.
     #[cfg(feature = "listener-tun")]
     let mut early_binding = early_binding;
 
-    // Bind before spawning the accept loops so a `port: 0` (ephemeral) listener
-    // resolves to its OS-assigned port up front; the resolved ports are patched
-    // into `named_listeners`, which feeds the startup logs and the API snapshot
-    // (`GET /listeners`) below.
+    // Bind eagerly so port: 0 resolves before GET /listeners snapshots named_listeners.
     use meow_config::ListenerSpec;
 
     let mut named_listeners = config.listeners.named.clone();
     for nl in &mut named_listeners {
-        // A named `type: tun` owns no socket — skip the bind entirely
-        // (`""` is not a bindable address). It spawns here like every
-        // named inbound, but its startup failures are fatal: the sole
-        // effective TUN cannot be left half-started behind a "running"
-        // banner, and no PUT-path rollback exists for it.
+        // Named TUN owns no socket; startup failure is fatal (no PUT rollback exists).
         if let ListenerSpec::Tun(cfg) = &nl.spec {
             #[cfg(feature = "listener-tun")]
             {
@@ -1577,8 +1314,6 @@ async fn run(
         }
         let addr = bind_socket_addr(&nl.listen, nl.port)
             .map_err(|e| anyhow::anyhow!("listener '{}': {e}", nl.name))?;
-        // Suppress unused-variable warning: addr is consumed only inside
-        // feature-gated match arms below.
         let _ = addr;
         match &nl.spec {
             ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5 => {
@@ -1591,8 +1326,6 @@ async fn run(
                             continue;
                         }
                     };
-                    // `listeners[].routing-mark` — ingress SO_MARK on the
-                    // listen socket; accepted sockets inherit it.
                     if !apply_listener_mark(&nl.name, &socket, nl.routing_mark) {
                         continue;
                     }
@@ -1606,9 +1339,7 @@ async fn run(
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_route_override(nl.route_override.clone())
-                        // The SOCKS5 UDP-associate relay socket binds per
-                        // association inside the listener — its mark cannot
-                        // come from the listen socket's inheritance.
+                        // UDP-associate sockets bind per association and don't inherit listen socket mark.
                         .with_routing_mark(nl.routing_mark);
                     tokio::spawn(async move {
                         if let Err(e) = listener.run_on(socket).await {
@@ -1639,10 +1370,7 @@ async fn run(
                             continue;
                         }
                     };
-                    // No `routing-mark` here: the parser already warns and
-                    // drops it on `type: tproxy` — marking the transparent
-                    // socket would mark the reply packets the policy rules
-                    // must route back.
+                    // Never mark TPROXY listen socket so reply packets still follow policy routing.
                     let bound = socket.local_addr().unwrap_or(addr);
                     nl.port = bound.port();
                     let mut listener = TProxyListener::new(
@@ -1663,9 +1391,7 @@ async fn run(
                         .with_transparent(*transparent)
                         .with_route_override(nl.route_override.clone())
                         .with_client_acl(nl.client_acl.clone());
-                    // Firewall rules and the UDP TPROXY socket are fallible
-                    // setup — run them eagerly so a failure can't drop the
-                    // bound TCP socket inside a detached task (issue #641).
+                    // Eagerly set up firewall rules / UDP TPROXY before spawning.
                     let listener = match listener.prepare(bound).await {
                         Ok(l) => l,
                         Err(e) => {
@@ -1681,10 +1407,6 @@ async fn run(
                 }
                 #[cfg(not(feature = "listener-tproxy"))]
                 {
-                    // `sni`/`firewall`/`udp`/`udp_timeout` are only consumed by
-                    // the `listener-tproxy` build above; mark them used so the
-                    // bindings don't trip `-D warnings` on tproxy-less feature
-                    // sets.
                     let _ = (sni, firewall, udp, udp_timeout, transparent);
                     tracing::warn!(
                         "listener '{}': TProxy requires feature 'listener-tproxy'",
@@ -1728,18 +1450,13 @@ async fn run(
                             .with_tcp_keepalive(config.listeners.tcp_keepalive)
                             .with_route_override(nl.route_override.clone())
                             .with_client_acl(nl.client_acl.clone())
-                            // The UDP relay socket binds inside the
-                            // listener — the TCP listen socket's mark
-                            // can't reach it.
+                            // UDP relay socket binds separately and doesn't inherit TCP listen mark.
                             .with_routing_mark(nl.routing_mark),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid shadowsocks config: {e}"));
                             continue;
                         }
                     };
-                    // The UDP relay socket binds eagerly — otherwise a UDP
-                    // bind failure would drop the already-bound TCP socket
-                    // when the detached task exits (issue #641).
                     let udp_sock = match listener.bind_udp(bound).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -1765,10 +1482,6 @@ async fn run(
             ListenerSpec::WireGuard(cfg) => {
                 #[cfg(feature = "listener-wireguard")]
                 {
-                    // UDP bind here (not inside the listener) so a
-                    // `port: 0` resolves to the real port for the
-                    // `/listeners` snapshot — the same bind-before-spawn
-                    // contract the TCP listeners follow.
                     let socket = match WireGuardListener::bind(addr) {
                         Ok(s) => s,
                         Err(e) => {
@@ -1776,15 +1489,9 @@ async fn run(
                             continue;
                         }
                     };
-                    // No `routing-mark` here either — the parser warns and
-                    // drops it on `type: wireguard`; marking the responder
-                    // socket would mark handshake replies the policy rules
-                    // must route back.
+                    // Never mark WireGuard responder socket so handshake replies follow policy routing.
                     let bound = socket.local_addr().unwrap_or(addr);
                     nl.port = bound.port();
-                    // meow-listener takes plain ctor args, never a
-                    // meow-config type — map the validated config onto
-                    // the listener-facing spec.
                     let spec = meow_listener::WgListenerSpec {
                         private_key: cfg.private_key,
                         peers: cfg
@@ -1832,10 +1539,6 @@ async fn run(
             ListenerSpec::Anytls(cfg) => {
                 #[cfg(feature = "listener-anytls")]
                 {
-                    // TLS material + padding resolve BEFORE any socket is
-                    // bound: a bad PEM, mixed cert/key form, or broken
-                    // scheme fails the listener outright — never leaves
-                    // bound sockets behind on a "skipped" entry.
                     let spec = anytls_listener_spec(cfg);
                     let listener = match meow_listener::AnytlsListener::new(
                         tunnel.clone(),
@@ -1856,19 +1559,8 @@ async fn run(
                             ));
                         }
                     };
-                    // Bind every configured address eagerly and
-                    // atomically: any bind/mark failure fails the whole
-                    // listener and the already-bound sockets drop with
-                    // the returned Vec (upstream iterates all listen
-                    // addresses; partial binds release on drop here).
                     let sockets =
                         bind_multi_tcp_sockets(&nl.name, &cfg.addresses, nl.routing_mark).await?;
-                    // Publish the REAL bound endpoints: `local_addr()`
-                    // from EVERY socket, collected atomically — a single
-                    // failure used to drop that entry and `zip`-misalign
-                    // the rest. Snapshot top-level `listen`/`port` and
-                    // the `addresses` array from this ONE complete list
-                    // so they can never diverge (F11).
                     let bound_addrs: Vec<(String, u16)> = sockets
                         .iter()
                         .map(|s| {
@@ -1904,9 +1596,6 @@ async fn run(
                 #[cfg(not(feature = "listener-anytls"))]
                 {
                     let _ = cfg;
-                    // Same contract as the feature-on arm: a listener that
-                    // cannot start fails startup — a silent skip would
-                    // still publish it in the /listeners snapshot (F09).
                     listener_failed(&nl.name, "anytls requires feature 'listener-anytls'");
                     return Err(anyhow::anyhow!(
                         "listener '{}': anytls requires feature 'listener-anytls'",
@@ -1949,10 +1638,7 @@ async fn run(
                             ));
                         }
                     };
-                    // Same atomic multi-bind contract as AnyTLS. REALITY
-                    // self-loop protection learns the real endpoints before
-                    // any accept task can classify a probe — important when
-                    // `port: 0` resolves to ephemeral ports.
+                    // Bind eagerly so REALITY self-loop protection knows ephemeral ports before accept starts.
                     let sockets =
                         bind_multi_tcp_sockets(&nl.name, &cfg.addresses, nl.routing_mark).await?;
                     let bound_addrs: Vec<(String, u16)> = sockets
@@ -2000,24 +1686,14 @@ async fn run(
                     ));
                 }
             }
-            // Spawned above the bind (a TUN owns no socket) — this arm
-            // is unreachable, kept only for exhaustiveness.
             ListenerSpec::Tun(_) => {}
         }
     }
 
-    // Runs after the listener bind phase so the `GET /listeners` snapshot
-    // reports OS-assigned ports for `port: 0` (ephemeral) listeners rather than
-    // the configured `0`.
     let mut controller_file = None;
-    // Owns the `external-controller-unix` socket-path cleanup for the
-    // daemon's lifetime — declared out here so the guard drops at shutdown,
-    // not when the endpoint block ends (issue #974).
+    // Declared outside the API block so the Unix socket file stays cleaned up until shutdown.
     #[cfg(unix)]
     let mut _unix_socket_guard: Option<meow_api::endpoint::UnixSocketGuard> = None;
-    // Non-native transports configured by config key or CLI override warn
-    // here too — `api_endpoint_servable` already excludes them, so an
-    // unsupported-only config would otherwise go silent (issue #974).
     #[cfg(not(unix))]
     if let Some(ref unix_path) = config.api.external_controller_unix {
         warn!("external-controller-unix '{unix_path}' ignored — Unix sockets are unsupported on this platform");
@@ -2026,18 +1702,12 @@ async fn run(
     if let Some(ref pipe_name) = config.api.external_controller_pipe {
         warn!("external-controller-pipe '{pipe_name}' ignored — named pipes are Windows-only");
     }
-    // The HTTPS endpoint is a build feature, not just a platform gate:
-    // `minimal` leaves it out (ADR-0007) and parses the key as dead
-    // config — loud like the plugin placeholders, never silently dropped
-    // (issue #974).
     #[cfg(not(feature = "api-tls"))]
     if let Some(ref tls_addr) = config.api.external_controller_tls {
         warn!("external-controller-tls '{tls_addr}' ignored — the HTTPS controller is not compiled into this build (feature 'api-tls')");
     }
     if api_endpoint_servable(&config.api) {
-        // `external-ui-url` auto-download is included in `full` and excluded
-        // from `minimal` (ADR-0007 size caps), and force-disabled on
-        // iOS/Android where the mobile app ships its own UI.
+        // Auto-download is omitted from minimal builds and disabled on iOS/Android.
         if let (Some(url), Some(dir)) = (&config.api.external_ui_url, &config.api.external_ui) {
             let download_dir = match config.api.external_ui_name.as_deref() {
                 Some(name) => dir.join(name),
@@ -2108,10 +1778,7 @@ async fn run(
             }),
             Arc::clone(&config.listeners.lan_acl_slot),
         ));
-        // Every configured endpoint attempts its own bind: the plain TCP
-        // controller stays startup-fatal (issue #641), while the TLS/unix/
-        // pipe listeners are best-effort — a bad one is logged and skipped
-        // so the rest still serve (issue #974).
+        // Plain TCP controller is startup-fatal; TLS/Unix/pipe endpoints are best-effort.
         let mut bound_any = false;
         if let Some(api_addr) = config.api.external_controller {
             let socket = tokio::net::TcpListener::bind(api_addr)
@@ -2130,8 +1797,6 @@ async fn run(
                 }
             });
         }
-        // On builds without `api-tls` the field is dead config — the warn
-        // above already named it; this arm is what the feature compiles.
         #[cfg(feature = "api-tls")]
         if let Some(ref tls_addr) = config.api.external_controller_tls {
             match meow_api::endpoint::bind_tls(
@@ -2199,13 +1864,9 @@ async fn run(
         }
     }
 
-    // TUN inbound (issue #326) — spawned from the top-level `tun:` section,
-    // not the `listeners:` array (mihomo layout).
     if config.tun.enable {
         #[cfg(feature = "listener-tun")]
         {
-            // Snapshot the TunConfig this generation is built from — the
-            // Ready arm re-validates against the *committed* config.
             let startup_tun = config.tun.clone();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let mut listener = TunListener::new(
@@ -2216,9 +1877,6 @@ async fn run(
             .with_readiness_signal(ready_tx)
             .with_sniffer(Arc::clone(&sniffer_runtime))
             .with_tcp_dns_hijack(config.tun.dns_hijack);
-            // The global-route binding installed before the config build
-            // moves into the listener, which clears it with its routes —
-            // or right away if startup fails (issue #695).
             if let Some(binding) = early_binding.take() {
                 listener = listener.with_outbound_binding(binding);
             }
@@ -2229,10 +1887,6 @@ async fn run(
                 }
             });
 
-            // Await device readiness before treating TUN as "running".
-            // If device creation fails (permission denied, etc.) the
-            // notifier sends `TunReady::Failed` immediately — no timeout
-            // wait.  Only a genuinely stuck setup hits the timeout.
             match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
                 Ok(Ok(meow_listener::TunReady::Ready {
                     core_done,
@@ -2292,26 +1946,10 @@ async fn run(
         }
     }
 
-    // Start the NTP worker now that routing, the resolver hook, and any
-    // TUN binding are settled — its own dial may ride the tunnel.
-    // Reconcile from the COMMITTED document rather than the boot
-    // `config.ntp` snapshot: the API lane has been serving since before
-    // the TUN wait, and a PUT committed in that window already swapped
-    // `raw_config` and fired its own reconcile — firing the stale boot
-    // target now would resurrect a worker the operator just disabled
-    // (issue #974 review). The resolve+reconcile pair runs inside the
-    // `CONFIG_MUTATION` lane so it cannot split a PUT's commit (publish
-    // seen, its reconcile still pending) — either this fires before the
-    // PUT's own reconcile or it already sees the fully committed
-    // document. A committed document always resolves (PUT admission
-    // gates `resolve_ntp`); on a defect leave the worker stopped and
-    // say so.
+    // Reconcile NTP from raw_config under CONFIG_MUTATION in case PUT /configs ran during TUN startup.
     {
         let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
-        // Arm the supervisor only now that readiness settled: a PUT
-        // committed while the TUN wait was open already fired its own
-        // reconcile — stored, never spawned — and its stored config
-        // starts below (issue #974 review).
+        // Arm after TUN settles so any queued PUT reconcile takes effect instead of stale boot config.
         ntp_supervisor.settle();
         match meow_config::resolve_ntp(&raw_config.read()) {
             Ok(ntp) => ntp_supervisor.reconcile(ntp),
@@ -2319,8 +1957,7 @@ async fn run(
         }
     }
 
-    // Only now: a signal before `shutdown.wait()` installs its handler
-    // kills the process, which must not read as an unclean exit.
+    // Record after shutdown signal setup so early signals don't look like unclean exits.
     meow_common::logbook::engine_started(config_path.as_deref().unwrap_or("--config-string"));
     if let Some(on_ready) = on_ready {
         on_ready()?;
@@ -2340,9 +1977,6 @@ async fn run(
     Ok(())
 }
 
-/// Tell `meow-cli` where this meow's API is, in a file only this user can
-/// read (`meow_common::controller_file`); it stays until the returned
-/// guard drops. Failing costs meow-cli only its lookup without options.
 fn publish_controller(
     socket: &tokio::net::TcpListener,
     secret: Option<&str>,
@@ -2360,8 +1994,6 @@ fn publish_controller(
     }
 }
 
-/// A listener that did not start: logged, recorded in the logbook, and
-/// skipped — the rest of the engine runs without it.
 #[allow(
     dead_code,
     reason = "needed whenever ANY listener feature or the linux mark \
@@ -2379,13 +2011,7 @@ fn listener_failed(name: &str, message: &str) {
     .record();
 }
 
-/// `listeners[].routing-mark` — `SO_MARK` on the listener's own socket
-/// (ingress; upstream `InboundOption.RoutingMark`). Linux only — the
-/// config layer already warned and ignored the key elsewhere, so the
-/// non-Linux arm is a silent no-op. A failed `setsockopt` (missing
-/// `CAP_NET_ADMIN`) is a listener startup failure like a bind error: a
-/// silently unmarked socket would evade the policy routing the mark was
-/// declared for. Returns `false` when the listener must be skipped.
+/// Applies SO_MARK on Linux; failed setsockopt rejects the listener instead of evading policy routing.
 #[cfg(unix)]
 #[allow(
     dead_code,
@@ -2408,9 +2034,6 @@ fn apply_listener_mark<F: std::os::fd::AsRawFd>(name: &str, sock: &F, mark: Opti
     true
 }
 
-/// Windows has no `AsRawFd` (its socket handle type differs); the
-/// `routing-mark` key is Linux-only anyway and already warned off at
-/// parse time.
 #[cfg(not(unix))]
 #[allow(
     dead_code,
@@ -2421,27 +2044,14 @@ fn apply_listener_mark<F>(_name: &str, _sock: &F, _mark: Option<u32>) -> bool {
     true
 }
 
-/// #625: roll the committed `tun.enable` back to false after an initial
-/// startup failure — mirrors the PUT-path rollback in
-/// `swap_config_and_reconcile_tun` so the stored config never claims TUN
-/// is up when nothing runs, and a later same-config PUT retries off→on
-/// instead of early-returning on an unchanged diff.
-///
-/// Skips the write when a listener is already stored+running: while the
-/// lane is held no sibling spawn can be in flight, so a live handle can
-/// only belong to a `PUT /configs` that committed its own `tun:` section
-/// during our bring-up — that mutation owns the outcome, and clobbering
-/// its `enable` would re-create the very divergence this fix removes
-/// (a live device the committed config claims is off).
+/// Rolls `tun.enable` back to false after startup failure unless a concurrent PUT already installed a live TUN.
 #[cfg(feature = "listener-tun")]
 async fn rollback_tun_enable(tunnel: &Tunnel, raw_config: &RwLock<meow_config::raw::RawConfig>) {
     let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
     rollback_committed_enable(tunnel, raw_config);
 }
 
-/// The lane-held core of [`rollback_tun_enable`], shared with
-/// [`publish_tun_if_committed`]'s died-before-publish arm (the lane is
-/// already held there — re-locking would deadlock).
+/// Caller must hold CONFIG_MUTATION.
 #[cfg(feature = "listener-tun")]
 fn rollback_committed_enable(tunnel: &Tunnel, raw_config: &RwLock<meow_config::raw::RawConfig>) {
     if tunnel.has_tun() {
@@ -2453,19 +2063,7 @@ fn rollback_committed_enable(tunnel: &Tunnel, raw_config: &RwLock<meow_config::r
     }
 }
 
-/// #625: publish a freshly-ready TUN handle only when the *committed*
-/// config still asks for exactly the TunConfig this generation was built
-/// from. A `PUT /configs` during bring-up commits before this runs — its
-/// `stop_tun` no-ops on the empty slot, and a committed `enable: false`
-/// (or a different `tun:` section whose own reconcile already spawned a
-/// replacement) would end up shadowed by this stale generation. The
-/// re-check runs inside the CONFIG_MUTATION lane; on mismatch the stale
-/// handle is torn down without touching the stored slot. A listener that
-/// sent `Ready` but already exited is likewise torn down and rolled back
-/// rather than stored dead. The `TunConfig` compare is section-only, but
-/// that is sufficient: a same-config PUT restart (e.g. fake-IP change)
-/// serializes through this lane and the listener's single-core gate, so
-/// a survivor here can't silently embed different resolver-era inputs.
+/// Publishes startup TUN only if committed config still matches `startup_tun` and the task hasn't exited.
 #[cfg(feature = "listener-tun")]
 async fn publish_tun_if_committed(
     tunnel: &Tunnel,
@@ -2493,11 +2091,6 @@ async fn publish_tun_if_committed(
         return;
     }
     if tun_handle.task.is_finished() {
-        // The listener sent `Ready` then died before we could publish it
-        // (pump/device failure post-ready, or a long lane wait). Storing
-        // it would commit `enable: true` over a dead handle and the next
-        // same-config PUT would early-return on the unchanged diff —
-        // treat it exactly like a startup failure.
         warn!("TUN listener reported ready then exited before its handle was stored");
         tunnel.teardown_tun_handle(tun_handle).await;
         rollback_committed_enable(tunnel, raw_config);
@@ -2506,15 +2099,7 @@ async fn publish_tun_if_committed(
     tunnel.set_tun_handle(tun_handle).await;
 }
 
-/// Spawn a named `listeners: type: tun` device and publish it as the
-/// effective TUN ([`meow_tunnel::TunOwner::Named`]). Unlike the top-level
-/// section's spawn there is no committed-config re-validation and no
-/// `tun.enable` rollback — a named device is a startup-snapshot object no
-/// PUT can restart or roll back, so any failure here is returned to the
-/// caller, which fails startup instead of logging-and-continuing.
-/// `binding` is the early global-route binding installed before the
-/// config build ([`preinstall_global_route_binding`], issue #695) —
-/// adopted by this listener or given up with it on failure.
+/// Spawns a named TUN; startup failure is fatal since PUT cannot restart or roll it back.
 #[cfg(feature = "listener-tun")]
 async fn spawn_named_tun(
     tunnel: &Tunnel,
@@ -2576,8 +2161,6 @@ async fn spawn_named_tun(
         udp_flows,
     };
     if tun_handle.task.is_finished() {
-        // Reported ready, then exited before the handle could publish —
-        // the same dead-handle refusal the top-level publish applies.
         tunnel.teardown_tun_handle(tun_handle).await;
         return Err("TUN listener exited after reporting ready".into());
     }
