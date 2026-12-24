@@ -1,3 +1,5 @@
+//! Proxy protocol adapters and groups.
+
 #[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
 mod aead;
 #[cfg(any(
