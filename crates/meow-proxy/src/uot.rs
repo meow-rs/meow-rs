@@ -116,9 +116,9 @@ pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
 }
 
 /// Read a u16-length-prefixed UoT datagram payload into `buf`, draining any
-/// excess bytes through a fixed stack scratch buffer so an undersized caller
-/// buffer truncates one datagram without desynchronizing the stream or
-/// allocating up to 64 KiB on the heap (issue #621).
+/// excess bytes without embedding an 8 KiB scratch buffer in the normal
+/// `#[async_trait]` `read_packet` future state (only the cold truncation path
+/// allocates a bounded scratch slice).
 pub(crate) async fn read_uot_payload<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
@@ -136,19 +136,28 @@ pub(crate) async fn read_uot_payload<R: AsyncRead + Unpin>(
             .await
             .map_err(MeowError::Io)?;
     }
-    let mut remaining = length - to_copy;
+    let remaining = length - to_copy;
     if remaining > 0 {
-        let mut sink = [0u8; 8192];
-        while remaining > 0 {
-            let chunk = remaining.min(sink.len());
-            reader
-                .read_exact(&mut sink[..chunk])
-                .await
-                .map_err(MeowError::Io)?;
-            remaining -= chunk;
-        }
+        drain_uot_excess(reader, remaining).await?;
     }
     Ok(to_copy)
+}
+
+#[cold]
+async fn drain_uot_excess<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> Result<()> {
+    let mut sink = vec![0u8; remaining.min(8192)];
+    while remaining > 0 {
+        let chunk = remaining.min(sink.len());
+        reader
+            .read_exact(&mut sink[..chunk])
+            .await
+            .map_err(MeowError::Io)?;
+        remaining -= chunk;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,5 +254,17 @@ mod tests {
             panic!("unknown address family must error");
         };
         assert!(err.to_string().contains("unknown address type"), "{err}");
+    }
+
+    #[test]
+    fn read_uot_payload_future_does_not_embed_8kib_drain_buffer() {
+        let mut slice: &[u8] = &[];
+        let mut buf = [0u8; 64];
+        let fut = read_uot_payload(&mut slice, &mut buf);
+        assert!(
+            std::mem::size_of_val(&fut) < 1024,
+            "read_uot_payload future is {} bytes (must not embed an 8 KiB stack buffer)",
+            std::mem::size_of_val(&fut)
+        );
     }
 }

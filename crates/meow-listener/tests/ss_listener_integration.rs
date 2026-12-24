@@ -330,14 +330,24 @@ async fn ss_tcp_listener_rejects_wrong_password() {
     .expect("connect failed");
 
     let _ = stream.write_all(b"should-not-relay").await;
+    // Active-probing resistance: the listener must NOT leak a sub-millisecond
+    // byte-boundary close on tag failure — wait briefly before sending FIN,
+    // verifying nothing is relayed, then close the write half so the drain
+    // completes cleanly with EOF.
     let mut buf = [0u8; 64];
+    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await
+    {
+        assert_eq!(
+            n, 0,
+            "wrong-password connection relayed {n} bytes (should be rejected)"
+        );
+    }
+    let _ = stream.shutdown().await;
     let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-    // Either a clean EOF (0 bytes) or an error — never the echoed payload.
-    // (clippy: collapse the two empty arms into one pattern.)
     match res {
         Ok(Ok(0)) | Ok(Err(_)) => {}
         Ok(Ok(n)) => panic!("wrong-password connection relayed {n} bytes (should be rejected)"),
-        Err(_) => panic!("read timed out"),
+        Err(_) => panic!("read timed out after client FIN"),
     }
 }
 

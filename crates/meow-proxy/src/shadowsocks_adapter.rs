@@ -699,6 +699,7 @@ impl SsCore {
                     }
                 }
                 .map_err(|e| MeowError::io_with("ss plugin tcp connect", e))?;
+                let _ = tcp.set_nodelay(true);
                 Ok(self.ss_conn(tcp, addr))
             }
         }
@@ -721,21 +722,18 @@ impl SsCore {
                 }),
             )),
             #[cfg(feature = "ss-obfs")]
-            PluginKind::Obfs(obfs) => {
-                let stream = match obfs.clone() {
-                    BuiltinObfs::Http { host } => Box::new(
-                        HttpObfs::new(stream, host, self.port)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
-                    )
-                        as Box<dyn meow_transport::Stream>,
-                    BuiltinObfs::Tls { server } => Box::new(
-                        TlsObfs::new(stream, server)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
-                    )
-                        as Box<dyn meow_transport::Stream>,
-                };
-                Ok(self.ss_conn(stream, addr))
-            }
+            PluginKind::Obfs(obfs) => match obfs.clone() {
+                BuiltinObfs::Http { host } => {
+                    let wrapped = HttpObfs::new(stream, host, self.port)
+                        .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
+                    Ok(self.ss_conn(wrapped, addr))
+                }
+                BuiltinObfs::Tls { server } => {
+                    let wrapped = TlsObfs::new(stream, server)
+                        .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
+                    Ok(self.ss_conn(wrapped, addr))
+                }
+            },
             #[cfg(feature = "ss-v2ray-plugin")]
             PluginKind::V2ray(cfg, tls) => {
                 let transport = v2ray_plugin::handshake_over(
@@ -844,6 +842,9 @@ fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
     let mut mode = Mode::TcpOnly;
     let mut kept: Vec<&str> = Vec::new();
     for tok in opts.split(';') {
+        if tok.trim().is_empty() {
+            continue;
+        }
         if let Some((k, v)) = tok.split_once('=') {
             if k.trim().eq_ignore_ascii_case("mode") {
                 match v.trim().to_ascii_lowercase().as_str() {
@@ -1002,18 +1003,10 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
     let opts = plugin_opts.unwrap_or("").trim();
     let mut mode: Option<String> = None;
     let mut host: Option<String> = None;
-    for part in opts.split(';') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (k, v) = match part.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim()),
-            None => (part, ""),
-        };
-        match k {
+    for (k, v) in crate::plugin_util::sip003_opts(opts) {
+        match k.as_str() {
             "obfs" | "mode" => mode = Some(v.to_ascii_lowercase()),
-            "obfs-host" | "host" => host = Some(v.to_string()),
+            "obfs-host" | "host" => host = Some(v),
             _ => {}
         }
     }
@@ -1122,20 +1115,34 @@ struct SsConn<S> {
     /// Mux.Cool frames) takes less than a large first payload. The header
     /// alone is short enough for any transport to take whole.
     coalesce: bool,
+    /// Cap on the first coalesced write: `FIRST_PAYLOAD_MAX` for upstream
+    /// `ProxyClientStream` (working around shadowsocks 1.24's silent tail
+    /// drop), or uncapped for `SsFastStream` which seals multi-record batches.
+    first_payload_max: usize,
     preferred_bulk_write: Option<usize>,
+    /// Waker of a write-side poll parked inside `poll_send_header`.
+    /// Read-driven header flushes fan out to both wakers so they never
+    /// clobber the inner socket's single writable registration under split I/O.
+    parked_write_waker: Option<std::task::Waker>,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + SsConnInnerSplit> SsConn<S> {
     fn new(inner: S, method: CipherKind) -> Self {
+        let fast_v1 = crate::shadowsocks_fast::is_aead_v1(method);
+        let first_payload_max = inner.first_payload_max();
         Self {
             inner,
             header: HeaderState::Deferred(None),
             coalesce: method != CipherKind::NONE,
-            preferred_bulk_write: crate::shadowsocks_fast::is_aead_v1(method)
+            first_payload_max,
+            preferred_bulk_write: fast_v1
                 .then_some(crate::shadowsocks_fast::SS_PREFERRED_BULK_WRITE),
+            parked_write_waker: None,
         }
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
     /// Drive a started header-only write through write and flush. Returns
     /// `Ready(Ok(()))` straight away unless the state is `Writing` or
     /// `Flushing`.
@@ -1162,6 +1169,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
             }
         }
     }
+
+    fn poll_send_header_write_side(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.poll_send_header(cx) {
+            Poll::Ready(Ok(())) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    if !w.will_wake(cx.waker()) {
+                        w.wake();
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    if !w.will_wake(cx.waker()) {
+                        w.wake();
+                    }
+                }
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                self.parked_write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_send_header_read_side(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let res = if let Some(fanout) =
+            crate::shadowsocks_fast::fanout_waker_for(self.parked_write_waker.as_ref(), cx)
+        {
+            let mut fanout_cx = std::task::Context::from_waker(&fanout);
+            self.poll_send_header(&mut fanout_cx)
+        } else {
+            self.poll_send_header(cx)
+        };
+        if matches!(res, Poll::Ready(Ok(())) | Poll::Ready(Err(_))) {
+            if let Some(w) = self.parked_write_waker.take() {
+                w.wake();
+            }
+        }
+        res
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
@@ -1187,7 +1242,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
                     this.header = HeaderState::Writing;
                 }
                 HeaderState::Writing | HeaderState::Flushing => {
-                    if this.poll_send_header(cx)?.is_pending() {
+                    if this.poll_send_header_read_side(cx)?.is_pending() {
                         break;
                     }
                 }
@@ -1219,7 +1274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
                 // A timer-driven empty write after that would complete the
                 // crate's buffered `header ‖ buf` and report 0, and the
                 // caller's retry would send `buf` a second time.
-                HeaderState::Coalescing(buf.len().min(FIRST_PAYLOAD_MAX))
+                HeaderState::Coalescing(buf.len().min(this.first_payload_max))
             };
         }
         if let HeaderState::Coalescing(len) = this.header {
@@ -1230,7 +1285,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
         }
         // Finish a header-only write first: until it completes the crate
         // ignores `buf` and would report it written.
-        ready!(this.poll_send_header(cx))?;
+        ready!(this.poll_send_header_write_side(cx))?;
         if buf.is_empty() {
             // The header is out. Forwarding would make the crate emit an
             // empty AEAD chunk.
@@ -1244,7 +1299,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
-        ready!(this.poll_send_header(cx))?;
+        ready!(this.poll_send_header_write_side(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -1259,12 +1314,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
             // keeps a later read from writing after the shutdown.
             this.header = HeaderState::Done;
         }
-        ready!(this.poll_send_header(cx))?;
+        ready!(this.poll_send_header_write_side(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
 trait SsConnInnerSplit {
+    fn first_payload_max(&self) -> usize {
+        FIRST_PAYLOAD_MAX
+    }
+
     fn can_split_inner(&self) -> bool {
         false
     }
@@ -1278,6 +1337,10 @@ trait SsConnInnerSplit {
 }
 
 impl<S: 'static> SsConnInnerSplit for crate::shadowsocks_fast::SsFastStream<S> {
+    fn first_payload_max(&self) -> usize {
+        usize::MAX
+    }
+
     fn can_split_inner(&self) -> bool {
         self.can_split()
     }
@@ -1361,6 +1424,13 @@ struct TrackedWindow {
 const MAX_TRACKED_SERVER_SESSIONS: usize = 4;
 
 impl SsUdpSession {
+    /// Mint a session only for AEAD-2022 ciphers; non-2022 ciphers carry no
+    /// session fields, avoiding per-association CSPRNG and per-packet atomics.
+    fn maybe_new(ctx: &SharedContext, method: CipherKind) -> Option<Self> {
+        (method.category() == shadowsocks::crypto::CipherCategory::Aead2022)
+            .then(|| Self::new(ctx, method))
+    }
+
     /// Mint a fresh session. `generate_nonce` fills via `random_iv_or_salt`,
     /// which already guarantees a non-zero buffer.
     fn new(ctx: &SharedContext, method: CipherKind) -> Self {
@@ -1404,12 +1474,20 @@ impl SsUdpSession {
             .server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.tick += 1;
-        let tick = tracker.tick;
-        let windows = &mut tracker.windows;
-        if !windows.contains_key(&control.server_session_id)
-            && windows.len() >= MAX_TRACKED_SERVER_SESSIONS
-        {
+        let ServerReplyTracker { windows, tick } = &mut *tracker;
+        if let Some(entry) = windows.get_mut(&control.server_session_id) {
+            if !entry.window.check_and_set(control.packet_id) {
+                return false;
+            }
+            *tick += 1;
+            entry.last_used = *tick;
+            return true;
+        }
+        let mut window = meow_common::ReplayWindow::new();
+        if !window.check_and_set(control.packet_id) {
+            return false;
+        }
+        if windows.len() >= MAX_TRACKED_SERVER_SESSIONS {
             if let Some(&oldest) = windows
                 .iter()
                 .min_by_key(|(_, w)| w.last_used)
@@ -1418,15 +1496,15 @@ impl SsUdpSession {
                 windows.remove(&oldest);
             }
         }
-        windows
-            .entry(control.server_session_id)
-            .and_modify(|t| t.last_used = tick)
-            .or_insert_with(|| TrackedWindow {
-                window: meow_common::ReplayWindow::new(),
-                last_used: tick,
-            })
-            .window
-            .check_and_set(control.packet_id)
+        *tick += 1;
+        windows.insert(
+            control.server_session_id,
+            TrackedWindow {
+                window,
+                last_used: *tick,
+            },
+        );
+        true
     }
 }
 
@@ -1461,7 +1539,7 @@ enum SsUdpIo {
 
 struct SsPacketConn {
     io: SsUdpIo,
-    session: SsUdpSession,
+    session: Option<SsUdpSession>,
     /// This adapter as a *front* for a domain-carrying association request
     /// (issue #657): the SS payload's target stamps the name so the server
     /// resolves it — the caller's per-packet `SocketAddr` arg is advisory.
@@ -1485,7 +1563,7 @@ impl SsPacketConn {
         conn: Arc<dyn ProxyPacketConn>,
         remote: UdpTarget,
         core: &SsCore,
-        session: SsUdpSession,
+        session: Option<SsUdpSession>,
         write_target: Option<Address>,
     ) -> Self {
         Self {
@@ -1501,6 +1579,22 @@ impl SsPacketConn {
             write_target,
         }
     }
+
+    fn next_send_control(&self) -> Result<UdpSocketControlData> {
+        match &self.session {
+            Some(s) => s
+                .send_control()
+                .ok_or_else(|| MeowError::Proxy("ss udp: client packet-ID space exhausted".into())),
+            None => Ok(UdpSocketControlData::default()),
+        }
+    }
+
+    fn accept_reply(&self, control: &UdpSocketControlData) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|s| s.accept_reply(control))
+    }
+
     async fn write_packet_inner(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         // A front-side domain association stamps its bound name as the
         // decrypted target; otherwise the caller's per-packet addr rules.
@@ -1516,11 +1610,7 @@ impl SsPacketConn {
         // drops the session on this error and the next datagram re-dials
         // under a fresh `SsUdpSession` — sslocal's recovery on counter
         // overflow (socket reset + session renewal).
-        let Some(control) = self.session.send_control() else {
-            return Err(MeowError::Proxy(
-                "ss udp: client packet-ID space exhausted".into(),
-            ));
-        };
+        let control = self.next_send_control()?;
         match &self.io {
             SsUdpIo::Raw(socket) => {
                 // ProxySocket::send_with_ctrl returns the encrypted packet size
@@ -1615,7 +1705,7 @@ impl ProxyPacketConn for SsPacketConn {
                     // out-of-window server packet ID, is dropped — keep reading for
                     // a valid datagram instead of surfacing the junk one.
                     if let Some(c) = &control {
-                        if !self.session.accept_reply(c) {
+                        if !self.accept_reply(c) {
                             continue;
                         }
                     }
@@ -1637,43 +1727,62 @@ impl ProxyPacketConn for SsPacketConn {
                 method,
                 key,
                 ..
-            } => loop {
-                // Transport errors propagate (the association is dead);
-                // decrypt failures are per-datagram — same drop-and-continue
-                // as the Raw arm's ProtocolError handling above.
-                let (rn, outer_src) = conn.read_packet(buf).await?;
-                // Per-packet fronts (SOCKS5 UDP) report the real wire source
-                // and can deliver datagrams from arbitrary remotes — restore
-                // the connected-socket filter the Raw arm had. Bound conns
-                // report `remote` or an unspecified addr (no source info);
-                // unspecified skips the check rather than breaking them.
-                // `src_matches` compares canonically for literal targets and
-                // by port only for a `Name` — a name-bound front resolved it
-                // itself, so the wire source legitimately differs from any
-                // local resolution (issue #657). The unspecified exemption is
-                // canonical too: `::ffff:0.0.0.0` must not sneak past as a
-                // "real" remote.
-                if !remote.src_matches(outer_src) && !outer_src.ip().to_canonical().is_unspecified()
-                {
-                    debug!("ss udp: dropped chained reply from {outer_src} (expected {remote})");
-                    continue;
-                }
-                let Ok((n, addr, control)) =
-                    decrypt_server_payload(context, *method, key, &mut buf[..rn])
-                else {
-                    debug!("ss udp: dropped malformed reply datagram (chained)");
-                    continue;
-                };
-                if let Some(c) = &control {
-                    if !self.session.accept_reply(c) {
+            } => {
+                // Wire ciphertext carries AEAD-v1/AEAD-2022 header + tag +
+                // address + up to 900 B random padding on top of the plaintext
+                // payload. Receive into a buffer with wire-overhead headroom so
+                // plaintext-sized caller slices (e.g. 512 B NTP, 4096 B DNS) do
+                // not truncate the AEAD tag before decryption.
+                const SS_UDP_OVERHEAD_HEADROOM: usize = 1024;
+                let mut wire = vec![
+                    0u8;
+                    buf.len()
+                        .saturating_add(SS_UDP_OVERHEAD_HEADROOM)
+                        .min(65536)
+                ];
+                loop {
+                    // Transport errors propagate (the association is dead);
+                    // decrypt failures are per-datagram — same drop-and-continue
+                    // as the Raw arm's ProtocolError handling above.
+                    let (rn, outer_src) = conn.read_packet(&mut wire).await?;
+                    // Per-packet fronts (SOCKS5 UDP) report the real wire source
+                    // and can deliver datagrams from arbitrary remotes — restore
+                    // the connected-socket filter the Raw arm had. Bound conns
+                    // report `remote` or an unspecified addr (no source info);
+                    // unspecified skips the check rather than breaking them.
+                    // `src_matches` compares canonically for literal targets and
+                    // by port only for a `Name` — a name-bound front resolved it
+                    // itself, so the wire source legitimately differs from any
+                    // local resolution (issue #657). The unspecified exemption is
+                    // canonical too: `::ffff:0.0.0.0` must not sneak past as a
+                    // "real" remote.
+                    if !remote.src_matches(outer_src)
+                        && !outer_src.ip().to_canonical().is_unspecified()
+                    {
+                        debug!(
+                            "ss udp: dropped chained reply from {outer_src} (expected {remote})"
+                        );
                         continue;
                     }
+                    let Ok((n, addr, control)) =
+                        decrypt_server_payload(context, *method, key, &mut wire[..rn])
+                    else {
+                        debug!("ss udp: dropped malformed reply datagram (chained)");
+                        continue;
+                    };
+                    if let Some(c) = &control {
+                        if !self.accept_reply(c) {
+                            continue;
+                        }
+                    }
+                    let Address::SocketAddress(sa) = addr else {
+                        continue;
+                    };
+                    let copy_len = n.min(buf.len());
+                    buf[..copy_len].copy_from_slice(&wire[..copy_len]);
+                    return Ok((copy_len, sa));
                 }
-                let Address::SocketAddress(sa) = addr else {
-                    continue;
-                };
-                return Ok((n, sa));
-            },
+            }
         }
     }
 
@@ -1745,7 +1854,7 @@ impl PollPacketConn for SsPacketConn {
                 Poll::Pending => return Poll::Pending,
             };
             if let Some(c) = &control {
-                if !self.session.accept_reply(c) {
+                if !self.accept_reply(c) {
                     continue;
                 }
             }
@@ -1779,10 +1888,9 @@ impl PollPacketConn for SsPacketConn {
                 &arg_target
             }
         };
-        let Some(control) = self.session.send_control() else {
-            return Poll::Ready(Err(MeowError::Proxy(
-                "ss udp: client packet-ID space exhausted".into(),
-            )));
+        let control = match self.next_send_control() {
+            Ok(c) => c,
+            Err(e) => return Poll::Ready(Err(e)),
         };
         match socket.poll_send_with_ctrl(target, &control, buf, cx) {
             // `poll_send_with_ctrl` yields `payload.len()` on a full
@@ -1848,7 +1956,12 @@ impl ProxyAdapter for ShadowsocksAdapter {
         // point — `dial_udp` re-checks the chain and refuses on its own,
         // so a stale optimistic snapshot cannot open a raw socket.  Keep
         // the two in sync.
+        #[cfg(feature = "kcptun")]
+        let is_kcptun = matches!(self.core.plugin, PluginKind::Kcptun(_));
+        #[cfg(not(feature = "kcptun"))]
+        let is_kcptun = false;
         let plain_udp_ok = self.support_udp
+            && !is_kcptun
             && self.core.plugin.udp_block_reason().is_none()
             && (!self.udp_via_chain() || self.core.dialer.supports_udp());
         // kcptun's UDP path is UDP-over-TCP over a pooled smux stream — its
@@ -2000,12 +2113,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 kcptun_plugin::UOT_MAGIC_HOST.to_string(),
                 kcptun_plugin::UOT_MAGIC_PORT,
             );
-            let ss_stream = ProxyClientStream::from_stream(
-                Arc::clone(&self.core.context),
-                stream,
-                &self.core.server_config,
-                target,
-            );
+            let ss_stream = self.core.ss_conn(stream, target);
             return Ok(Box::new(kcptun_plugin::UotPacketConn::new(Box::new(
                 ss_stream,
             ))));
@@ -2080,7 +2188,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 .dial_udp_via_front(target, metadata.is_internal())
                 .await?;
             debug!("SS UDP chained to {bound} via {}", self.addr_str);
-            let session = SsUdpSession::new(&self.core.context, self.core.server_config.method());
+            let session =
+                SsUdpSession::maybe_new(&self.core.context, self.core.server_config.method());
             return Ok(Box::new(SsPacketConn::chained(
                 conn,
                 bound,
@@ -2159,7 +2268,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         );
         // One SIP022 client session per association: a fresh random session
         // ID + packet counter, minted from the shared context's CSPRNG.
-        let session = SsUdpSession::new(&self.core.context, self.core.server_config.method());
+        let session = SsUdpSession::maybe_new(&self.core.context, self.core.server_config.method());
         debug!("SS UDP connected via {}", remote);
         Ok(Box::new(SsPacketConn {
             io: SsUdpIo::Raw(socket),
@@ -4086,6 +4195,120 @@ mod ss_conn_tests {
         match err {
             MeowError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
             other => panic!("expected MeowError::Io, got {other:?}"),
+        }
+    }
+
+    /// Regression: replaying an already-seen packet from a retired server
+    /// session must NOT refresh its LRU timestamp or evict an active session,
+    /// and `packet_id == u64::MAX` must not evict any tracked window.
+    #[test]
+    fn accept_reply_replay_does_not_poison_lru_or_evict_active_session() {
+        let ctx = Context::new_shared(ServerType::Local);
+        let method: CipherKind = "2022-blake3-aes-256-gcm".parse().unwrap();
+        let session = SsUdpSession::new(&ctx, method);
+        let mk = |sid: u64, pid: u64| {
+            let mut c = UdpSocketControlData::default();
+            c.client_session_id = session.client_session_id;
+            c.server_session_id = sid;
+            c.packet_id = pid;
+            c
+        };
+        for sid in 1..=MAX_TRACKED_SERVER_SESSIONS as u64 {
+            assert!(session.accept_reply(&mk(sid, 10)));
+        }
+        // Replay on session 1 fails and must NOT bump session 1's LRU above session 2.
+        assert!(!session.accept_reply(&mk(1, 10)));
+        // Invalid sentinel packet_id on an untracked session must NOT evict session 1.
+        assert!(!session.accept_reply(&mk(99, u64::MAX)));
+        assert!(!session.accept_reply(&mk(1, 10)));
+        // Inserting a brand-new session 5 must evict session 1 (oldest), keeping session 2.
+        assert!(session.accept_reply(&mk(5, 1)));
+        assert!(
+            !session.accept_reply(&mk(2, 10)),
+            "active session 2 must remain tracked (replay still rejected)"
+        );
+    }
+
+    /// Regression: chained SS UDP `read_packet` must receive wire ciphertext
+    /// into a buffer with AEAD/padding headroom so small caller buffers (e.g.
+    /// 512 B NTP) do not truncate AEAD-2022 replies and fail decryption.
+    #[tokio::test]
+    async fn chained_ss_udp_read_packet_survives_small_caller_buffer() {
+        struct CannedFront(bytes::Bytes, SocketAddr);
+
+        #[async_trait]
+        impl ProxyPacketConn for CannedFront {
+            async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                let n = self.0.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                Ok((n, self.1))
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctx = Context::new_shared(ServerType::Local);
+        let method: CipherKind = "2022-blake3-aes-256-gcm".parse().unwrap();
+        let psk = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode([0x33u8; 32])
+        };
+        let svr = ServerConfig::new(("127.0.0.1", 8388), psk, method).unwrap();
+        let session = SsUdpSession::new(&ctx, method);
+        let mut ctrl = UdpSocketControlData::default();
+        ctrl.client_session_id = session.client_session_id;
+        ctrl.server_session_id = 42;
+        ctrl.packet_id = 1;
+        let responder: SocketAddr = "1.2.3.4:123".parse().unwrap();
+        let plain = vec![0xABu8; 480];
+        let mut wire = bytes::BytesMut::new();
+        shadowsocks::relay::udprelay::crypto_io::encrypt_server_payload(
+            &ctx,
+            method,
+            svr.key(),
+            &Address::SocketAddress(responder),
+            &ctrl,
+            &plain,
+            &mut wire,
+        );
+        // Ensure ciphertext+padding genuinely exceeds a 512-byte caller buffer.
+        assert!(wire.len() > 512, "wire len was {}", wire.len());
+
+        let remote_sa: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let front = Arc::new(CannedFront(wire.freeze(), remote_sa));
+        let conn = SsPacketConn {
+            io: SsUdpIo::Chained {
+                conn: front,
+                remote: UdpTarget::Addr(remote_sa),
+                context: ctx,
+                method,
+                key: svr.key().into(),
+                identity_keys: svr.clone_identity_keys(),
+            },
+            session: Some(session),
+            write_target: None,
+        };
+        let mut small_buf = [0u8; 512];
+        let (n, src) = conn.read_packet(&mut small_buf).await.unwrap();
+        assert_eq!(n, plain.len());
+        assert_eq!(src, responder);
+        assert_eq!(&small_buf[..n], &plain[..]);
+    }
+
+    #[cfg(feature = "ss-obfs")]
+    #[test]
+    fn parse_obfs_opts_is_case_insensitive() {
+        let parsed = parse_obfs_opts(Some("Mode=TLS;Host=cdn.example.com"), "1.2.3.4").unwrap();
+        match parsed {
+            BuiltinObfs::Tls { server } => assert_eq!(server, "cdn.example.com"),
+            other => panic!("expected Tls, got {other:?}"),
         }
     }
 }

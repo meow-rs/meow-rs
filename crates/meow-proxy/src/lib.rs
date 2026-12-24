@@ -149,6 +149,7 @@ pub mod kcptun_plugin;
 // The shared SIP003 opts helpers are consumed only by the built-in plugin
 // transports — each an opt-in feature on top of `ss`.
 #[cfg(any(
+    feature = "ss-obfs",
     feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",

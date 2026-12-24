@@ -65,9 +65,22 @@ pub(crate) struct MeterCharge {
     feature = "listener-shadowsocks",
 ))]
 impl MeterCharge {
+    #[cfg(any(
+        feature = "listener-anytls",
+        feature = "listener-vless",
+        feature = "listener-socks5",
+    ))]
     pub(crate) fn acquire(
         meter: &Arc<std::sync::atomic::AtomicUsize>,
         bytes: usize,
+    ) -> Option<Self> {
+        Self::acquire_with_cap(meter, bytes, CONN_QUEUE_BYTES)
+    }
+
+    pub(crate) fn acquire_with_cap(
+        meter: &Arc<std::sync::atomic::AtomicUsize>,
+        bytes: usize,
+        cap: usize,
     ) -> Option<Self> {
         use std::sync::atomic::Ordering;
         // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
@@ -75,7 +88,7 @@ impl MeterCharge {
         let mut pending = meter.load(Ordering::Relaxed);
         loop {
             let charged = pending.checked_add(bytes)?;
-            if charged > CONN_QUEUE_BYTES {
+            if charged > cap {
                 return None;
             }
             match meter.compare_exchange_weak(
@@ -93,6 +106,55 @@ impl MeterCharge {
             meter: Arc::clone(meter),
         })
     }
+}
+
+/// Record current monotonic millisecond activity with `Release` ordering so a
+/// concurrent sweeper sampling via [`elapsed_since`] never observes a stamp
+/// newer than its own clock reading.
+#[cfg(any(
+    feature = "listener-anytls",
+    feature = "listener-vless",
+    feature = "listener-shadowsocks",
+))]
+pub(crate) fn touch_activity(stamp: &meow_common::atomic::AtomicU) {
+    stamp.store(
+        crate::monotonic_ms() as meow_common::atomic::Uint,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Sample `stamp` (`Acquire`) *before* reading the clock so a concurrent
+/// [`touch_activity`] cannot make `now.wrapping_sub(last)` underflow into
+/// `Uint::MAX` and falsely evict a live flow.
+#[cfg(any(
+    feature = "listener-anytls",
+    feature = "listener-vless",
+    feature = "listener-shadowsocks",
+))]
+pub(crate) fn elapsed_since(stamp: &meow_common::atomic::AtomicU) -> meow_common::atomic::Uint {
+    let last = stamp.load(std::sync::atomic::Ordering::Acquire);
+    (crate::monotonic_ms() as meow_common::atomic::Uint).wrapping_sub(last)
+}
+
+/// Whether a UDP reply send error is per-datagram / transient (oversized
+/// datagram, kernel TX ring pressure, async ICMP unreachable, or signal
+/// interrupt) rather than a dead listener socket.
+#[cfg(any(feature = "listener-socks5", feature = "listener-shadowsocks"))]
+pub(crate) fn is_transient_reply_send_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(10040) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
 }
 
 #[cfg(any(

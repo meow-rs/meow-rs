@@ -30,7 +30,7 @@ use meow_common::{metadata_ip_literal, ConnType, Metadata, Network, TcpKeepalive
 use meow_proxy::shadowsocks_fast::{is_aead_v1, SsFastServerStream};
 use meow_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
 use meow_tunnel::{route_inbound_tcp, route_inbound_tcp_conn, ResolvedTarget, Tunnel};
-use shadowsocks::config::{ServerConfig, ServerType};
+use shadowsocks::config::{ReplayAttackPolicy, ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::net::TcpListener as SsTcpListener;
@@ -38,10 +38,10 @@ use shadowsocks::relay::tcprelay::ProxyServerStream;
 use shadowsocks::relay::udprelay::proxy_socket::UdpSocketType;
 use shadowsocks::relay::udprelay::DatagramSocket;
 use shadowsocks::relay::Address;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -232,7 +232,11 @@ impl ShadowsocksListener {
         obfs: ObfsKind,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (method, svr_cfg) = build_server_config(listen_addr, password, cipher)?;
-        let ctx = Context::new_shared(ServerType::Server);
+        let mut raw_ctx = Context::new(ServerType::Server);
+        // Reject replayed AEAD/AEAD-2022 salts in production (SIP022 §2.1/§4
+        // and AEAD-v1 active-probing defense).
+        raw_ctx.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        let ctx = shadowsocks::context::SharedContext::new(raw_ctx);
         Ok(Self {
             tunnel,
             listen_addr,
@@ -310,8 +314,13 @@ impl ShadowsocksListener {
             );
             return Ok(None);
         }
-        let udp_cfg = ServerConfig::new(bound, self.password.clone(), self.method)
-            .map_err(|e| meow_common::MeowError::Config(format!("udp server config: {e}")))?;
+        let udp_cfg =
+            ServerConfig::new(bound, self.password.clone(), self.method).map_err(|e| {
+                meow_common::MeowError::Config(format!(
+                    "udp server config: {}",
+                    meow_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
+                ))
+            })?;
         let raw_udp = shadowsocks::net::UdpSocket::listen_with_opts(
             &bound,
             shadowsocks::net::AcceptOpts::default(),
@@ -447,7 +456,7 @@ impl ShadowsocksListener {
         in_port: u16,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + RawDrainStream + 'static,
         F: Fn(TcpStream) -> S + Clone + Send + Sync + 'static,
     {
         let fast_v1 = is_aead_v1(self.method);
@@ -574,28 +583,83 @@ enum AcceptedStream<S> {
     FastV1(SsFastServerStream<S>),
 }
 
+/// Access the underlying raw `TcpStream` so a failed SS or simple-obfs
+/// handshake can drain peer bytes until EOF or the remaining handshake
+/// deadline, closing the classic byte-boundary active-probing oracle.
+trait RawDrainStream {
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream;
+}
+
+impl RawDrainStream for TcpStream {
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream {
+        self
+    }
+}
+
+impl RawDrainStream for HttpObfsServer<TcpStream> {
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream {
+        self.get_mut()
+    }
+}
+
+impl RawDrainStream for TlsObfsServer<TcpStream> {
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream {
+        self.get_mut()
+    }
+}
+
 /// `handshake()` shared by the upstream and fast server streams — both
 /// return the decrypted target `Address` once, before data I/O is legal.
 trait SsHandshake {
     fn handshake(
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_;
+
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream;
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> SsHandshake for ProxyServerStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + RawDrainStream> SsHandshake
+    for ProxyServerStream<S>
+{
     fn handshake(
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_ {
         ProxyServerStream::handshake(self)
     }
+
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream {
+        self.get_mut().raw_tcp_mut()
+    }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> SsHandshake for SsFastServerStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + RawDrainStream> SsHandshake
+    for SsFastServerStream<S>
+{
     fn handshake(
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_ {
         SsFastServerStream::handshake(self)
     }
+
+    fn raw_tcp_mut(&mut self) -> &mut TcpStream {
+        self.get_mut().raw_tcp_mut()
+    }
+}
+
+/// Discard unread bytes from a failed handshake connection until peer EOF or
+/// `deadline`, matching the lifetime of a silent peer so an active prober
+/// cannot distinguish `< salt+18` bytes from an AEAD tag mismatch.
+async fn drain_failed_handshake(raw: &mut TcpStream, deadline: tokio::time::Instant) {
+    let mut discard = [0u8; 1024];
+    let _ = tokio::time::timeout_at(deadline, async {
+        loop {
+            match raw.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
 }
 
 /// Run the SS handshake (decrypt + read target address) and build the
@@ -611,11 +675,15 @@ async fn handshake_and_build_metadata<S>(
 where
     S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
     // Bound the wait so a silent peer can't hold a concurrency slot forever.
-    let target = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, ss.handshake()).await {
+    let target = match tokio::time::timeout_at(deadline, ss.handshake()).await {
         Ok(Ok(addr)) => addr,
         Ok(Err(e)) => {
             debug!("ss listener handshake from {peer} failed: {e}");
+            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                drain_failed_handshake(ss.raw_tcp_mut(), deadline).await;
+            }
             return None;
         }
         Err(_) => {
@@ -718,9 +786,29 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::monotonic_ms;
-use crate::udp_guard::{AbortOnDrop, ConnGuard, MeterCharge, QueuedPacket};
+use crate::udp_guard::{
+    elapsed_since, is_transient_reply_send_error, touch_activity, AbortOnDrop, ConnGuard,
+    MeterCharge, QueuedPacket, CONN_QUEUE_BYTES,
+};
 
 const UDP_NAT_SWEEP: Duration = Duration::from_secs(30);
+
+/// Per-flow queued byte cap so one slow-resolving or black-holed client
+/// cannot monopolize the shared listener-wide queue budget and starve all
+/// other clients on the same UDP socket.
+const FLOW_QUEUE_BYTES: usize = 512 * 1024;
+
+/// Listener-wide queued byte budget scaled above a single flow's cap.
+fn listener_queue_budget(max_flows: usize) -> usize {
+    let scaled = if max_flows == 0 {
+        16 * 1024 * 1024
+    } else {
+        max_flows
+            .saturating_mul(64 * 1024)
+            .clamp(CONN_QUEUE_BYTES, 16 * 1024 * 1024)
+    };
+    scaled.max(CONN_QUEUE_BYTES)
+}
 
 /// SIP022 §3.2.4: "Each relay session MUST be remembered for at least 60
 /// seconds." The floor is measured from the last datagram that carried the
@@ -776,6 +864,18 @@ struct ServerSession {
     /// all of the session's flows — hence shared state rather than a
     /// per-task counter.
     next_packet_id: AtomicU,
+    /// Latest validated peer source address for this client session
+    /// (SIP022 §3.2.4 roaming: replies follow NAT rebinds / IP changes).
+    latest_peer: parking_lot::RwLock<SocketAddr>,
+}
+
+/// Flow owner key: SIP022 §3.2.4 routes AEAD-2022 UDP by client session ID
+/// (surviving peer NAT rebinds / roaming), while legacy ciphers without
+/// session IDs key by peer `SocketAddr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FlowOwner {
+    Peer(SocketAddr),
+    Session(u64),
 }
 
 /// The relay loop's view of a client session: the shared [`ServerSession`]
@@ -791,11 +891,11 @@ struct ClientSession {
     last_seen_ms: Uint,
 }
 
-/// Mutable state owned by [`run_udp_relay`]'s loop: the `(peer, FlowKey)`
+/// Mutable state owned by [`run_udp_relay`]'s loop: the `(FlowOwner, FlowKey)`
 /// flow table plus the AEAD-2022 client-session table.
 #[derive(Default)]
 struct UdpRelayState {
-    flows: HashMap<(SocketAddr, FlowKey), UdpFlow>,
+    flows: HashMap<(FlowOwner, FlowKey), UdpFlow>,
     /// Relay sessions keyed by client session ID — the spec's session
     /// discriminator (§3.2.4: "Servers MUST route packets based on client
     /// session ID, not packet source address"). Non-2022 ciphers carry no
@@ -851,6 +951,11 @@ fn build_reply_control(
 enum FlowKey {
     Addr(SocketAddr),
     Host(SmolStr, u16),
+    /// Fake-IP pool hit: restores `IpAddr` as the reply source address.
+    FakeIpHost(SmolStr, u16, IpAddr),
+    /// Reverse-cache hit inside fake-IP range without pool ownership: isolates
+    /// `claimed` for `type: dns` leaves without rewriting replies to a fake IP.
+    CacheHitHost(SmolStr, u16, IpAddr),
 }
 
 /// Per-flow client→upstream queue bound. Datagrams arriving while the flow
@@ -859,13 +964,21 @@ enum FlowKey {
 /// socks5_udp's `SESSION_QUEUE`.
 const UDP_FLOW_QUEUE: usize = 64;
 
-/// One `(peer, target)` outbound flow: a bounded FIFO queue feeding a task
+/// Holds both the per-flow and listener-wide byte charges for one queued
+/// datagram; releasing either drops both atomically.
+struct FlowQueuedPacket {
+    packet: QueuedPacket,
+    _flow_charge: MeterCharge,
+}
+
+/// One `(owner, target)` outbound flow: a bounded FIFO queue feeding a task
 /// that performs resolve → route → `dial_udp` → ordered upstream writes and
 /// owns the reply pump. The recv loop only queues onto `tx` — it never
 /// awaits a dial or a write, so one slow destination can no longer
 /// head-of-line block every SS client on the shared socket (issue #625).
 struct UdpFlow {
-    tx: mpsc::Sender<QueuedPacket>,
+    tx: mpsc::Sender<FlowQueuedPacket>,
+    queued_bytes: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU>,
     /// Set when the flow task exits for any reason (dial failure, upstream
     /// write/read error, eviction) — the next datagram re-dials instead of
@@ -1036,21 +1149,22 @@ async fn run_udp_relay<S>(
                 }
             }
             _ = sweeper.tick() => {
-                let now = monotonic_ms() as Uint;
                 state.flows.retain(|_, f| {
                     // Dead reply task → the conn can never answer; evict so
                     // the next datagram redials (issue #514).
                     if f.dead.load(std::sync::atomic::Ordering::Relaxed) {
                         return false;
                     }
-                    let last = f.last_activity_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    // Sample `last_activity_ms` BEFORE reading `monotonic_ms`
+                    // so a concurrent writer/reply update cannot underflow.
                     #[allow(
                         clippy::useless_conversion,
                         reason = "identity on 64-bit; u32→u64 widening on mips32"
                     )]
-                    let elapsed = u64::from(now.wrapping_sub(last));
+                    let elapsed = u64::from(elapsed_since(&f.last_activity_ms));
                     elapsed < idle_ms
                 });
+                let now = monotonic_ms() as Uint;
                 // A session survives while a flow can still answer under it
                 // (`strong_count` > 1 — the last reply task's Arc) OR while
                 // it is inside the §3.2.4 60-second retention floor measured
@@ -1092,9 +1206,10 @@ enum Deliver {
 /// Centralizes the hit-path so `handle_ss_udp_datagram` can run it for
 /// both the provisional and the post-pipeline key (issue #648).
 fn deliver_to_flow(
-    flows: &mut HashMap<(SocketAddr, FlowKey), UdpFlow>,
+    flows: &mut HashMap<(FlowOwner, FlowKey), UdpFlow>,
     queued_bytes: &Arc<AtomicUsize>,
-    key: &(SocketAddr, FlowKey),
+    global_budget: usize,
+    key: &(FlowOwner, FlowKey),
     client_session_id: u64,
     payload: &[u8],
 ) -> Deliver {
@@ -1107,7 +1222,14 @@ fn deliver_to_flow(
         flows.remove(key);
         return Deliver::Miss;
     }
-    let Some(charge) = MeterCharge::acquire(queued_bytes, payload.len()) else {
+    let Some(flow_charge) =
+        MeterCharge::acquire_with_cap(&flow.queued_bytes, payload.len(), FLOW_QUEUE_BYTES)
+    else {
+        debug!("ss udp per-flow queued byte budget exhausted: dropping datagram");
+        return Deliver::Done;
+    };
+    let Some(charge) = MeterCharge::acquire_with_cap(queued_bytes, payload.len(), global_budget)
+    else {
         debug!("ss udp queued byte budget exhausted: dropping datagram");
         return Deliver::Done;
     };
@@ -1115,13 +1237,15 @@ fn deliver_to_flow(
     // capacity pre-check: a closed channel with a *full* queue
     // would read capacity 0 and drop without evicting, widening
     // the dead-flow race window (#625 review).
-    match flow.tx.try_send(QueuedPacket {
-        bytes: Bytes::copy_from_slice(payload),
-        _charge: charge,
+    match flow.tx.try_send(FlowQueuedPacket {
+        packet: QueuedPacket {
+            bytes: Bytes::copy_from_slice(payload),
+            _charge: charge,
+        },
+        _flow_charge: flow_charge,
     }) {
         Ok(()) => {
-            flow.last_activity_ms
-                .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
+            touch_activity(&flow.last_activity_ms);
             Deliver::Done
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1187,19 +1311,32 @@ where
     // window consumes the ID even when the datagram is dropped later (rules,
     // saturation, dial failure): a received-and-validated ID is spent.
     let client_session_id = control.map_or(0, |c| c.client_session_id);
+    let owner = match control {
+        Some(c) => FlowOwner::Session(c.client_session_id),
+        None => FlowOwner::Peer(peer),
+    };
     if let Some(c) = control {
-        // The session table shares the listener's `max_flows` budget: left
-        // uncapped, any key holder could grow it by one ~400 B entry per
-        // forged client session ID between sweeps. At capacity, unseen
-        // session IDs are dropped; sessions already in the table (the only
-        // ones that can still pass a window check) are never capped out.
+        // Reject invalid sentinel packet_id == u64::MAX before allocating or
+        // retaining a session entry (ReplayWindow always rejects u64::MAX).
+        if c.packet_id == u64::MAX {
+            return Err(format!(
+                "replayed/out-of-window packet_id {} for session {:#x}",
+                c.packet_id, c.client_session_id
+            ));
+        }
+        let now = monotonic_ms() as Uint;
+        // The session table shares the listener's `max_flows` budget. At
+        // capacity, reclaim expired sessions first (matching flow admission),
+        // then drop unseen session IDs; known sessions always pass.
         if max_flows > 0
             && state.sessions.len() >= max_flows
             && !state.sessions.contains_key(&c.client_session_id)
         {
-            return Ok(false);
+            state.sessions.retain(|_, s| session_is_live(s, now));
+            if state.sessions.len() >= max_flows {
+                return Ok(false);
+            }
         }
-        let now = monotonic_ms() as Uint;
         // ssserver refreshes the session's TTL on every datagram carrying
         // the ID — including ones the window will reject — so retention
         // tracks traffic, not flow references.
@@ -1211,6 +1348,7 @@ where
                 server: Arc::new(ServerSession {
                     server_session_id: session_ids.next(),
                     next_packet_id: AtomicU::new(0),
+                    latest_peer: parking_lot::RwLock::new(peer),
                 }),
                 window: ReplayWindow::new(),
                 last_seen_ms: now,
@@ -1220,6 +1358,12 @@ where
                 "replayed/out-of-window packet_id {} for session {:#x}",
                 c.packet_id, c.client_session_id
             ));
+        }
+        // SIP022 §3.2.4 roaming: only update the session's reply address after
+        // replay validation succeeds, so a replayed packet cannot hijack replies.
+        let mut latest = session.server.latest_peer.write();
+        if *latest != peer {
+            *latest = peer;
         }
     }
 
@@ -1270,8 +1414,9 @@ where
     // config reload that swaps the pool keeps delivering (it was
     // legitimately established) — the shape tproxy's dispatch has
     // always had.
+    let global_budget = listener_queue_budget(max_flows);
     let provisional = (
-        peer,
+        owner,
         match dst_ip
             .or_else(|| metadata_ip_literal(&host))
             .map(|ip| ip.to_canonical())
@@ -1283,6 +1428,7 @@ where
     match deliver_to_flow(
         &mut state.flows,
         &state.queued_bytes,
+        global_budget,
         &provisional,
         client_session_id,
         payload,
@@ -1311,39 +1457,49 @@ where
 
     // Drop an unmapped fake-IP destination before it spawns a flow — a
     // stale-datagram flood would otherwise churn a spawn+evict per packet
-    // (issue #618, same guard as socks5_udp). The flow task re-checks.
-    if matches!(
-        inner.pre_handle_metadata(&mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
+    // (issue #618, same guard as socks5_udp). Provenance distinguishes real
+    // FakeIP pool allocations from reverse-cache hits (issue #1074).
+    let outcome = inner.pre_handle_metadata_with_provenance(&mut metadata);
+    if matches!(outcome, meow_tunnel::PreHandleOutcome::Drop) {
         return Err("unmapped fake-ip destination".into());
     }
 
-    // Key by the unresolved destination — `metadata.dst_ip` after
-    // `pre_handle_metadata` (which folds domain-typed IP literals into
-    // dst_ip), else the lowercased host. Resolution happens inside the flow
-    // task, so a slow lookup cannot stall the recv loop, and the flow pins
-    // the resolved address for its life (what QUIC wants; the old key used
-    // the resolved address anyway, so no flow ever re-resolved).
+    let fake_ip = match outcome {
+        meow_tunnel::PreHandleOutcome::FakeIpPool(ip) => Some(ip),
+        _ => None,
+    };
+    let reply_host = if fake_ip.is_none() && !metadata.host.is_empty() {
+        Some(metadata.host.clone())
+    } else {
+        None
+    };
+
     let key = (
-        peer,
-        match metadata.dst_ip {
-            Some(ip) => FlowKey::Addr(SocketAddr::new(ip, metadata.dst_port)),
-            None if !metadata.host.is_empty() => {
+        owner,
+        match (metadata.dst_ip, outcome) {
+            (Some(ip), _) => FlowKey::Addr(SocketAddr::new(ip, metadata.dst_port)),
+            (None, meow_tunnel::PreHandleOutcome::FakeIpPool(fake)) => {
+                FlowKey::FakeIpHost(metadata.host.clone(), metadata.dst_port, fake)
+            }
+            (None, meow_tunnel::PreHandleOutcome::FakeRangeCacheHit(ip)) => {
+                FlowKey::CacheHitHost(metadata.host.clone(), metadata.dst_port, ip)
+            }
+            (None, _) if !metadata.host.is_empty() => {
                 FlowKey::Host(metadata.host.clone(), metadata.dst_port)
             }
-            None => return Err("UDP datagram with neither IP nor domain".into()),
+            (None, _) => return Err("UDP datagram with neither IP nor domain".into()),
         },
     );
 
     // The post-pipeline key differs from the provisional one only when
     // the probe rewrote a fake-IP destination — try the rewritten key
     // once more before paying for a flow (a stale datagram to a still-
-    // allocated mapping rejoins the existing Host-keyed flow).
+    // allocated mapping rejoins the existing FakeIpHost flow).
     if key != provisional {
         match deliver_to_flow(
             &mut state.flows,
             &state.queued_bytes,
+            global_budget,
             &key,
             client_session_id,
             payload,
@@ -1381,14 +1537,26 @@ where
     });
     let reply_control = build_reply_control(control, server_session.as_deref());
 
-    let Some(charge) = MeterCharge::acquire(&state.queued_bytes, payload.len()) else {
+    let flow_queued_bytes = Arc::new(AtomicUsize::new(0));
+    let Some(flow_charge) =
+        MeterCharge::acquire_with_cap(&flow_queued_bytes, payload.len(), FLOW_QUEUE_BYTES)
+    else {
+        debug!("ss udp per-flow queued byte budget exhausted: dropping new flow datagram");
+        return Ok(true);
+    };
+    let Some(charge) =
+        MeterCharge::acquire_with_cap(&state.queued_bytes, payload.len(), global_budget)
+    else {
         debug!("ss udp queued byte budget exhausted: dropping new flow datagram");
         return Ok(true);
     };
     let (tx, rx) = mpsc::channel(UDP_FLOW_QUEUE);
-    tx.try_send(QueuedPacket {
-        bytes: Bytes::copy_from_slice(payload),
-        _charge: charge,
+    tx.try_send(FlowQueuedPacket {
+        packet: QueuedPacket {
+            bytes: Bytes::copy_from_slice(payload),
+            _charge: charge,
+        },
+        _flow_charge: flow_charge,
     })
     .map_err(|_| "fresh flow queue rejected payload".to_string())?;
 
@@ -1402,6 +1570,8 @@ where
         rx,
         metadata,
         claimed,
+        fake_ip,
+        reply_host,
         peer,
         reply_control,
         server_session,
@@ -1416,6 +1586,7 @@ where
         key,
         UdpFlow {
             tx,
+            queued_bytes: flow_queued_bytes,
             last_activity_ms,
             dead,
             #[cfg(test)]
@@ -1441,9 +1612,11 @@ where
 async fn run_ss_udp_flow<S>(
     inner: Arc<TunnelInner>,
     sock: Arc<shadowsocks::ProxySocket<S>>,
-    mut rx: mpsc::Receiver<QueuedPacket>,
+    mut rx: mpsc::Receiver<FlowQueuedPacket>,
     mut metadata: Metadata,
     claimed: Option<SocketAddr>,
+    fake_ip: Option<IpAddr>,
+    reply_host: Option<SmolStr>,
     peer: SocketAddr,
     reply_control: UdpSocketControlData,
     server_session: Option<Arc<ServerSession>>,
@@ -1586,20 +1759,44 @@ async fn run_ss_udp_flow<S>(
                         }
                     }
                 }
-                // The reply's inner address is the responder's real socket
-                // address (matching ssserver), not the request's target:
-                // stamping the request's domain form would mislabel every
-                // datagram that didn't create the flow.
-                let reply_addr = Address::SocketAddress(src);
-                if sock
-                    .send_to_with_ctrl(peer, &reply_addr, &control, &rbuf[..m])
+                // Restore the client's Fake-IP when the responder matches our
+                // resolved target (or is unspecified from a domain-delegating
+                // outbound), matching `socks5_udp.rs`. For ordinary domain
+                // flows with an unspecified responder, echo the domain name
+                // rather than `0.0.0.0`.
+                let src_ip = src.ip().to_canonical();
+                let dst_ip_canon = dst_addr.ip().to_canonical();
+                let reply_addr = match (fake_ip, &reply_host) {
+                    (Some(fake), _) if src_ip == dst_ip_canon || src_ip.is_unspecified() => {
+                        Address::SocketAddress(SocketAddr::new(fake, src.port()))
+                    }
+                    (_, Some(host)) if src_ip.is_unspecified() => {
+                        Address::DomainNameAddress(host.to_string(), src.port())
+                    }
+                    _ => Address::SocketAddress(src),
+                };
+                // SIP022 §3.2.4 roaming: send to the session's latest peer.
+                let reply_peer = match &server_session {
+                    Some(s) => *s.latest_peer.read(),
+                    None => peer,
+                };
+                if let Err(e) = sock
+                    .send_to_with_ctrl(reply_peer, &reply_addr, &control, &rbuf[..m])
                     .await
-                    .is_err()
                 {
+                    let transient = match &e {
+                        ProxySocketError::IoError(io_err) => is_transient_reply_send_error(io_err),
+                        ProxySocketError::ProtocolError(_)
+                        | ProxySocketError::ProtocolErrorWithPeer(..) => true,
+                        _ => false,
+                    };
+                    if transient {
+                        debug!("ss udp reply datagram dropped ({m} B): {e}");
+                        continue;
+                    }
                     break;
                 }
-                last_activity_ms
-                    .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
+                touch_activity(&last_activity_ms);
             }
         }
     });
@@ -1623,10 +1820,9 @@ async fn run_ss_udp_flow<S>(
                     debug!("ss udp flow to {dst_addr}: sender queue closed; flow evicted");
                     break;
                 }
-                Some(queued) => match conn.write_packet(&queued.bytes, &dst_addr).await {
-                    Ok(n) if n == queued.bytes.len() => {
-                        last_activity_ms
-                            .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
+                Some(queued) => match conn.write_packet(&queued.packet.bytes, &dst_addr).await {
+                    Ok(n) if n == queued.packet.bytes.len() => {
+                        touch_activity(&last_activity_ms);
                     }
                     Ok(n) => {
                         // Short writes are not expected from any current
@@ -1636,7 +1832,7 @@ async fn run_ss_udp_flow<S>(
                         // Retire the flow; the next datagram re-dials.
                         debug!(
                             "ss udp flow to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
-                            queued.bytes.len()
+                            queued.packet.bytes.len()
                         );
                         break;
                     }
@@ -1740,7 +1936,7 @@ mod tests {
     /// synchronous `flow.conn` — the dial moved off the recv loop, #625).
     async fn flow_conn(
         state: &UdpRelayState,
-        key: &(SocketAddr, FlowKey),
+        key: &(FlowOwner, FlowKey),
     ) -> Arc<dyn ProxyPacketConn> {
         for _ in 0..500 {
             if let Some(conn) = state.flows[key].established.get() {
@@ -1759,7 +1955,7 @@ mod tests {
         let peer = "127.0.0.1:12345".parse().unwrap();
         for port in [53, 5353] {
             let dst = SocketAddr::from(([127, 0, 0, 1], port));
-            let key = (peer, FlowKey::Addr(dst));
+            let key = (FlowOwner::Peer(peer), FlowKey::Addr(dst));
             assert!(handle_ss_udp_datagram(
                 tunnel.inner(),
                 &sock,
@@ -1842,6 +2038,7 @@ mod tests {
         let server = ServerSession {
             server_session_id: 0xdead_beef,
             next_packet_id: AtomicU::new(0),
+            latest_peer: parking_lot::RwLock::new("127.0.0.1:12345".parse().unwrap()),
         };
         let reply = build_reply_control(Some(&inbound), Some(&server));
         assert_eq!(
@@ -1915,7 +2112,7 @@ mod tests {
             .unwrap());
             // Wait for the flow's reply pump to come up — it is what holds
             // the extra `Arc<ServerSession>` reference below.
-            flow_conn(&state, &(peer, FlowKey::Addr(dst))).await;
+            flow_conn(&state, &(FlowOwner::Session(csid), FlowKey::Addr(dst))).await;
         }
 
         assert_eq!(state.flows.len(), 2, "each target keeps its own flow");
@@ -1952,6 +2149,7 @@ mod tests {
                 server: Arc::new(ServerSession {
                     server_session_id: session_ids.next(),
                     next_packet_id: AtomicU::new(0),
+                    latest_peer: parking_lot::RwLock::new(peer),
                 }),
                 window: ReplayWindow::new(),
                 last_seen_ms: monotonic_ms() as Uint,
@@ -2015,6 +2213,7 @@ mod tests {
             server: Arc::new(ServerSession {
                 server_session_id: 1,
                 next_packet_id: AtomicU::new(0),
+                latest_peer: parking_lot::RwLock::new("127.0.0.1:1".parse().unwrap()),
             }),
             window: ReplayWindow::new(),
             last_seen_ms,
@@ -2054,9 +2253,8 @@ mod tests {
         let peer = "127.0.0.1:12345".parse().unwrap();
         let dst = SocketAddr::from(([127, 0, 0, 1], 443));
         let target = Address::SocketAddress(dst);
-        let key = (peer, FlowKey::Addr(dst));
-
         let old_csid = 0xaaaa_0001_u64;
+        let old_key = (FlowOwner::Session(old_csid), FlowKey::Addr(dst));
         let control = client_control(old_csid, 0);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2073,12 +2271,13 @@ mod tests {
             None,
         )
         .unwrap());
-        let old_conn = flow_conn(&state, &key).await;
+        let old_conn = flow_conn(&state, &old_key).await;
         let old_server = Arc::clone(&state.sessions[&old_csid].server);
 
-        // Same (peer, target), new client session ID: the flow must be
-        // re-dialed so its replies echo the new ID.
+        // Same (peer, target), new client session ID: gets its own flow
+        // echoing the new ID.
         let new_csid = 0xbbbb_0002_u64;
+        let new_key = (FlowOwner::Session(new_csid), FlowKey::Addr(dst));
         let control = client_control(new_csid, 0);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2096,12 +2295,12 @@ mod tests {
         )
         .unwrap());
 
-        let flow = &state.flows[&key];
+        let flow = &state.flows[&new_key];
         assert_eq!(
             flow.client_session_id, new_csid,
             "the live flow must echo the new session ID"
         );
-        let new_conn = flow_conn(&state, &key).await;
+        let new_conn = flow_conn(&state, &new_key).await;
         assert!(
             !Arc::ptr_eq(&new_conn, &old_conn),
             "rotation must re-dial, not reuse the stale flow's conn"
@@ -2119,7 +2318,7 @@ mod tests {
 
         // Rotating back to A while A's session is still mapped: A's retained
         // replay window is reused — its already-seen packet ID 0 stays
-        // dropped — and the flow re-dials back under session A.
+        // dropped — and valid packet ID 1 reuses A's session.
         let control = client_control(old_csid, 0);
         let err = handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2154,7 +2353,7 @@ mod tests {
             None,
         )
         .unwrap());
-        assert_eq!(state.flows[&key].client_session_id, old_csid);
+        assert_eq!(state.flows[&old_key].client_session_id, old_csid);
         assert!(
             Arc::ptr_eq(&state.sessions[&old_csid].server, &old_server),
             "returning to a live session must reuse its server session"
@@ -2258,7 +2457,10 @@ mod tests {
         let mut state = UdpRelayState::default();
         let peer = "127.0.0.1:12345".parse().unwrap();
         let target = Address::SocketAddress(SocketAddr::from(([127, 0, 0, 1], 443)));
-        let key = (peer, FlowKey::Addr(SocketAddr::from(([127, 0, 0, 1], 443))));
+        let key = (
+            FlowOwner::Peer(peer),
+            FlowKey::Addr(SocketAddr::from(([127, 0, 0, 1], 443))),
+        );
 
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2332,7 +2534,7 @@ mod tests {
         let peer = "127.0.0.1:12345".parse().unwrap();
         let dst = SocketAddr::from(([127, 0, 0, 1], 443));
         let target = Address::SocketAddress(dst);
-        let key = (peer, FlowKey::Addr(dst));
+        let key = (FlowOwner::Peer(peer), FlowKey::Addr(dst));
 
         // Fill the queue past its bound while the task has never run —
         // every datagram is still "handled" (surplus drops silently).
@@ -2378,13 +2580,177 @@ mod tests {
         )
         .unwrap());
         assert_eq!(state.flows.len(), 2);
-        assert!(state.flows[&(peer, FlowKey::Addr(dst2))]
+        assert!(state.flows[&(FlowOwner::Peer(peer), FlowKey::Addr(dst2))]
             .established
             .get()
             .is_none());
 
         // Once scheduled, each task dials and drains its queue in order.
         flow_conn(&state, &key).await;
-        flow_conn(&state, &(peer, FlowKey::Addr(dst2))).await;
+        flow_conn(&state, &(FlowOwner::Peer(peer), FlowKey::Addr(dst2))).await;
+    }
+
+    /// SIP022 §3.2.4 roaming: an AEAD-2022 client changing its source address
+    /// while keeping the same `client_session_id` must keep reusing the same
+    /// outbound flow and redirect replies to the new peer address.
+    #[tokio::test]
+    async fn aead_2022_udp_roaming_reuses_flow_and_updates_peer() {
+        let tunnel = direct_rule_tunnel();
+        let (sock, session_ids) = server_sock_and_ids("2022-blake3-aes-256-gcm").await;
+        let mut state = UdpRelayState::default();
+        let peer1: SocketAddr = "127.0.0.1:20001".parse().unwrap();
+        let peer2: SocketAddr = "127.0.0.1:20002".parse().unwrap();
+        let dst = SocketAddr::from(([127, 0, 0, 1], 443));
+        let target = Address::SocketAddress(dst);
+        let csid = 0x1122_3344_5566_7788_u64;
+
+        let c0 = client_control(csid, 0);
+        assert!(handle_ss_udp_datagram(
+            tunnel.inner(),
+            &sock,
+            &mut state,
+            b"from-wifi",
+            peer1,
+            &target,
+            Some(&c0),
+            &session_ids,
+            "ss",
+            8388,
+            8,
+            None,
+        )
+        .unwrap());
+        let key = (FlowOwner::Session(csid), FlowKey::Addr(dst));
+        let conn1 = flow_conn(&state, &key).await;
+        assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer1);
+
+        // Replayed packet from peer2 must NOT hijack latest_peer.
+        assert!(handle_ss_udp_datagram(
+            tunnel.inner(),
+            &sock,
+            &mut state,
+            b"replayed-hijack",
+            peer2,
+            &target,
+            Some(&c0),
+            &session_ids,
+            "ss",
+            8388,
+            8,
+            None,
+        )
+        .is_err());
+        assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer1);
+
+        // Fresh packet from peer2 reuses the exact same flow and updates latest_peer.
+        let c1 = client_control(csid, 1);
+        assert!(handle_ss_udp_datagram(
+            tunnel.inner(),
+            &sock,
+            &mut state,
+            b"from-5g",
+            peer2,
+            &target,
+            Some(&c1),
+            &session_ids,
+            "ss",
+            8388,
+            8,
+            None,
+        )
+        .unwrap());
+        assert_eq!(state.flows.len(), 1, "roaming must reuse the session flow");
+        let conn2 = flow_conn(&state, &key).await;
+        assert!(Arc::ptr_eq(&conn1, &conn2));
+        assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer2);
+    }
+
+    /// Rejecting `packet_id == u64::MAX` before inserting prevents pinning
+    /// 60-second session slots with forged invalid packets, and expired
+    /// sessions are reclaimed immediately at admission capacity.
+    #[tokio::test]
+    async fn session_table_rejects_u64_max_without_pinning_and_reclaims_expired() {
+        let tunnel = direct_rule_tunnel();
+        let (sock, session_ids) = server_sock_and_ids("2022-blake3-aes-256-gcm").await;
+        let mut state = UdpRelayState::default();
+        let peer: SocketAddr = "127.0.0.1:21000".parse().unwrap();
+        let target = Address::SocketAddress(SocketAddr::from(([127, 0, 0, 1], 443)));
+
+        let bad = client_control(0xdead_0001, u64::MAX);
+        assert!(handle_ss_udp_datagram(
+            tunnel.inner(),
+            &sock,
+            &mut state,
+            b"bad",
+            peer,
+            &target,
+            Some(&bad),
+            &session_ids,
+            "ss",
+            8388,
+            1,
+            None,
+        )
+        .is_err());
+        assert!(
+            state.sessions.is_empty(),
+            "u64::MAX packet_id must not pin a session slot"
+        );
+
+        // Insert an already-expired session and verify admission reclaims it.
+        let expired_ms =
+            (monotonic_ms() as Uint).wrapping_sub(SESSION_MIN_RETAIN.as_millis() as Uint + 1000);
+        state.sessions.insert(
+            0x01d0_0001,
+            ClientSession {
+                server: Arc::new(ServerSession {
+                    server_session_id: 99,
+                    next_packet_id: AtomicU::new(0),
+                    latest_peer: parking_lot::RwLock::new(peer),
+                }),
+                window: ReplayWindow::new(),
+                last_seen_ms: expired_ms,
+            },
+        );
+        let fresh = client_control(0xf5e5_0002, 1);
+        assert!(handle_ss_udp_datagram(
+            tunnel.inner(),
+            &sock,
+            &mut state,
+            b"fresh",
+            peer,
+            &target,
+            Some(&fresh),
+            &session_ids,
+            "ss",
+            8388,
+            1,
+            None,
+        )
+        .unwrap());
+        assert!(state.sessions.contains_key(&0xf5e5_0002));
+        assert!(!state.sessions.contains_key(&0x01d0_0001));
+    }
+
+    #[test]
+    fn listener_enables_replay_attack_reject_policy() {
+        let tunnel = direct_rule_tunnel();
+        let listener = ShadowsocksListener::new(
+            tunnel,
+            "127.0.0.1:0".parse().unwrap(),
+            "ss-replay".to_string(),
+            "aes-256-gcm",
+            "secret",
+            false,
+            None,
+        )
+        .unwrap();
+        let method: CipherKind = "aes-256-gcm".parse().unwrap();
+        let salt = [0x5au8; 32];
+        assert!(listener.ctx.check_nonce_replay(method, &salt).is_ok());
+        assert!(
+            listener.ctx.check_nonce_replay(method, &salt).is_err(),
+            "production ShadowsocksListener must reject replayed salts"
+        );
     }
 }

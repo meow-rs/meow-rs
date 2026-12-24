@@ -139,6 +139,14 @@ mod pem {
             opts.custom_flags(libc::O_NONBLOCK);
         }
         let f = opts.open(path)?;
+        // Re-verify regular-file type on the opened fd (closes the pre-open
+        // stat TOCTOU against swapped FIFOs / device nodes such as /dev/zero).
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         let mut buf = Vec::new();
         let mut take = std::io::Read::take(f, MAX_PEM_FILE_BYTES + 1);
         let read = std::io::Read::read_to_end(&mut take, &mut buf)?;
@@ -242,11 +250,7 @@ mod tests {
         assert_eq!(sip003_opts("  ;; ").next(), None);
     }
 
-    #[cfg(any(
-        feature = "ss-v2ray-plugin",
-        feature = "kcptun",
-        feature = "ech-tls-tunnel"
-    ))]
+    #[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]
     #[test]
     fn parse_bool_lenient_values() {
         assert!(parse_bool("YES", "p", "k"));
@@ -254,6 +258,7 @@ mod tests {
     }
 
     #[cfg(any(
+        feature = "ss-v2ray-plugin",
         feature = "gost-plugin",
         feature = "shadow-tls",
         feature = "restls",

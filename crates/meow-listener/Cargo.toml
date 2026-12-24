@@ -43,6 +43,7 @@ listener-shadowsocks = [
     "dep:meow-tunnel",
     "dep:bytes",
     "dep:shadowsocks",
+    "shadowsocks/security-replay-attack-detect",
     "dep:meow-transport",
     "meow-transport/simple-obfs",
     "meow-proxy/ss",

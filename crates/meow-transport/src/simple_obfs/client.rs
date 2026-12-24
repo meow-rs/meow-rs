@@ -11,6 +11,7 @@
 //! No external `obfs-local` / `simple-obfs` binary is required.
 
 use std::io;
+use std::net::Ipv6Addr;
 use std::pin::Pin;
 use std::task::ready;
 use std::task::{Context, Poll};
@@ -20,9 +21,11 @@ use base64::Engine;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const TLS_CHUNK_SIZE: usize = 1 << 14; // 16 KiB, matches Go reference
-const TLS_FIRST_RESPONSE_DISCARD: usize = 105;
-const TLS_RECORD_HEADER_DISCARD: usize = 3; // type(1) + version(2)
+#[cfg(test)]
+use super::TLS_FIRST_RESPONSE_DISCARD;
+use super::{HeaderStripper, ObfsWriteBuf, TlsAppDataReader, TLS_CHUNK_SIZE};
+
+const CLIENT_HELLO_FIXED_OVERHEAD: usize = 212;
 
 // ---------------------------------------------------------------------------
 // HTTP simple-obfs
@@ -41,15 +44,10 @@ pub struct HttpObfs<S> {
 
     // First-write framing.
     first_request: bool,
-    write_buf: Vec<u8>,
-    write_buf_off: usize,
-    pending_input: usize,
+    write_buf: ObfsWriteBuf,
 
     // First-read header stripping.
-    first_response: bool,
-    response_scratch: Vec<u8>,
-    leftover: Vec<u8>,
-    leftover_off: usize,
+    stripper: HeaderStripper,
 }
 
 /// Whether `host` is safe to emit verbatim inside a `Host:` request
@@ -79,24 +77,25 @@ impl<S> HttpObfs<S> {
             host,
             port,
             first_request: true,
-            write_buf: Vec::new(),
-            write_buf_off: 0,
-            pending_input: 0,
-            first_response: true,
-            response_scratch: Vec::new(),
-            leftover: Vec::new(),
-            leftover_off: 0,
+            write_buf: ObfsWriteBuf::new("obfs"),
+            stripper: HeaderStripper::new(
+                "obfs http: peer closed before response headers",
+                "obfs http: response header exceeds limit",
+            ),
         })
-    }
-
-    fn build_request(&self, body: &[u8]) -> Vec<u8> {
-        build_http_request(&self.host, self.port, body)
     }
 }
 
 /// Builds the fake HTTP GET request bytes used by `HttpObfs` on the first
 /// write. Split out so it can be unit tested independently of any I/O.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_http_request(host: &str, port: u16, body: &[u8]) -> Vec<u8> {
+    let mut req = Vec::with_capacity(256 + body.len());
+    append_http_request(&mut req, host, port, body);
+    req
+}
+
+fn append_http_request(req: &mut Vec<u8>, host: &str, port: u16, body: &[u8]) {
     let mut rand_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut rand_bytes);
     let key = encode_websocket_key(rand_bytes);
@@ -106,8 +105,16 @@ fn build_http_request(host: &str, port: u16, body: &[u8]) -> Vec<u8> {
     // subscriptions rely on it: `host: /` means "send an empty Host". Emitting
     // `/:8443` verbatim instead hands a sniffing hop in a dialer chain (e.g.
     // Xray's HTTP destination override) a bogus target, and the flow dies.
+    // Bare IPv6 literals (e.g. fallback from `server: "2001:db8::1"`) are
+    // bracketed per RFC 3986 so `Host:` never emits `2001:db8::1:8388`.
     let host_header = if !host.bytes().all(is_go_valid_host_byte) {
         String::new()
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        if port == 80 {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
     } else if port == 80 {
         host.to_string()
     } else {
@@ -119,7 +126,7 @@ fn build_http_request(host: &str, port: u16, body: &[u8]) -> Vec<u8> {
     let ua_min = rng.next_u32() % 2;
 
     use std::io::Write;
-    let mut req = Vec::with_capacity(256 + body.len());
+    req.reserve(256 + body.len());
     // Match mihomo's github.com/metacubex/http Request.Write byte order. A
     // few deployed simple-obfs frontends use a strict HTTP-shaped matcher
     // instead of a fully conforming parser, so semantically equivalent header
@@ -141,7 +148,6 @@ fn build_http_request(host: &str, port: u16, body: &[u8]) -> Vec<u8> {
         key
     );
     req.extend_from_slice(body);
-    req
 }
 
 fn encode_websocket_key(random: [u8; 16]) -> String {
@@ -156,26 +162,6 @@ fn is_go_valid_host_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b) || !b.is_ascii()
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> HttpObfs<S> {
-    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_buf_off < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_buf_off..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "obfs: write zero",
-                )));
-            }
-            self.write_buf_off += n;
-        }
-        self.write_buf.clear();
-        self.write_buf_off = 0;
-        Poll::Ready(Ok(()))
-    }
-}
-
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpObfs<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -183,87 +169,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpObfs<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        // Drain any leftover post-header bytes from the first response first.
-        if this.leftover_off < this.leftover.len() {
-            let avail = &this.leftover[this.leftover_off..];
-            let take = avail.len().min(buf.remaining());
-            buf.put_slice(&avail[..take]);
-            this.leftover_off += take;
-            if this.leftover_off >= this.leftover.len() {
-                this.leftover.clear();
-                this.leftover_off = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-
-        if this.first_response {
-            // Keep reading into scratch until we find the header terminator.
-            // Bound the header size to 16 KiB to avoid unbounded growth from
-            // a misbehaving / malicious peer.
-            const MAX_HEADER: usize = 16 * 1024;
-            loop {
-                let mut tmp = [0u8; 1024];
-                let mut rb = ReadBuf::new(&mut tmp);
-                ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                let n = rb.filled().len();
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "obfs http: peer closed before response headers",
-                    )));
-                }
-                this.response_scratch.extend_from_slice(&tmp[..n]);
-                if let Some(idx) = find_double_crlf(&this.response_scratch) {
-                    this.first_response = false;
-                    let body_start = idx + 4;
-                    let body = &this.response_scratch[body_start..];
-                    if body.is_empty() {
-                        // AsyncRead reserves an empty successful read for EOF.
-                        // A simple-obfs peer may send the HTTP response headers
-                        // and the encrypted Shadowsocks response in separate TCP
-                        // packets. Poll the underlying stream again instead of
-                        // reporting a false EOF after consuming a header-only
-                        // packet.
-                        this.response_scratch.clear();
-                        this.response_scratch.shrink_to_fit();
-                        return Pin::new(&mut this.inner).poll_read(cx, buf);
-                    }
-                    let take = body.len().min(buf.remaining());
-                    buf.put_slice(&body[..take]);
-                    if take < body.len() {
-                        this.leftover.extend_from_slice(&body[take..]);
-                        this.leftover_off = 0;
-                    }
-                    this.response_scratch.clear();
-                    this.response_scratch.shrink_to_fit();
-                    return Poll::Ready(Ok(()));
-                }
-                if this.response_scratch.len() > MAX_HEADER {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "obfs http: response header exceeds limit",
-                    )));
-                }
-            }
-        }
-
-        // Passthrough.
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        this.write_buf.drive_drain_from_read(&mut this.inner, cx);
+        this.stripper.poll_read(&mut this.inner, cx, buf)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
-    /// # `pending_input` invariant
-    ///
-    /// When a previous `poll_write` returned `Pending` (its framed bytes are
-    /// still draining), the next call finishes the drain and reports
-    /// `Ok(pending_input)` — the length of the *previous* buffer. This is
-    /// correct only when the caller retries with the same (unconsumed)
-    /// buffer, which is the `AsyncWriteExt::write_all` contract. Callers that
-    /// drop a pending `poll_write` and call again with a *different* buffer
-    /// would see the wrong consumed count. All in-tree callers use
-    /// `write_all`, so this is safe.
+impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -271,30 +182,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        // If a previous call buffered framed bytes that haven't drained yet,
-        // finish draining and report the originally-accepted input length.
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-            let consumed = this.pending_input;
-            this.pending_input = 0;
-            return Poll::Ready(Ok(consumed));
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
 
         if this.first_request {
             this.first_request = false;
-            let req = this.build_request(buf);
-            this.write_buf = req;
-            this.write_buf_off = 0;
-            this.pending_input = buf.len();
-            match this.poll_drain_write_buf(cx) {
-                Poll::Ready(Ok(())) => {
-                    let consumed = this.pending_input;
-                    this.pending_input = 0;
-                    Poll::Ready(Ok(consumed))
-                }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
+            this.write_buf.clear_for_stage();
+            append_http_request(&mut this.write_buf.buf, &this.host, this.port, buf);
+            let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+            Poll::Ready(Ok(buf.len()))
         } else {
             Pin::new(&mut this.inner).poll_write(cx, buf)
         }
@@ -302,31 +197,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
-}
-
-fn find_double_crlf(data: &[u8]) -> Option<usize> {
-    if data.len() < 4 {
-        return None;
-    }
-    for i in 0..=data.len() - 4 {
-        if &data[i..i + 4] == b"\r\n\r\n" {
-            return Some(i);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -345,27 +224,11 @@ pub struct TlsObfs<S> {
     server: String,
 
     // Read state.
-    first_response: bool,
-    read_phase: TlsReadPhase,
-    len_buf: [u8; 2],
-    len_progress: usize,
+    reader: TlsAppDataReader,
 
     // Write state.
     first_request: bool,
-    write_buf: Vec<u8>,
-    write_buf_off: usize,
-    pending_input: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum TlsReadPhase {
-    /// Discarding `n` bytes from the wire (TLS record header / fake handshake).
-    Discard(usize),
-    /// Reading the 2-byte big-endian length field.
-    Length,
-    /// Reading `n` more bytes of the current frame's payload directly into the
-    /// caller's buffer.
-    Payload(usize),
+    write_buf: ObfsWriteBuf,
 }
 
 impl<S> TlsObfs<S> {
@@ -384,35 +247,10 @@ impl<S> TlsObfs<S> {
         Ok(Self {
             inner,
             server,
-            first_response: true,
-            read_phase: TlsReadPhase::Discard(TLS_FIRST_RESPONSE_DISCARD),
-            len_buf: [0u8; 2],
-            len_progress: 0,
+            reader: TlsAppDataReader::new_after_prefix("obfs tls"),
             first_request: true,
-            write_buf: Vec::new(),
-            write_buf_off: 0,
-            pending_input: 0,
+            write_buf: ObfsWriteBuf::new("obfs"),
         })
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> TlsObfs<S> {
-    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_buf_off < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_buf_off..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "obfs: write zero",
-                )));
-            }
-            self.write_buf_off += n;
-        }
-        self.write_buf.clear();
-        self.write_buf_off = 0;
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -423,78 +261,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsObfs<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        loop {
-            match this.read_phase {
-                TlsReadPhase::Discard(0) => {
-                    this.read_phase = TlsReadPhase::Length;
-                    this.len_progress = 0;
-                }
-                TlsReadPhase::Discard(remaining) => {
-                    let mut tmp = [0u8; 256];
-                    let take = remaining.min(tmp.len());
-                    let mut rb = ReadBuf::new(&mut tmp[..take]);
-                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                    let n = rb.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Ok(())); // EOF
-                    }
-                    this.read_phase = TlsReadPhase::Discard(remaining - n);
-                }
-                TlsReadPhase::Length => {
-                    if this.len_progress >= 2 {
-                        let length =
-                            u16::from_be_bytes([this.len_buf[0], this.len_buf[1]]) as usize;
-                        this.read_phase = TlsReadPhase::Payload(length);
-                        continue;
-                    }
-                    let mut tmp = [0u8; 2];
-                    let need = 2 - this.len_progress;
-                    let mut rb = ReadBuf::new(&mut tmp[..need]);
-                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                    let n = rb.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.len_buf[this.len_progress..this.len_progress + n]
-                        .copy_from_slice(&tmp[..n]);
-                    this.len_progress += n;
-                }
-                TlsReadPhase::Payload(0) => {
-                    // Frame finished. Next frame: skip the 3-byte record header.
-                    this.read_phase = TlsReadPhase::Discard(TLS_RECORD_HEADER_DISCARD);
-                    this.first_response = false;
-                }
-                TlsReadPhase::Payload(remaining) => {
-                    let space = buf.remaining().min(remaining);
-                    if space == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    // Read directly into the caller's buffer (zero heap
-                    // allocation). `initialize_unfilled` borrows `buf`
-                    // mutably; the borrow ends when the block scope closes,
-                    // so `buf.advance` below is free to borrow again.
-                    let added = {
-                        let unfilled = buf.initialize_unfilled();
-                        let mut rb = ReadBuf::new(&mut unfilled[..space]);
-                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                        rb.filled().len()
-                    };
-                    if added == 0 {
-                        return Poll::Ready(Ok(())); // EOF mid-frame
-                    }
-                    buf.advance(added);
-                    this.read_phase = TlsReadPhase::Payload(remaining - added);
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
+        this.write_buf.drive_drain_from_read(&mut this.inner, cx);
+        this.reader.poll_read(&mut this.inner, cx, buf)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
-    /// Same `pending_input` invariant as `HttpObfs::poll_write` — see that
-    /// method's doc comment.
+impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -502,58 +274,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        // Drain any pending framed bytes from a previous Pending return.
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-            let consumed = this.pending_input;
-            this.pending_input = 0;
-            return Poll::Ready(Ok(consumed));
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        let take = buf.len().min(TLS_CHUNK_SIZE);
-        let chunk = &buf[..take];
-
-        if this.first_request {
+        this.write_buf.clear_for_stage();
+        let take = if this.first_request {
             this.first_request = false;
-            this.write_buf = build_client_hello(chunk, &this.server);
+            // Cap the first payload so the fake ClientHello record stays
+            // within the RFC 5246 §6.2.1 16,384-byte TLS record limit.
+            let max_first = TLS_CHUNK_SIZE - CLIENT_HELLO_FIXED_OVERHEAD - this.server.len();
+            let take = buf.len().min(max_first);
+            append_client_hello(&mut this.write_buf.buf, &buf[..take], &this.server);
+            take
         } else {
-            let mut framed = Vec::with_capacity(5 + chunk.len());
-            framed.extend_from_slice(&[0x17, 0x03, 0x03]);
-            framed.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            framed.extend_from_slice(chunk);
-            this.write_buf = framed;
-        }
-        this.write_buf_off = 0;
-        this.pending_input = take;
+            let take = buf.len().min(TLS_CHUNK_SIZE);
+            let chunk = &buf[..take];
+            this.write_buf.buf.reserve(5 + chunk.len());
+            this.write_buf.buf.extend_from_slice(&[0x17, 0x03, 0x03]);
+            this.write_buf
+                .buf
+                .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            this.write_buf.buf.extend_from_slice(chunk);
+            take
+        };
 
-        match this.poll_drain_write_buf(cx) {
-            Poll::Ready(Ok(())) => {
-                let consumed = this.pending_input;
-                this.pending_input = 0;
-                Poll::Ready(Ok(consumed))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+        let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            ready!(this.poll_drain_write_buf(cx))?;
-        }
+        ready!(this.write_buf.poll_drain_write_side(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -561,7 +321,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
 /// Builds a fake TLS ClientHello carrying `data` inside the SessionTicket
 /// extension and `server` inside the SNI extension. Byte-for-byte mirror of
 /// the Go reference implementation in `transport/simple-obfs/tls.go`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256 + data.len() + server.len());
+    append_client_hello(&mut buf, data, server);
+    buf
+}
+
+fn append_client_hello(buf: &mut Vec<u8>, data: &[u8], server: &str) {
     // All length fields below are u16 — `server` (SNI) must stay within the
     // RFC 1034 FQDN bound enforced by `is_valid_obfs_host` on every parse
     // path; a programmatic oversized host would otherwise wrap the record
@@ -576,7 +343,7 @@ fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
     let data_len = data.len();
     let server_len = server_bytes.len();
 
-    let mut buf = Vec::with_capacity(256 + data_len + server_len);
+    buf.reserve(256 + data_len + server_len);
 
     // Record header: handshake (0x16), TLS 1.0 version, length.
     buf.push(0x16);
@@ -653,8 +420,6 @@ fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
 
     // Extension: extended_master_secret.
     buf.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
-
-    buf
 }
 
 #[cfg(test)]
@@ -1041,5 +806,77 @@ mod tests {
         assert_eq!(app[0], 0x17);
         let len = u16::from_be_bytes([app[3], app[4]]) as usize;
         assert_eq!(&app[5..5 + len], b"second-msg");
+    }
+
+    #[test]
+    fn http_request_brackets_bare_ipv6_host() {
+        let req = build_http_request("2001:db8::1", 8388, b"x");
+        let s = std::str::from_utf8(&req).unwrap();
+        assert!(s.contains("Host: [2001:db8::1]:8388\r\n"), "{s:?}");
+        let req80 = build_http_request("2001:db8::1", 80, b"x");
+        let s80 = std::str::from_utf8(&req80).unwrap();
+        assert!(s80.contains("Host: [2001:db8::1]\r\n"), "{s80:?}");
+    }
+
+    #[tokio::test]
+    async fn tls_obfs_first_write_caps_client_hello_record_at_16kib() {
+        let (a, mut b) = tokio::io::duplex(128 * 1024);
+        let mut obfs = TlsObfs::new(a, "example.com".to_string()).unwrap();
+        let big = vec![0x42u8; 20_000];
+        obfs.write_all(&big).await.unwrap();
+        obfs.shutdown().await.unwrap();
+        drop(obfs);
+
+        let mut wire = Vec::new();
+        b.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire[0], 0x16);
+        let rec_len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        assert!(
+            rec_len <= TLS_CHUNK_SIZE,
+            "ClientHello record length {rec_len} exceeds 16 KiB TLS limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_obfs_poll_write_pending_then_flush_and_shorter_retry_is_safe() {
+        use std::task::{Context, Poll, Waker};
+        // Tiny duplex triggers backpressure mid-write.
+        let (a, mut b) = tokio::io::duplex(16);
+        let mut obfs = TlsObfs::new(a, "example.com".to_string()).unwrap();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // First write is accepted synchronously into `write_buf`.
+        let n = match Pin::new(&mut obfs).poll_write(&mut cx, b"FIRST_MSG") {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("expected Ready(Ok), got {other:?}"),
+        };
+        assert_eq!(n, 9);
+
+        // Second write hits backpressure on the undrained `write_buf` and returns
+        // Pending without consuming any bytes.
+        assert!(matches!(
+            Pin::new(&mut obfs).poll_write(&mut cx, b"LONG_CANCELLED_BUFFER_123456"),
+            Poll::Pending
+        ));
+
+        // Drain the peer so `flush` empties `write_buf`.
+        let reader = tokio::spawn(async move {
+            let mut out = Vec::new();
+            b.read_to_end(&mut out).await.unwrap();
+            out
+        });
+        obfs.flush().await.unwrap();
+        // Now write a *shorter* buffer (must never panic or duplicate).
+        obfs.write_all(b"OK").await.unwrap();
+        obfs.shutdown().await.unwrap();
+        drop(obfs);
+
+        let wire = reader.await.unwrap();
+        // Decode through TlsObfsServer to confirm exact payload "FIRST_MSGOK".
+        let mut dec = crate::simple_obfs::server::TlsObfsServer::new(std::io::Cursor::new(wire));
+        let mut plain = Vec::new();
+        dec.read_to_end(&mut plain).await.unwrap();
+        assert_eq!(plain, b"FIRST_MSGOK");
     }
 }

@@ -336,18 +336,28 @@ impl Wake for FanoutWake {
     }
 }
 
+/// Snapshot a read waker and a parked write waker into one fan-out waker for
+/// an inner single-waker writable slot. Returns `None` when no distinct writer
+/// can be stranded, keeping the ordinary single-task drain allocation-free.
+pub(crate) fn fanout_waker_for(
+    parked_write: Option<&Waker>,
+    read_cx: &Context<'_>,
+) -> Option<Waker> {
+    let write = parked_write?;
+    if write.will_wake(read_cx.waker()) {
+        return None;
+    }
+    Some(Waker::from(Arc::new(FanoutWake {
+        read: read_cx.waker().clone(),
+        write: write.clone(),
+    })))
+}
+
 /// Snapshot the reader and parked writer into one waker for the inner
 /// writable slot. `None` when no distinct writer can be stranded, keeping
 /// the ordinary read-only drain allocation-free.
 fn drain_fanout_waker(enc: &EncState, cx: &Context<'_>) -> Option<Waker> {
-    let write = enc.parked_write_waker.as_ref()?;
-    if write.will_wake(cx.waker()) {
-        return None;
-    }
-    Some(Waker::from(Arc::new(FanoutWake {
-        read: cx.waker().clone(),
-        write: write.clone(),
-    })))
+    fanout_waker_for(enc.parked_write_waker.as_ref(), cx)
 }
 
 /// Pull ciphertext from `inner` into `dec.wire_buf` until at least `need`
@@ -1004,6 +1014,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
         guard.1 = true;
         Ok(addr)
     }
+
+    /// Borrow the underlying transport (used by the inbound listener to drain
+    /// raw bytes after a failed handshake without exposing a byte-boundary oracle).
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsFastServerStream<S> {
@@ -1161,7 +1177,7 @@ impl<S: 'static> SsFastStream<S> {
         let (r, mut w) = try_split_transport(self.inner)?;
         self.enc.parked_write_waker = None;
         let wb_view: Option<InnerWriteBytesView<Box<dyn meow_common::ConnWriteHalf>>> =
-            if self.enc.wb_headroom.is_some() {
+            if let Some(headroom) = self.enc.wb_headroom {
                 debug_assert!(
                     w.write_bytes().is_some(),
                     "splittable WriteBytes transport must preserve WriteBytes on its write half"
@@ -1169,6 +1185,18 @@ impl<S: 'static> SsFastStream<S> {
                 if w.write_bytes().is_some() {
                     Some(|w: &mut Box<dyn meow_common::ConnWriteHalf>| w.write_bytes())
                 } else {
+                    // Release-mode graceful degradation: drop WriteBytes state
+                    // and move any staged batch (stripping its headroom prefix)
+                    // into `out_buf` so plain `AsyncWrite` drains it cleanly.
+                    self.enc.wb_headroom = None;
+                    self.enc.wb_recycles = false;
+                    if let Some(mut pending) = self.enc.pending_wb.take() {
+                        if pending.len() > headroom {
+                            let _ = pending.split_to(headroom);
+                            self.enc.out_buf = pending;
+                            self.enc.flush_pos = 0;
+                        }
+                    }
                     None
                 }
             } else {
