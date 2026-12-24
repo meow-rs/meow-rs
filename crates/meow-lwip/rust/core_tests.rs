@@ -1907,3 +1907,25 @@ async fn sustained_ingress_does_not_postpone_or_rearm_tcp() {
     assert!(ticks >= 2);
     assert!(resets <= ticks + 1);
 }
+
+/// Timer deadlines must not follow wall clock steps.
+#[cfg(target_os = "linux")]
+#[test]
+fn lwip_time_follows_the_monotonic_clock() {
+    use std::os::raw::{c_int, c_long};
+    #[repr(C)]
+    struct Timespec {
+        sec: c_long,
+        nsec: c_long,
+    }
+    extern "C" {
+        fn clock_gettime(clock: c_int, now: *mut Timespec) -> c_int;
+        fn sys_now() -> u32;
+    }
+    const CLOCK_MONOTONIC: c_int = 1;
+    let mut now = Timespec { sec: 0, nsec: 0 };
+    assert_eq!(unsafe { clock_gettime(CLOCK_MONOTONIC, &mut now) }, 0);
+    let expected = (now.sec as u64 * 1000 + now.nsec as u64 / 1_000_000) as u32;
+    let elapsed = unsafe { sys_now() }.wrapping_sub(expected);
+    assert!(elapsed < 5000, "sys_now is {elapsed} ms ahead");
+}
