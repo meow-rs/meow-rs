@@ -193,6 +193,11 @@ impl FecPacket<'_> {
 struct ShardSet {
     seqids: HashSet<u32>,
     packets: Vec<Vec<u8>>,
+    /// Once this generation has either received all `data_shards` or
+    /// reconstructed them, ignore any trailing parity shards (critical when
+    /// `parity_shards >= data_shards`, where trailing parities alone would
+    /// otherwise trigger a duplicate RS reconstruction).
+    completed: bool,
 }
 
 /// `autoTune` — ring of (is_data, seqid) pulses; `find_period` detects a
@@ -375,6 +380,7 @@ impl FecDecoder {
                             self.codec = codec;
                         }
                         self.paws = u32::MAX / self.shard_size as u32 * self.shard_size as u32;
+                        self.newest_shard_id = f.seqid() / self.shard_size as u32;
                     }
                     self.should_tune = false;
                 }
@@ -384,7 +390,7 @@ impl FecDecoder {
 
         let shard_id = f.seqid() / self.shard_size as u32;
         let shard = self.shard_set.entry(shard_id).or_default();
-        if shard.seqids.contains(&f.seqid()) {
+        if shard.completed || shard.seqids.contains(&f.seqid()) {
             return Vec::new();
         }
         shard.seqids.insert(f.seqid());
@@ -392,29 +398,31 @@ impl FecDecoder {
 
         let mut recovered = Vec::new();
         if shard.packets.len() >= self.data_shards {
-            // Drain the generation into the decode cache indexed by
-            // `seqid % shardSize`; rows hold the `len‖payload` region.
-            let mut shards: Vec<Option<Vec<u8>>> = vec![None; self.shard_size];
-            let mut present_data = vec![false; self.shard_size];
-            let mut num_data = 0usize;
-            let mut maxlen = 0usize;
-            for pkt in shard.packets.drain(..) {
-                let seqid = u32::from_le_bytes(pkt[..4].try_into().unwrap());
-                let flag = u16::from_le_bytes(pkt[4..6].try_into().unwrap());
-                let idx = (seqid % self.shard_size as u32) as usize;
-                if flag == TYPE_DATA {
-                    num_data += 1;
-                    present_data[idx] = true;
-                }
-                maxlen = maxlen.max(pkt.len() - FEC_HEADER_SIZE);
-                shards[idx] = Some(pkt[FEC_HEADER_SIZE..].to_vec());
-            }
+            // Fast path (lossless generation): count data shards first so we
+            // perform zero temporary allocations when all data shards arrived.
+            let num_data = shard
+                .packets
+                .iter()
+                .filter(|p| u16::from_le_bytes(p[4..6].try_into().unwrap()) == TYPE_DATA)
+                .count();
+            shard.completed = true;
             shard.seqids.clear();
-
-            // case 2 upstream: some data shards missing → reconstruct.
-            // Present rows are zero-padded to maxlen; missing rows stay
-            // `None` — `reconstruct_data` fills only absent *data* rows.
             if num_data < self.data_shards {
+                // Drain the generation into the decode cache indexed by
+                // `seqid % shardSize`; rows hold the `len‖payload` region.
+                let mut shards: Vec<Option<Vec<u8>>> = vec![None; self.shard_size];
+                let mut present_data = vec![false; self.shard_size];
+                let mut maxlen = 0usize;
+                for pkt in shard.packets.drain(..) {
+                    let seqid = u32::from_le_bytes(pkt[..4].try_into().unwrap());
+                    let flag = u16::from_le_bytes(pkt[4..6].try_into().unwrap());
+                    let idx = (seqid % self.shard_size as u32) as usize;
+                    if flag == TYPE_DATA {
+                        present_data[idx] = true;
+                    }
+                    maxlen = maxlen.max(pkt.len() - FEC_HEADER_SIZE);
+                    shards[idx] = Some(pkt[FEC_HEADER_SIZE..].to_vec());
+                }
                 for d in shards.iter_mut().flatten() {
                     d.resize(maxlen, 0);
                 }
@@ -427,6 +435,8 @@ impl FecDecoder {
                         }
                     }
                 }
+            } else {
+                shard.packets.clear();
             }
         }
 
@@ -577,5 +587,46 @@ mod tests {
         assert_eq!(recovered.len(), 1, "tuned decoder must recover a loss");
         let len = u16::from_le_bytes(recovered[0][..2].try_into().unwrap()) as usize;
         assert_eq!(&recovered[0][2..len], &[8u8; 33][..]);
+    }
+
+    #[test]
+    fn completed_generation_skips_trailing_parities_when_ps_ge_ds() {
+        // ds=2, ps=3: after both data shards arrive (or 1 data + 1 parity
+        // reconstructs the missing one), the remaining parity shards must NOT
+        // trigger a duplicate reconstruction.
+        let mut enc = make_encoder(2, 3);
+        let mut dec = FecDecoder::new(2, 3);
+        // Warm up continuity timestamp.
+        let mut w0 = data_packet(b"warm0");
+        let _ = enc.encode(&mut w0, 1000);
+        let mut w1 = data_packet(b"warm1");
+        let wp = enc.encode(&mut w1, 1000);
+        assert!(dec.decode(&w0).is_empty());
+        assert!(dec.decode(&w1).is_empty());
+        for p in &wp {
+            assert!(
+                dec.decode(p).is_empty(),
+                "trailing parity after lossless gen must not reconstruct"
+            );
+        }
+
+        // Now lose data shard 1, feed data shard 0 + all 3 parities: only the
+        // first parity recovers shard 1; the remaining 2 parities are skipped.
+        let mut d0 = data_packet(b"hello-0");
+        let _ = enc.encode(&mut d0, 1000);
+        let mut d1 = data_packet(b"hello-1");
+        let parities = enc.encode(&mut d1, 1000);
+        assert_eq!(parities.len(), 3);
+        assert!(dec.decode(&d0).is_empty());
+        let first = dec.decode(&parities[0]);
+        assert_eq!(first.len(), 1);
+        assert!(
+            dec.decode(&parities[1]).is_empty(),
+            "second parity must not trigger duplicate reconstruction"
+        );
+        assert!(
+            dec.decode(&parities[2]).is_empty(),
+            "third parity must not trigger duplicate reconstruction"
+        );
     }
 }

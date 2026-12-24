@@ -807,9 +807,23 @@ impl<Output> Kcp<Output> {
         self.conv
     }
 
+    /// Update the cached KCP clock without running a flush cycle. Callers
+    /// use this before `input()` / `flush()` so ACKs are processed before
+    /// any retransmission decisions.
+    #[inline]
+    pub fn set_current(&mut self, current: u32) {
+        self.current = current;
+    }
+
+    /// Mutable reference to the inner output sink.
+    #[inline]
+    pub fn output_mut(&mut self) -> &mut Output {
+        &mut self.output.0
+    }
+
     fn wnd_unused(&self) -> u16 {
         if (self.rcv_queue.len() as u32) < self.rcv_wnd {
-            (self.rcv_wnd - self.rcv_queue.len() as u32) as u16
+            (self.rcv_wnd - self.rcv_queue.len() as u32).min(u16::MAX as u32) as u16
         } else {
             0
         }
@@ -961,7 +975,7 @@ impl<Output> Kcp<Output> {
         }
 
         if rcvwnd > 0 {
-            self.rcv_wnd = rcvwnd;
+            self.rcv_wnd = rcvwnd.min(u16::MAX as u32);
         }
     }
 

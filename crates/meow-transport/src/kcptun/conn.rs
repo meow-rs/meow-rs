@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -31,28 +30,94 @@ use super::kcp_go as kcp;
 use super::{KcpConfig, MTU_LIMIT};
 use tracing::trace;
 
-/// KCP output sink — `kcp::Kcp` owns the `Write` impl, so queued datagrams
-/// travel through a channel to the poll context that owns the socket.
-/// `Mutex<Receiver>` keeps `KcpStream` `Sync` (the `Stream` blanket impl
-/// requires it); the lock is only held across `try_recv` drains.
+/// Bounded per-stream KCP output queue — single-owner (`&mut self`),
+/// pre-reserving the crypt + FEC header prefix and AEAD tag capacity so
+/// `encode_packet` seals in place with zero extra copies.
 struct PacketSink {
-    tx: SyncSender<Vec<u8>>,
+    queue: VecDeque<Vec<u8>>,
+    prefix_len: usize,
+    aead_overhead: usize,
+}
+
+impl PacketSink {
+    const CAP: usize = 512;
+
+    fn new(prefix_len: usize, aead_overhead: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            prefix_len,
+            aead_overhead,
+        }
+    }
 }
 
 impl Write for PacketSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // `Kcp::flush` write_all()s MTU-bounded runs of KCP segments; each
-        // call here is one wire datagram. try_send is bounded — a full
-        // channel drops like upstream's non-blocking `chPostProcessing`
-        // (KCP retransmits, so the drop is recoverable, not corruption).
-        if self.tx.try_send(buf.to_vec()).is_err() {
+        // call here is one wire datagram. Drop when full (KCP retransmits).
+        if self.queue.len() >= Self::CAP {
             trace!("kcp: output sink full — datagram dropped (KCP retransmits)");
+            return Ok(buf.len());
         }
+        let mut pkt = Vec::with_capacity(self.prefix_len + buf.len() + self.aead_overhead);
+        pkt.resize(self.prefix_len, 0);
+        pkt.extend_from_slice(buf);
+        self.queue.push_back(pkt);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Classify transient UDP `poll_send` failures that should pause/drop one
+/// datagram (letting KCP retransmit) instead of terminating the smux session.
+fn classify_udp_send_error(e: &io::Error) -> UdpSendErr {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => UdpSendErr::RetryLater,
+        io::ErrorKind::OutOfMemory => UdpSendErr::DropAndBackoff,
+        _ => {
+            if is_enobufs(e.raw_os_error()) {
+                return UdpSendErr::DropAndBackoff;
+            }
+            UdpSendErr::Fatal
+        }
+    }
+}
+
+fn is_enobufs(raw: Option<i32>) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ENOBUFS: i32 = 105;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ENOBUFS: i32 = 55;
+    #[cfg(target_os = "windows")]
+    const ENOBUFS: i32 = 10055; // WSAENOBUFS
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "windows"
+    )))]
+    const ENOBUFS: i32 = -1;
+    raw.is_some_and(|code| code == ENOBUFS)
+}
+
+enum UdpSendErr {
+    RetryLater,
+    DropAndBackoff,
+    Fatal,
 }
 
 /// Milliseconds on a monotonic epoch — the `kcp` crate's u32 clock.
@@ -95,7 +160,6 @@ const MAX_POLL_PASSES: usize = 16;
 pub struct KcpStream {
     socket: Box<dyn SocketIo>,
     kcp: kcp::Kcp<PacketSink>,
-    tx: Mutex<Receiver<Vec<u8>>>,
     crypt: Crypt,
     fec_enc: Option<FecEncoder>,
     fec_dec: FecDecoder,
@@ -154,8 +218,8 @@ impl KcpStream {
         // a FEC-enabled server's packets (upstream lazy `newFECDecoder(1,1)`).
         let fec_dec = FecDecoder::new(config.data_shard, config.parity_shard);
 
-        let (tx, rx) = sync_channel::<Vec<u8>>(512);
-        let mut kcp = kcp::Kcp::new_stream(conv, PacketSink { tx });
+        let mut kcp =
+            kcp::Kcp::new_stream(conv, PacketSink::new(header_size, crypt.aead_overhead()));
         // `SetStreamMode(true)` — `new_stream` already selects it.
         // `SetWriteDelay(false)` — flush on every send (we call flush
         // explicitly after `send`).
@@ -172,9 +236,11 @@ impl KcpStream {
         // compiled-in default (32/32) rather than wedging the stream.
         kcp.set_wndsize(config.snd_wnd, config.rcv_wnd);
         // The configured MTU carries crypt + FEC + AEAD-tag overhead —
-        // upstream `SetMtu` is `min(mtuLimit, mtu) - headerSize - aead.Overhead()`.
+        // upstream `SetMtu` is `min(mtuLimit, mtu, socket.mtu_hint) - headerSize - aead.Overhead()`.
         let overhead = header_size + crypt.aead_overhead();
-        let mtu = (config.mtu as usize).min(MTU_LIMIT);
+        let mtu = (config.mtu as usize)
+            .min(MTU_LIMIT)
+            .min(socket.mtu_hint().unwrap_or(MTU_LIMIT));
         if mtu <= overhead {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -184,11 +250,13 @@ impl KcpStream {
         kcp.set_mtu(mtu - overhead).map_err(io::Error::other)?;
         // `maximumResendTimes` — kcp-go's IKCP_DEADLINK default.
         kcp.set_maximum_resend_times(20);
+        // Seed KCP's initial clock once so `updated` and `ts_flush` are valid
+        // before any `set_current` + `input` / `flush` call.
+        kcp.update(now_ms()).map_err(io::Error::other)?;
 
         Ok(Self {
             socket,
             kcp,
-            tx: Mutex::new(rx),
             crypt,
             fec_enc,
             fec_dec,
@@ -234,7 +302,8 @@ impl KcpStream {
     /// outbox, then flush the outbox to the socket while the rate limiter
     /// and socket readiness allow. Rearms `timer` for the next `kcp.check`.
     fn pump(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if let Err(e) = self.kcp.update(now_ms()) {
+        let now = now_ms();
+        if let Err(e) = self.kcp.update(now) {
             return Err(io::Error::other(format!("kcp update: {e}")));
         }
         // A `resendts` due before `ts_flush` must flush now: upstream's
@@ -243,7 +312,7 @@ impl KcpStream {
         // boundaries, so arming a 0 ms sleep for `check() == 0` would
         // hot-spin until `ts_flush` — and delay the retransmit by up to
         // `interval` besides.
-        if self.kcp.check(now_ms()) == 0 {
+        if self.kcp.check(now) == 0 {
             self.kcp.flush().map_err(io::Error::other)?;
         }
         if self.kcp.is_dead_link() {
@@ -284,13 +353,21 @@ impl KcpStream {
                         self.rate_tokens -= pkt.len() as f64;
                     }
                 }
-                Poll::Ready(Err(e)) => {
-                    // Same hand-back as the Ready paths — a departing
-                    // error must not strand a parked peer on wakers we
-                    // may have just replaced.
-                    self.progress();
-                    return Err(e);
-                }
+                Poll::Ready(Err(e)) => match classify_udp_send_error(&e) {
+                    UdpSendErr::RetryLater => break,
+                    UdpSendErr::DropAndBackoff => {
+                        trace!("kcp: transient UDP send error ({e}); dropping datagram for KCP retransmit");
+                        let _ = self.outbox.pop_front();
+                        break;
+                    }
+                    UdpSendErr::Fatal => {
+                        // Same hand-back as the Ready paths — a departing
+                        // error must not strand a parked peer on wakers we
+                        // may have just replaced.
+                        self.progress();
+                        return Err(e);
+                    }
+                },
                 Poll::Pending => break,
             }
         }
@@ -299,7 +376,7 @@ impl KcpStream {
         // the timer must also cover the next token's arrival — `kcp.check`
         // knows nothing of the limiter, so a drained bucket could
         // otherwise stall the outbox a whole KCP interval.
-        let mut wait = self.kcp.check(now_ms());
+        let mut wait = self.kcp.check(now);
         if self.rate_limit > 0 && self.rate_tokens <= 0.0 && !self.outbox.is_empty() {
             let refill_ms = (-self.rate_tokens / self.rate_limit as f64 * 1000.0)
                 .ceil()
@@ -322,43 +399,22 @@ impl KcpStream {
         Ok(())
     }
 
-    /// Move queued KCP datagrams through FEC+crypt into the outbox. The
-    /// lock only wraps each `try_recv` — `encode_packet` borrows `&mut
-    /// self` fields. Called from `pump` and after every `input_packet`
-    /// (input-triggered flushes can burst past the 512-deep sink if a
-    /// whole `RX_BUDGET` of ACKs lands before the next drain).
+    /// Move queued KCP datagrams through FEC+crypt into the outbox.
     fn drain_sink(&mut self) {
-        loop {
-            let pkt = {
-                let rx = self
-                    .tx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                rx.try_recv()
-            };
-            match pkt {
-                Ok(pkt) => self.encode_packet(&pkt),
-                Err(_) => break,
-            }
+        while let Some(buf) = self.kcp.output_mut().queue.pop_front() {
+            self.encode_packet(buf);
         }
     }
 
-    /// Wrap one raw KCP datagram with the FEC seal + crypt envelope and
-    /// queue it (plus any parity shards) in the outbox. The outbox is
-    /// bounded like a kernel TX queue — a persistently-blocked or
-    /// rate-limited socket drops the datagram and KCP retransmits rather
-    /// than growing memory without bound.
-    fn encode_packet(&mut self, raw: &[u8]) {
+    /// Wrap one pre-prefixed KCP datagram with the FEC seal + crypt envelope
+    /// and queue it (plus any parity shards) in the outbox.
+    fn encode_packet(&mut self, mut buf: Vec<u8>) {
         const OUTBOX_CAP: usize = 512;
         if self.outbox.len() >= OUTBOX_CAP {
             trace!("kcp: outbox full — datagram dropped (KCP retransmits)");
             return;
         }
-        let crypt_hdr = self.crypt.header_size();
-        let mut buf = Vec::with_capacity(crypt_hdr + FEC_HEADER_SIZE_PLUS2 + raw.len());
         if let Some(enc) = &mut self.fec_enc {
-            buf.resize(crypt_hdr + FEC_HEADER_SIZE_PLUS2, 0);
-            buf.extend_from_slice(raw);
             // Upstream's `maxFECEncodeLatency` — a fixed 500ms, not the
             // live RTO.
             let parity = enc.encode(&mut buf, 500);
@@ -369,23 +425,19 @@ impl KcpStream {
                 self.outbox.push_back(p);
             }
         } else {
-            buf.resize(crypt_hdr, 0);
-            buf.extend_from_slice(raw);
             self.crypt.seal(&mut buf);
             self.outbox.push_back(buf);
         }
     }
 
-    /// Inbound packet processing — `kcpInput` upstream: decrypt, demux on
-    /// the u16 at offset 4 (FEC types vs raw KCP), feed `kcp.input`.
-    fn input_packet(&mut self, mut pkt: Vec<u8>) {
-        if self.crypt.open(&mut pkt).is_err() {
-            return; // tampered/garbage datagram — drop, don't kill the stream
-        }
-        // Upstream `Input` samples `currentMs()` directly; freshen the
-        // KCP clock before feeding so RTT samples and `resendts` aren't
-        // measured off a stale tick.
-        let _ = self.kcp.update(now_ms());
+    /// Inbound packet processing — `kcpInput` upstream: demux on the u16 at
+    /// offset 4 (FEC types vs raw KCP), update KCP clock (without flushing
+    /// premature RTOs), and feed `kcp.input`.
+    fn input_decrypted(&mut self, range: std::ops::Range<usize>) {
+        // Refresh the KCP clock *without* running `update()`/`flush()` so
+        // ACKs carried in this packet are processed before any RTO fires.
+        self.kcp.set_current(now_ms());
+        let pkt = &self.udp_buf[range];
         if pkt.len() >= 6 {
             let flag = u16::from_le_bytes(pkt[4..6].try_into().unwrap());
             match flag {
@@ -401,7 +453,7 @@ impl KcpStream {
                             self.kcp
                                 .input(&pkt[FEC_HEADER_SIZE_PLUS2..], true, self.ack_nodelay);
                     }
-                    for r in self.fec_dec.decode(&pkt) {
+                    for r in self.fec_dec.decode(pkt) {
                         if r.len() >= 2 {
                             let sz = u16::from_le_bytes(r[..2].try_into().unwrap()) as usize;
                             if sz >= 2 && sz <= r.len() {
@@ -416,7 +468,7 @@ impl KcpStream {
             }
         }
         // Raw KCP datagram (no FEC on the peer either) — straight input.
-        let _ = self.kcp.input(&pkt, true, self.ack_nodelay);
+        let _ = self.kcp.input(pkt, true, self.ack_nodelay);
 
         // `input` can flush immediately now (UNA slide, fast-retransmit,
         // ack clocking, `ack_nodelay`) — move those datagrams toward the
@@ -425,10 +477,12 @@ impl KcpStream {
         self.drain_sink();
     }
 
-    /// One bounded pass: socket → `input_packet` → `kcp.recv` → `inbox`.
-    /// `Poll::Pending` once the socket has no more datagrams ready.
+    /// One bounded pass: socket → decrypt in place → `input_decrypted` →
+    /// `kcp.recv` → `inbox`. `Poll::Pending` once the socket has no more
+    /// datagrams ready.
     fn poll_inbound(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut got = false;
+        let mut hit_budget = true;
         for _ in 0..RX_BUDGET {
             let mut rb = ReadBuf::new(&mut self.udp_buf);
             match self.socket.poll_recv(cx, &mut rb) {
@@ -436,11 +490,12 @@ impl KcpStream {
                     let n = rb.filled().len();
                     if n == 0 {
                         // A legal zero-length datagram — consumed, not
-                        // "socket empty". `crypt.open` drops it below.
+                        // "socket empty".
                         continue;
                     }
-                    let pkt = self.udp_buf[..n].to_vec();
-                    self.input_packet(pkt);
+                    if let Ok(range) = self.crypt.open_in_place(&mut self.udp_buf[..n]) {
+                        self.input_decrypted(range);
+                    }
                     got = true;
                 }
                 Poll::Ready(Err(e)) => {
@@ -450,7 +505,10 @@ impl KcpStream {
                     self.progress();
                     return Poll::Ready(Err(e));
                 }
-                Poll::Pending => break,
+                Poll::Pending => {
+                    hit_budget = false;
+                    break;
+                }
             }
         }
 
@@ -459,10 +517,10 @@ impl KcpStream {
         // `PeekSize` → allocate) rather than a fixed scratch. The drain
         // stops once `inbox` holds a receive-window's worth of bytes:
         // upstream only `Recv`s from `Read`, so its buffered inbound is
-        // hard-capped at `rcv_wnd × mss`. Without this, the write-stall
-        // and flush paths would keep pulling data past the window —
-        // ACKing a peer into sending unboundedly.
-        let inbox_cap = (self.kcp.rcv_wnd() as usize * self.kcp.mss()).max(self.kcp.mss());
+        // hard-capped at `rcv_wnd × mss`.
+        let inbox_cap = (self.kcp.rcv_wnd() as usize)
+            .saturating_mul(self.kcp.mss())
+            .max(self.kcp.mss());
         while self.inbox.len() < inbox_cap {
             let Ok(want) = self.kcp.peeksize() else { break };
             // A zero-length PUSH must still be popped — `peeksize == 0`
@@ -482,6 +540,12 @@ impl KcpStream {
             self.progress();
             Poll::Ready(Ok(()))
         } else {
+            if hit_budget {
+                // Exhausted `RX_BUDGET` on zero-length datagrams without
+                // observing `Poll::Pending` on the socket — self-wake so
+                // edge-triggered readiness for subsequent datagrams isn't lost.
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         }
     }
@@ -603,10 +667,9 @@ impl AsyncWrite for KcpStream {
             .kcp
             .send(&buf[..buf.len().min(cap)])
             .map_err(io::Error::other)?;
-        // `flush` stamps `ts`/`resendts` from `self.current` — freshen
-        // it or long-parked sends get a stale clock (spurious RTO at the
-        // next update + an inflated RTT sample on the peer).
-        let _ = self.kcp.update(now_ms());
+        // `flush` stamps `ts`/`resendts` from `self.current` — freshen it
+        // without running a separate `update()` before `pump()`.
+        self.kcp.set_current(now_ms());
         let _ = self.kcp.flush();
         self.pump(cx)?;
         self.progress();
@@ -622,7 +685,7 @@ impl AsyncWrite for KcpStream {
                 return Poll::Pending;
             }
             passes += 1;
-            let _ = self.kcp.update(now_ms());
+            self.kcp.set_current(now_ms());
             let _ = self.kcp.flush();
             self.pump(cx)?;
             // Flush means "everything handed to the socket", not "acked" —
@@ -1107,5 +1170,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn connect_clamps_mtu_to_socket_hint_and_rcvwnd_to_u16_max() {
+        struct HintedSocket {
+            mtu: usize,
+            enobufs_once: bool,
+        }
+        impl SocketIo for HintedSocket {
+            fn poll_send(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                if self.enobufs_once {
+                    self.enobufs_once = false;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "transient enobufs",
+                    )));
+                }
+                assert!(
+                    buf.len() <= self.mtu,
+                    "datagram {} > hint {}",
+                    buf.len(),
+                    self.mtu
+                );
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_recv(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+            fn mtu_hint(&self) -> Option<usize> {
+                Some(self.mtu)
+            }
+        }
+
+        let cfg = KcpConfig {
+            crypt: "null".into(),
+            no_comp: true,
+            data_shard: 0,
+            parity_shard: 0,
+            mtu: 1450,
+            rcv_wnd: 65536,
+            ..Default::default()
+        };
+        let mut s = KcpStream::connect(
+            Box::new(HintedSocket {
+                mtu: 1200,
+                enobufs_once: true,
+            }),
+            1,
+            &cfg,
+        )
+        .unwrap();
+        // rcv_wnd clamped to u16::MAX (never wraps to 0).
+        assert_eq!(s.kcp.rcv_wnd(), u16::MAX as u32);
+        // MSS respects socket mtu_hint (1200 - 24 KCP header = 1176).
+        assert_eq!(s.kcp.mss(), 1200 - 24);
+        // Transient OutOfMemory/ENOBUFS on poll_send must not kill the stream.
+        s.write_all(b"survives transient enobufs").await.unwrap();
+        assert!(!s.dead);
     }
 }

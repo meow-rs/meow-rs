@@ -91,7 +91,16 @@ pub(crate) fn parse_opts(opts: &str) -> Result<KcpConfig> {
             "mtu" => cfg.mtu = num(&v, "mtu")?,
             "ratelimit" => cfg.rate_limit = num(&v, "ratelimit")?,
             "sndwnd" => cfg.snd_wnd = num(&v, "sndwnd")?,
-            "rcvwnd" => cfg.rcv_wnd = num(&v, "rcvwnd")?,
+            "rcvwnd" => {
+                let rcv_wnd: u32 = num(&v, "rcvwnd")?;
+                if rcv_wnd > u16::MAX as u32 {
+                    return Err(MeowError::Config(format!(
+                        "kcptun: rcvwnd {rcv_wnd} exceeds KCP's 16-bit wire window (max {})",
+                        u16::MAX
+                    )));
+                }
+                cfg.rcv_wnd = rcv_wnd;
+            }
             "datashard" => cfg.data_shard = num(&v, "datashard")?,
             "parityshard" => cfg.parity_shard = num(&v, "parityshard")?,
             "dscp" => {
@@ -149,6 +158,13 @@ pub(crate) fn parse_opts(opts: &str) -> Result<KcpConfig> {
         return Err(MeowError::Config(
             "kcptun: crypt=sm4 is not supported by this build".into(),
         ));
+    }
+    if (cfg.smux_buf as usize) < u16::MAX as usize {
+        return Err(MeowError::Config(format!(
+            "kcptun: smuxbuf {} is below one max smux frame ({} bytes)",
+            cfg.smux_buf,
+            u16::MAX
+        )));
     }
     // `saturating_add`: `datashard=usize::MAX` must trip the guard, not
     // wrap past it (a wrapped sum would also panic debug builds here).
@@ -260,26 +276,37 @@ impl KcptunClient {
     }
 
     /// Round-robin over live, unexpired sessions; dials a fresh one while
-    /// the pool is under `conn`. The lock never spans an `.await`: eviction
-    /// and the pick happen under it, the dial after release, and re-entry
-    /// re-validates before pushing (a concurrent dial may have filled the
-    /// pool meanwhile — the extra session is then used unpooled rather than
-    /// exceeding `conn`).
+    /// the pool is under `conn`. `dial_lock` serializes cold-start/refill
+    /// dials, while concurrent callers fall back to already-live sessions
+    /// instead of blocking behind a refill dial (or failing if a refill
+    /// dial encounters a transient error).
     async fn pick(&self) -> Result<Arc<smux::Session>> {
         let target_conns = (self.cfg.conn as usize).max(1);
-        // Fast path: pool is already at target size.
-        {
+        // Fast path: pool is already at target size, or another task is
+        // already refilling while live sessions are available.
+        let _dial_guard = {
             let mut pool = self.pool.lock();
             pool.retain(Self::usable);
             if pool.len() >= target_conns {
                 let i = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
                 return Ok(Arc::clone(&pool[i].session));
             }
-        }
-
-        // Slow path: serialize cold-start / refill dials so concurrent callers
-        // share the session instead of spawning redundant KCP+smux handshakes.
-        let _dial_guard = self.dial_lock.lock().await;
+            if pool.is_empty() {
+                None
+            } else {
+                match self.dial_lock.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        let i = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                        return Ok(Arc::clone(&pool[i].session));
+                    }
+                }
+            }
+        };
+        let _dial_guard = match _dial_guard {
+            Some(g) => g,
+            None => self.dial_lock.lock().await,
+        };
         // A reset landing mid-dial closes the straddling session (its socket
         // may predate the new outbound binding) and redials once.
         for _ in 0..2 {
@@ -294,7 +321,20 @@ impl KcptunClient {
                 self.generation()
             };
 
-            let session = self.dial().await?;
+            let session = match self.dial().await {
+                Ok(s) => s,
+                Err(e) => {
+                    // If a refill dial fails while live pooled sessions remain,
+                    // serve from the live pool rather than failing the stream.
+                    let mut pool = self.pool.lock();
+                    pool.retain(Self::usable);
+                    if !pool.is_empty() {
+                        let i = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                        return Ok(Arc::clone(&pool[i].session));
+                    }
+                    return Err(e);
+                }
+            };
             let expire_at = (self.cfg.auto_expire > 0)
                 .then(|| {
                     // A deadline beyond the clock's range simply never expires.
@@ -396,15 +436,25 @@ impl KcptunClient {
         } else {
             Box::new(comp_stream(kcp))
         };
+        let keepalive = Duration::from_secs(self.cfg.keep_alive as u64);
+        // Scale keepalive timeout with `keepalive` so `keepalive >= 30` does
+        // not suicide the smux session before the first NOP can even fire.
+        let keepalive_timeout = if self.cfg.keep_alive > 0 {
+            SMUX_KEEPALIVE_TIMEOUT.max(Duration::from_secs(
+                (self.cfg.keep_alive as u64).saturating_mul(3),
+            ))
+        } else {
+            SMUX_KEEPALIVE_TIMEOUT
+        };
+        let smux_buf = (self.cfg.smux_buf as usize)
+            .clamp(u16::MAX as usize, tokio::sync::Semaphore::MAX_PERMITS);
         smux::Session::client_kcptun(
             io,
             self.cfg.stream_buf as usize,
-            Duration::from_secs(self.cfg.keep_alive as u64),
-            // kcptun overrides only `KeepAliveInterval`; `KeepAliveTimeout`
-            // stays at xtaci/smux's 30s default.
-            SMUX_KEEPALIVE_TIMEOUT,
+            keepalive,
+            keepalive_timeout,
             self.cfg.frame_size as usize,
-            self.cfg.smux_buf as usize,
+            smux_buf,
         )
         .map(Arc::new)
         .map_err(|e| MeowError::io_with("kcptun: smux session", e))
@@ -564,6 +614,9 @@ mod tests {
         // Reed-Solomon shard counts that would overflow a usize add must
         // still parse (the guard is a saturating warn, not a panic).
         assert!(parse_opts(&format!("datashard={};parityshard=1", usize::MAX)).is_ok());
+        // rcvwnd > u16::MAX and smuxbuf < u16::MAX must be rejected.
+        assert!(parse_opts("rcvwnd=65536").is_err());
+        assert!(parse_opts("smuxbuf=1024").is_err());
     }
 
     #[test]

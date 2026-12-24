@@ -342,24 +342,21 @@ impl Crypt {
         match self {
             Self::Null => {}
             Self::AesGcm(aead) => {
-                use aes_gcm11::aead::{Aead, Payload};
+                use aes_gcm11::aead::AeadInOut;
                 use rand::RngCore;
 
                 debug_assert!(buf.len() >= GCM_NONCE_SIZE);
                 let mut nonce = [0u8; GCM_NONCE_SIZE];
                 rand::rng().fill_bytes(&mut nonce);
-                let ct = aead
-                    .encrypt(
+                buf[..GCM_NONCE_SIZE].copy_from_slice(&nonce);
+                let tag = aead
+                    .encrypt_inout_detached(
                         (&nonce[..]).try_into().expect("96-bit gcm nonce"),
-                        Payload {
-                            msg: &buf[GCM_NONCE_SIZE..],
-                            aad: &[],
-                        },
+                        &[],
+                        (&mut buf[GCM_NONCE_SIZE..]).into(),
                     )
                     .expect("gcm seal is infallible");
-                buf.truncate(GCM_NONCE_SIZE);
-                buf[..GCM_NONCE_SIZE].copy_from_slice(&nonce);
-                buf.extend_from_slice(&ct);
+                buf.extend_from_slice(tag.as_slice());
             }
             _ => {
                 use rand::RngCore;
@@ -371,13 +368,14 @@ impl Crypt {
         }
     }
 
-    /// Decrypt one datagram; on success `buf` shrinks to the bare payload.
+    /// Decrypt one datagram in place without allocating or shifting; on
+    /// success returns the byte range of the bare payload inside `buf`.
     /// Bad CRC32/GCM tag → `Err`, the packet is dropped (tamper or garbage).
-    pub(crate) fn open(&self, buf: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn open_in_place(&self, buf: &mut [u8]) -> io::Result<std::ops::Range<usize>> {
         match self {
-            Self::Null => Ok(()),
+            Self::Null => Ok(0..buf.len()),
             Self::AesGcm(aead) => {
-                use aes_gcm11::aead::Aead;
+                use aes_gcm11::aead::AeadInOut;
 
                 if buf.len() < GCM_NONCE_SIZE + 16 {
                     return Err(io::Error::new(
@@ -385,16 +383,22 @@ impl Crypt {
                         "kcp: short aead packet",
                     ));
                 }
-                let nonce: &aes_gcm11::Nonce<aes_gcm11::aead::consts::U12> = (&buf
-                    [..GCM_NONCE_SIZE])
-                    .try_into()
-                    .expect("96-bit gcm nonce");
-                let pt = aead
-                    .decrypt(nonce, &buf[GCM_NONCE_SIZE..])
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "kcp: gcm open"))?;
-                buf.clear();
-                buf.extend_from_slice(&pt);
-                Ok(())
+                let ct_end = buf.len() - 16;
+                let mut nonce_bytes = [0u8; GCM_NONCE_SIZE];
+                nonce_bytes.copy_from_slice(&buf[..GCM_NONCE_SIZE]);
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(&buf[ct_end..]);
+                let nonce: &aes_gcm11::Nonce<aes_gcm11::aead::consts::U12> =
+                    (&nonce_bytes[..]).try_into().expect("96-bit gcm nonce");
+                let tag = aes_gcm11::Tag::from(tag_bytes);
+                aead.decrypt_inout_detached(
+                    nonce,
+                    &[],
+                    (&mut buf[GCM_NONCE_SIZE..ct_end]).into(),
+                    &tag,
+                )
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "kcp: gcm open"))?;
+                Ok(GCM_NONCE_SIZE..ct_end)
             }
             _ => {
                 if buf.len() < CRYPT_HEADER_SIZE {
@@ -412,10 +416,20 @@ impl Crypt {
                         "kcp: packet crc mismatch",
                     ));
                 }
-                buf.drain(..CRYPT_HEADER_SIZE);
-                Ok(())
+                Ok(CRYPT_HEADER_SIZE..buf.len())
             }
         }
+    }
+
+    /// Decrypt one datagram; on success `buf` shrinks to the bare payload.
+    /// Bad CRC32/GCM tag → `Err`, the packet is dropped (tamper or garbage).
+    #[cfg(test)]
+    pub(crate) fn open(&self, buf: &mut Vec<u8>) -> io::Result<()> {
+        let range = self.open_in_place(buf)?;
+        let len = range.len();
+        buf.copy_within(range, 0);
+        buf.truncate(len);
+        Ok(())
     }
 
     /// The per-cipher transform over the whole envelope (CFB, XOR, salsa20
