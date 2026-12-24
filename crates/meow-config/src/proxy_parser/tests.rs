@@ -2242,7 +2242,10 @@ fn hysteria2_ports_only_chain_records_the_hop() {
             .and_then(|any| any.downcast_ref::<WrappedProxy>())
             .expect("a parsed leaf sits behind WrappedProxy");
         assert_eq!(
-            wrapped.hop.as_ref().map(|hop| hop.port),
+            wrapped
+                .hop
+                .as_ref()
+                .and_then(|hop| hop.endpoint.as_ref().map(|(_, port)| *port)),
             Some(443),
             "the hop endpoint is the range's first port"
         );
@@ -2268,7 +2271,13 @@ fn hysteria2_explicit_port_beats_ports_range_for_the_hop() {
         .as_any()
         .and_then(|any| any.downcast_ref::<WrappedProxy>())
         .expect("a parsed leaf sits behind WrappedProxy");
-    assert_eq!(wrapped.hop.as_ref().map(|hop| hop.port), Some(9443));
+    assert_eq!(
+        wrapped
+            .hop
+            .as_ref()
+            .and_then(|hop| hop.endpoint.as_ref().map(|(_, port)| *port)),
+        Some(9443)
+    );
 }
 
 #[cfg(feature = "hysteria2")]
@@ -2413,63 +2422,50 @@ fn parse_hysteria2_rejects_absurd_hop_interval_and_ports() {
     }
 }
 
-/// The `ChainedProxy` marker forwards every `Proxy` view to the
-/// injected leaf — only `is_dialer_proxy_non_transparent` differs
-/// (issue #969). Exercised over a `SelectorGroup` inner so the member
-/// views have observable values; a leaf inner answers `None` for those
-/// either way and would prove nothing about the delegation.
+/// `WrappedProxy` built with an injected proxy dialer reports the issue #969
+/// fail-closed verdict directly (`chained && !support_udp()`) without needing
+/// a separate `ChainedProxy` marker layer.
 #[test]
-fn chained_proxy_delegates_alive_and_member_proxies() {
-    let member: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
-    let group = SelectorGroup::new("front", vec![Arc::clone(&member)]);
-    let chained = ChainedProxy::new(Arc::new(group));
+fn wrapped_proxy_dialing_through_pins_non_transparent_verdict() {
+    let front: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+    let registry = meow_proxy::dialer::ProxyRegistry::default();
+    let mut map = HashMap::new();
+    map.insert(SmolStr::from("front"), front);
+    registry.publish(Arc::new(map));
+    let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+        Arc::new(meow_proxy::dialer::NamedProxyDialer::new(
+            meow_proxy::dialer::DialerTarget::new("front", &registry),
+        ));
 
-    assert!(chained.alive(), "delegated liveness starts alive");
-    member.health().set_alive(false);
-    assert!(
-        !chained.alive(),
-        "a dead inner must read dead through the marker"
+    let http = HttpAdapter::new(
+        "h",
+        "192.0.2.1",
+        8080,
+        None,
+        false,
+        false,
+        Vec::new(),
+        Arc::clone(&dialer),
     );
-    assert!(!chained.alive_for_url("http://x"));
-    member.health().record_delay(321);
-    assert_eq!(chained.last_delay(), 321, "delay delegates");
-    assert_eq!(chained.delay_history().len(), 1, "history delegates");
+    let wrapped_http = WrappedProxy::new(Box::new(http)).dialing_through(&dialer);
+    assert!(wrapped_http.has_configured_dialer());
+    assert!(!wrapped_http.support_udp());
+    assert!(wrapped_http.is_dialer_proxy_non_transparent());
 
-    assert_eq!(
-        chained.members().expect("members delegate"),
-        vec!["DIRECT".to_string()]
-    );
-    let members = chained.member_proxies().expect("member_proxies delegate");
-    assert_eq!(members.len(), 1);
-    assert!(
-        Arc::ptr_eq(&members[0], &member),
-        "the marker must hand back the inner's own member list"
-    );
-    assert_eq!(chained.current().as_deref(), Some("DIRECT"));
-
-    // Verbatim delegation, not invention: the inner's capability,
-    // group-only views and `as_any` target all survive the wrap —
-    // `as_any` still resolves the *inner* concrete type.
-    assert!(
-        chained.support_udp(),
-        "support_udp propagates the inner advertisement"
-    );
-    assert!(!chained.has_configured_dialer());
-    assert!(chained.selection().is_some(), "selection delegates");
-    assert!(
-        chained
-            .as_any()
-            .and_then(|any| any.downcast_ref::<SelectorGroup>())
-            .is_some(),
-        "as_any must reach the inner SelectorGroup, not the marker"
-    );
-
-    // The marker's single verdict (issue #969): the chained entry
-    // reports `!inner.support_udp()` — this inner advertises UDP, so
-    // the marker is `false` (a UDP flow rides the chain; there is
-    // nothing to fail closed on). A UDP-incapable inner marks `true`
-    // — see the leaf-level tests for that half.
-    assert!(!chained.is_dialer_proxy_non_transparent());
+    let socks = Socks5Adapter::new(
+        "s",
+        "192.0.2.1",
+        1080,
+        None,
+        false,
+        false,
+        Arc::clone(&dialer),
+    )
+    .with_udp(true);
+    let wrapped_socks = WrappedProxy::new(Box::new(socks)).dialing_through(&dialer);
+    assert!(wrapped_socks.has_configured_dialer());
+    assert!(wrapped_socks.support_udp());
+    assert!(!wrapped_socks.is_dialer_proxy_non_transparent());
 }
 
 // ─── Load-balance strategy parser (F1-F7) ────────────────────────────────
@@ -4167,16 +4163,18 @@ async fn wrapped_connect_over_installs_the_scope() {
     assert_eq!(opts.routing_mark, Some(4242));
 }
 
-/// `ChainedProxy` is observational only: it must not install a
-/// (default) scope of its own over the inner `WrappedProxy`'s —
-/// every method delegates verbatim, so a chained dial still sees the
-/// leaf's resolved opts, never the empty defaults a re-scope would
-/// leave (issue #974 review).
+/// A `WrappedProxy` with an injected `dialer-proxy` still installs its own
+/// node dialer opts scope verbatim on both `dial_tcp` and `dial_udp`
+/// (issue #974 review).
 #[tokio::test]
-async fn chained_proxy_delegates_without_rescoping() {
+async fn wrapped_chained_leaf_preserves_node_dialer_opts_scope() {
     let seen: Seen = Default::default();
-    let inner: Arc<dyn Proxy> = Arc::new(scoped_leaf(&seen));
-    let chained = ChainedProxy::new(inner);
+    let registry = meow_proxy::dialer::ProxyRegistry::default();
+    let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
+        Arc::new(meow_proxy::dialer::NamedProxyDialer::new(
+            meow_proxy::dialer::DialerTarget::new("front", &registry),
+        ));
+    let chained = scoped_leaf(&seen).dialing_through(&dialer);
     let metadata = test_metadata();
     assert!(chained.dial_tcp(&metadata).await.is_err());
     {
@@ -4592,10 +4590,6 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
             .expect("valid chain-url must parse");
         assert_eq!(
             built_group.chain_url(),
-            Some("http://probe.example/generate_204")
-        );
-        assert_eq!(
-            ChainedProxy::new(Arc::clone(&built_group)).chain_url(),
             Some("http://probe.example/generate_204")
         );
         let without_chain_url = crate::raw::RawProxyGroup {
