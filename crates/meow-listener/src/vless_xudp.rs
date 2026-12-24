@@ -224,6 +224,7 @@ struct XudpAssociation<'a> {
     /// one encoder (≤ 64 KiB) per connection rather than multiplying across up
     /// to `MAX_XUDP_FLOWS` (128) concurrent flow tasks.
     reply_encoder: Arc<parking_lot::Mutex<XudpReplyEncoder>>,
+    conn_activity: Arc<AtomicU>,
 }
 
 /// Drive one XUDP association — one authenticated Vision Mux connection —
@@ -291,6 +292,7 @@ pub(crate) async fn run_xudp_conn(
         out_tx,
         meter: pending_bytes,
         reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
+        conn_activity: Arc::clone(&conn_activity),
     };
 
     let mut decoder = XudpDecoder::new();
@@ -637,6 +639,7 @@ impl XudpAssociation<'_> {
                 gen,
                 flush,
                 last_activity: Arc::clone(&last_activity),
+                conn_activity: Arc::clone(&self.conn_activity),
                 dead: Arc::clone(&dead),
             },
         ));
@@ -666,6 +669,7 @@ struct XudpFlowIo {
     gen: Arc<SessionGen>,
     flush: meow_tunnel::udp::UdpFlushWatch,
     last_activity: Arc<AtomicU>,
+    conn_activity: Arc<AtomicU>,
     dead: Arc<AtomicBool>,
 }
 
@@ -688,6 +692,7 @@ async fn run_xudp_flow(
         gen,
         mut flush,
         last_activity,
+        conn_activity,
         dead,
     } = io;
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
@@ -770,6 +775,7 @@ async fn run_xudp_flow(
                 break;
             }
             touch_activity(&last_activity);
+            touch_activity(&conn_activity);
         }
     };
     tokio::pin!(reply);
@@ -1633,6 +1639,7 @@ mod tests {
             out_tx,
             meter: Arc::clone(&meter),
             reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
+            conn_activity: Arc::new(AtomicU::new(now_ms())),
         };
         let target = XudpTarget {
             addr: XudpAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST),

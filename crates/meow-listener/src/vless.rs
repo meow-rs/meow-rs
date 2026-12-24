@@ -11,7 +11,7 @@
 //! classification failures are transparently relayed to the configured
 //! cover target; authenticated REALITY flows never dial that target.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -813,14 +813,14 @@ impl VlessListener {
         reality: &RealityRuntime,
     ) -> Result<crate::vless_mimic::DialedTarget, crate::vless_mimic::DialFirstDialError> {
         reality.metrics.inc_dial_started();
-        let candidates = meow_common::resolve_host_all(&reality.dest_host, reality.dest_port)
+        let candidates = resolve_cover_candidates(&reality.dest_host, reality.dest_port)
             .await
             .map_err(|_| crate::vless_mimic::DialFirstDialError::Resolve)?;
         let endpoints = self.all_bound_endpoints();
-        let local_addrs = local_addr_snapshot();
+        let local_addrs = wildcard_local_addrs_for_port(&endpoints, reality.dest_port);
         let mut tried_any = false;
         for addr in dialable_cover_candidates(candidates) {
-            if endpoint_is_self(addr, &endpoints, local_addrs.as_ref()) {
+            if endpoint_is_self(addr, &endpoints, local_addrs.as_deref()) {
                 continue;
             }
             if !tried_any {
@@ -847,14 +847,13 @@ impl VlessListener {
         &self,
         reality: &RealityRuntime,
     ) -> Result<Box<dyn Stream>, std::io::Error> {
-        let candidates =
-            meow_common::resolve_host_all(&reality.dest_host, reality.dest_port).await?;
+        let candidates = resolve_cover_candidates(&reality.dest_host, reality.dest_port).await?;
         let endpoints = self.all_bound_endpoints();
-        let local_addrs = local_addr_snapshot();
+        let local_addrs = wildcard_local_addrs_for_port(&endpoints, reality.dest_port);
         let mut last_err = None;
         let mut looped = false;
         for addr in dialable_cover_candidates(candidates) {
-            if endpoint_is_self(addr, &endpoints, local_addrs.as_ref()) {
+            if endpoint_is_self(addr, &endpoints, local_addrs.as_deref()) {
                 looped = true;
                 warn!(
                     "vless listener '{}' REALITY cover target {}:{} resolved back to this listener at {addr}; candidate refused",
@@ -961,22 +960,38 @@ fn endpoint_coverage(socket: &TcpListener, addr: SocketAddr) -> BoundEndpointCov
     }
 }
 
-/// Snapshot local interface addresses for wildcard-bind self-loop checks.
-/// Every supported platform enumerates for real; any failure — or an
-/// empty table, which no live machine can honestly produce — is `None`,
-/// and `None` is conservative: a same-port candidate on a wildcard bind
-/// is then treated as a self-loop. Returning a loopback-only set dressed
-/// up as a complete inventory would invert that failure mode, letting a
-/// wildcard-bind cover self-loop to a non-loopback local NIC escape
-/// detection.
-fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
-    meow_common::local_interface_addrs().map(|addrs| addrs.into_iter().collect())
+/// Fast-path IP-literal cover targets without hitting the blocking DNS
+/// resolver pool on every REALITY v2 dial-first connection.
+async fn resolve_cover_candidates(
+    dest_host: &str,
+    dest_port: u16,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = dest_host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, dest_port)]);
+    }
+    meow_common::resolve_host_all(dest_host, dest_port).await
+}
+
+/// Read the cached local interface address snapshot ONLY when a bound
+/// wildcard listener shares `port`. Uses `global_host_addr_cache()` (TTL-cached
+/// `Arc<[IpAddr]>`, zero per-connection `getifaddrs()` syscall or `HashSet`
+/// allocation). An empty snapshot returns `None` (conservative: a same-port
+/// candidate on a wildcard bind is treated as a self-loop).
+fn wildcard_local_addrs_for_port(endpoints: &EndpointSnapshot, port: u16) -> Option<Arc<[IpAddr]>> {
+    let has_wildcard = endpoints
+        .keys()
+        .any(|bound| bound.port() == port && bound.ip().to_canonical().is_unspecified());
+    if !has_wildcard {
+        return None;
+    }
+    let snap = meow_common::global_host_addr_cache().snapshot();
+    (!snap.is_empty()).then_some(snap)
 }
 
 fn endpoint_is_self(
     candidate: SocketAddr,
     endpoints: &EndpointSnapshot,
-    local_addrs: Option<&HashSet<IpAddr>>,
+    local_addrs: Option<&[IpAddr]>,
 ) -> bool {
     let ip = candidate.ip().to_canonical();
     endpoints.iter().any(|(bound, coverage)| {
@@ -1827,10 +1842,10 @@ mod tests {
 
     #[test]
     fn self_loop_guard_wildcard_covers_unenumerated_loopback_aliases() {
-        let local = HashSet::from([
+        let local = [
             "192.0.2.10".parse::<IpAddr>().unwrap(),
             "::1".parse::<IpAddr>().unwrap(),
-        ]);
+        ];
         let mut endpoints = EndpointSnapshot::new();
         endpoints.insert(
             "0.0.0.0:443".parse::<SocketAddr>().unwrap(),
@@ -1928,7 +1943,7 @@ mod tests {
 
     #[test]
     fn self_loop_guard_unspecified_candidates_follow_loopback_dial_semantics() {
-        let local = HashSet::new();
+        let local: [IpAddr; 0] = [];
         let mut endpoints = EndpointSnapshot::new();
         endpoints.insert(
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
@@ -1999,9 +2014,9 @@ mod tests {
             SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 443),
             BoundEndpointCoverage::CONSERVATIVE,
         );
-        let local = HashSet::from(["192.0.2.10".parse::<IpAddr>().unwrap()]);
+        let local = ["192.0.2.10".parse::<IpAddr>().unwrap()];
         assert!(endpoint_is_self(
-            SocketAddr::new("192.0.2.10".parse().unwrap(), 443),
+            SocketAddr::new("192.0.2.10".parse::<IpAddr>().unwrap(), 443),
             &endpoints,
             Some(&local),
         ));
@@ -2031,5 +2046,34 @@ mod tests {
         );
         assert_eq!(cover_dial_budget(now, now), None);
         assert_eq!(cover_dial_budget(now - Duration::from_millis(1), now), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_cover_candidates_fast_paths_ip_literals() {
+        let v4 = resolve_cover_candidates("203.0.113.5", 443).await.unwrap();
+        assert_eq!(v4, vec!["203.0.113.5:443".parse::<SocketAddr>().unwrap()]);
+
+        let v6 = resolve_cover_candidates("2001:db8::5", 8443).await.unwrap();
+        assert_eq!(
+            v6,
+            vec!["[2001:db8::5]:8443".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn wildcard_local_addrs_skipped_when_no_wildcard_shares_port() {
+        let mut endpoints = EndpointSnapshot::new();
+        endpoints.insert(
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+            BoundEndpointCoverage::CONSERVATIVE,
+        );
+        assert!(wildcard_local_addrs_for_port(&endpoints, 443).is_none());
+
+        endpoints.insert(
+            "0.0.0.0:8443".parse::<SocketAddr>().unwrap(),
+            BoundEndpointCoverage::CONSERVATIVE,
+        );
+        assert!(wildcard_local_addrs_for_port(&endpoints, 443).is_none());
+        assert!(wildcard_local_addrs_for_port(&endpoints, 8443).is_some());
     }
 }

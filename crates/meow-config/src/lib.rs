@@ -8027,6 +8027,23 @@ fn parse_vless_reality_mimic(
     serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("{mctx}: {e}"))
 }
 
+/// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:
+/// no padding, and (unlike the crate's strict `URL_SAFE_NO_PAD`) tolerant of a
+/// final symbol's non-canonical trailing bits. 3x-ui / Xray configs in the wild
+/// carry such keys (issue #301), so both outbound `reality-opts.public-key`
+/// and inbound `reality-config.private-key` share this single decoder.
+pub(crate) fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet, Engine};
+    let engine = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    engine.decode(s).ok()
+}
+
 /// Build the `reality-config` block of a `type: vless` listener. Every
 /// key rule follows the mihomo `RealityConfig` shape as the spec
 /// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
@@ -8103,19 +8120,17 @@ fn build_vless_reality_config(
     let (dest_host, dest_port) = parse_reality_dest(dest, &format!("{ctx}.dest"))?;
 
     // ── private-key — unpadded URL-safe base64, exactly 32 bytes of
-    // X25519 private key; never a PEM block or a path.
+    // X25519 private key; never a PEM block or a path. Uses the same lenient
+    // Go RawURLEncoding decoder as outbound `reality-opts.public-key` (#301).
     let private_key_str = reality_required_string(obj, "private-key", &ctx)?;
     let private_key = {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(private_key_str.as_bytes())
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
-                     X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
-                     or a file path"
-                )
-            })?;
+        let bytes = decode_raw_url_base64_lenient(private_key_str).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
+                 X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
+                 or a file path"
+            )
+        })?;
         <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
             anyhow::anyhow!(
                 "{ctx}.private-key: must decode to exactly 32 bytes (an X25519 private key)"

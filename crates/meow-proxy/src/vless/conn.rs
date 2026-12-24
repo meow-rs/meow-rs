@@ -335,6 +335,8 @@ impl AsyncRead for VlessConn {
                             let version = unfilled[0];
                             let addon_length = unfilled[1] as usize;
                             if version != 0x00 {
+                                this.response_buf = [version, unfilled[1]];
+                                this.response_pos = 2;
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     format!(
@@ -1973,5 +1975,34 @@ mod tests {
         raw.read_exact(&mut done).await.unwrap();
         assert_eq!(&done, b"done");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_path_version_mismatch_is_sticky_across_repoll() {
+        let (client, mut server) = duplex(64);
+        let mut conn = VlessConn::new(
+            Box::new(client),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([127, 0, 0, 1]),
+        )
+        .await
+        .unwrap();
+
+        let mut req = [0u8; 26];
+        server.read_exact(&mut req).await.unwrap();
+        // First response has bad version 0x01, followed by bytes that look like a valid header.
+        server
+            .write_all(&[0x01, 0x00, 0x00, 0x00, b'o', b'k'])
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 8];
+        let err1 = conn.read(&mut buf).await.unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
+        let err2 = conn.read(&mut buf).await.unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
     }
 }

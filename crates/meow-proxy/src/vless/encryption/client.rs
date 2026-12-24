@@ -6,13 +6,15 @@
 //! server port lives in `server.rs` for the loopback integration test.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport, TryKeyInit};
 use ml_kem::{EncapsulationKey, MlKem768};
 use parking_lot::Mutex;
-use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use meow_common::{MeowError, Result};
@@ -25,8 +27,6 @@ use super::aead::{
 };
 use ctr::cipher::StreamCipher;
 
-/// Duplex buffer size for the plaintext side of the record relay.
-const RELAY_BUF: usize = 32 * 1024;
 /// Maximum plaintext bytes per record (`common.go`: `if len(b) > 8192`).
 const MAX_CHUNK: usize = 8192;
 /// Maximum accepted encrypted record body (`decode_header`).
@@ -191,7 +191,7 @@ impl ClientInstance {
                 let aead = Aead::new(&enc_ticket, &united_key, use_aes);
                 let write_ctr = (self.xor_mode == 2).then(|| new_ctr(&united_key, &iv));
 
-                return Ok(spawn_relay(
+                return Ok(wrap_data_phase(
                     stream,
                     DataPhase {
                         aead,
@@ -247,6 +247,9 @@ impl ClientInstance {
             }
             if let Some(gap) = padding_gaps.get(i) {
                 if !gap.is_zero() {
+                    // Flush before sleeping so buffered transports (TLS/WS/H2)
+                    // emit the fragment onto the wire before the pacing gap.
+                    stream.flush().await.map_err(MeowError::Io)?;
                     tokio::time::sleep(*gap).await;
                 }
             }
@@ -318,7 +321,7 @@ impl ClientInstance {
             (None, None)
         };
 
-        Ok(spawn_relay(
+        Ok(wrap_data_phase(
             stream,
             DataPhase {
                 aead,
@@ -363,310 +366,504 @@ pub(super) struct DataPhase {
     pub(super) reset_cache: Option<Arc<Mutex<TicketCache>>>,
 }
 
-/// Spawn the bidirectional record relay and return the plaintext duplex half.
-///
-/// The returned stream owns both relay tasks: dropping it aborts them, which
-/// is the bounded cleanup path when the upstream transport stays silent (no
-/// data, FIN, or RST — issue #514). A write-side `shutdown()` alone only
-/// half-closes; the read direction keeps delivering records until the peer
-/// ends them.
-pub(super) fn spawn_relay(stream: Box<dyn Stream>, dp: DataPhase) -> Box<dyn Stream> {
-    let (client, proxy) = duplex(RELAY_BUF);
-    let (rd, wr) = tokio::io::split(stream);
-    let (proxy_rd, proxy_wr) = tokio::io::split(proxy);
-
-    let DataPhase {
-        aead,
-        peer_aead,
-        united_key,
-        use_aes,
-        pre_write,
-        peer_padding_len,
-        write_ctr,
-        read_ctr,
-        xor,
-        reset_cache,
-    } = dp;
-
-    let read_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
-    let read_error_tx = Arc::clone(&read_error);
-    let read_key = united_key.clone();
-    let read_task = tokio::spawn(read_loop(
-        rd,
-        proxy_wr,
-        peer_aead,
-        read_ctr,
-        xor,
-        peer_padding_len,
-        read_key,
-        use_aes,
-        reset_cache,
-        read_error_tx,
-    ));
-    let write_task = tokio::spawn(write_loop(
-        wr, proxy_rd, aead, write_ctr, pre_write, united_key, use_aes,
-    ));
-
-    let read_abort = read_task.abort_handle();
-    let write_abort = write_task.abort_handle();
-
-    // Same supervisor contract as the vmess relay: when the read side ends
-    // on a FATAL path — decode failure, transport error — the exchange is
-    // over; stop the write side instead of leaving it pumping into a dead
-    // transport until the client endpoint drops (issue #514 review). A
-    // clean EOF — peer FIN exactly between records — only half-closes the
-    // exchange: the client may still be uploading, so the write side keeps
-    // running until the caller half-closes or drops the endpoint (issue
-    // #514 review follow-up). If the endpoint is dropped first,
-    // `TaskedDuplex` aborts both tasks and this supervisor resolves.
-    tokio::spawn(async move {
-        let clean_eof = match read_task.await {
-            Ok(clean) => clean,
-            Err(e) => {
-                if e.is_panic() {
-                    tracing::error!("vless encryption: read task panicked: {e}");
-                }
-                false
-            }
-        };
-        if !clean_eof {
-            write_abort.abort();
-        }
-    });
-
-    Box::new(
-        crate::tasked_duplex::TaskedDuplex::new(client, read_abort, write_task)
-            .with_read_error(read_error),
-    )
+/// Wrap `stream` in the poll-based AEAD record layer — zero spawned tasks,
+/// zero duplex copy, full TCP half-close support, and direct error propagation.
+pub(super) fn wrap_data_phase(stream: Box<dyn Stream>, dp: DataPhase) -> Box<dyn Stream> {
+    Box::new(EncryptedStream::new(stream, dp))
 }
 
-/// Read records from `rd`, decrypt, and forward plaintext to `proxy_wr`.
-///
-/// Returns `true` when the exchange ended on a clean EOF — the peer sent
-/// FIN exactly on a record boundary — so the write direction is still
-/// legitimate (TCP half-close: the peer stopped sending but may keep
-/// receiving). Returns `false` on every fatal path — handshake failure,
-/// truncated record, decode error, or the client endpoint gone — where
-/// the supervisor must stop the write side too (issue #514 review
-/// follow-up).
-#[allow(clippy::too_many_arguments)]
-async fn read_loop(
-    mut rd: ReadHalf<Box<dyn Stream>>,
-    mut proxy_wr: WriteHalf<DuplexStream>,
+enum ReadPhase {
+    /// 0-RTT: reading the 16-byte server random that seeds the read AEAD.
+    ServerRandom { buf: [u8; 16], pos: usize },
+    /// 1-RTT: reading and authenticating the server's handshake padding body.
+    ServerPadding { buf: Vec<u8>, pos: usize },
+    /// Reading the 5-byte (optionally XOR-masked) fake-TLS record header.
+    Header { buf: [u8; 5], pos: usize },
+    /// Reading the `len`-byte ciphertext + tag body into `read_buf`.
+    Body {
+        header: [u8; 5],
+        len: usize,
+        pos: usize,
+    },
+    /// Delivering decrypted plaintext from `read_buf[pos..]` to the caller.
+    Deliver { pos: usize },
+    /// Clean EOF at a record boundary (half-close; write direction stays open).
+    Eof,
+    /// Fatal read error latched.
+    Failed,
+}
+
+struct EncryptedStream {
+    inner: Box<dyn Stream>,
+    read_phase: ReadPhase,
     peer_aead: Option<Aead>,
-    mut read_ctr: Option<Aes256Ctr>,
+    read_ctr: Option<Aes256Ctr>,
     xor: bool,
-    peer_padding_len: usize,
+    read_buf: Vec<u8>,
+    first_record_ok: bool,
+    reset_cache: Option<Arc<Mutex<TicketCache>>>,
+
+    aead: Aead,
+    write_ctr: Option<Aes256Ctr>,
+    pre_write: Vec<u8>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    write_needs_flush: bool,
+    write_failed: bool,
+    pending_write_err: Option<io::Error>,
+
     united_key: Vec<u8>,
     use_aes: bool,
-    reset_cache: Option<Arc<Mutex<TicketCache>>>,
-    read_error_tx: Arc<Mutex<Option<io::Error>>>,
-) -> bool {
-    let set_read_err = |err: io::Error| {
-        *read_error_tx.lock() = Some(err);
-    };
-    // A 0-RTT rejection surfaces as a decode failure on the very first record
-    // (the server sends deliberate noise). Until one record decodes cleanly,
-    // treat an early failure as "ticket rejected" and drop it so the next dial
-    // does a fresh 1-RTT handshake.
-    let mut first_record_ok = false;
-    let invalidate = |reset_cache: &Option<Arc<Mutex<TicketCache>>>| {
-        if let Some(cache) = reset_cache {
-            cache.lock().expire = None;
-        }
-    };
-
-    // 0-RTT: derive the read AEAD (and read XOR keystream) from the 16-byte
-    // server random that precedes the first record.
-    let mut peer_aead = match peer_aead {
-        Some(a) => a,
-        None => {
-            let mut sr = [0u8; 16];
-            if let Err(e) = rd.read_exact(&mut sr).await {
-                tracing::debug!("vless encryption: server random read failed: {e}");
-                set_read_err(e);
-                let _ = proxy_wr.shutdown().await;
-                return false;
-            }
-            if xor {
-                read_ctr = Some(new_ctr(&united_key, &sr));
-            }
-            Aead::new(&sr, &united_key, use_aes)
-        }
-    };
-
-    // 1-RTT: consume the server's padding body (decrypt + discard). A
-    // failure here is post-handshake corruption, not an expected 0-RTT
-    // rejection — warn.
-    if peer_padding_len > 0 {
-        let mut pad = vec![0u8; peer_padding_len];
-        if let Err(e) = rd.read_exact(&mut pad).await {
-            tracing::warn!("vless encryption: server padding read failed: {e}");
-            set_read_err(e);
-            let _ = proxy_wr.shutdown().await;
-            return false;
-        }
-        if peer_aead.open(&pad).is_err() {
-            tracing::warn!("vless encryption: server padding failed to authenticate");
-            set_read_err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vless encryption: server padding failed to authenticate",
-            ));
-            let _ = proxy_wr.shutdown().await;
-            return false;
-        }
-    }
-
-    let mut clean_eof = false;
-    let mut data = Vec::with_capacity(MAX_RECORD_BODY);
-    loop {
-        // Two-phase header read: a bare `read` returning 0 means FIN at a
-        // record boundary — the clean half-close. `read_exact` alone cannot
-        // tell that apart from a mid-record truncation (both surface as
-        // UnexpectedEof), and truncation is fatal.
-        let mut hdr = [0u8; 5];
-        match rd.read(&mut hdr).await {
-            Ok(0) => {
-                clean_eof = true;
-                break;
-            }
-            Ok(n) => {
-                if let Err(e) = rd.read_exact(&mut hdr[n..]).await {
-                    tracing::warn!(
-                        "vless encryption: record header truncated by peer EOF \
-                         ({n}/{} bytes): {e}",
-                        hdr.len()
-                    );
-                    set_read_err(e);
-                    break;
-                }
-            }
-            Err(e) => {
-                tracing::warn!("vless encryption: record header read failed: {e}");
-                set_read_err(e);
-                break;
-            }
-        }
-        if let Some(ctr) = read_ctr.as_mut() {
-            ctr.apply_keystream(&mut hdr);
-        }
-        let Ok(l) = decode_header(&hdr) else {
-            if first_record_ok {
-                tracing::warn!("vless encryption: undecodable record header");
-            } else {
-                // A first-record decode failure is the expected shape of a
-                // 0-RTT ticket rejection (the server answers deliberate
-                // noise) — invalidate quietly, do not warn.
-                invalidate(&reset_cache);
-                tracing::debug!(
-                    "vless encryption: first record header undecodable \
-                     (0-rtt ticket rejected?)"
-                );
-            }
-            set_read_err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vless encryption: undecodable record header",
-            ));
-            break;
-        };
-        data.resize(l, 0);
-        if let Err(e) = rd.read_exact(&mut data).await {
-            tracing::warn!("vless encryption: record body truncated: {e}");
-            set_read_err(e);
-            break;
-        }
-        let rekey = peer_aead.is_exhausted().then(|| {
-            let mut ctx = Vec::with_capacity(5 + data.len());
-            ctx.extend_from_slice(&hdr);
-            ctx.extend_from_slice(&data);
-            Aead::new(&ctx, &united_key, use_aes)
-        });
-        let Ok(()) = peer_aead.open_ad_in_place(&mut data, &hdr) else {
-            if first_record_ok {
-                tracing::warn!("vless encryption: record authentication failed");
-            } else {
-                invalidate(&reset_cache);
-                tracing::debug!(
-                    "vless encryption: first record failed to authenticate \
-                     (0-rtt ticket rejected?)"
-                );
-            }
-            set_read_err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vless encryption: record authentication failed",
-            ));
-            break;
-        };
-        first_record_ok = true;
-        if let Some(next) = rekey {
-            peer_aead = next;
-        }
-        if proxy_wr.write_all(&data).await.is_err() {
-            break;
-        }
-    }
-    let _ = proxy_wr.shutdown().await;
-    clean_eof
 }
 
-/// Read plaintext from `proxy_rd`, record-frame + encrypt, and write to `wr`.
-async fn write_loop(
-    mut wr: WriteHalf<Box<dyn Stream>>,
-    mut proxy_rd: ReadHalf<DuplexStream>,
-    mut aead: Aead,
-    mut write_ctr: Option<Aes256Ctr>,
-    pre_write: Vec<u8>,
-    united_key: Vec<u8>,
-    use_aes: bool,
-) {
-    let mut buf = vec![0u8; MAX_CHUNK];
-    let mut out = Vec::with_capacity(pre_write.len() + 5 + MAX_CHUNK + TAG_LEN);
-    let mut first_record = true;
-    loop {
-        let n = match proxy_rd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+impl EncryptedStream {
+    fn new(inner: Box<dyn Stream>, dp: DataPhase) -> Self {
+        let read_phase = if dp.peer_aead.is_none() {
+            ReadPhase::ServerRandom {
+                buf: [0u8; 16],
+                pos: 0,
+            }
+        } else if dp.peer_padding_len > 0 {
+            ReadPhase::ServerPadding {
+                buf: vec![0u8; dp.peer_padding_len],
+                pos: 0,
+            }
+        } else {
+            ReadPhase::Header {
+                buf: [0u8; 5],
+                pos: 0,
+            }
         };
-        let body = &buf[..n];
-
-        let header = encode_header(body.len() + TAG_LEN);
-        let exhausted = aead.is_exhausted();
-        out.clear();
-        if first_record {
-            out.extend_from_slice(&pre_write);
-            first_record = false;
-        }
-        let header_start = out.len();
-        out.extend_from_slice(&header);
-        aead.seal_ad_append(body, &header, &mut out);
-        if exhausted {
-            let mut ctx = Vec::with_capacity(out.len() - header_start);
-            ctx.extend_from_slice(&out[header_start..]);
-            aead = Aead::new(&ctx, &united_key, use_aes);
-        }
-        if let Some(ctr) = write_ctr.as_mut() {
-            ctr.apply_keystream(&mut out[header_start..header_start + 5]);
-        }
-
-        if wr.write_all(&out).await.is_err() {
-            break;
-        }
-        // Flush before going back to wait for plaintext — the contract the
-        // VMess body writer already keeps. `write_all` only means the
-        // transport accepted the record: accept-semantics layers (the fast
-        // SS codec in a relay chain, TLS, WS) can still hold the tail in
-        // connection-owned backlog, and once this task parks on the
-        // plaintext read nothing ever drives it out — a peer waiting for
-        // the complete record deadlocks the exchange. No throughput cost:
-        // the flush completes synchronously when the wire is clear, and
-        // under backpressure the codec's admission control would park the
-        // next write anyway — the park just moves here, where the
-        // writability wake re-drives the drain.
-        if wr.flush().await.is_err() {
-            break;
+        let write_cap = dp.pre_write.len() + 5 + MAX_CHUNK + TAG_LEN;
+        Self {
+            inner,
+            read_phase,
+            peer_aead: dp.peer_aead,
+            read_ctr: dp.read_ctr,
+            xor: dp.xor,
+            read_buf: Vec::with_capacity(MAX_RECORD_BODY),
+            first_record_ok: false,
+            reset_cache: dp.reset_cache,
+            aead: dp.aead,
+            write_ctr: dp.write_ctr,
+            pre_write: dp.pre_write,
+            write_buf: Vec::with_capacity(write_cap),
+            write_pos: 0,
+            write_needs_flush: false,
+            write_failed: false,
+            pending_write_err: None,
+            united_key: dp.united_key,
+            use_aes: dp.use_aes,
         }
     }
-    let _ = wr.shutdown().await;
+
+    /// Any read failure or premature EOF before the first authenticated record
+    /// on a 0-RTT connection drops the cached ticket so the next dial falls
+    /// back to a fresh 1-RTT handshake instead of replaying a rejected ticket
+    /// until its TTL expires.
+    fn invalidate_ticket_if_unconfirmed(&self) {
+        if !self.first_record_ok {
+            if let Some(cache) = &self.reset_cache {
+                cache.lock().expire = None;
+            }
+        }
+    }
+
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match ready!(
+                Pin::new(&mut *self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
+            ) {
+                Ok(0) => {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    self.write_needs_flush = false;
+                    self.write_failed = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vless encryption: zero write draining sealed record",
+                    )));
+                }
+                Ok(n) => self.write_pos += n,
+                Err(e) => {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    self.write_needs_flush = false;
+                    self.write_failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_write(cx))?;
+        if self.write_needs_flush {
+            match Pin::new(&mut *self.inner).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => self.write_needs_flush = false,
+                Poll::Ready(Err(e)) => {
+                    self.write_needs_flush = false;
+                    self.write_failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn check_write_alive(&mut self) -> io::Result<()> {
+        if let Some(err) = self.pending_write_err.take() {
+            return Err(err);
+        }
+        if self.write_failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "vless encryption: write stream failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Unpin for EncryptedStream {}
+
+impl AsyncRead for EncryptedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // Drive any pending sealed write or accept-semantics transport backlog
+        // (e.g., SsFastStream in a relay chain) so a caller that awaits a reply
+        // after `write_all` without an explicit `flush` never strands the tail.
+        if this.write_pos < this.write_buf.len() || this.write_needs_flush {
+            if let Poll::Ready(Err(e)) = this.poll_flush_pending_write(cx) {
+                if this.pending_write_err.is_none() {
+                    this.pending_write_err = Some(e);
+                }
+            }
+        }
+
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match &mut this.read_phase {
+                ReadPhase::Eof => return Poll::Ready(Ok(())),
+                ReadPhase::Failed => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vless encryption: read stream failed",
+                    )));
+                }
+                ReadPhase::Deliver { pos } => {
+                    let avail = this.read_buf.len() - *pos;
+                    let take = avail.min(buf.remaining());
+                    buf.put_slice(&this.read_buf[*pos..*pos + take]);
+                    *pos += take;
+                    if *pos >= this.read_buf.len() {
+                        this.read_phase = ReadPhase::Header {
+                            buf: [0u8; 5],
+                            pos: 0,
+                        };
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                ReadPhase::ServerRandom { buf: sr, pos } => {
+                    while *pos < sr.len() {
+                        let mut rb = ReadBuf::new(&mut sr[*pos..]);
+                        match ready!(Pin::new(&mut *this.inner).poll_read(cx, &mut rb)) {
+                            Ok(()) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    this.invalidate_ticket_if_unconfirmed();
+                                    this.read_phase = ReadPhase::Failed;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "vless encryption: EOF reading 0-RTT server random",
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                            Err(e) => {
+                                this.invalidate_ticket_if_unconfirmed();
+                                this.read_phase = ReadPhase::Failed;
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+                    let sr = *sr;
+                    if this.xor {
+                        this.read_ctr = Some(new_ctr(&this.united_key, &sr));
+                    }
+                    this.peer_aead = Some(Aead::new(&sr, &this.united_key, this.use_aes));
+                    this.read_phase = ReadPhase::Header {
+                        buf: [0u8; 5],
+                        pos: 0,
+                    };
+                }
+                ReadPhase::ServerPadding { buf: pad, pos } => {
+                    while *pos < pad.len() {
+                        let mut rb = ReadBuf::new(&mut pad[*pos..]);
+                        match ready!(Pin::new(&mut *this.inner).poll_read(cx, &mut rb)) {
+                            Ok(()) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    this.read_phase = ReadPhase::Failed;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "vless encryption: server padding read EOF",
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                            Err(e) => {
+                                this.read_phase = ReadPhase::Failed;
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+                    let peer_aead = this
+                        .peer_aead
+                        .as_mut()
+                        .expect("1-RTT padding phase always has peer_aead");
+                    if peer_aead.open(pad).is_err() {
+                        tracing::warn!("vless encryption: server padding failed to authenticate");
+                        this.read_phase = ReadPhase::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vless encryption: server padding failed to authenticate",
+                        )));
+                    }
+                    // Transition drops the temporary padding buffer.
+                    this.read_phase = ReadPhase::Header {
+                        buf: [0u8; 5],
+                        pos: 0,
+                    };
+                }
+                ReadPhase::Header { buf: hdr, pos } => {
+                    while *pos < hdr.len() {
+                        let mut rb = ReadBuf::new(&mut hdr[*pos..]);
+                        match ready!(Pin::new(&mut *this.inner).poll_read(cx, &mut rb)) {
+                            Ok(()) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if *pos == 0 {
+                                        // Clean EOF between records: half-close. If this
+                                        // arrived before any 0-RTT record authenticated,
+                                        // drop the cached ticket too.
+                                        this.invalidate_ticket_if_unconfirmed();
+                                        this.read_phase = ReadPhase::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    tracing::warn!(
+                                        "vless encryption: record header truncated by peer EOF \
+                                         ({}/{} bytes)",
+                                        *pos,
+                                        hdr.len()
+                                    );
+                                    this.invalidate_ticket_if_unconfirmed();
+                                    this.read_phase = ReadPhase::Failed;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "vless encryption: truncated record header",
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                            Err(e) => {
+                                this.invalidate_ticket_if_unconfirmed();
+                                this.read_phase = ReadPhase::Failed;
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+                    let mut hdr = *hdr;
+                    if let Some(ctr) = this.read_ctr.as_mut() {
+                        ctr.apply_keystream(&mut hdr);
+                    }
+                    let l = match decode_header(&hdr) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            if this.first_record_ok {
+                                tracing::warn!("vless encryption: undecodable record header");
+                            } else {
+                                this.invalidate_ticket_if_unconfirmed();
+                                tracing::debug!(
+                                    "vless encryption: first record header undecodable \
+                                     (0-rtt ticket rejected?)"
+                                );
+                            }
+                            this.read_phase = ReadPhase::Failed;
+                            return Poll::Ready(Err(e));
+                        }
+                    };
+                    this.read_buf.resize(l, 0);
+                    this.read_phase = ReadPhase::Body {
+                        header: hdr,
+                        len: l,
+                        pos: 0,
+                    };
+                }
+                ReadPhase::Body { header, len, pos } => {
+                    while *pos < *len {
+                        let mut rb = ReadBuf::new(&mut this.read_buf[*pos..*len]);
+                        match ready!(Pin::new(&mut *this.inner).poll_read(cx, &mut rb)) {
+                            Ok(()) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    tracing::warn!("vless encryption: record body truncated");
+                                    this.invalidate_ticket_if_unconfirmed();
+                                    this.read_phase = ReadPhase::Failed;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "vless encryption: record body truncated",
+                                    )));
+                                }
+                                *pos += n;
+                            }
+                            Err(e) => {
+                                this.invalidate_ticket_if_unconfirmed();
+                                this.read_phase = ReadPhase::Failed;
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+                    let header = *header;
+                    let peer_aead = this
+                        .peer_aead
+                        .as_mut()
+                        .expect("Body phase always has peer_aead");
+                    let rekey = peer_aead.is_exhausted().then(|| {
+                        let mut ctx = Vec::with_capacity(5 + this.read_buf.len());
+                        ctx.extend_from_slice(&header);
+                        ctx.extend_from_slice(&this.read_buf);
+                        Aead::new(&ctx, &this.united_key, this.use_aes)
+                    });
+                    if peer_aead
+                        .open_ad_in_place(&mut this.read_buf, &header)
+                        .is_err()
+                    {
+                        if this.first_record_ok {
+                            tracing::warn!("vless encryption: record authentication failed");
+                        } else {
+                            this.invalidate_ticket_if_unconfirmed();
+                            tracing::debug!(
+                                "vless encryption: first record failed to authenticate \
+                                 (0-rtt ticket rejected?)"
+                            );
+                        }
+                        this.read_phase = ReadPhase::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vless encryption: record authentication failed",
+                        )));
+                    }
+                    this.first_record_ok = true;
+                    if let Some(next) = rekey {
+                        *peer_aead = next;
+                    }
+                    if this.read_buf.is_empty() {
+                        this.read_phase = ReadPhase::Header {
+                            buf: [0u8; 5],
+                            pos: 0,
+                        };
+                    } else {
+                        this.read_phase = ReadPhase::Deliver { pos: 0 };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for EncryptedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Err(err) = this.check_write_alive() {
+            return Poll::Ready(Err(err));
+        }
+        ready!(this.poll_drain_write(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let chunk_len = buf.len().min(MAX_CHUNK);
+        let body = &buf[..chunk_len];
+        let header = encode_header(body.len() + TAG_LEN);
+        let exhausted = this.aead.is_exhausted();
+
+        this.write_buf.clear();
+        if !this.pre_write.is_empty() {
+            this.write_buf.extend_from_slice(&this.pre_write);
+            this.pre_write = Vec::new();
+        }
+        let header_start = this.write_buf.len();
+        this.write_buf.extend_from_slice(&header);
+        this.aead.seal_ad_append(body, &header, &mut this.write_buf);
+        if exhausted {
+            let mut ctx = Vec::with_capacity(this.write_buf.len() - header_start);
+            ctx.extend_from_slice(&this.write_buf[header_start..]);
+            this.aead = Aead::new(&ctx, &this.united_key, this.use_aes);
+        }
+        if let Some(ctr) = this.write_ctr.as_mut() {
+            ctr.apply_keystream(&mut this.write_buf[header_start..header_start + 5]);
+        }
+        this.write_pos = 0;
+        this.write_needs_flush = true;
+
+        // Push the sealed record to `inner` immediately without forcing an
+        // inner flush after every 8 KiB chunk; `poll_flush`, `poll_shutdown`,
+        // and `poll_read` (for accept-semantics transports) drive the flush.
+        if let Poll::Ready(Err(e)) = this.poll_drain_write(cx) {
+            return Poll::Ready(Err(e));
+        }
+        Poll::Ready(Ok(chunk_len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Err(err) = this.check_write_alive() {
+            return Poll::Ready(Err(err));
+        }
+        let will_flush_inner = this.write_needs_flush;
+        ready!(this.poll_flush_pending_write(cx))?;
+        if !will_flush_inner {
+            match ready!(Pin::new(&mut *this.inner).poll_flush(cx)) {
+                Ok(()) => {}
+                Err(e) => {
+                    this.write_failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Err(err) = this.check_write_alive() {
+            return Poll::Ready(Err(err));
+        }
+        ready!(this.poll_flush_pending_write(cx))?;
+        match ready!(Pin::new(&mut *this.inner).poll_shutdown(cx)) {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(e) => {
+                this.write_failed = true;
+                Poll::Ready(Err(e))
+            }
+        }
+    }
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────

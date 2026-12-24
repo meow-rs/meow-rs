@@ -16,6 +16,7 @@ pub(crate) const TLS_APPLICATION_DATA: u8 = 0x17;
 pub(crate) const TLS_MAJOR: u8 = 0x03;
 pub(crate) const TLS_CLIENT_HELLO: u8 = 0x01;
 pub(crate) const TLS_SERVER_HELLO: u8 = 0x02;
+#[cfg(test)]
 pub(crate) const TLS13_SUPPORTED_VERSIONS_EXT: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 pub(crate) const TLS13_CIPHER_SUITES: [u16; 4] = [0x1301, 0x1302, 0x1303, 0x1304];
 pub(crate) const TLS_FILTER_PACKETS: usize = 8;
@@ -380,24 +381,24 @@ impl TlsAppRecordTracker {
     }
 
     /// Largest record-boundary cut not past `cap` from the current stream
-    /// position.  If even the first boundary is beyond the cap, fall back to
-    /// the flat cap; the stateful tracker will still recognize the record
-    /// when a later batch completes it.
+    /// position.  Runs even when `buf.len() <= cap` so a write that crosses a
+    /// completed record boundary and ends mid-next-record (for example the
+    /// second 16 KiB half of a 32 KiB relay buffer carrying a 22-byte record
+    /// tail plus a partial 16406-byte record) still terminates padding at that
+    /// boundary instead of carrying the partial record in `CONTINUE`.
     pub(crate) fn aligned_cut(&self, buf: &[u8], cap: usize) -> usize {
         debug_assert!(cap > 0);
-        if buf.len() <= cap {
-            return buf.len();
-        }
+        let limit = buf.len().min(cap);
         let mut probe = *self;
         let mut last_boundary = 0usize;
-        for (index, &byte) in buf.iter().take(cap).enumerate() {
+        for (index, &byte) in buf.iter().take(limit).enumerate() {
             probe.feed_byte(byte);
             if probe.at_record_boundary() {
                 last_boundary = index + 1;
             }
         }
         if last_boundary == 0 {
-            cap
+            limit
         } else {
             last_boundary
         }

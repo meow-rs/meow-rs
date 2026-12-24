@@ -79,6 +79,12 @@ impl VlessAddr {
 /// locally-resolved `UdpTarget::Addr` (issue #657).
 pub(crate) fn addr_from_metadata(m: &Metadata) -> std::result::Result<VlessAddr, String> {
     if !m.host.is_empty() {
+        if let Ok(ip) = m.host.parse::<std::net::IpAddr>() {
+            return Ok(match ip {
+                std::net::IpAddr::V4(v4) => VlessAddr::Ipv4(v4.octets()),
+                std::net::IpAddr::V6(v6) => VlessAddr::Ipv6(v6.octets()),
+            });
+        }
         VlessAddr::domain(&m.host)
     } else if let Some(ip) = m.dst_ip {
         Ok(match ip {
@@ -86,7 +92,7 @@ pub(crate) fn addr_from_metadata(m: &Metadata) -> std::result::Result<VlessAddr,
             std::net::IpAddr::V6(v6) => VlessAddr::Ipv6(v6.octets()),
         })
     } else {
-        Ok(VlessAddr::Domain(smol_str::SmolStr::default()))
+        Err("vless: metadata has neither host nor destination IP".into())
     }
 }
 
@@ -473,5 +479,34 @@ mod tests {
             ..Default::default()
         };
         assert!(addr_from_metadata(&m).is_ok());
+    }
+
+    #[test]
+    fn addr_from_metadata_rejects_empty_and_parses_ip_literals() {
+        let empty = Metadata {
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert!(addr_from_metadata(&empty).is_err());
+
+        let v4 = Metadata {
+            host: "1.2.3.4".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            addr_from_metadata(&v4).unwrap(),
+            VlessAddr::Ipv4([1, 2, 3, 4])
+        );
+
+        let v6 = Metadata {
+            host: "2001:db8::1".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            addr_from_metadata(&v6).unwrap(),
+            VlessAddr::Ipv6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
     }
 }

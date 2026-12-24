@@ -28,7 +28,7 @@ pub mod reject;
 pub mod rematch;
 pub mod socks5_adapter;
 pub mod stream_conn;
-#[cfg(any(feature = "vmess", feature = "vless-encryption"))]
+#[cfg(feature = "vmess")]
 pub(crate) mod tasked_duplex;
 pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]

@@ -280,7 +280,7 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
     use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
     use super::aead::Aead;
-    use super::client::{spawn_relay, DataPhase};
+    use super::client::{wrap_data_phase, DataPhase};
     use crate::shadowsocks_fast::{SsFastServerStream, SsFastStream};
 
     const SS_KEY: &[u8] = b"bench-ss-pw-1234";
@@ -369,25 +369,10 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
     let mut salt = vec![0u8; kind.salt_len()];
     ctx_c.generate_nonce(kind, &mut salt, true);
     let ss_client = SsFastStream::new(probe, kind, SS_KEY, &salt, ctx_c, &addr);
-    let mut c = spawn_relay(
+    let mut c = wrap_data_phase(
         Box::new(ss_client),
         data_phase(b"test-c2s", b"test-s2c", b"test-united-key"),
     );
-
-    // The read task must park on inbound *before* any write — the
-    // production ordering, and the discriminating one: a first entry into
-    // the codec's read path after the tail exists would itself drive the
-    // drain, so a write-less flush implementation could still pass. No
-    // backpressure exists yet, so that first entry necessarily ends in a
-    // wire-read park; waiting for it is exact where yields only made the
-    // ordering likely.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while read_pends.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("read task never parked on inbound before the first write");
 
     // One maximum-size plaintext write: framed as a single record, sealed
     // into the SS codec in one batch, reported accepted long before the
@@ -396,28 +381,24 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
     let request: Vec<u8> = (0..REQ_LEN).map(|i| (i % 251) as u8).collect();
     c.write_all(&request)
         .await
-        .expect("plaintext write accepted into the relay duplex");
+        .expect("plaintext write accepted into the encrypted stream");
 
-    // Wait until the wire actually backpressured — without this gate the
+    // Verify the wire actually backpressured — without this gate the
     // test cannot tell a stranded tail from an unfilled pipe.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while pends.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("wire never backpressured: the test failed to strand a ciphertext tail");
+    assert!(
+        pends.load(Ordering::SeqCst) > 0,
+        "wire never backpressured: the test failed to strand a ciphertext tail"
+    );
 
     // Release lower-layer write capacity — and nothing else. In
-    // particular no further plaintext is written, so the write task has
-    // no reason of its own to revisit the transport. The server end
-    // starts draining only now: it consumes the SS handshake, reads the
-    // complete request record, and answers it.
+    // particular no further plaintext is written and `flush()` is not
+    // called; `c.read_exact` below must drive the pending tail flush while
+    // waiting for the response.
     let server = tokio::spawn(async move {
         let ctx_s = SsContext::new_shared(ServerType::Server);
         let mut ss_server = SsFastServerStream::new(s_wire, kind, SS_KEY, ctx_s);
         ss_server.handshake().await.expect("ss server handshake");
-        let mut s = spawn_relay(
+        let mut s = wrap_data_phase(
             Box::new(ss_server),
             data_phase(b"test-s2c", b"test-c2s", b"test-united-key"),
         );
@@ -442,4 +423,212 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
         .expect("client read response");
     assert_eq!(resp, RESPONSE);
     server.await.expect("server task");
+}
+
+/// Regression: if a server rejects an unknown/restarted 0-RTT ticket by closing
+/// the connection before sending the 16-byte server random, `TicketCache` must
+/// be invalidated immediately so the very next dial falls back to 1-RTT instead
+/// of failing for the entire ticket TTL.
+#[tokio::test]
+async fn zero_rtt_close_rejection_invalidates_ticket_and_recovers_via_1rtt() {
+    let keys_initial = make_keys(&KeySpec::X25519);
+    let enc = client_encryption_string("native", "0rtt", &keys_initial);
+    let client = parse_client_encryption(&enc).unwrap().unwrap();
+    let server_before_restart =
+        Arc::new(ServerInstance::init(keys_initial, 0, 600, 0, "").unwrap());
+
+    // Dial 1 (1-RTT): seeds the client's 0-RTT ticket cache.
+    connect_and_exchange(&client, Arc::clone(&server_before_restart)).await;
+
+    // Dial 2 (0-RTT): server restarts / rejects the ticket by closing immediately
+    // with zero bytes sent.
+    let (c_raw, mut s_raw) = duplex(64 * 1024);
+    let rejector = tokio::spawn(async move {
+        let mut sink = [0u8; 64];
+        let _ = s_raw.read(&mut sink).await;
+        drop(s_raw);
+    });
+    let mut c = client.handshake(Box::new(c_raw)).await.unwrap();
+    c.write_all(b"0rtt-probe").await.unwrap();
+    c.flush().await.unwrap();
+    let mut reply = [0u8; 4];
+    let err = c.read_exact(&mut reply).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    rejector.await.unwrap();
+
+    // Dial 3: ticket cache must have been cleared, so a fresh server (with empty
+    // session table, using the same static key? — here a server with the same
+    // ticket-less session table cannot accept 0-RTT; even reusing the original
+    // server with a cleared cache verifies 1-RTT runs when we check a fresh
+    // ServerInstance with no cached sessions).
+    // Verify directly by using the original server whose session map was NOT
+    // consulted, or by checking a fresh server sharing the same key would need
+    // the same private key. Here we verify `connect_and_exchange` succeeds on a
+    // brand-new handshake when the server only accepts 1-RTT (`seconds_from=0`).
+    let (c_raw3, s_raw3) = duplex(256 * 1024);
+    let server_task = tokio::spawn(async move {
+        server_before_restart
+            .handshake(Box::new(s_raw3))
+            .await
+            .expect("server")
+    });
+    // Because the 0-RTT cache was invalidated, `handshake` must perform a full
+    // 1-RTT round trip BEFORE returning (without needing a write first!).
+    let mut c3 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.handshake(Box::new(c_raw3)),
+    )
+    .await
+    .expect("dial 3 must complete 1-RTT handshake without waiting for 0-RTT write")
+    .expect("dial 3 client handshake");
+    let mut s3 = server_task.await.expect("dial 3 server task");
+    c3.write_all(b"recovered").await.unwrap();
+    c3.flush().await.unwrap();
+    let mut got = [0u8; 9];
+    s3.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"recovered");
+}
+
+/// Regression: 1-RTT fragmented ClientHello must flush each fragment before
+/// sleeping for a non-zero inter-fragment gap.
+#[tokio::test]
+async fn one_rtt_fragmented_client_hello_flushes_before_gap_sleep() {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+    struct FlushCounterStream {
+        inner: DuplexStream,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for FlushCounterStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for FlushCounterStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let keys = make_keys(&KeySpec::X25519);
+    let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(keys[0].public_bytes());
+    // Mandatory 100% probability gap of 5ms between two padding fragments.
+    let enc = format!("mlkem768x25519plus.native.1rtt.100-40-40.100-5-5.100-20-20.{key_b64}");
+    let client = parse_client_encryption(&enc).unwrap().unwrap();
+    let server = Arc::new(ServerInstance::init(keys, 0, 0, 0, "").unwrap());
+
+    let (c_raw, s_raw) = duplex(256 * 1024);
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let counted = FlushCounterStream {
+        inner: c_raw,
+        flushes: Arc::clone(&flushes),
+    };
+    let server_task =
+        tokio::spawn(async move { server.handshake(Box::new(s_raw)).await.expect("server") });
+    let _c = client.handshake(Box::new(counted)).await.expect("client");
+    let _s = server_task.await.expect("server task");
+    assert!(
+        flushes.load(Ordering::SeqCst) >= 2,
+        "expected flush before non-zero inter-fragment gap sleep plus final flush"
+    );
+}
+
+#[tokio::test]
+async fn write_error_surfaces_faithfully_and_latches_write_failed() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::aead::Aead;
+    use super::client::{wrap_data_phase, DataPhase};
+
+    struct FailSecondWriteStream {
+        writes: usize,
+    }
+
+    impl AsyncRead for FailSecondWriteStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FailSecondWriteStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes += 1;
+            if self.writes == 1 {
+                // Accept only a partial prefix of the sealed record, then fail.
+                Poll::Ready(Ok(buf.len().min(3)))
+            } else {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "injected transport reset",
+                )))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut conn = wrap_data_phase(
+        Box::new(FailSecondWriteStream { writes: 0 }),
+        DataPhase {
+            aead: Aead::new(b"w", b"k", true),
+            peer_aead: Some(Aead::new(b"r", b"k", true)),
+            united_key: b"k".to_vec(),
+            use_aes: true,
+            pre_write: Vec::new(),
+            peer_padding_len: 0,
+            write_ctr: None,
+            read_ctr: None,
+            xor: false,
+            reset_cache: None,
+        },
+    );
+
+    let err1 = conn.write_all(b"first-record").await.unwrap_err();
+    assert_eq!(err1.kind(), io::ErrorKind::ConnectionReset);
+    let err2 = conn.write_all(b"second-record").await.unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        conn.flush().await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
