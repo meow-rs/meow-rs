@@ -122,7 +122,7 @@ pub(crate) fn elapsed_since(stamp: &meow_common::atomic::AtomicU) -> meow_common
     (crate::monotonic_ms() as meow_common::atomic::Uint).wrapping_sub(last)
 }
 
-#[cfg(any(feature = "listener-socks5", feature = "listener-shadowsocks"))]
+#[cfg(feature = "listener-shadowsocks")]
 pub(crate) fn is_transient_reply_send_error(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
