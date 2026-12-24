@@ -30,7 +30,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -365,6 +365,7 @@ pub struct MuxClient {
     /// Bumped by [`reset`](Self::reset). Compared for equality only, so the
     /// mips32 `u32` wrap is harmless.
     generation: AtomicU,
+    idle_reaper_running: AtomicBool,
 }
 
 impl MuxClient {
@@ -374,7 +375,59 @@ impl MuxClient {
             options,
             sessions: Mutex::new(VecDeque::new()),
             generation: AtomicU::new(0),
+            idle_reaper_running: AtomicBool::new(false),
         })
+    }
+
+    fn prune_sessions_locked(
+        sessions: &mut VecDeque<Arc<MuxSession>>,
+        now: Uint,
+        close_evicted: bool,
+    ) {
+        sessions.retain(|s| {
+            if s.kind.is_unusable() {
+                return false;
+            }
+            // Truncated-domain subtraction matches `UdpSession::idle_for` on 32-bit targets.
+            let idle = now.wrapping_sub(s.last_used_ms.load(Ordering::SeqCst));
+            let keep =
+                s.streams.load(Ordering::SeqCst) > 0 || idle < IDLE_TIMEOUT.as_millis() as Uint;
+            if !keep && close_evicted {
+                s.kind.close();
+            }
+            keep
+        });
+    }
+
+    fn ensure_idle_reaper(self: &Arc<Self>) {
+        if self
+            .idle_reaper_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.idle_reaper_running.store(false, Ordering::SeqCst);
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        handle.spawn(async move {
+            let period = IDLE_TIMEOUT / 2;
+            loop {
+                tokio::time::sleep(period).await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let mut sessions = client.sessions.lock().await;
+                Self::drain_stale(&mut sessions, client.generation());
+                Self::prune_sessions_locked(&mut sessions, now_ms(), true);
+                if sessions.is_empty() {
+                    client.idle_reaper_running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
     }
 
     fn generation(&self) -> Uint {
@@ -633,18 +686,7 @@ impl MuxClient {
         // A reset whose drain lost the lock race is applied here at the
         // latest (issue #695).
         Self::drain_stale(&mut sessions, self.generation());
-        let now = now_ms();
-        sessions.retain(|s| {
-            if s.kind.is_unusable() {
-                return false;
-            }
-            // Truncated-domain comparison (never widen to u64 first): on
-            // mips32 `Uint` is u32 and wraps every ~49.7 days, so a plain
-            // subtraction must use `wrapping_sub`, matching
-            // `UdpSession::idle_for`.
-            let idle = now.wrapping_sub(s.last_used_ms.load(Ordering::SeqCst));
-            s.streams.load(Ordering::SeqCst) > 0 || idle < IDLE_TIMEOUT.as_millis() as Uint
-        });
+        Self::prune_sessions_locked(&mut sessions, now_ms(), false);
         // `brutal.Enabled` pins every stream to the first carrier
         // (sing-mux `Client.offer`'s `sessions[0]` — unconditional, no
         // capacity check): the pool collapses to one physical connection
@@ -744,6 +786,7 @@ impl MuxClient {
                 generation,
             });
             sessions.push_back(Arc::clone(&session));
+            self.ensure_idle_reaper();
             return Ok(session);
         }
         Err(MeowError::Io(io::Error::new(
@@ -1865,5 +1908,26 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(dials.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_arms_and_prunes_expired_zero_stream_sessions() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = mock_mux_client(Arc::clone(&dials)).await;
+        let s = client.open_stream("a.example", 80).await.unwrap();
+        assert!(client.idle_reaper_running.load(Ordering::SeqCst));
+        drop(s);
+
+        let mut sessions = client.sessions.lock().await;
+        assert_eq!(sessions.len(), 1);
+        let sess = Arc::clone(&sessions[0]);
+        let expired = now_ms().wrapping_sub(IDLE_TIMEOUT.as_millis() as Uint + 1000);
+        sess.last_used_ms.store(expired, Ordering::SeqCst);
+        MuxClient::prune_sessions_locked(&mut sessions, now_ms(), true);
+        assert!(
+            sessions.is_empty(),
+            "expired zero-stream session must be evicted"
+        );
+        assert!(sess.kind.is_unusable(), "evicted session must be closed");
     }
 }

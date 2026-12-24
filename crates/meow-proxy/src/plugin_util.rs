@@ -55,10 +55,13 @@ pub(crate) fn sip003_opts(s: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Rejects control/space chars without echoing the raw path (may carry an auth token).
+/// Rejects control/space/`#` chars without echoing the raw path (may carry an auth token).
 #[cfg(any(feature = "ss-v2ray-plugin", feature = "gost-plugin"))]
 pub(crate) fn normalize_ws_path(plugin: &str, value: &str) -> Result<String> {
-    if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
+    if value
+        .chars()
+        .any(|c| c.is_ascii_control() || c == ' ' || c == '#')
+    {
         return Err(MeowError::Config(format!(
             "{plugin}: 'path' contains an invalid character"
         )));
@@ -70,6 +73,30 @@ pub(crate) fn normalize_ws_path(plugin: &str, value: &str) -> Result<String> {
     } else {
         Ok(format!("/{value}"))
     }
+}
+
+/// Extracts the bare TLS SNI host from a WebSocket authority (`host:port` or `[ipv6]:port`).
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "ech-tls-tunnel"
+))]
+pub(crate) fn sni_from_authority(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, after)) = rest.split_once(']') {
+            if after.is_empty() || after.starts_with(':') {
+                return ip;
+            }
+        }
+        return trimmed;
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port.parse::<u16>().is_ok() {
+            return host;
+        }
+    }
+    trimmed
 }
 
 /// Brackets bare IPv6 literals and rejects URI-smuggling bytes (`/`, `?`, `#`, `@`, `\`, control/space).
@@ -310,6 +337,23 @@ mod tests {
         assert!(parse_bool_strict("on", "p", "k").unwrap());
         assert!(parse_bool_strict("bogus", "p", "k").is_err());
         assert!(parse_bool_strict("", "p", "k").is_err());
+    }
+
+    #[cfg(any(
+        feature = "ss-v2ray-plugin",
+        feature = "gost-plugin",
+        feature = "ech-tls-tunnel"
+    ))]
+    #[test]
+    fn sni_from_authority_strips_port_and_brackets() {
+        assert_eq!(
+            sni_from_authority("cdn.example.com:8443"),
+            "cdn.example.com"
+        );
+        assert_eq!(sni_from_authority("cdn.example.com"), "cdn.example.com");
+        assert_eq!(sni_from_authority("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(sni_from_authority("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(sni_from_authority("2001:db8::1"), "2001:db8::1");
     }
 
     #[cfg(any(feature = "gost-plugin", feature = "shadow-tls", feature = "restls"))]

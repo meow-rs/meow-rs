@@ -84,6 +84,8 @@ pub(crate) const MAX_UDP_PAYLOAD: usize = MAX_PAYLOAD;
 /// blocking on a stream queue (which would deadlock writers waiting on
 /// outbound capacity).
 const STREAM_QUEUE: usize = 32;
+/// Abort only the stalled consumer if its queue stays full past this grace window.
+const STREAM_STALL_GRACE: Duration = Duration::from_millis(500);
 
 /// Client keepalive cadence - keeps NAT bindings alive on idle sessions;
 /// servers drop status-4 frames silently on both sides.
@@ -262,15 +264,6 @@ pub(crate) fn decode_meta(meta: &[u8]) -> io::Result<FrameMeta> {
     let session_id = u16::from_be_bytes([meta[0], meta[1]]);
     let status = meta[2];
     let option = meta[3];
-    // End frames never carry a payload: a Data bit here means the peer is
-    // off-spec and a payload length would follow where we expect the next
-    // meta_len - reject instead of desyncing the frame stream.
-    if status == STATUS_END && option & OPTION_DATA != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "mux.cool: End frame with data option",
-        ));
-    }
     let rest = &meta[4..];
     let has_dest = status == STATUS_NEW
         || (status == STATUS_KEEP && !rest.is_empty() && rest[0] == NETWORK_UDP);
@@ -371,9 +364,21 @@ pub(crate) enum Event {
         bytes: Bytes,
         dest: Option<(Dest, u16)>,
     },
+    /// Trailing payload carried on a `STATUS_END | OPTION_DATA` frame; delivered before EOF/Error.
+    DataEnd {
+        bytes: Bytes,
+        dest: Option<(Dest, u16)>,
+        error: Option<io::Error>,
+    },
     /// Server sent End for this stream: deliver a clean EOF.
     Eof,
     Error(io::Error),
+}
+
+#[derive(Clone)]
+struct StreamTx {
+    tx: mpsc::Sender<Event>,
+    aborted: Arc<AtomicBool>,
 }
 
 // --- Session ----------------------------------------------------------------
@@ -400,7 +405,7 @@ const OUTBOUND_QUEUE: usize = 64;
 /// tears the session down: Drop fires the Notify, the driver exits.
 pub(crate) struct MuxCoolSession {
     driver_tx: mpsc::Sender<Bytes>,
-    streams: Arc<Mutex<HashMap<u16, mpsc::Sender<Event>>>>,
+    streams: Arc<Mutex<HashMap<u16, StreamTx>>>,
     next_sid: AtomicU32,
     /// Stops the pool selecting this session after its u16 id space is used,
     /// without aborting existing streams or their keepalive traffic.
@@ -490,7 +495,14 @@ impl MuxCoolSession {
         let sid = self.alloc_sid()?;
         let frame = encode_new_frame(sid, udp, host, port)?;
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-        self.streams.lock().await.insert(sid, tx);
+        let aborted = Arc::new(AtomicBool::new(false));
+        self.streams.lock().await.insert(
+            sid,
+            StreamTx {
+                tx,
+                aborted: Arc::clone(&aborted),
+            },
+        );
         // The guard removes the map entry if this future is cancelled
         // while waiting for outbound capacity — otherwise the id stays
         // consumed and the entry lingers for the session's lifetime.
@@ -508,6 +520,7 @@ impl MuxCoolSession {
             sid,
             session: Arc::clone(self),
             rx,
+            aborted,
             guard: EndGuard::new(sid, Arc::clone(self)),
         })
     }
@@ -579,7 +592,7 @@ impl Drop for MuxCoolSession {
 /// Removes the stream-map entry for `sid` when dropped while armed — the
 /// cancellation-safe counterpart of `open_stream_parts`'s insert-then-send.
 struct StreamMapGuard {
-    streams: Arc<Mutex<HashMap<u16, mpsc::Sender<Event>>>>,
+    streams: Arc<Mutex<HashMap<u16, StreamTx>>>,
     sid: u16,
     armed: bool,
 }
@@ -611,6 +624,7 @@ pub(crate) struct StreamParts {
     pub(crate) sid: u16,
     pub(crate) session: Arc<MuxCoolSession>,
     pub(crate) rx: mpsc::Receiver<Event>,
+    pub(crate) aborted: Arc<AtomicBool>,
     pub(crate) guard: EndGuard,
 }
 
@@ -698,6 +712,7 @@ struct ReadState {
     buf: BytesMut,
     pos: usize,
     sid: u16,
+    status: u8,
     option: u8,
     dest: Option<(Dest, u16)>,
 }
@@ -711,6 +726,7 @@ impl ReadState {
             buf,
             pos: 0,
             sid: 0,
+            status: 0,
             option: 0,
             dest: None,
         }
@@ -748,22 +764,19 @@ async fn read_into(conn: &mut (impl AsyncRead + Unpin), state: &mut ReadState) -
 /// so a consumer stalled mid-write cannot deadlock writers sharing the
 /// session.
 struct Parked {
+    sid: u16,
     tx: mpsc::Sender<Event>,
     event: Event,
 }
 
-/// Try to hand one event to a stream without blocking: on a full queue the
-/// frame parks, on a closed channel (stream gone) it is moot.
-fn deliver_now(tx: Option<mpsc::Sender<Event>>, event: Event) -> Option<Parked> {
+fn deliver_now(sid: u16, tx: Option<mpsc::Sender<Event>>, event: Event) -> Option<Parked> {
     let tx = tx?;
     match tx.try_send(event) {
-        Err(mpsc::error::TrySendError::Full(event)) => Some(Parked { tx, event }),
+        Err(mpsc::error::TrySendError::Full(event)) => Some(Parked { sid, tx, event }),
         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
     }
 }
 
-/// Retry a parked delivery: succeeds the moment the consumer drained its
-/// queue, or the channel closed because the consumer dropped the stream.
 fn retry_parked(parked: &mut Option<Parked>) {
     if let Some(mut p) = parked.take() {
         match p.tx.try_send(p.event) {
@@ -776,13 +789,10 @@ fn retry_parked(parked: &mut Option<Parked>) {
     }
 }
 
-/// Advance the read state machine by one phase: the phase changes only on
-/// completion, so cancellation mid-phase is safe.  Returns Some(frame) when
-/// the frame could not be delivered (full stream queue) and must park.
 async fn read_step(
     conn: &mut (impl AsyncRead + Unpin),
     state: &mut ReadState,
-    streams: &Arc<Mutex<HashMap<u16, mpsc::Sender<Event>>>>,
+    streams: &Arc<Mutex<HashMap<u16, StreamTx>>>,
 ) -> io::Result<Option<Parked>> {
     match state.phase {
         ReadPhase::MetaLen => {
@@ -803,6 +813,7 @@ async fn read_step(
             read_into(conn, state).await?;
             let frame = decode_meta(&state.buf)?;
             state.sid = frame.session_id;
+            state.status = frame.status;
             state.option = frame.option;
             state.dest = frame.dest;
             match frame.status {
@@ -811,15 +822,17 @@ async fn read_step(
                     io::ErrorKind::InvalidData,
                     "mux.cool: server-initiated stream",
                 )),
+                STATUS_KEEPALIVE | STATUS_END | STATUS_KEEP if state.option & OPTION_DATA != 0 => {
+                    state.buf.resize(2, 0);
+                    state.pos = 0;
+                    state.phase = ReadPhase::DataLen;
+                    Ok(None)
+                }
                 STATUS_KEEPALIVE => {
                     state.reset_header();
                     Ok(None)
                 }
                 STATUS_END => {
-                    // Remove the entry before delivering the terminal
-                    // event: even when the event parks (queue full) no
-                    // stale sender survives in the map, and the parked
-                    // retry owns its own tx clone.
                     let event = if state.option & OPTION_ERROR != 0 {
                         Event::Error(io::Error::other(
                             "mux.cool: remote stream closed with error",
@@ -829,24 +842,19 @@ async fn read_step(
                     };
                     let tx = {
                         let mut map = streams.lock().await;
-                        map.remove(&state.sid)
+                        map.remove(&state.sid).map(|e| e.tx)
                     };
                     state.reset_header();
-                    Ok(deliver_now(tx, event))
-                }
-                STATUS_KEEP if state.option & OPTION_DATA != 0 => {
-                    state.buf.resize(2, 0);
-                    state.pos = 0;
-                    state.phase = ReadPhase::DataLen;
-                    Ok(None)
+                    Ok(deliver_now(state.sid, tx, event))
                 }
                 STATUS_KEEP => {
                     let park = if state.option & OPTION_ERROR != 0 {
                         let tx = {
                             let map = streams.lock().await;
-                            map.get(&state.sid).cloned()
+                            map.get(&state.sid).map(|e| e.tx.clone())
                         };
                         deliver_now(
+                            state.sid,
                             tx,
                             Event::Error(io::Error::other("mux.cool: remote stream error")),
                         )
@@ -872,16 +880,37 @@ async fn read_step(
         }
         ReadPhase::Data => {
             read_into(conn, state).await?;
-            // Acquire the map entry before consuming persistent frame state.
-            // If select! cancels while this lock is pending, the payload and
-            // phase remain intact and the next read_step retries delivery.
+            if state.status == STATUS_KEEPALIVE {
+                state.reset_header();
+                return Ok(None);
+            }
+            if state.status == STATUS_END {
+                let tx = {
+                    let mut map = streams.lock().await;
+                    map.remove(&state.sid).map(|e| e.tx)
+                };
+                let bytes = std::mem::take(&mut state.buf).freeze();
+                let err = (state.option & OPTION_ERROR != 0)
+                    .then(|| io::Error::other("mux.cool: remote stream closed with error"));
+                let event = if bytes.is_empty() {
+                    match err {
+                        Some(e) => Event::Error(e),
+                        None => Event::Eof,
+                    }
+                } else {
+                    Event::DataEnd {
+                        bytes,
+                        dest: std::mem::take(&mut state.dest),
+                        error: err,
+                    }
+                };
+                state.reset_header();
+                return Ok(deliver_now(state.sid, tx, event));
+            }
             let tx = {
                 let map = streams.lock().await;
-                map.get(&state.sid).cloned()
+                map.get(&state.sid).map(|e| e.tx.clone())
             };
-            // Read the payload before delivering an error: an Error|Data
-            // frame still carries data_len + payload, and skipping it would
-            // desync the frame stream.
             let event = if state.option & OPTION_ERROR != 0 {
                 Some(Event::Error(io::Error::other(
                     "mux.cool: remote stream error",
@@ -899,7 +928,7 @@ async fn read_step(
             };
             state.reset_header();
             match event {
-                Some(event) => Ok(deliver_now(tx, event)),
+                Some(event) => Ok(deliver_now(state.sid, tx, event)),
                 None => Ok(None),
             }
         }
@@ -971,7 +1000,7 @@ async fn read_u16(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<u16> {
 async fn driver_loop(
     conn: Box<dyn ProxyConn>,
     mut out_rx: mpsc::Receiver<Bytes>,
-    streams: Arc<Mutex<HashMap<u16, mpsc::Sender<Event>>>>,
+    streams: Arc<Mutex<HashMap<u16, StreamTx>>>,
     closed: Arc<AtomicBool>,
     done: Arc<Notify>,
     space: Arc<Notify>,
@@ -979,30 +1008,41 @@ async fn driver_loop(
     let (mut reader, mut writer) = tokio::io::split(conn);
     let mut state = ReadState::fresh();
     let mut write_state = WriteState::new();
-    // A parked inbound frame pauses the read side (flow control) while
-    // outbound frames keep flowing: the driver never blocks on a stream
-    // queue, so a consumer waiting for outbound capacity can always make
-    // progress and eventually drain its own inbound queue.
     let mut parked: Option<Parked> = None;
+    let mut stall_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     let result: io::Result<()> = async {
         loop {
-            // Armed before the retry so a drain in the gap between them is
-            // not lost: notify_one stores a permit when no waiter is
-            // registered yet, and this future consumes it.
             let space_fut = space.notified();
             retry_parked(&mut parked);
+            if parked.is_none() {
+                stall_deadline = None;
+            }
             tokio::select! {
                 _ = done.notified() => {
                     return Err(io::Error::other("mux.cool session closed"));
                 }
                 result = write_step(&mut writer, &mut out_rx, &mut write_state) => result?,
-                // A consumer drained a stream queue (or dropped a stream):
-                // wake so the retry above re-runs promptly.
                 _ = space_fut, if parked.is_some() => {}
+                // Abort only the stalled stream after grace so sibling streams keep flowing.
+                _ = async {
+                    if let Some(deadline) = stall_deadline.as_mut() {
+                        deadline.as_mut().await;
+                    }
+                }, if parked.is_some() => {
+                    if let Some(p) = parked.take() {
+                        let removed = streams.lock().await.remove(&p.sid);
+                        if let Some(entry) = removed {
+                            entry.aborted.store(true, Ordering::SeqCst);
+                        }
+                        write_state.buf.extend_from_slice(&encode_end_frame(p.sid, true));
+                    }
+                    stall_deadline = None;
+                }
                 step = read_step(&mut reader, &mut state, &streams), if parked.is_none() => {
                     if let Some(p) = step? {
                         parked = Some(p);
+                        stall_deadline = Some(Box::pin(tokio::time::sleep(STREAM_STALL_GRACE)));
                     }
                 }
             }
@@ -1010,18 +1050,13 @@ async fn driver_loop(
     }
     .await;
 
-    // Mark the abort before delivery: consumers observing a closed channel
-    // must see aborted() == true so they surface an error, not a clean EOF.
     closed.store(true, Ordering::SeqCst);
     if let Err(e) = &result {
         tracing::debug!("mux.cool driver exit: {e}");
-        // Push the failure to every live stream, then clear the map —
-        // dropping every sender closes the channels, so consumers parked on
-        // a full queue observe the abort instead of hanging forever (the
-        // session itself keeps the map alive).
         let mut map = streams.lock().await;
-        for tx in map.values() {
-            let _ = tx.try_send(Event::Error(io::Error::new(
+        for entry in map.values() {
+            entry.aborted.store(true, Ordering::SeqCst);
+            let _ = entry.tx.try_send(Event::Error(io::Error::new(
                 e.kind(),
                 format!("mux.cool session aborted: {e}"),
             )));
@@ -1059,6 +1094,7 @@ pub(crate) struct Stream {
     pub(crate) parts: StreamParts,
     poll_sender: PollSender<Bytes>,
     pending: Option<(Bytes, usize)>,
+    end_after_pending: Option<Option<io::Error>>,
     eof: bool,
     /// End frame waiting for outbound channel capacity (shutdown is poll
     /// based; the frame survives Pending instead of being rebuilt).
@@ -1077,6 +1113,7 @@ impl Stream {
             parts,
             poll_sender,
             pending: None,
+            end_after_pending: None,
             eof: false,
             shutdown_frame: None,
             wake,
@@ -1091,9 +1128,6 @@ impl AsyncRead for Stream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // A zero-capacity buffer yields Ready(Ok(())) per the tokio
-        // AsyncRead docs (a Pending here would leave `read(&mut [])`
-        // parked forever).
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -1110,13 +1144,16 @@ impl AsyncRead for Stream {
             }
             return Poll::Ready(Ok(()));
         }
+        if let Some(end) = this.end_after_pending.take() {
+            this.eof = true;
+            return match end {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Ready(Ok(())),
+            };
+        }
         loop {
             match this.parts.rx.poll_recv(cx) {
                 Poll::Ready(Some(event)) => {
-                    // The channel slot just freed: wake a driver parked on
-                    // this stream's full queue (notify_one keeps a permit
-                    // when no waiter is registered yet, so the wake is
-                    // never lost).
                     this.parts.session.space.notify_one();
                     match event {
                         Event::Data { bytes, .. } => {
@@ -1128,6 +1165,22 @@ impl AsyncRead for Stream {
                             if n < bytes.len() {
                                 this.pending = Some((bytes, n));
                             }
+                            return Poll::Ready(Ok(()));
+                        }
+                        Event::DataEnd { bytes, error, .. } => {
+                            if bytes.is_empty() {
+                                this.eof = true;
+                                return match error {
+                                    Some(e) => Poll::Ready(Err(e)),
+                                    None => Poll::Ready(Ok(())),
+                                };
+                            }
+                            let n = bytes.len().min(buf.remaining());
+                            buf.put_slice(&bytes[..n]);
+                            if n < bytes.len() {
+                                this.pending = Some((bytes, n));
+                            }
+                            this.end_after_pending = Some(error);
                             return Poll::Ready(Ok(()));
                         }
                         Event::Eof => {
@@ -1142,6 +1195,9 @@ impl AsyncRead for Stream {
                     this.eof = true;
                     if this.parts.session.aborted() {
                         return Poll::Ready(Err(io::Error::other("mux.cool session closed")));
+                    }
+                    if this.parts.aborted.load(Ordering::SeqCst) {
+                        return Poll::Ready(Err(io::Error::other("mux.cool stream stalled")));
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -1262,7 +1318,7 @@ impl AsyncWrite for Stream {
 pub(crate) struct PacketConn {
     sid: u16,
     session: Arc<MuxCoolSession>,
-    rx: Mutex<mpsc::Receiver<Event>>,
+    rx: Mutex<(mpsc::Receiver<Event>, Option<Option<io::Error>>)>,
     /// Held purely for its Drop (sends the End frame); never read.
     #[allow(dead_code, reason = "EndGuard acts through Drop, not reads")]
     guard: EndGuard,
@@ -1286,13 +1342,14 @@ impl PacketConn {
             sid,
             session,
             rx,
+            aborted: _,
             guard,
         } = parts;
         let wake = SpaceWake(Arc::clone(&session.space));
         Self {
             sid,
             session,
-            rx: Mutex::new(rx),
+            rx: Mutex::new((rx, None)),
             guard,
             wake,
             bound,
@@ -1328,12 +1385,15 @@ impl ProxyPacketConn for PacketConn {
         false
     }
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        let mut rx = self.rx.lock().await;
+        let mut guard = self.rx.lock().await;
+        if let Some(end) = guard.1.take() {
+            return Err(MeowError::Io(end.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "mux.cool: UDP stream closed")
+            })));
+        }
         loop {
-            match rx.recv().await {
+            match guard.0.recv().await {
                 Some(event) => {
-                    // The channel slot just freed: wake a driver parked on
-                    // this flow's full queue.
                     self.session.space.notify_one();
                     match event {
                         Event::Data { bytes, dest } => {
@@ -1341,12 +1401,28 @@ impl ProxyPacketConn for PacketConn {
                                 continue;
                             }
                             if bytes.len() > buf.len() {
-                                // The datagram is already fully consumed
-                                // (the channel carries whole reassembled
-                                // datagrams; this one drops with the
-                                // error), so the conn stays usable — the
-                                // matchable variant lets the caller drop
-                                // just this packet.
+                                return Err(MeowError::UdpPacketTooLarge {
+                                    packet_len: bytes.len(),
+                                    buffer_len: buf.len(),
+                                });
+                            }
+                            buf[..bytes.len()].copy_from_slice(&bytes);
+                            let src = dest.map_or(self.bound, |(dest, port)| {
+                                dest_to_socket(&dest, port, self.bound)
+                            });
+                            return Ok((bytes.len(), src));
+                        }
+                        Event::DataEnd { bytes, dest, error } => {
+                            if bytes.is_empty() {
+                                return Err(MeowError::Io(error.unwrap_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "mux.cool: UDP stream closed",
+                                    )
+                                })));
+                            }
+                            guard.1 = Some(error);
+                            if bytes.len() > buf.len() {
                                 return Err(MeowError::UdpPacketTooLarge {
                                     packet_len: bytes.len(),
                                     buffer_len: buf.len(),
@@ -1744,11 +1820,91 @@ mod tests {
     }
 
     #[test]
-    fn decode_meta_rejects_end_frame_with_data_option() {
-        // End frames never carry payloads: a Data bit would leave an
-        // unconsumed length field desyncing the frame stream.
+    fn decode_meta_accepts_end_frame_with_data_option() {
         let meta = [0x00, 0x01, STATUS_END, OPTION_DATA];
-        assert!(decode_meta(&meta).is_err());
+        let parsed = decode_meta(&meta).unwrap();
+        assert_eq!(parsed.session_id, 1);
+        assert_eq!(parsed.status, STATUS_END);
+        assert_eq!(parsed.option, OPTION_DATA);
+    }
+
+    #[tokio::test]
+    async fn keepalive_and_end_with_data_preserve_framing_and_deliver_payload() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let session = MuxCoolSession::client(Box::new(TestConn(client_io)))
+            .await
+            .unwrap();
+        let mut s1 = session.open_stream("a.example", 80, false).await.unwrap();
+        let mut s2 = session.open_stream("b.example", 80, false).await.unwrap();
+        let sid1 = s1.parts.sid;
+        let sid2 = s2.parts.sid;
+
+        // Server sends KeepAlive|Data (padding payload), then End|Data for s1, then Keep|Data for s2.
+        let mut wire = BytesMut::new();
+        // KeepAlive + OPTION_DATA with 4-byte payload
+        wire.put_u16(4);
+        wire.put_u16(0);
+        wire.put_u8(STATUS_KEEPALIVE);
+        wire.put_u8(OPTION_DATA);
+        wire.put_u16(4);
+        wire.put_slice(b"junk");
+        // End + OPTION_DATA for s1 with "last!"
+        wire.put_u16(4);
+        wire.put_u16(sid1);
+        wire.put_u8(STATUS_END);
+        wire.put_u8(OPTION_DATA);
+        wire.put_u16(5);
+        wire.put_slice(b"last!");
+        // Normal Keep + OPTION_DATA for s2 with "ok"
+        wire.extend_from_slice(&encode_data_frame(sid2, b"ok", None).unwrap());
+        server_io.write_all(&wire).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut got1 = Vec::new();
+        s1.read_to_end(&mut got1).await.unwrap();
+        assert_eq!(got1, b"last!");
+
+        let mut got2 = [0u8; 2];
+        s2.read_exact(&mut got2).await.unwrap();
+        assert_eq!(&got2, b"ok");
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_is_evicted_after_grace_without_blocking_sibling() {
+        let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
+        let session = MuxCoolSession::client(Box::new(TestConn(client_io)))
+            .await
+            .unwrap();
+        let _stalled = session
+            .open_stream("slow.example", 80, false)
+            .await
+            .unwrap();
+        let mut healthy = session
+            .open_stream("fast.example", 80, false)
+            .await
+            .unwrap();
+        let slow_sid = _stalled.parts.sid;
+        let fast_sid = healthy.parts.sid;
+
+        // Overfill slow stream's queue (> STREAM_QUEUE frames) then send data for healthy stream.
+        for _ in 0..(STREAM_QUEUE + 4) {
+            server_io
+                .write_all(&encode_data_frame(slow_sid, b"x", None).unwrap())
+                .await
+                .unwrap();
+        }
+        server_io
+            .write_all(&encode_data_frame(fast_sid, b"alive", None).unwrap())
+            .await
+            .unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(3), healthy.read_exact(&mut buf))
+            .await
+            .expect("sibling stream must unblock once stalled stream hits grace")
+            .unwrap();
+        assert_eq!(&buf, b"alive");
     }
 
     /// The hot UDP path encodes destinations from raw IP octets; it must
@@ -2251,9 +2407,10 @@ mod tests {
             bytes: Bytes::copy_from_slice(&[b; 8]),
             dest: None,
         };
-        assert!(deliver_now(Some(tx.clone()), data(1)).is_none());
-        assert!(deliver_now(Some(tx.clone()), data(2)).is_none());
-        let mut parked = Some(deliver_now(Some(tx.clone()), data(3)).expect("third frame parks"));
+        assert!(deliver_now(1, Some(tx.clone()), data(1)).is_none());
+        assert!(deliver_now(1, Some(tx.clone()), data(2)).is_none());
+        let mut parked =
+            Some(deliver_now(1, Some(tx.clone()), data(3)).expect("third frame parks"));
         retry_parked(&mut parked);
         assert!(
             parked.is_some(),
@@ -2280,7 +2437,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(Event::Eof).unwrap();
         let mut parked = Some(
-            deliver_now(Some(tx), Event::Error(io::Error::other("x")))
+            deliver_now(1, Some(tx), Event::Error(io::Error::other("x")))
                 .expect("frame on a full queue parks"),
         );
         drop(rx);
@@ -2301,7 +2458,13 @@ mod tests {
 
         let streams = Arc::new(Mutex::new(HashMap::new()));
         let (tx, mut rx) = mpsc::channel(1);
-        streams.lock().await.insert(1, tx);
+        streams.lock().await.insert(
+            1,
+            StreamTx {
+                tx,
+                aborted: Arc::new(AtomicBool::new(false)),
+            },
+        );
         let mut state = ReadState::fresh();
         read_step(&mut client_io, &mut state, &streams)
             .await
@@ -2343,7 +2506,13 @@ mod tests {
 
         let streams = Arc::new(Mutex::new(HashMap::new()));
         let (tx, mut rx) = mpsc::channel(1);
-        streams.lock().await.insert(1, tx);
+        streams.lock().await.insert(
+            1,
+            StreamTx {
+                tx,
+                aborted: Arc::new(AtomicBool::new(false)),
+            },
+        );
         let mut state = ReadState::fresh();
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),

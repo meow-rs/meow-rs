@@ -470,6 +470,8 @@ struct ConnectedState {
     /// is re-observed on the next flush drive, keeping the read side
     /// terminal instead of silently clean.
     pending_read_flush_error: Option<io::Error>,
+    /// Local write half closed via `poll_shutdown` without emitting RFC 6455 Close (half-close safe).
+    write_closed: bool,
 }
 
 enum WsInner {
@@ -493,6 +495,7 @@ impl WsStream {
                 flush_pending: false,
                 parked_write_waker: None,
                 pending_read_flush_error: None,
+                write_closed: false,
             })),
         }
     }
@@ -598,6 +601,7 @@ fn poll_upgrade(inner: &mut WsInner, cx: &mut Context<'_>) -> Poll<io::Result<()
                 flush_pending: false,
                 parked_write_waker: None,
                 pending_read_flush_error: None,
+                write_closed: false,
             }));
             Poll::Ready(Ok(()))
         }
@@ -898,6 +902,12 @@ impl AsyncWrite for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
+                    if state.write_closed {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "ws: write after shutdown",
+                        )));
+                    }
                     // Drain the previously accepted frame before queuing
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
@@ -986,14 +996,13 @@ impl AsyncWrite for WsStream {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {}
                 },
-                WsInner::Connected(state) => match Pin::new(&mut state.ws).poll_close(cx) {
+                WsInner::Connected(state) => match poll_write_side_flush(state, cx) {
                     Poll::Ready(Ok(())) => {
-                        state.flush_pending = false;
+                        state.write_closed = true;
                         return Poll::Ready(Ok(()));
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {
-                        state.flush_pending = true;
                         park_write_waker(state, cx);
                         return Poll::Pending;
                     }
@@ -2093,6 +2102,46 @@ mod io_preserve_tests {
         let io = tung_to_io(tokio_tungstenite::tungstenite::Error::ConnectionClosed);
         assert_eq!(io.raw_os_error(), None);
         assert_eq!(io.kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn ws_poll_shutdown_flushes_without_close_frame_and_preserves_inbound_reply() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            assert_eq!(first, Message::Binary(Bytes::from_static(b"req")));
+            // Peer must NOT receive a Close frame on client half-close; send reply after brief delay.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ws.send(Message::Binary(Bytes::from_static(b"reply")))
+                .await
+                .unwrap();
+            ws.close(None).await.unwrap();
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let layer = WsLayer::new(WsConfig {
+            path: "/".into(),
+            host_header: Some("example.com".into()),
+            ..WsConfig::default()
+        })
+        .unwrap();
+        let mut stream = layer.connect(Box::new(tcp)).await.unwrap();
+        stream.write_all(b"req").await.unwrap();
+        stream.shutdown().await.unwrap();
+        // Post-shutdown writes must fail with BrokenPipe.
+        let err = stream.write(b"late").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        // In-flight reply must still arrive cleanly.
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"reply");
+        server.await.unwrap();
     }
 
     #[test]

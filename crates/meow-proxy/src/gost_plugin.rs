@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,7 +14,7 @@ use tracing::{debug, warn};
 
 use crate::plugin_util::{
     format_ws_authority, load_pem_or_path, normalize_ws_path, parse_bool_strict, parse_cert_pin,
-    pem_source, read_cert_file, sip003_opts,
+    pem_source, read_cert_file, sip003_opts, sni_from_authority,
 };
 use crate::transport_to_proxy_err;
 
@@ -194,6 +195,12 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
         }
     }
 
+    if cfg.cert_pin.is_some() && !cfg.tls {
+        return Err(MeowError::Config(format!(
+            "{PLUGIN}: 'fingerprint' requires tls=true"
+        )));
+    }
+
     if ech_enable {
         if !cfg.tls {
             return Err(MeowError::Config(format!(
@@ -237,7 +244,15 @@ struct ReloadableTlsInner {
     tls_config: TlsConfig,
     source: Option<ClientCertSource>,
     reload_lock: parking_lot::Mutex<()>,
+    stat_in_flight: AtomicBool,
     state: parking_lot::Mutex<TlsReloadState>,
+}
+
+struct StatInFlightGuard<'a>(&'a AtomicBool);
+impl Drop for StatInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct TlsReloadState {
@@ -304,8 +319,21 @@ impl ReloadableTlsLayer {
                 return Arc::clone(&st.layer);
             }
         }
+        if self
+            .inner
+            .stat_in_flight
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Arc::clone(&self.inner.state.lock().layer);
+        }
         let inner = Arc::clone(&self.inner);
-        match tokio::task::spawn_blocking(move || inner.current()).await {
+        match tokio::task::spawn_blocking(move || {
+            let _guard = StatInFlightGuard(&inner.stat_in_flight);
+            inner.current()
+        })
+        .await
+        {
             Ok(layer) => layer,
             Err(_) => Arc::clone(&self.inner.state.lock().layer),
         }
@@ -351,9 +379,8 @@ impl ReloadableTlsInner {
                         "{PLUGIN}: cert reload missing, non-regular, escaped, or unreadable \
                          — keeping last pair"
                     );
+                    // Only bump `last_stat` so transient read failures recover after cooldown.
                     let mut st = self.state.lock();
-                    st.cert_stamp = cert_obs;
-                    st.key_stamp = key_obs;
                     st.last_stat = Some(Instant::now());
                     return Arc::clone(&st.layer);
                 }
@@ -369,8 +396,6 @@ impl ReloadableTlsInner {
                          — keeping last pair"
                     );
                     let mut st = self.state.lock();
-                    st.cert_stamp = cert_obs;
-                    st.key_stamp = key_obs;
                     st.last_stat = Some(Instant::now());
                     return Arc::clone(&st.layer);
                 }
@@ -413,15 +438,14 @@ pub fn build_tls_layer(
     if !cfg.tls {
         return Ok(None);
     }
-    let sni = cfg
+    let raw_sni = cfg
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v)
+        .map(|(_, v)| v.as_str())
         .filter(|h| !h.is_empty())
-        .cloned()
-        .unwrap_or_else(|| cfg.host.clone());
-    let mut tls_config = TlsConfig::new(sni);
+        .unwrap_or(cfg.host.as_str());
+    let mut tls_config = TlsConfig::new(sni_from_authority(raw_sni).to_string());
     tls_config.alpn = vec!["http/1.1".to_string()];
     tls_config.skip_cert_verify = cfg.skip_cert_verify;
     tls_config.verify_name = cfg.name_cert_verify.clone();
@@ -437,6 +461,7 @@ pub fn build_tls_layer(
             tls_config,
             source: cfg.client_cert_source.clone(),
             reload_lock: parking_lot::Mutex::new(()),
+            stat_in_flight: AtomicBool::new(false),
             state: parking_lot::Mutex::new(TlsReloadState {
                 layer: Arc::new(layer),
                 cert: cfg.client_cert.clone().unwrap_or(ClientCert {
@@ -537,10 +562,13 @@ pub async fn handshake_over(
     if !cfg.mux {
         return Ok(stream);
     }
+    // Match upstream `xtaci/smux.DefaultConfig()` keepalive (10s interval / 30s timeout).
     let session = std::sync::Arc::new(
-        crate::mux::smux::Session::client_with_stream_buffer(
+        crate::mux::smux::Session::client_with_keepalive(
             stream,
             crate::mux::smux::MAX_RECEIVE_BUFFER,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
         )
         .map_err(MeowError::Io)?,
     );
@@ -589,6 +617,17 @@ mod tests {
                     }
                     Err(_) => false,
                 },
+            },
+            Case {
+                name: "fingerprint_without_tls_errors",
+                input: "mode=websocket;mux=false;\
+                        fingerprint=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                check: |r| r.is_err(),
+            },
+            Case {
+                name: "path_with_hash_errors",
+                input: "mode=websocket;mux=false;path=/ws#frag",
+                check: |r| r.is_err(),
             },
             Case {
                 name: "fingerprint_utls_name_errors",
@@ -1077,6 +1116,13 @@ mod tests {
         assert!(
             Arc::ptr_eq(&l3, &l4),
             "a missing file keeps the last-good layer"
+        );
+        // Transient removal must not lock onto a missing stamp: restoring valid files must reload.
+        write_pair("three.example", "\n\n");
+        let l5 = holder.current();
+        assert!(
+            !Arc::ptr_eq(&l4, &l5),
+            "restoring cert/key after a transient read failure must reload"
         );
     }
 

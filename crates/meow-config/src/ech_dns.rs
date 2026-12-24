@@ -23,32 +23,34 @@
 //!
 //! upstream: `component/ech/dns.go::QueryECHConfigList`
 use base64::Engine;
+use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::svcb::SvcParamValue;
-use hickory_proto::rr::{RData, RecordType};
+use hickory_proto::rr::{Name, RData, RecordType};
 use meow_dns::DnsClient;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "dns-encrypted")]
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Public DoH fallback used when no system nameserver answers an HTTPS RR
-/// query. Many ISP/captive recursive resolvers refuse or strip RR type 65;
-/// Cloudflare's resolver serves it reliably.
 #[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_HOST: &str = "cloudflare-dns.com";
 #[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_PATH: &str = "/dns-query";
-/// Bootstrap A records for `cloudflare-dns.com`. Hard-coded so the DoH client
-/// has somewhere to send the first packet without bootstrapping its own
-/// resolver. If both fail, ECH lookup silently falls back to plain TLS.
 #[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_IPS: &[IpAddr] = &[
     IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
 ];
+#[cfg(feature = "dns-encrypted")]
+const DOH_TIMEOUT: Duration = Duration::from_millis(2500);
+const UDP_TIMEOUT: Duration = Duration::from_secs(5);
+const PRERESOLVE_CONCURRENCY: usize = 8;
+const PRERESOLVE_DEADLINE: Duration = Duration::from_secs(15);
+const MAX_CNAME_HOPS: usize = 8;
 
 /// Test-only counter of [`fetch_ech_from_dns`] calls — the tripwire that
 /// proves the config-mutation lane's candidate load performs no DNS I/O
@@ -77,20 +79,8 @@ async fn system_nameservers() -> Vec<SocketAddr> {
 pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ECH_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nameservers = system_nameservers().await;
-    #[allow(
-        unused_mut,
-        reason = "mutated when `dns-encrypted` appends DoH fallbacks"
-    )]
-    let mut clients: Vec<Arc<DnsClient>> = nameservers
-        .iter()
-        .map(|addr| Arc::new(DnsClient::udp(*addr).with_timeout(Duration::from_secs(5))))
-        .collect();
-
-    // DoH fallback: many recursive resolvers refuse/strip HTTPS RR (type 65),
-    // so layer a public DoH endpoint after the system-NS attempts. Without
-    // this, ECH bootstrap silently falls back to plain TLS on restrictive
-    // networks.
+    let mut clients: Vec<Arc<DnsClient>> = Vec::new();
+    // Prefer encrypted DoH over plaintext UDP so an on-path MITM cannot poison ECH keys.
     #[cfg(feature = "dns-encrypted")]
     for ip in DOH_FALLBACK_IPS {
         clients.push(Arc::new(
@@ -99,19 +89,53 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
                 DOH_FALLBACK_HOST,
                 DOH_FALLBACK_PATH,
             )
-            .with_timeout(Duration::from_secs(5)),
+            .with_timeout(DOH_TIMEOUT),
         ));
+    }
+    for addr in system_nameservers().await {
+        clients.push(Arc::new(DnsClient::udp(addr).with_timeout(UDP_TIMEOUT)));
     }
 
     fetch_ech_from_clients(name, &clients).await
 }
 
-fn extract_ech_config_list(msg: &hickory_proto::op::Message) -> Option<Vec<u8>> {
+fn normalize_dns_name(raw: &str) -> Option<Name> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Name::from_str(&format!("{trimmed}."))
+        .ok()
+        .map(|n| n.to_lowercase())
+}
+
+fn extract_ech_config_list(msg: &hickory_proto::op::Message, query_name: &str) -> Option<Vec<u8>> {
+    if msg.metadata.response_code != ResponseCode::NoError {
+        return None;
+    }
+    let mut target = normalize_dns_name(query_name)?;
+    for _ in 0..MAX_CNAME_HOPS {
+        let next = msg.answers.iter().find_map(|r| match &r.data {
+            RData::CNAME(c) if r.name.to_lowercase() == target => Some(c.0.to_lowercase()),
+            _ => None,
+        });
+        match next {
+            Some(alias) if alias != target => target = alias,
+            _ => break,
+        }
+    }
     for record in &msg.answers {
+        if record.name.to_lowercase() != target {
+            continue;
+        }
         let svcb = match &record.data {
             RData::HTTPS(https) => &https.0,
             _ => continue,
         };
+        // RFC 9460 §2.4.2: priority 0 is AliasMode and must not supply ECH keys.
+        if svcb.svc_priority == 0 {
+            continue;
+        }
         for (_, value) in &svcb.svc_params {
             if let SvcParamValue::EchConfigList(list) = value {
                 if !list.0.is_empty() {
@@ -130,10 +154,7 @@ async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Resul
         match c.query(name, RecordType::HTTPS).await {
             Ok(msg) => {
                 saw_response = true;
-                // Keep advancing through remaining resolvers / DoH fallbacks
-                // when an earlier resolver stripped or refused HTTPS RR (e.g.
-                // empty NOERROR / REFUSED / NOTIMP).
-                if let Some(ech) = extract_ech_config_list(&msg) {
+                if let Some(ech) = extract_ech_config_list(&msg, name) {
                     return Ok(ech);
                 }
             }
@@ -146,7 +167,7 @@ async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Resul
         ))
     } else {
         #[cfg(feature = "dns-encrypted")]
-        let scope = format!("system + DoH {DOH_FALLBACK_HOST}");
+        let scope = format!("DoH {DOH_FALLBACK_HOST} + system");
         #[cfg(not(feature = "dns-encrypted"))]
         let scope = "system";
         Err(format!(
@@ -156,25 +177,135 @@ async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Resul
     }
 }
 
-/// Walk a slice of proxy YAML maps and pre-resolve any DNS-sourced ECH
-/// configs in-place. Proxies with `ech-opts: { enable: true }` and no
-/// inline `config:` get a HTTPS-record lookup (using `query-server-name`
-/// if present, else `server`); on success, the base64 of the wire-format
-/// `ECHConfigList` is written into `ech-opts.config`.
-///
-/// Failures are logged at warn level and leave the map unchanged. The
-/// node still loads, but `enable: true` stays required: the dial fails
-/// until an `ECHConfigList` is available instead of sending the real SNI.
-///
-/// `strict` (top-level `strict: true`, issue #533): `enable: true` with no
-/// `config:`, no `query-server-name:`, and no `server:` to query is a
-/// config *defect* (ECH can never engage) and returns `Err` — DNS lookup
-/// failures stay lenient in both modes since they are transient.
-///
-/// The defect check alone (no network I/O) is [`check_ech_defects`] —
-/// runtime mutation paths already holding the config-mutation lane call
-/// that instead of this function so no DNS lookup serializes other
-/// commits (issue #533 review).
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_non_ech_proxy_type(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "dns"
+            | "direct"
+            | "reject"
+            | "reject-drop"
+            | "pass"
+            | "compatible"
+            | "wireguard"
+            | "snell"
+            | "masque"
+            | "rematch"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum EchTargetKind {
+    TopLevel,
+    SsPlugin { sync_ech_config_key: bool },
+}
+
+enum EchLookupPlan {
+    None,
+    MissingQuerySource,
+    Resolve {
+        query_name: String,
+        kind: EchTargetKind,
+    },
+}
+
+fn inspect_proxy_ech(proxy: &HashMap<String, Value>) -> EchLookupPlan {
+    if proxy.contains_key("reality-opts") {
+        return EchLookupPlan::None;
+    }
+    let kind = non_empty_str(proxy.get("type"));
+    if let Some(k) = kind {
+        if is_non_ech_proxy_type(k) {
+            return EchLookupPlan::None;
+        }
+        if k.eq_ignore_ascii_case("ss") {
+            return inspect_ss_plugin_ech(proxy);
+        }
+    }
+    let Some(ech_map) = proxy.get("ech-opts").and_then(Value::as_object) else {
+        return EchLookupPlan::None;
+    };
+    let enabled = ech_map
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled || non_empty_str(ech_map.get("config")).is_some() {
+        return EchLookupPlan::None;
+    }
+    match non_empty_str(ech_map.get("query-server-name"))
+        .or_else(|| non_empty_str(proxy.get("server")))
+    {
+        Some(q) => EchLookupPlan::Resolve {
+            query_name: q.to_string(),
+            kind: EchTargetKind::TopLevel,
+        },
+        None => EchLookupPlan::MissingQuerySource,
+    }
+}
+
+fn inspect_ss_plugin_ech(proxy: &HashMap<String, Value>) -> EchLookupPlan {
+    let Some(plugin) = non_empty_str(proxy.get("plugin")) else {
+        return EchLookupPlan::None;
+    };
+    let plugin_lower = plugin.to_ascii_lowercase();
+    let is_ech_tunnel = plugin_lower == "ech-tls-tunnel";
+    if !matches!(plugin_lower.as_str(), "v2ray-plugin" | "gost-plugin") && !is_ech_tunnel {
+        return EchLookupPlan::None;
+    }
+    let Some(opts) = proxy.get("plugin-opts").and_then(Value::as_object) else {
+        return EchLookupPlan::None;
+    };
+    if !is_ech_tunnel && !opts.get("tls").and_then(Value::as_bool).unwrap_or(false) {
+        return EchLookupPlan::None;
+    }
+    let Some(ech_map) = opts.get("ech-opts").and_then(Value::as_object) else {
+        return EchLookupPlan::None;
+    };
+    let enabled = ech_map
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled || non_empty_str(ech_map.get("config")).is_some() {
+        return EchLookupPlan::None;
+    }
+    if is_ech_tunnel
+        && (non_empty_str(opts.get("ech_config")).is_some()
+            || non_empty_str(opts.get("ech-config")).is_some())
+    {
+        return EchLookupPlan::None;
+    }
+    fn strip_port(raw: &str) -> &str {
+        if let Some((h, p)) = raw.rsplit_once(':') {
+            if !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok() {
+                return h;
+            }
+        }
+        raw
+    }
+    let plugin_host = if is_ech_tunnel {
+        non_empty_str(opts.get("sni")).map(strip_port)
+    } else {
+        non_empty_str(opts.get("host")).map(strip_port)
+    };
+    match non_empty_str(ech_map.get("query-server-name"))
+        .or(plugin_host)
+        .or_else(|| non_empty_str(proxy.get("server")))
+    {
+        Some(q) => EchLookupPlan::Resolve {
+            query_name: q.to_string(),
+            kind: EchTargetKind::SsPlugin {
+                sync_ech_config_key: is_ech_tunnel,
+            },
+        },
+        None => EchLookupPlan::MissingQuerySource,
+    }
+}
+
 pub async fn preresolve_ech(
     proxies: &mut [HashMap<String, Value>],
     strict: bool,
@@ -183,67 +314,88 @@ pub async fn preresolve_ech(
     if crate::is_offline_validate() {
         return Ok(());
     }
-    for proxy in proxies {
-        // REALITY never uses ECH, so its lookup would be wasted. A
-        // `type: dns` node owns no transport at all — every option key on
-        // it is ignored — so an `ech-opts:` there must not cost an HTTPS
-        // lookup either (issue #974 review).
-        if proxy.contains_key("reality-opts")
-            || proxy.get("type").and_then(|v| v.as_str()) == Some("dns")
-        {
+    let mut targets: Vec<(usize, String, EchTargetKind)> = Vec::new();
+    let mut unique_names: HashSet<String> = HashSet::new();
+    for (idx, proxy) in proxies.iter().enumerate() {
+        if let EchLookupPlan::Resolve { query_name, kind } = inspect_proxy_ech(proxy) {
+            unique_names.insert(query_name.clone());
+            targets.push((idx, query_name, kind));
+        }
+    }
+    if unique_names.is_empty() {
+        return Ok(());
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(PRERESOLVE_CONCURRENCY));
+    let mut handles = Vec::with_capacity(unique_names.len());
+    for q in unique_names {
+        let sem = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = fetch_ech_from_dns(&q).await;
+            (q, res)
+        }));
+    }
+
+    let mut resolved: HashMap<String, Result<Vec<u8>, String>> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + PRERESOLVE_DEADLINE;
+    for h in handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            h.abort();
             continue;
         }
-        let proxy_name = proxy
-            .get("name")
-            .and_then(|v| v.as_str())
+        let abort = h.abort_handle();
+        match tokio::time::timeout(remaining, h).await {
+            Ok(Ok((q, res))) => {
+                resolved.insert(q, res);
+            }
+            Ok(Err(_)) => {}
+            Err(_) => abort.abort(),
+        }
+    }
+
+    for (idx, query_name, kind) in targets {
+        let proxy = &mut proxies[idx];
+        let proxy_name = non_empty_str(proxy.get("name"))
             .unwrap_or("<unnamed>")
             .to_string();
-        let server = proxy
-            .get("server")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let Some(ech_opts) = proxy.get_mut("ech-opts") else {
-            continue;
-        };
-        let Some(ech_map) = ech_opts.as_object_mut() else {
-            continue;
-        };
-
-        let enabled = ech_map
-            .get("enable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if !enabled {
-            continue;
-        }
-        if ech_map.get("config").and_then(|v| v.as_str()).is_some() {
-            continue;
-        }
-
-        let query_name = ech_map
-            .get("query-server-name")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or(server);
-        // No query source: `check_ech_defects` above already warned
-        // (lenient) or returned Err (strict), so just skip the lookup.
-        let Some(query_name) = query_name else {
-            continue;
-        };
-
-        match fetch_ech_from_dns(&query_name).await {
-            Ok(bytes) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        match resolved.get(&query_name) {
+            Some(Ok(bytes)) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                 tracing::info!(
                     proxy = %proxy_name,
                     query = %query_name,
                     len = bytes.len(),
                     "ech-opts: fetched ECH config from DNS HTTPS record"
                 );
-                ech_map.insert("config".to_string(), Value::String(b64));
+                match kind {
+                    EchTargetKind::TopLevel => {
+                        if let Some(ech_map) =
+                            proxy.get_mut("ech-opts").and_then(Value::as_object_mut)
+                        {
+                            ech_map.insert("config".to_string(), Value::String(b64));
+                        }
+                    }
+                    EchTargetKind::SsPlugin {
+                        sync_ech_config_key,
+                    } => {
+                        if let Some(opts) =
+                            proxy.get_mut("plugin-opts").and_then(Value::as_object_mut)
+                        {
+                            if let Some(ech_map) =
+                                opts.get_mut("ech-opts").and_then(Value::as_object_mut)
+                            {
+                                ech_map.insert("config".to_string(), Value::String(b64.clone()));
+                            }
+                            if sync_ech_config_key {
+                                opts.insert("ech_config".to_string(), Value::String(b64));
+                            }
+                        }
+                    }
+                }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 tracing::warn!(
                     proxy = %proxy_name,
                     query = %query_name,
@@ -251,71 +403,30 @@ pub async fn preresolve_ech(
                     "ech-opts: DNS lookup failed; dials fail closed until config is reloaded with an ECHConfigList"
                 );
             }
+            None => {
+                tracing::warn!(
+                    proxy = %proxy_name,
+                    query = %query_name,
+                    "ech-opts: DNS lookup exceeded total deadline; dials fail closed until config is reloaded with an ECHConfigList"
+                );
+            }
         }
     }
     Ok(())
 }
 
-/// `Some(has_query_source)` when a proxy map declares `ech-opts.enable:
-/// true` without an inline `config:` — the shape [`preresolve_ech`] looks
-/// up in DNS, and the shape [`check_ech_defects`] defects on when nothing
-/// names a query target. `has_query_source` is `true` when
-/// `query-server-name:` or `server:` supplies one. `None` for every other
-/// map (`ech-opts:` absent, not a mapping, disabled, already inline,
-/// ignored because the proxy uses `reality-opts`, or a `type: dns` node —
-/// a dns leaf owns no transport, so an `ech-opts:` key on it is ignored
-/// like every other option, not a defect — issue #974 review).
-fn ech_dns_status(proxy: &HashMap<String, Value>) -> Option<bool> {
-    if proxy.contains_key("reality-opts")
-        || proxy.get("type").and_then(|v| v.as_str()) == Some("dns")
-    {
-        return None;
-    }
-    let ech_map = proxy.get("ech-opts")?.as_object()?;
-    let enabled = ech_map
-        .get("enable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_config = ech_map.get("config").and_then(Value::as_str).is_some();
-    if !enabled || has_config {
-        return None;
-    }
-    Some(
-        ech_map
-            .get("query-server-name")
-            .and_then(Value::as_str)
-            .is_some()
-            || proxy.get("server").and_then(Value::as_str).is_some(),
-    )
-}
-
-/// `true` when any proxy map would make [`preresolve_ech`] issue a DNS
-/// lookup — `ech-opts.enable: true`, no inline `config:`, and a query
-/// source to ask. Lets a parse that ran only [`check_ech_defects`] (the
-/// config-mutation lane's no-network load) tell whether the deferred
-/// preresolve still has work to do.
 pub(crate) fn needs_ech_dns(proxies: &[HashMap<String, Value>]) -> bool {
-    proxies.iter().any(|p| ech_dns_status(p) == Some(true))
+    proxies
+        .iter()
+        .any(|p| matches!(inspect_proxy_ech(p), EchLookupPlan::Resolve { .. }))
 }
 
-/// The pure-defect half of [`preresolve_ech`], with no network I/O:
-/// `ech-opts.enable: true` without `config:` and without any name to query
-/// (`query-server-name:` or `server:`) is a config defect that can never
-/// engage ECH — under `strict` it returns `Err`; leniently it warns.
-/// Runtime paths holding the config-mutation lane run this instead of the
-/// full preresolve so no DNS lookup serializes other commits (issue #533
-/// review); writers are expected to have preresolved before storing.
 pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Result<(), String> {
     for proxy in proxies {
-        let Some(has_query_source) = ech_dns_status(proxy) else {
-            continue;
-        };
-        if has_query_source {
+        if !matches!(inspect_proxy_ech(proxy), EchLookupPlan::MissingQuerySource) {
             continue;
         }
-        let proxy_name = proxy
-            .get("name")
-            .and_then(|v| v.as_str())
+        let proxy_name = non_empty_str(proxy.get("name"))
             .unwrap_or("<unnamed>")
             .to_string();
         let msg = format!(
@@ -507,5 +618,121 @@ mod tests {
         assert_eq!(got, expected);
         t1.abort();
         t2.abort();
+    }
+
+    #[test]
+    fn extract_ech_validates_rcode_priority_and_owner_or_cname() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
+        use hickory_proto::rr::rdata::{CNAME, HTTPS};
+        use hickory_proto::rr::Record;
+
+        let make_https = |owner: &str, priority: u16, bytes: Vec<u8>| {
+            let svcb = SVCB::new(
+                priority,
+                Name::from_str(".").unwrap(),
+                vec![(
+                    SvcParamKey::EchConfigList,
+                    SvcParamValue::EchConfigList(EchConfigList(bytes)),
+                )],
+            );
+            Record::from_rdata(
+                Name::from_str(owner).unwrap(),
+                60,
+                RData::HTTPS(HTTPS(svcb)),
+            )
+        };
+
+        // Non-NoError response rejected.
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.response_code = ResponseCode::ServFail;
+        msg.add_answer(make_https("example.com.", 1, vec![1, 2]));
+        assert!(extract_ech_config_list(&msg, "example.com").is_none());
+
+        // AliasMode (priority 0) rejected per RFC 9460 §2.4.2.
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.response_code = ResponseCode::NoError;
+        msg.add_answer(make_https("example.com.", 0, vec![1, 2]));
+        assert!(extract_ech_config_list(&msg, "example.com").is_none());
+
+        // Unrelated owner name rejected.
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.response_code = ResponseCode::NoError;
+        msg.add_answer(make_https("evil.example.", 1, vec![1, 2]));
+        assert!(extract_ech_config_list(&msg, "example.com").is_none());
+
+        // Valid CNAME -> HTTPS chain accepted.
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.response_code = ResponseCode::NoError;
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            60,
+            RData::CNAME(CNAME(Name::from_str("cdn.example.net.").unwrap())),
+        ));
+        msg.add_answer(make_https("cdn.example.net.", 1, vec![0xfe, 0x0d]));
+        assert_eq!(
+            extract_ech_config_list(&msg, "www.example.com"),
+            Some(vec![0xfe, 0x0d])
+        );
+    }
+
+    #[test]
+    fn ech_status_handles_empty_strings_non_tls_types_and_ss_plugins() {
+        let empty_cfg: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "t",
+            "type": "trojan",
+            "server": "edge.example",
+            "ech-opts": {"enable": true, "config": "  ", "query-server-name": ""}
+        }))
+        .unwrap();
+        assert!(needs_ech_dns(&[empty_cfg]));
+
+        let wg: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "w",
+            "type": "wireguard",
+            "server": "1.2.3.4",
+            "ech-opts": {"enable": true}
+        }))
+        .unwrap();
+        assert!(!needs_ech_dns(&[wg]));
+
+        let ss_v2ray: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "s",
+            "type": "ss",
+            "server": "1.2.3.4",
+            "plugin": "v2ray-plugin",
+            "plugin-opts": {
+                "tls": true,
+                "host": "cdn.example",
+                "ech-opts": {"enable": true}
+            }
+        }))
+        .unwrap();
+        assert!(needs_ech_dns(&[ss_v2ray]));
+
+        let ss_missing: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "s2",
+            "type": "ss",
+            "plugin": "gost-plugin",
+            "plugin-opts": {
+                "tls": true,
+                "ech-opts": {"enable": true}
+            }
+        }))
+        .unwrap();
+        assert!(check_ech_defects(&[ss_missing], true).is_err());
+
+        let ss_no_tls: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "s3",
+            "type": "ss",
+            "server": "1.2.3.4",
+            "plugin": "gost-plugin",
+            "plugin-opts": {
+                "tls": false,
+                "ech-opts": {"enable": true}
+            }
+        }))
+        .unwrap();
+        assert!(!needs_ech_dns(&[ss_no_tls]));
     }
 }

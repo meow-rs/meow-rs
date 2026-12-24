@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use crate::plugin_util::{
     format_ws_authority, load_pem_or_path, normalize_ws_path, parse_bool_strict, parse_cert_pin,
-    sip003_opts,
+    sip003_opts, sni_from_authority,
 };
 use crate::transport_to_proxy_err;
 
@@ -158,6 +158,12 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
         }
     }
 
+    if cfg.cert_pin.is_some() && !cfg.tls {
+        return Err(MeowError::Config(format!(
+            "{PLUGIN}: 'fingerprint' requires tls=true"
+        )));
+    }
+
     if ech_enable {
         if !cfg.tls {
             return Err(MeowError::Config(format!(
@@ -213,7 +219,7 @@ pub fn build_tls_layer(
     if !cfg.tls {
         return Ok(None);
     }
-    let sni = effective_host(cfg, server_host).to_string();
+    let sni = sni_from_authority(effective_host(cfg, server_host)).to_string();
     let mut tls_config = TlsConfig::new(sni);
     tls_config.alpn = vec!["http/1.1".to_string()];
     tls_config.skip_cert_verify = cfg.skip_cert_verify;
@@ -489,6 +495,11 @@ mod tests {
     #[test]
     fn parse_opts_hardening_ech_pin_http_upgrade_path_and_authority() {
         assert!(parse_opts("mode=websocket;v2ray-http-upgrade=true").is_err());
+        assert!(parse_opts(
+            "mode=websocket;fingerprint=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        .is_err());
+        assert!(parse_opts("mode=websocket;path=/ws#frag").is_err());
         assert!(parse_opts("mode=websocket;ech-opts.enable=true;ech-opts.config=QUJD").is_err());
         assert!(parse_opts("mode=websocket;tls=true;ech-opts.enable=true").is_err());
         assert!(
