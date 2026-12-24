@@ -3594,13 +3594,17 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
 }
 
 #[cfg(feature = "ss")]
-fn escape_sip003_value(val: &str) -> std::borrow::Cow<'_, str> {
-    if !val.contains(['\\', ';']) {
-        return std::borrow::Cow::Borrowed(val);
+#[inline(never)]
+fn escape_sip003(s: &str, escape_eq: bool) -> std::borrow::Cow<'_, str> {
+    let needs = s
+        .bytes()
+        .any(|b| b == b'\\' || b == b';' || (escape_eq && b == b'='));
+    if !needs {
+        return std::borrow::Cow::Borrowed(s);
     }
-    let mut out = String::with_capacity(val.len() + 4);
-    for c in val.chars() {
-        if c == '\\' || c == ';' {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if c == '\\' || c == ';' || (escape_eq && c == '=') {
             out.push('\\');
         }
         out.push(c);
@@ -3608,6 +3612,18 @@ fn escape_sip003_value(val: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+#[cfg(feature = "ss")]
+#[inline(never)]
+fn push_sip003_kv(parts: &mut Vec<String>, k: &str, v: &str) {
+    let ev = escape_sip003(v, false);
+    let mut item = String::with_capacity(k.len() + 1 + ev.len());
+    item.push_str(k);
+    item.push('=');
+    item.push_str(&ev);
+    parts.push(item);
+}
+
+#[inline(never)]
 pub(crate) fn parse_sip003_string_opts(raw: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -3662,21 +3678,6 @@ fn is_plugin_cert_key(key: &str) -> bool {
 #[cfg(feature = "ss")]
 fn is_inline_pem_value(val: &str) -> bool {
     val.contains("-----BEGIN")
-}
-
-#[cfg(feature = "ss")]
-fn escape_sip003_key(k: &str) -> std::borrow::Cow<'_, str> {
-    if !k.contains(['\\', ';', '=']) {
-        return std::borrow::Cow::Borrowed(k);
-    }
-    let mut out = String::with_capacity(k.len() + 4);
-    for c in k.chars() {
-        if matches!(c, '\\' | ';' | '=') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(feature = "ss")]
@@ -3804,7 +3805,7 @@ fn serialize_plugin_opts_inner(
                 val = confine_plugin_cert_path(key, trimmed)?;
             }
         }
-        parts.push(format!("{key}={}", escape_sip003_value(&val)));
+        push_sip003_kv(parts, key, &val);
         Ok(())
     }
     match opts {
@@ -3816,7 +3817,7 @@ fn serialize_plugin_opts_inner(
             // Canonicalize and confine cert/key paths to home/SAFE_PATHS; re-escape keys so none smuggle `;` or `=`.
             let mut parts = Vec::new();
             for (k, v) in parse_sip003_string_opts(raw) {
-                let ek = escape_sip003_key(&k);
+                let ek = escape_sip003(&k, true);
                 match v {
                     Some(val)
                         if is_plugin_cert_key(&k)
@@ -3824,13 +3825,13 @@ fn serialize_plugin_opts_inner(
                             && !is_inline_pem_value(&val) =>
                     {
                         let resolved = confine_plugin_cert_path(&k, &val)?;
-                        parts.push(format!("{ek}={}", escape_sip003_value(&resolved)));
+                        push_sip003_kv(&mut parts, &ek, &resolved);
                     }
                     None if is_plugin_cert_key(&k) => {
                         let resolved = confine_plugin_cert_path(&k, "true")?;
-                        parts.push(format!("{ek}={}", escape_sip003_value(&resolved)));
+                        push_sip003_kv(&mut parts, &ek, &resolved);
                     }
-                    Some(val) => parts.push(format!("{ek}={}", escape_sip003_value(&val))),
+                    Some(val) => push_sip003_kv(&mut parts, &ek, &val),
                     None => parts.push(ek.into_owned()),
                 }
             }
@@ -3856,7 +3857,7 @@ fn serialize_plugin_opts_inner(
                                 );
                                 continue;
                             }
-                            parts.push(format!("header={hk}:{}", escape_sip003_value(&hv)));
+                            parts.push(format!("header={hk}:{}", escape_sip003(&hv, false)));
                         }
                     }
                     serde_json::Value::Object(inner) => {

@@ -482,6 +482,10 @@ const NOFILE_REMEDY: &str =
 #[cfg(unix)]
 fn raise_nofile_limit() {
     // 64K covers ~32K proxied conns without excessive fd-leak runway.
+    #[inline(never)]
+    fn warn_nofile(args: std::fmt::Arguments<'_>) {
+        warn!("{args}; {NOFILE_REMEDY}");
+    }
     const TARGET: libc::rlim_t = 65_536;
     const COMFORTABLE: libc::rlim_t = 4096;
     unsafe {
@@ -490,19 +494,19 @@ fn raise_nofile_limit() {
             rlim_max: 0,
         };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
-            warn!(
-                "getrlimit(RLIMIT_NOFILE) failed ({}) — conn-heavy traffic may hit the inherited cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "getrlimit(RLIMIT_NOFILE) failed ({}) — conn-heavy traffic may hit the inherited cap",
                 std::io::Error::last_os_error()
-            );
+            ));
             return;
         }
         let target = lim.rlim_max.min(TARGET);
         if lim.rlim_cur >= target {
             if lim.rlim_cur < COMFORTABLE {
-                warn!(
-                    "RLIMIT_NOFILE capped at {} by the hard limit — conn-heavy traffic may hit the cap; {NOFILE_REMEDY}",
+                warn_nofile(format_args!(
+                    "RLIMIT_NOFILE capped at {} by the hard limit — conn-heavy traffic may hit the cap",
                     lim.rlim_cur
-                );
+                ));
             } else {
                 tracing::debug!(
                     soft = lim.rlim_cur,
@@ -514,10 +518,10 @@ fn raise_nofile_limit() {
         let previous = lim.rlim_cur;
         lim.rlim_cur = target;
         if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
-            warn!(
-                "setrlimit(RLIMIT_NOFILE, {target}) failed ({}) — conn-heavy traffic may hit the low cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "setrlimit(RLIMIT_NOFILE, {target}) failed ({}) — conn-heavy traffic may hit the low cap",
                 std::io::Error::last_os_error()
-            );
+            ));
             return;
         }
         // Re-read after setrlimit because macOS XNU can silently clamp to kern.maxfilesperproc.
@@ -531,10 +535,10 @@ fn raise_nofile_limit() {
                 std::io::Error::last_os_error()
             );
         } else if after.rlim_cur < COMFORTABLE {
-            warn!(
-                "RLIMIT_NOFILE only reached {} (wanted {target}, hard {}) — conn-heavy traffic may hit the low cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "RLIMIT_NOFILE only reached {} (wanted {target}, hard {}) — conn-heavy traffic may hit the low cap",
                 after.rlim_cur, lim.rlim_max
-            );
+            ));
         } else if after.rlim_cur < target {
             info!(
                 "RLIMIT_NOFILE clamped to {} by the OS ceiling (wanted {target}) — still comfortably above the default 256",
@@ -1291,6 +1295,14 @@ async fn run(
         tracing::warn!("listener '{name}': {kind} requires feature '{feature}'");
     }
 
+    #[cfg(not(all(feature = "listener-anytls", feature = "listener-vless")))]
+    #[inline(never)]
+    fn fail_listener_feature(name: &str, kind: &str, feature: &str) -> anyhow::Error {
+        let msg = format!("{kind} requires feature '{feature}'");
+        listener_failed(name, &msg);
+        anyhow::anyhow!("listener '{name}': {msg}")
+    }
+
     let mut named_listeners = Vec::with_capacity(config.listeners.named.len());
     for nl in config.listeners.named.clone() {
         #[allow(unused_mut)]
@@ -1606,11 +1618,7 @@ async fn run(
                 #[cfg(not(feature = "listener-anytls"))]
                 {
                     let _ = cfg;
-                    listener_failed(&nl.name, "anytls requires feature 'listener-anytls'");
-                    return Err(anyhow::anyhow!(
-                        "listener '{}': anytls requires feature 'listener-anytls'",
-                        nl.name
-                    ));
+                    return Err(fail_listener_feature(&nl.name, "anytls", "listener-anytls"));
                 }
             }
             ListenerSpec::Vless(cfg) => {
@@ -1689,11 +1697,7 @@ async fn run(
                 #[cfg(not(feature = "listener-vless"))]
                 {
                     let _ = cfg;
-                    listener_failed(&nl.name, "vless requires feature 'listener-vless'");
-                    return Err(anyhow::anyhow!(
-                        "listener '{}': vless requires feature 'listener-vless'",
-                        nl.name
-                    ));
+                    return Err(fail_listener_feature(&nl.name, "vless", "listener-vless"));
                 }
             }
             ListenerSpec::Tun(_) => {}
