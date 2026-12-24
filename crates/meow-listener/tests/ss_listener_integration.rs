@@ -1,14 +1,4 @@
 #![cfg(feature = "listener-shadowsocks")]
-//! Integration tests for the shadowsocks encrypted-server inbound listener.
-//!
-//! Drives the real `ShadowsocksListener` → `route_inbound_tcp` → DIRECT
-//! relay path with an in-process `shadowsocks` crate *client* and a local
-//! echo server. No external binary (`sslocal`/`ssserver`) required.
-//!
-//! Cipher decryption is exercised end-to-end: the client encrypts with the
-//! same `aes-256-gcm` key the listener expects; a wrong password fails at
-//! `ProxyServerStream::handshake` and the connection is dropped without
-//! leaking the target.
 
 mod common;
 
@@ -31,14 +21,7 @@ const CIPHER: &str = "aes-256-gcm";
 const PASSWORD: &str = "test-ss-listener-password";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Drive one send→echo exchange with retransmission. UDP has no backlog, so
-/// a datagram sent before the listener's relay socket finished binding is
-/// silently dropped by the OS — the fixed sleep in the bind helpers shrinks
-/// but does not eliminate that window (observed ~1-in-3 flake under parallel
-/// test load). Retrying the *first* exchange (250ms interval, 3s budget)
-/// makes the UDP tests deterministic; once an echo comes back the relay is
-/// proven up and later exchanges need no retry. This mirrors real SS
-/// clients, which retransmit UDP (DNS) queries.
+/// Retries the first UDP exchange so tests do not race the spawned relay's UDP bind.
 async fn udp_echo_with_retry<S>(
     client: &ProxySocket<S>,
     ss_addr: std::net::SocketAddr,
@@ -64,20 +47,15 @@ where
     }
 }
 
-/// Build a shadowsocks *client* `ServerConfig` pointing at the listener.
 fn client_cfg(ss_addr: std::net::SocketAddr) -> ServerConfig {
     let method = CIPHER.parse::<CipherKind>().unwrap();
     ServerConfig::new(ss_addr, PASSWORD, method).unwrap()
 }
 
-/// Bind a `ShadowsocksListener` (TCP, no obfs, no UDP) on an ephemeral port
-/// and return its address. The accept loop is spawned in the background.
 async fn bind_ss_listener() -> std::net::SocketAddr {
     bind_ss_listener_with(false).await
 }
 
-/// Like [`bind_ss_listener`] but with `udp: true` so the listener also starts
-/// the SS UDP relay on the same resolved port.
 async fn bind_ss_listener_udp() -> std::net::SocketAddr {
     bind_ss_listener_with(true).await
 }
@@ -86,8 +64,6 @@ async fn bind_ss_listener_with(udp: bool) -> std::net::SocketAddr {
     bind_ss_listener_cfg(udp, None).await
 }
 
-/// Bind a `ShadowsocksListener` with a simple-obfs mode (TCP only; UDP is
-/// auto-disabled by the listener when obfs is set).
 async fn bind_ss_listener_obfs(obfs: SsObfsMode) -> std::net::SocketAddr {
     bind_ss_listener_cfg(false, Some(obfs)).await
 }
@@ -101,18 +77,10 @@ async fn bind_ss_listener_cfg(udp: bool, obfs: Option<SsObfsMode>) -> std::net::
     tokio::spawn(async move {
         let _ = ss.run_on(listener).await;
     });
-    // The TCP socket is already bound, so the kernel backlog accepts
-    // connections before the accept loop runs. For UDP tests, the relay
-    // socket is bound inside `run_on`; a brief yield gives the spawned
-    // task time to start. 50ms is conservative — the ProxySocket::bind is
-    // a single syscall.
     tokio::time::sleep(Duration::from_millis(50)).await;
     addr
 }
 
-/// Like [`bind_ss_listener_cfg`] but with an explicit `max-connections`
-/// override, so tests can exercise the TCP concurrency cap and the UDP
-/// flow-table cap (both share the value).
 async fn bind_ss_listener_udp_capped(max_connections: usize) -> std::net::SocketAddr {
     let tunnel = direct_tunnel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,17 +95,10 @@ async fn bind_ss_listener_udp_capped(max_connections: usize) -> std::net::Socket
     addr
 }
 
-/// Like [`bind_ss_listener_udp`] but with an explicit cipher + password: the
-/// AEAD-2022 tests need a base64 PSK rather than the suite's shared
-/// `aes-256-gcm` password.
 async fn bind_ss_listener_udp_with(cipher: &str, password: &str) -> std::net::SocketAddr {
     bind_ss_listener_with_cipher(cipher, password, true).await
 }
 
-/// TCP-only variant of [`bind_ss_listener_udp_with`]: pins the
-/// `SsAcceptor::Upstream` accept branch — every non-v1 cipher goes through
-/// the crate's `ProxyListener`, which the shared `aes-256-gcm` tests
-/// (all FastV1) never exercise.
 async fn bind_ss_listener_tcp_with(cipher: &str, password: &str) -> std::net::SocketAddr {
     bind_ss_listener_with_cipher(cipher, password, false).await
 }
@@ -167,7 +128,6 @@ async fn bind_ss_listener_with_cipher(
     addr
 }
 
-/// Spawn a UDP echo server on an ephemeral port; returns its address.
 async fn spawn_udp_echo_server() -> std::net::SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
@@ -208,11 +168,6 @@ async fn ss_tcp_listener_relays_to_direct_echo() {
     assert_eq!(&buf[..n], payload, "echoed payload must match");
 }
 
-/// A `2022-blake3-aes-256-gcm` listener is *not* AEAD v1, so its accepted
-/// TCP connections take `SsAcceptor::Upstream` → `ProxyListener` →
-/// `ProxyServerStream` — the branch the `aes-256-gcm` tests (all FastV1)
-/// never touch. Same send→echo exchange as
-/// [`ss_tcp_listener_relays_to_direct_echo`].
 #[tokio::test]
 async fn ss_tcp_listener_2022_relays_to_direct_echo() {
     let echo = spawn_echo_server().await;
@@ -241,11 +196,6 @@ async fn ss_tcp_listener_2022_relays_to_direct_echo() {
     assert_eq!(&buf[..n], payload, "echoed payload must match");
 }
 
-/// Issue #734: an SS target name that is not a hostname closes the
-/// connection undialed. Routed through the issue's config, a real name
-/// reaches the `http` upstream (MATCH,proxy) while `a@evil.com` must not;
-/// before the fix it missed `DOMAIN,evil.com,REJECT` and was CONNECTed
-/// upstream as an authority the peer reads as `evil.com`.
 #[tokio::test]
 async fn ss_tcp_non_hostname_target_is_closed_undialed() {
     use std::sync::atomic::Ordering;
@@ -285,7 +235,6 @@ async fn ss_tcp_non_hostname_target_is_closed_undialed() {
         let _ = ss.run_on(listener).await;
     });
 
-    // Positive control: echoed by the upstream mock after its 200.
     assert_eq!(exchange(ss_addr, "good.example").await, b"ping");
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
@@ -310,17 +259,10 @@ async fn ss_tcp_listener_rejects_wrong_password() {
     let echo = spawn_echo_server().await;
     let ss_addr = bind_ss_listener().await;
 
-    // Client with a wrong password. The SS AEAD handshake (first block
-    // decrypt) fails on the server side; the connection is dropped. The
-    // client's write/read then surfaces an error or EOF — never the echo.
-    // The rejection is fast (sub-millisecond AEAD tag check); 2s is a
-    // generous safety net, not the expected latency.
     let method = CIPHER.parse::<CipherKind>().unwrap();
     let bad_cfg = ServerConfig::new(ss_addr, "wrong-password", method).unwrap();
     let ctx = Context::new_shared(ServerType::Local);
 
-    // `connect` only opens the TCP link; the AEAD tag is checked on the first
-    // read/write of payload, so we drive a write + read and assert no echo.
     let mut stream = tokio::time::timeout(
         Duration::from_secs(2),
         ProxyClientStream::connect(ctx, &bad_cfg, echo),
@@ -330,14 +272,21 @@ async fn ss_tcp_listener_rejects_wrong_password() {
     .expect("connect failed");
 
     let _ = stream.write_all(b"should-not-relay").await;
+    // Wait before FIN to verify active-probing drain does not close immediately on tag failure.
     let mut buf = [0u8; 64];
+    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await
+    {
+        assert_eq!(
+            n, 0,
+            "wrong-password connection relayed {n} bytes (should be rejected)"
+        );
+    }
+    let _ = stream.shutdown().await;
     let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-    // Either a clean EOF (0 bytes) or an error — never the echoed payload.
-    // (clippy: collapse the two empty arms into one pattern.)
     match res {
         Ok(Ok(0)) | Ok(Err(_)) => {}
         Ok(Ok(n)) => panic!("wrong-password connection relayed {n} bytes (should be rejected)"),
-        Err(_) => panic!("read timed out"),
+        Err(_) => panic!("read timed out after client FIN"),
     }
 }
 
@@ -346,9 +295,6 @@ async fn ss_udp_listener_relays_to_direct_echo() {
     let echo = spawn_udp_echo_server().await;
     let ss_addr = bind_ss_listener_udp().await;
 
-    // Client-side SS UDP socket: a bound (non-connected) socket so we can use
-    // `send_to`/`recv_from` (the connected-socket `send`/`recv` pair would also
-    // work, but `send_to` keeps the server endpoint explicit and inspectable).
     let ctx = Context::new_shared(ServerType::Local);
     let cfg = client_cfg(ss_addr);
     let raw =
@@ -377,10 +323,6 @@ async fn ss_udp_listener_relays_to_direct_echo() {
 
 #[tokio::test]
 async fn ss_udp_flow_table_cap_drops_new_flows_but_keeps_existing() {
-    // `max-connections: 1` also caps the UDP flow table at 1 (peer, target)
-    // flow. The first flow must relay; a datagram to a *new* target is
-    // dropped while the table is saturated; the existing flow keeps
-    // relaying (the cap only blocks new-flow creation).
     let echo1 = spawn_udp_echo_server().await;
     let echo2 = spawn_udp_echo_server().await;
     let ss_addr = bind_ss_listener_udp_capped(1).await;
@@ -398,10 +340,6 @@ async fn ss_udp_flow_table_cap_drops_new_flows_but_keeps_existing() {
         raw,
     );
 
-    // Flow 1 fills the table (cap = 1) and must echo. Retransmission here is
-    // harmless for the cap semantics: every retry targets the same
-    // (peer, target) key, so the first datagram that gets through creates
-    // the flow and the rest hit the existing-flow fast path.
     let mut buf = [0u8; 128];
     let n = udp_echo_with_retry(
         &client,
@@ -413,18 +351,11 @@ async fn ss_udp_flow_table_cap_drops_new_flows_but_keeps_existing() {
     .await;
     assert_eq!(&buf[..n], b"flow-1", "first flow must relay below the cap");
 
-    // Drain strays: legacy ciphers have no replay dedup, so a retransmitted
-    // "flow-1" copy that arrived after the first was processed produces a
-    // *second* echo still queued in the socket. Leftover replies would
-    // satisfy the negative assert below for the wrong reason. `Ok(Ok(..))`
-    // — a persistently erroring recv must end the drain, not spin forever.
+    // Drain duplicate echoes from retry (no replay dedup on AEAD v1); stop on recv error.
     while let Ok(Ok(..)) =
         tokio::time::timeout(Duration::from_millis(50), client.recv_from(&mut buf)).await
     {}
 
-    // A new target while saturated: dropped server-side, no echo. 300ms is
-    // ~100x the observed drop latency (a HashMap length check), so a pass
-    // never depends on timing luck.
     client
         .send_to(ss_addr, &Address::SocketAddress(echo2), b"flow-2")
         .await
@@ -435,7 +366,6 @@ async fn ss_udp_flow_table_cap_drops_new_flows_but_keeps_existing() {
         "new flow must be dropped while the table is saturated"
     );
 
-    // The existing flow is unaffected — datagrams for it still pass.
     client
         .send_to(ss_addr, &Address::SocketAddress(echo1), b"flow-1-again")
         .await
@@ -451,13 +381,6 @@ async fn ss_udp_flow_table_cap_drops_new_flows_but_keeps_existing() {
     );
 }
 
-// ── simple-obfs TCP relay (HTTP + TLS) ──────────────────────────────────────
-//
-// The client wraps its TcpStream in the obfs *client* codec, then hands it to
-// `ProxyClientStream::from_stream` for SS encryption. The listener wraps the
-// accepted stream in the obfs *server* codec before `ProxyServerStream`
-// decrypts — exercising the full obfs↔SS layering end-to-end.
-
 async fn ss_obfs_tcp_round_trip(obfs: SsObfsMode) {
     let echo = spawn_echo_server().await;
     let ss_addr = bind_ss_listener_obfs(obfs).await;
@@ -465,9 +388,6 @@ async fn ss_obfs_tcp_round_trip(obfs: SsObfsMode) {
     let ctx = Context::new_shared(ServerType::Local);
     let cfg = client_cfg(ss_addr);
     let raw = TcpStream::connect(ss_addr).await.unwrap();
-    // The obfs client needs a host/port (HTTP) or server name (TLS). Use the
-    // listener's address — the value is only embedded in fake headers/SNI and
-    // is never validated by the server codec.
     match obfs {
         SsObfsMode::Http => {
             let obfs = HttpObfs::new(raw, "example.com".to_string(), ss_addr.port()).unwrap();
@@ -480,7 +400,6 @@ async fn ss_obfs_tcp_round_trip(obfs: SsObfsMode) {
     }
 }
 
-/// Drive a `ProxyClientStream` echo round-trip and assert the payload matches.
 async fn relay_echo<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut stream: ProxyClientStream<S>,
 ) {
@@ -504,20 +423,9 @@ async fn ss_tcp_listener_with_tls_obfs_relays() {
     ss_obfs_tcp_round_trip(SsObfsMode::Tls).await;
 }
 
-// ── AEAD-2022 control plane (SIP022) ────────────────────────────────────────
-//
-// Only the 2022 cipher category carries session IDs — older AEAD/stream
-// ciphers ignore the control on both sides, so these tests run their own
-// `2022-blake3-aes-256-gcm` listener and drive datagrams with explicit
-// non-zero client session IDs through `send_to_with_ctrl`: the crate's
-// `send_to` shortcut sends an all-zero control, which would let a `0 == 0`
-// comparison pass against a buggy all-zero reply.
-
-/// 32-byte PSK in the AEAD-2022 base64 key format, and the cipher using it.
 const PSK_2022: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 const CIPHER_2022: &str = "2022-blake3-aes-256-gcm";
 
-/// A bound (unconnected) client-side `ProxySocket` for the 2022 listener.
 async fn ss_2022_client(ss_addr: std::net::SocketAddr) -> ProxySocket<shadowsocks::net::UdpSocket> {
     let ctx = Context::new_shared(ServerType::Local);
     let cfg = ServerConfig::new(
@@ -538,7 +446,6 @@ async fn ss_2022_client(ss_addr: std::net::SocketAddr) -> ProxySocket<shadowsock
     )
 }
 
-/// A client control carrying the given session + packet IDs.
 fn client_ctrl(client_session_id: u64, packet_id: u64) -> UdpSocketControlData {
     let mut c = UdpSocketControlData::default();
     c.client_session_id = client_session_id;
@@ -546,9 +453,6 @@ fn client_ctrl(client_session_id: u64, packet_id: u64) -> UdpSocketControlData {
     c
 }
 
-/// One send→recv exchange with an explicit control; returns
-/// `(payload_len, reply_peer, reply_addr, reply_control)`. A `None` control
-/// on a 2022 reply is a hard failure — session data is mandatory there.
 async fn exchange_ctrl<S>(
     client: &ProxySocket<S>,
     ss_addr: std::net::SocketAddr,
@@ -572,12 +476,6 @@ where
     }
 }
 
-/// [`exchange_ctrl`] with the same retransmission rationale as
-/// `udp_echo_with_retry`: a datagram sent before the listener's relay socket
-/// is bound is silently lost, so the *first* exchange retries until the
-/// relay proves itself up. Retransmissions reuse the same packet ID — a real
-/// retransmission, which the server's replay window correctly drops; the
-/// reply to the first processed copy is what we receive.
 async fn exchange_ctrl_retry<S>(
     client: &ProxySocket<S>,
     ss_addr: std::net::SocketAddr,
@@ -610,9 +508,6 @@ where
     }
 }
 
-/// SIP022 §3.2.2/§3.2.3: the reply must echo the client's session ID, carry a
-/// fresh non-zero server session ID, and number replies with the session's
-/// own packet-ID counter.
 #[tokio::test]
 async fn ss_udp_2022_reply_echoes_client_session_id() {
     const CLIENT_SESSION_ID: u64 = 0x00ff_00ff_1234_5678;
@@ -657,9 +552,6 @@ async fn ss_udp_2022_reply_echoes_client_session_id() {
     );
     let server_session_id = reply.server_session_id;
 
-    // A second exchange on the same session: the server session ID is stable
-    // and the reply packet IDs keep increasing (§3.2.3 — the reply direction
-    // owns its counter, shared across the session's flows).
     let (n, _peer, addr, reply) = exchange_ctrl(
         &client,
         ss_addr,
@@ -682,9 +574,6 @@ async fn ss_udp_2022_reply_echoes_client_session_id() {
     );
 }
 
-/// SIP022 §3.2.4: the client session ID — not the `(peer, target)` tuple — is
-/// the session discriminator. One session multiplexing two targets sees a
-/// single server session ID and a session-wide reply packet counter.
 #[tokio::test]
 async fn ss_udp_2022_one_client_session_spans_targets() {
     const CSID: u64 = 0x5eed_5eed_0001;
@@ -714,9 +603,6 @@ async fn ss_udp_2022_one_client_session_spans_targets() {
     )
     .await;
 
-    // Pin the whole reply tuple: payload, source, and the responder address
-    // — a flow keyed without the target would route datagram 2 through
-    // flow 1's conn and mislabel the reply.
     assert_eq!(&buf[..n2], b"to echo2");
     assert_eq!(n1, b"to echo1".len());
     assert_eq!(peer1, ss_addr);
@@ -735,9 +621,6 @@ async fn ss_udp_2022_one_client_session_spans_targets() {
     );
 }
 
-/// SIP022 §3.2.4: a *new* client session ID on an existing `(peer, target)`
-/// pair is a new relay session — the reply must echo the new ID and carry a
-/// fresh server session ID with its own packet counter.
 #[tokio::test]
 async fn ss_udp_2022_rotated_client_session_rekeys_replies() {
     const CSID_A: u64 = 0xaaaa_0001;
@@ -759,8 +642,6 @@ async fn ss_udp_2022_rotated_client_session_rekeys_replies() {
     )
     .await;
 
-    // Same target, new client session ID: the old flow must not answer with
-    // the stale session — the reply echoes CSID_B under a fresh server ID.
     let (n, _peer_b, _addr_b, reply_b) = exchange_ctrl(
         &client,
         ss_addr,
@@ -786,8 +667,6 @@ async fn ss_udp_2022_rotated_client_session_rekeys_replies() {
     );
 }
 
-/// SIP022 §3.2.4: a datagram re-sent with an already-seen packet ID is
-/// replay — the server's sliding-window filter drops it before forwarding.
 #[tokio::test]
 async fn ss_udp_2022_replayed_packet_id_is_dropped() {
     const CSID: u64 = 0xcccc_0003;
@@ -809,8 +688,6 @@ async fn ss_udp_2022_replayed_packet_id_is_dropped() {
     .await;
     assert_eq!(&buf[..n], b"first and only");
 
-    // Bit-identical resend: without the window the flow would relay it to
-    // the echo server and a second reply would come back.
     client
         .send_to_with_ctrl(ss_addr, &target, &client_ctrl(CSID, 0), b"first and only")
         .await

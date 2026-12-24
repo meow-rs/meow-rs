@@ -1,12 +1,7 @@
-//! Shared RAII cleanup guards and bounded-byte queue metering for UDP
-//! inbound listeners.
-
 use std::sync::Arc;
 
 use meow_common::ProxyPacketConn;
 
-/// RAII owner for a flow's `ProxyPacketConn`: normal return or task abort
-/// closes the conn exactly once.
 pub(crate) struct ConnGuard(pub(crate) Arc<dyn ProxyPacketConn>);
 
 impl Drop for ConnGuard {
@@ -15,8 +10,6 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Aborts a spawned helper task when dropped so cancellation or early return
-/// never detaches a background reader/relay loop.
 #[cfg(any(
     feature = "listener-socks5",
     feature = "listener-shadowsocks",
@@ -45,8 +38,6 @@ impl Drop for AbortOnDrop {
 ))]
 pub(crate) const CONN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Atomic byte reservation against a shared UDP queue meter, released on Drop
-/// whichever queueing path owns it.
 #[cfg(any(
     feature = "listener-anytls",
     feature = "listener-vless",
@@ -65,17 +56,29 @@ pub(crate) struct MeterCharge {
     feature = "listener-shadowsocks",
 ))]
 impl MeterCharge {
+    #[cfg(any(
+        feature = "listener-anytls",
+        feature = "listener-vless",
+        feature = "listener-socks5",
+    ))]
     pub(crate) fn acquire(
         meter: &Arc<std::sync::atomic::AtomicUsize>,
         bytes: usize,
     ) -> Option<Self> {
+        Self::acquire_with_cap(meter, bytes, CONN_QUEUE_BYTES)
+    }
+
+    pub(crate) fn acquire_with_cap(
+        meter: &Arc<std::sync::atomic::AtomicUsize>,
+        bytes: usize,
+        cap: usize,
+    ) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
-        // deprecates in favour of `try_update` (newer than MSRV 1.91).
+        // CAS loop instead of fetch_update (deprecated in Rust 1.99) to preserve MSRV 1.91.
         let mut pending = meter.load(Ordering::Relaxed);
         loop {
             let charged = pending.checked_add(bytes)?;
-            if charged > CONN_QUEUE_BYTES {
+            if charged > cap {
                 return None;
             }
             match meter.compare_exchange_weak(
@@ -95,6 +98,49 @@ impl MeterCharge {
     }
 }
 
+/// Release-stores monotonic ms so concurrent [`elapsed_since`] never reads a stamp newer than its clock.
+#[cfg(any(
+    feature = "listener-anytls",
+    feature = "listener-vless",
+    feature = "listener-shadowsocks",
+))]
+pub(crate) fn touch_activity(stamp: &meow_common::atomic::AtomicU) {
+    stamp.store(
+        crate::monotonic_ms() as meow_common::atomic::Uint,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Acquire-loads `stamp` before reading the clock so concurrent updates cannot cause wrapping underflow.
+#[cfg(any(
+    feature = "listener-anytls",
+    feature = "listener-vless",
+    feature = "listener-shadowsocks",
+))]
+pub(crate) fn elapsed_since(stamp: &meow_common::atomic::AtomicU) -> meow_common::atomic::Uint {
+    let last = stamp.load(std::sync::atomic::Ordering::Acquire);
+    (crate::monotonic_ms() as meow_common::atomic::Uint).wrapping_sub(last)
+}
+
+#[cfg(feature = "listener-shadowsocks")]
+pub(crate) fn is_transient_reply_send_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    // 10040 = WSAEMSGSIZE
+    if e.raw_os_error() == Some(10040) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
 #[cfg(any(
     feature = "listener-anytls",
     feature = "listener-vless",
@@ -108,7 +154,6 @@ impl Drop for MeterCharge {
     }
 }
 
-/// One queued ingress datagram bundled with its byte-meter charge.
 #[cfg(any(
     feature = "listener-anytls",
     feature = "listener-vless",
