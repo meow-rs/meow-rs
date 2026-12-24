@@ -2072,3 +2072,50 @@ proxies:
     );
     assert!(!err.contains("unavailable in this build"), "{err}");
 }
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn parse_vless_ws_headers_case_insensitive_host_and_extra_headers() {
+    let yaml = r#"
+proxies:
+  - name: vless-ws-headers
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    servername: cdn.example.org
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        host: edge.example.org
+        X-Auth-Token: secret-token
+  - name: vless-ws-bad-header
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Upgrade: websocket
+"#;
+    let config = load_config_from_str(yaml).await.expect("config must load");
+    assert!(
+        config
+            .proxies
+            .get("vless-ws-headers")
+            .is_some_and(|p| p.alive()),
+        "valid VLESS ws-opts with lowercase host and extra headers must parse"
+    );
+    assert!(
+        !config
+            .proxies
+            .get("vless-ws-bad-header")
+            .is_some_and(|p| p.alive()),
+        "reserved WebSocket header override must be rejected"
+    );
+}

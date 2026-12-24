@@ -196,9 +196,8 @@ impl VlessAdapter {
                         if flow_str.is_some() {
                             let vless =
                                 VlessConn::new_mux_deferred(stream, &uuid_bytes, flow_str).await?;
-                            return Ok(
-                                Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
-                            );
+                            return Ok(Box::new(VisionConn::new_mux(vless, uuid_bytes))
+                                as Box<dyn ProxyConn>);
                         }
                         let conn = VlessConn::new_mux(stream, &uuid_bytes, flow_str).await?;
                         Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
@@ -222,9 +221,8 @@ impl VlessAdapter {
                                 &addr,
                             )
                             .await?;
-                            return Ok(
-                                Box::new(VisionConn::new(vless, uuid_bytes)) as Box<dyn ProxyConn>
-                            );
+                            return Ok(Box::new(VisionConn::new_mux(vless, uuid_bytes))
+                                as Box<dyn ProxyConn>);
                         }
                         let conn = VlessConn::new(
                             stream,

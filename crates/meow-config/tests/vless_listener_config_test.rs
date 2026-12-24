@@ -396,3 +396,17 @@ async fn vless_mimic_is_reality_only_not_standard_tls_surface() {
     let err = err_of(&yaml).await;
     assert!(err.contains("mutually exclusive"), "{err}");
 }
+
+#[tokio::test]
+async fn vless_reality_private_key_accepts_lenient_go_rawurl_trailing_bits() {
+    // Issue #301: Go's base64.RawURLEncoding tolerates non-zero unused trailing
+    // bits in the 43rd symbol of a 32-byte key (e.g. `DA7B...W`).
+    let yaml = reality_doc().replace(
+        "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+        "DA7B2WRj7X2zGFwMelbIbcaoUrpLjzoPpmydYW8NvQW",
+    );
+    let cfg = load_config_from_str(&yaml)
+        .await
+        .expect("lenient Go RawURL private-key must parse");
+    assert_eq!(cfg.listeners.named.len(), 1);
+}

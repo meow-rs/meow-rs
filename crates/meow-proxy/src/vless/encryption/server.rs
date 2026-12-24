@@ -18,7 +18,7 @@ use super::aead::{
     blake3_sum256, create_padding, decode_length, encode_length, new_ctr, parse_padding, Aead,
     Padding, MLKEM768_CT_LEN, MLKEM768_EK_LEN, X25519_LEN,
 };
-use super::client::{spawn_relay, DataPhase};
+use super::client::{wrap_data_phase, DataPhase};
 
 /// A long-term server key with its public encoding cached alongside.
 pub(crate) enum ServerKey {
@@ -285,7 +285,7 @@ impl ServerInstance {
             (None, None)
         };
 
-        Ok(spawn_relay(
+        Ok(wrap_data_phase(
             stream,
             DataPhase {
                 aead,
@@ -342,7 +342,7 @@ impl ServerInstance {
             (None, None)
         };
 
-        Ok(spawn_relay(
+        Ok(wrap_data_phase(
             stream,
             DataPhase {
                 aead,

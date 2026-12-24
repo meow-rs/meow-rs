@@ -16,10 +16,24 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::super::conn::VlessConn;
 use super::codec::{
     build_padding_frame, PaddingCommand, PaddingReadPhase, PaddingReader, COMMAND_PADDING_CONTINUE,
-    COMMAND_PADDING_DIRECT, COMMAND_PADDING_END, PADDING_SCRATCH_LEN, TLS13_CIPHER_SUITES,
-    TLS13_SUPPORTED_VERSIONS_EXT, TLS_APPLICATION_DATA, TLS_CLIENT_HELLO, TLS_FILTER_PACKETS,
-    TLS_HANDSHAKE, TLS_MAJOR, TLS_SERVER_HELLO, UUID_LEN,
+    COMMAND_PADDING_DIRECT, COMMAND_PADDING_END, PADDING_SCRATCH_LEN, TLS_APPLICATION_DATA,
+    TLS_FILTER_PACKETS, TLS_MAJOR, UUID_LEN,
 };
+use super::filter::TlsInspector;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisionClientMode {
+    Tcp,
+    #[cfg(any(feature = "mux", test))]
+    Mux,
+}
+
+fn write_terminated_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "vision: write side terminated after a failed DIRECT switch",
+    )
+}
 
 struct PendingWrite {
     frame: Vec<u8>,
@@ -31,18 +45,20 @@ struct PendingWrite {
 pub struct VisionConn {
     inner: VlessConn,
     user_uuid: [u8; UUID_LEN],
+    mode: VisionClientMode,
     reader: PaddingReader,
+    inspector: TlsInspector,
     padding_scratch: [u8; PADDING_SCRATCH_LEN],
     write_pending: Option<PendingWrite>,
     write_padding: bool,
     write_sent_uuid: bool,
-    write_seen_tls: bool,
     write_direct_enabled: bool,
+    write_terminated: bool,
+    tls_non_appdata_writes: u8,
     /// The transport can switch writes to raw (plain TLS or REALITY over
     /// the socket).  Without it the uplink ends padding with END, which a
     /// Vision server accepts, instead of DIRECT (issue #495).
     raw_write_capable: bool,
-    read_tls_filter: ServerHelloFilter,
     /// First-packet markers: the construction timestamp plus one-shot
     /// latches.  The first completed payload write and the first delivered
     /// read log the ms since construction, so a churn run can split the
@@ -54,20 +70,38 @@ pub struct VisionConn {
 }
 
 impl VisionConn {
-    pub fn new(mut inner: VlessConn, user_uuid: [u8; UUID_LEN]) -> Self {
-        let raw_write_capable = inner.supports_raw_passthrough();
+    pub fn new(inner: VlessConn, user_uuid: [u8; UUID_LEN]) -> Self {
+        Self::with_mode(inner, user_uuid, VisionClientMode::Tcp)
+    }
+
+    /// Construct a Vision client wrapper for a multiplexed / XUDP session:
+    /// padding runs with TLS inspection and DIRECT permanently disabled so
+    /// framed mux/UDP payloads can never trigger DIRECT or trap padding in
+    /// `CONTINUE`.
+    #[cfg(any(feature = "mux", test))]
+    pub fn new_mux(inner: VlessConn, user_uuid: [u8; UUID_LEN]) -> Self {
+        Self::with_mode(inner, user_uuid, VisionClientMode::Mux)
+    }
+
+    fn with_mode(mut inner: VlessConn, user_uuid: [u8; UUID_LEN], mode: VisionClientMode) -> Self {
+        let raw_write_capable = mode == VisionClientMode::Tcp && inner.supports_raw_passthrough();
+        if mode != VisionClientMode::Tcp {
+            meow_transport::enable_bulk_read(&mut *inner.inner);
+        }
         Self {
             inner,
             user_uuid,
+            mode,
             reader: PaddingReader::new(),
+            inspector: TlsInspector::new(),
             padding_scratch: [0u8; PADDING_SCRATCH_LEN],
             write_pending: None,
             write_padding: true,
             write_sent_uuid: false,
-            write_seen_tls: false,
             write_direct_enabled: false,
+            write_terminated: false,
+            tls_non_appdata_writes: 0,
             raw_write_capable,
-            read_tls_filter: ServerHelloFilter::new(),
             created_at: Instant::now(),
             logged_first_write: false,
             logged_first_read: false,
@@ -92,11 +126,17 @@ impl VisionConn {
             }
         }
 
+        if pending.command == COMMAND_PADDING_DIRECT {
+            // Flush the outer TLS writer before switching writes to raw TCP so
+            // no sealed ciphertext record remains pending across the boundary.
+            std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        }
+
         let pending = self.write_pending.take().expect("pending checked above");
         if pending.end_padding_after_drain {
-            self.write_padding = false;
             if pending.command == COMMAND_PADDING_DIRECT {
                 if !self.enable_inner_raw_write_passthrough() {
+                    self.write_terminated = true;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "vision: DIRECT requested but transport cannot switch to raw passthrough",
@@ -104,35 +144,49 @@ impl VisionConn {
                 }
                 tracing::debug!("XTLS Vision direct write passthrough enabled");
             }
+            self.write_padding = false;
         }
         Poll::Ready(Ok(()))
     }
 
     fn build_write_frame(&mut self, buf: &[u8]) {
-        let contains_tls_handshake = contains_tls_client_hello(buf);
-        let starts_tls_app_data =
-            buf.len() >= 3 && buf[0] == TLS_APPLICATION_DATA && buf[1] == TLS_MAJOR;
-        if contains_tls_handshake {
-            self.write_seen_tls = true;
-        }
+        let (command, end_after_drain, padding_tls) = match self.mode {
+            #[cfg(any(feature = "mux", test))]
+            VisionClientMode::Mux => (COMMAND_PADDING_END, true, false),
+            VisionClientMode::Tcp => {
+                self.inspector.observe_client_stream(buf);
+                let is_tls = self.inspector.is_tls();
+                let starts_tls_app_data =
+                    buf.len() >= 3 && buf[0] == TLS_APPLICATION_DATA && buf[1] == TLS_MAJOR;
 
-        let padding_tls = self.write_seen_tls;
-        let mut command = COMMAND_PADDING_CONTINUE;
-        let mut end_after_drain = false;
-        if starts_tls_app_data && self.write_seen_tls {
-            command = if self.write_direct_enabled && self.raw_write_capable {
-                COMMAND_PADDING_DIRECT
-            } else {
-                if self.write_direct_enabled {
-                    tracing::debug!("XTLS Vision: transport cannot write raw, sending END");
+                let mut command = COMMAND_PADDING_CONTINUE;
+                let mut end_after_drain = false;
+                if starts_tls_app_data && is_tls {
+                    command = if self.write_direct_enabled && self.raw_write_capable {
+                        COMMAND_PADDING_DIRECT
+                    } else {
+                        if self.write_direct_enabled {
+                            tracing::debug!("XTLS Vision: transport cannot write raw, sending END");
+                        }
+                        COMMAND_PADDING_END
+                    };
+                    end_after_drain = true;
+                } else if !is_tls
+                    && (self.inspector.client_definitely_not_tls()
+                        || self.inspector.packets_left() == 0)
+                {
+                    command = COMMAND_PADDING_END;
+                    end_after_drain = true;
+                } else if is_tls {
+                    self.tls_non_appdata_writes = self.tls_non_appdata_writes.saturating_add(1);
+                    if usize::from(self.tls_non_appdata_writes) >= TLS_FILTER_PACKETS {
+                        command = COMMAND_PADDING_END;
+                        end_after_drain = true;
+                    }
                 }
-                COMMAND_PADDING_END
-            };
-            end_after_drain = true;
-        } else if !self.write_seen_tls && !contains_tls_handshake {
-            command = COMMAND_PADDING_END;
-            end_after_drain = true;
-        }
+                (command, end_after_drain, is_tls)
+            }
+        };
 
         let frame = build_padding_frame(
             command,
@@ -145,8 +199,6 @@ impl VisionConn {
             content_len = buf.len(),
             frame_len = frame.len(),
             padding_tls,
-            contains_tls_handshake,
-            starts_tls_app_data,
             "XTLS Vision write padding"
         );
         self.write_sent_uuid = true;
@@ -167,9 +219,12 @@ impl VisionConn {
     }
 
     fn filter_server_tls(&mut self, chunk: &[u8]) {
-        if !self.write_direct_enabled && self.read_tls_filter.observe(chunk) {
-            self.write_direct_enabled = true;
-            tracing::debug!("XTLS Vision found TLS 1.3, direct enabled");
+        if self.mode == VisionClientMode::Tcp && !self.write_direct_enabled {
+            self.inspector.observe_server_stream(chunk);
+            if self.inspector.enable_xtls() {
+                self.write_direct_enabled = true;
+                tracing::debug!("XTLS Vision found TLS 1.3, direct enabled");
+            }
         }
     }
 
@@ -192,81 +247,6 @@ impl VisionConn {
             );
         }
     }
-}
-
-fn contains_tls_client_hello(buf: &[u8]) -> bool {
-    buf.windows(6)
-        .any(|w| w[0] == TLS_HANDSHAKE && w[1] == TLS_MAJOR && w[5] == TLS_CLIENT_HELLO)
-}
-
-struct ServerHelloFilter {
-    packets_left: usize,
-    expected_len: Option<usize>,
-    buffer: Vec<u8>,
-    done: bool,
-}
-
-impl ServerHelloFilter {
-    fn new() -> Self {
-        Self {
-            packets_left: TLS_FILTER_PACKETS,
-            expected_len: None,
-            buffer: Vec::new(),
-            done: false,
-        }
-    }
-
-    fn observe(&mut self, chunk: &[u8]) -> bool {
-        if self.done || self.packets_left == 0 || chunk.is_empty() {
-            return false;
-        }
-        self.packets_left -= 1;
-
-        if self.expected_len.is_none() {
-            self.buffer.extend_from_slice(chunk);
-            let Some(pos) = find_tls_server_hello_start(&self.buffer) else {
-                return false;
-            };
-            if pos > 0 {
-                self.buffer.drain(..pos);
-            }
-            let record_len = u16::from_be_bytes([self.buffer[3], self.buffer[4]]) as usize;
-            self.expected_len = Some(5 + record_len);
-        } else {
-            self.buffer.extend_from_slice(chunk);
-        }
-
-        let expected_len = self.expected_len.unwrap_or(self.buffer.len());
-        if self.buffer.len() < expected_len {
-            return false;
-        }
-
-        self.done = true;
-        let hello = &self.buffer[..expected_len];
-        let Some(cipher) = tls_server_hello_cipher_suite(hello) else {
-            return false;
-        };
-        TLS13_CIPHER_SUITES.contains(&cipher)
-            && hello
-                .windows(TLS13_SUPPORTED_VERSIONS_EXT.len())
-                .any(|w| w == TLS13_SUPPORTED_VERSIONS_EXT)
-    }
-}
-
-fn find_tls_server_hello_start(buf: &[u8]) -> Option<usize> {
-    buf.windows(6).position(|w| {
-        w[0] == TLS_HANDSHAKE && w[1] == TLS_MAJOR && w[2] == TLS_MAJOR && w[5] == TLS_SERVER_HELLO
-    })
-}
-
-fn tls_server_hello_cipher_suite(record: &[u8]) -> Option<u16> {
-    if record.len() < 46 || !matches!(find_tls_server_hello_start(record), Some(0)) {
-        return None;
-    }
-    let session_id_len = *record.get(43)? as usize;
-    let cipher_offset = 44 + session_id_len;
-    let bytes = record.get(cipher_offset..cipher_offset + 2)?;
-    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 impl AsyncRead for VisionConn {
@@ -401,6 +381,12 @@ impl AsyncRead for VisionConn {
                     }
 
                     if command == PaddingCommand::Direct {
+                        if this.mode != VisionClientMode::Tcp {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "vision: server sent DIRECT on a mux/XUDP stream",
+                            )));
+                        }
                         if !this.enable_inner_raw_read_passthrough() {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::Unsupported,
@@ -426,6 +412,9 @@ impl AsyncWrite for VisionConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.write_terminated {
+            return Poll::Ready(Err(write_terminated_error()));
+        }
         std::task::ready!(this.drain_pending_write(cx))?;
 
         if buf.is_empty() {
@@ -455,11 +444,17 @@ impl AsyncWrite for VisionConn {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_terminated {
+            return Poll::Ready(Err(write_terminated_error()));
+        }
         std::task::ready!(self.drain_pending_write(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_terminated {
+            return Poll::Ready(Err(write_terminated_error()));
+        }
         std::task::ready!(self.drain_pending_write(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
@@ -472,6 +467,7 @@ impl ProxyConn for VisionConn {
         self.reader.phase() == PaddingReadPhase::Through
             && !self.write_padding
             && self.write_pending.is_none()
+            && !self.write_terminated
             && self.inner.can_split()
     }
 
@@ -485,7 +481,10 @@ impl ProxyConn for VisionConn {
 
 #[cfg(test)]
 mod tests {
-    use super::super::codec::PADDING_HEADER_LEN;
+    use super::super::codec::{
+        PADDING_HEADER_LEN, TLS13_SUPPORTED_VERSIONS_EXT, TLS_CLIENT_HELLO, TLS_HANDSHAKE,
+        TLS_SERVER_HELLO,
+    };
     use super::*;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
@@ -558,7 +557,7 @@ mod tests {
     async fn uplink_direct_needs_a_raw_capable_transport() {
         let (mut conn, _server) = vision_over_pipe();
         assert!(!conn.raw_write_capable);
-        conn.write_seen_tls = true;
+        conn.inspector.observe_client_stream(&CLIENT_HELLO);
         conn.write_direct_enabled = true;
 
         conn.build_write_frame(&APP_DATA);
@@ -755,35 +754,118 @@ mod tests {
     }
 
     #[test]
-    fn detects_client_hello_inside_vless_prefixed_payload() {
-        let mut payload = vec![0u8; 56];
-        payload.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x01]);
+    fn split_client_hello_prefix_still_recognized_without_false_end() {
+        let (mut conn, _server) = vision_over_pipe();
+        conn.build_write_frame(&CLIENT_HELLO[..3]);
+        let f1 = conn.write_pending.take().unwrap();
+        assert_eq!(f1.command, COMMAND_PADDING_CONTINUE);
+        assert!(!f1.end_padding_after_drain);
 
-        assert!(contains_tls_client_hello(&payload));
-        assert!(!contains_tls_client_hello(b"GET / HTTP/1.1\r\n"));
+        conn.build_write_frame(&CLIENT_HELLO[3..]);
+        let f2 = conn.write_pending.take().unwrap();
+        assert_eq!(f2.command, COMMAND_PADDING_CONTINUE);
+        assert!(conn.inspector.is_tls());
     }
 
-    #[test]
-    fn server_hello_filter_detects_tls13() {
-        let mut filter = ServerHelloFilter::new();
+    #[tokio::test]
+    async fn mux_mode_never_sniffs_tls_or_emits_direct() {
+        let (client, mut server) = duplex(64 * 1024);
+        let vless = VlessConn {
+            inner: Box::new(client),
+            response_pending: true,
+            response_buf: [0; 2],
+            response_pos: 0,
+            response_addon: Vec::new(),
+            header_pending: None,
+            header_needs_flush: false,
+        };
+        let mut conn = VisionConn::new_mux(vless, UUID);
+        // Pretend transport is raw-capable; Mux mode must still refuse DIRECT.
+        conn.raw_write_capable = true;
 
-        assert!(filter.observe(&tls13_server_hello(0x1301)));
-    }
+        // First write carries a coalesced Mux.Cool New + TLS ClientHello payload.
+        let mut mux_payload = vec![0x00, 0x0b, 0x00, 0x01, 0x01, 0x00, 0x02];
+        mux_payload.extend_from_slice(&CLIENT_HELLO);
+        conn.write_all(&mux_payload).await.unwrap();
+        conn.flush().await.unwrap();
+        assert!(!conn.write_padding, "Mux mode must exit padding on frame 1");
+        assert!(!conn.write_direct_enabled);
 
-    #[test]
-    fn server_hello_filter_handles_fragmented_record_header() {
+        let (cmd, content) = read_frame(&mut server, true).await;
+        assert_eq!(cmd, COMMAND_PADDING_END);
+        assert_eq!(content, mux_payload);
+
+        // Even if the server sends a TLS 1.3 ServerHello inside downlink content,
+        // Mux mode must never arm DIRECT.
         let hello = tls13_server_hello(0x1301);
-        let mut filter = ServerHelloFilter::new();
+        let mut downlink = vec![0x00, 0x00];
+        downlink.extend(build_padding_frame(
+            COMMAND_PADDING_END,
+            Some(&UUID),
+            &hello,
+            false,
+        ));
+        server.write_all(&downlink).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+        assert!(!conn.write_direct_enabled);
 
-        assert!(!filter.observe(&hello[..3]));
-        assert!(filter.observe(&hello[3..]));
+        // A server attempting DIRECT on a Mux/XUDP stream must be rejected as InvalidData.
+        let (client2, mut server2) = duplex(64 * 1024);
+        let vless2 = VlessConn {
+            inner: Box::new(client2),
+            response_pending: true,
+            response_buf: [0; 2],
+            response_pos: 0,
+            response_addon: Vec::new(),
+            header_pending: None,
+            header_needs_flush: false,
+        };
+        let mut mux_conn = VisionConn::new_mux(vless2, UUID);
+        let mut bad_downlink = vec![0x00, 0x00];
+        bad_downlink.extend(build_padding_frame(
+            COMMAND_PADDING_DIRECT,
+            Some(&UUID),
+            &APP_DATA,
+            false,
+        ));
+        server2.write_all(&bad_downlink).await.unwrap();
+        let mut got_app = vec![0u8; APP_DATA.len()];
+        mux_conn.read_exact(&mut got_app).await.unwrap();
+        let err = mux_conn.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn failed_direct_raw_switch_latches_write_terminated() {
+        let (mut conn, _server) = vision_over_pipe();
+        conn.inspector.observe_client_stream(&CLIENT_HELLO);
+        conn.write_direct_enabled = true;
+        conn.raw_write_capable = true;
+
+        let err = conn.write_all(&APP_DATA).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(conn.write_terminated);
+        assert!(conn.write_padding);
+        assert!(!conn.can_split());
+
+        let err2 = conn.write_all(b"after-failure").await.unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
-    fn server_hello_filter_rejects_non_tls13_cipher() {
-        let mut filter = ServerHelloFilter::new();
+    fn inspector_detects_tls13_and_handles_fragmented_header() {
+        let hello = tls13_server_hello(0x1301);
+        let mut inspector = TlsInspector::new();
+        inspector.observe_server_stream(&hello[..3]);
+        assert!(!inspector.enable_xtls());
+        inspector.observe_server_stream(&hello[3..]);
+        assert!(inspector.enable_xtls());
 
-        assert!(!filter.observe(&tls13_server_hello(0xc02f)));
+        let mut bad = TlsInspector::new();
+        bad.observe_server_stream(&tls13_server_hello(0xc02f));
+        assert!(!bad.enable_xtls());
     }
 
     fn tls13_server_hello(cipher_suite: u16) -> Vec<u8> {

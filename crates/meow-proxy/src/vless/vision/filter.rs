@@ -15,9 +15,9 @@ const TLS_VERSION_1_3: u16 = 0x0304;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const SERVER_HELLO_MIN_LEN: usize = 2 + 32 + 1 + 2 + 1;
 /// Largest ServerHello body buffered on the stack — comfortably covers TLS 1.3
-/// ServerHellos including ML-KEM-768 hybrid key shares (~1.3 KiB) without
-/// allocating.
-const MAX_SERVER_HELLO_BODY: usize = 2048;
+/// ServerHellos including post-quantum hybrid key shares and extensions without
+/// heap allocation.
+const MAX_SERVER_HELLO_BODY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ServerHelloOutcome {
@@ -124,6 +124,12 @@ impl ClientHelloSniffer {
             len: 0,
             found: false,
         }
+    }
+
+    fn definitely_not_tls(&self) -> bool {
+        (self.len >= 1 && self.prefix[0] != TLS_HANDSHAKE)
+            || (self.len >= 2 && self.prefix[1] != TLS_MAJOR)
+            || (self.len == self.prefix.len() && !self.found)
     }
 
     fn feed(&mut self, chunk: &[u8]) {
@@ -395,6 +401,10 @@ impl TlsInspector {
         self.enable_xtls
     }
 
+    pub(crate) fn client_definitely_not_tls(&self) -> bool {
+        self.client_sniffer.definitely_not_tls()
+    }
+
     /// Count one opaque non-empty packet without hello recognition.  XUDP
     /// uses this: its payload may coincidentally look like TLS records, but
     /// Vision must never use that payload as DIRECT evidence.
@@ -405,7 +415,10 @@ impl TlsInspector {
     }
 
     pub(crate) fn observe_client_stream(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() || self.packets_left == 0 {
+        // Once a TLS ClientHello prefix has been recognized, additional
+        // fragmented uplink chunks must not burn the shared budget before
+        // the server's ServerHello arrives on the downlink.
+        if chunk.is_empty() || self.packets_left == 0 || self.client_sniffer.found {
             return;
         }
         self.packets_left -= 1;

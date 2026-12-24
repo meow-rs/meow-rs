@@ -307,11 +307,10 @@ impl VisionServerConn {
         debug_assert!(!buf.is_empty());
 
         let mut take = buf.len().min(FRAME_CONTENT_CAP);
-        if self.downlink_records.active() && take < buf.len() {
+        if self.downlink_records.active() {
             take = self.downlink_records.aligned_cut(buf, FRAME_CONTENT_CAP);
         }
         debug_assert!(take > 0);
-        let final_batch_frame = take == buf.len();
         let content = &buf[..take];
 
         // Only the bytes actually owned by this frame feed the TLS inspectors
@@ -321,7 +320,7 @@ impl VisionServerConn {
 
         let mut command = COMMAND_PADDING_CONTINUE;
         let mut end_after_drain = false;
-        if final_batch_frame && complete_record_boundary && self.inspector.is_tls() {
+        if complete_record_boundary && self.inspector.is_tls() {
             end_after_drain = true;
             if self.inspector.enable_xtls() && self.raw_write_capable {
                 command = COMMAND_PADDING_DIRECT;
@@ -591,6 +590,13 @@ impl AsyncWrite for VisionServerConn {
         }
 
         let taken = this.prepare_write_frame(buf);
+        // Opportunistically push the committed frame to `inner` immediately
+        // (matching `VisionConn::poll_write`) so callers that await a reply
+        // after `write_all` without an explicit `flush` never stall, and
+        // steady-state writes avoid an extra poll round-trip.
+        if let Poll::Ready(Err(error)) = this.drain_pending_write(cx) {
+            return Poll::Ready(Err(error));
+        }
         Poll::Ready(Ok(taken))
     }
 
@@ -800,14 +806,14 @@ mod tests {
 
     struct FlushGateStream {
         events: Vec<WriteEvent>,
-        first_flush_pending: bool,
+        pending_flushes: usize,
     }
 
     impl FlushGateStream {
         fn new() -> Self {
             Self {
                 events: Vec::new(),
-                first_flush_pending: true,
+                pending_flushes: 2,
             }
         }
     }
@@ -833,8 +839,8 @@ mod tests {
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            if self.first_flush_pending {
-                self.first_flush_pending = false;
+            if self.pending_flushes > 0 {
+                self.pending_flushes -= 1;
                 self.events.push(WriteEvent::FlushPending);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
@@ -852,6 +858,7 @@ mod tests {
         written: Vec<u8>,
         max_write: usize,
         writes_until_pending: usize,
+        pends_remaining: usize,
     }
 
     impl PartialThenPendingStream {
@@ -860,6 +867,7 @@ mod tests {
                 written: Vec::new(),
                 max_write,
                 writes_until_pending,
+                pends_remaining: 2,
             }
         }
     }
@@ -881,9 +889,17 @@ mod tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             if self.writes_until_pending == 0 {
+                if self.pends_remaining > 0 {
+                    self.pends_remaining -= 1;
+                    self.writes_until_pending = if self.pends_remaining > 0 {
+                        1
+                    } else {
+                        usize::MAX
+                    };
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 self.writes_until_pending = usize::MAX;
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
             }
             self.writes_until_pending -= 1;
             let n = self.max_write.min(buf.len());
@@ -1348,8 +1364,9 @@ mod tests {
         let split = 2;
         conn.write_all(&record[..split]).await.unwrap();
         conn.flush().await.unwrap();
-        conn.write_all(&record[split..]).await.unwrap();
-        let err = conn.flush().await.unwrap_err();
+        // Opportunistic drain flushes the completed DIRECT frame and surfaces
+        // the transport's inability to switch immediately on `write_all`.
+        let err = conn.write_all(&record[split..]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 
         read_response_header(&mut peer).await;
@@ -1410,8 +1427,7 @@ mod tests {
         // A later clean batch can still prove eligibility: the over-cap
         // record invalidates only the evidence boundary it belongs to.
         let valid = app_data_record(b"valid-after-oversize");
-        conn.write_all(&valid).await.unwrap();
-        let err = conn.flush().await.unwrap_err();
+        let err = conn.write_all(&valid).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         let (command, content, _) = read_server_frame(&mut peer, false).await;
         assert_eq!(command, COMMAND_PADDING_DIRECT);
@@ -1490,11 +1506,9 @@ mod tests {
         conn.write_all(&golden_serverhello()).await.unwrap();
 
         let batch = app_data_record(b"x");
-        // Ownership of the batch passes into the pending DIRECT frame when
-        // it is copied; the failed raw switch surfaces when flush guarantees
-        // that frame's drain.
-        conn.write_all(&batch).await.unwrap();
-        let err = conn.flush().await.unwrap_err();
+        // Opportunistic drain pushes the DIRECT frame immediately and surfaces
+        // the failed raw switch without waiting for a separate flush call.
+        let err = conn.write_all(&batch).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 
         // The frames are on the wire regardless: the DIRECT promise was
@@ -1577,7 +1591,10 @@ mod tests {
             panic!("first frame must carry the server hello");
         }
         let (command, chunk1, _) = read_server_frame(&mut peer, false).await;
-        assert_eq!(command, COMMAND_PADDING_CONTINUE, "non-final chunk");
+        assert_eq!(
+            command, COMMAND_PADDING_END,
+            "first record-aligned cut terminates padding immediately (non-raw transport)"
+        );
         assert_eq!(
             chunk1.len() % 105,
             0,
@@ -1585,15 +1602,111 @@ mod tests {
             chunk1.len()
         );
         assert!(chunk1.len() <= FRAME_CONTENT_CAP);
-        let (command, chunk2, _) = read_server_frame(&mut peer, false).await;
-        assert_eq!(
-            command, COMMAND_PADDING_END,
-            "the batch's final frame ends padding (non-raw transport)"
-        );
-        assert_eq!(chunk1.len() + chunk2.len(), batch.len());
+        let mut chunk2 = vec![0u8; batch.len() - chunk1.len()];
+        peer.read_exact(&mut chunk2).await.unwrap();
         let mut reassembled = chunk1.clone();
         reassembled.extend_from_slice(&chunk2);
         assert_eq!(reassembled, batch);
+    }
+
+    #[tokio::test]
+    async fn full_size_tls13_records_in_32k_writes_terminate_padding_on_first_record_boundary() {
+        let (mut conn, mut peer) = server_over_pipe(VisionServerMode::Tcp);
+        conn.write_all(&golden_serverhello()).await.unwrap();
+
+        // Standard max-size TLS 1.3 Application Data record: 5 header + 16384
+        // plaintext + 1 content-type + 16 GCM tag = 16406 bytes (> FRAME_CONTENT_CAP).
+        let full_rec = app_data_record(&vec![0xab; 16384 + 17]);
+        assert_eq!(full_rec.len(), 16406);
+        let mut stream_bytes = Vec::with_capacity(full_rec.len() * 3);
+        stream_bytes.extend_from_slice(&full_rec);
+        stream_bytes.extend_from_slice(&full_rec);
+        stream_bytes.extend_from_slice(&full_rec);
+
+        // Write in 32 KiB chunks, matching a tunnel relay buffer that never
+        // aligns with 16406-byte records on its own.
+        let writer = tokio::spawn(async move {
+            for chunk in stream_bytes.chunks(32 * 1024) {
+                conn.write_all(chunk).await.unwrap();
+            }
+            conn.flush().await.unwrap();
+            assert!(
+                !conn.padding_write_active(),
+                "padding must end at the first 16406-byte record boundary"
+            );
+        });
+
+        read_response_header(&mut peer).await;
+        let (cmd0, sh, _) = read_server_frame(&mut peer, true).await;
+        assert_eq!(cmd0, COMMAND_PADDING_CONTINUE);
+        assert_eq!(sh, golden_serverhello());
+
+        // Frame 1 carries the first 16384 bytes (mid-record) as CONTINUE.
+        let (cmd1, part1, _) = read_server_frame(&mut peer, false).await;
+        assert_eq!(cmd1, COMMAND_PADDING_CONTINUE);
+        assert_eq!(part1.len(), FRAME_CONTENT_CAP);
+
+        // Frame 2 carries the 22-byte record tail and MUST end padding immediately
+        // instead of emitting CONTINUE with long padding forever.
+        let (cmd2, part2, _) = read_server_frame(&mut peer, false).await;
+        assert_eq!(cmd2, COMMAND_PADDING_END);
+        assert_eq!(part2.len(), full_rec.len() - FRAME_CONTENT_CAP);
+
+        // Remaining two full records arrive unframed directly after END.
+        let mut tail = vec![0u8; full_rec.len() * 2];
+        peer.read_exact(&mut tail).await.unwrap();
+        let mut got = Vec::with_capacity(full_rec.len() * 3);
+        got.extend_from_slice(&part1);
+        got.extend_from_slice(&part2);
+        got.extend_from_slice(&tail);
+        assert_eq!(got.len(), full_rec.len() * 3);
+        assert_eq!(&got[..full_rec.len()], full_rec.as_slice());
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragmented_client_hello_does_not_starve_server_hello_direct_evidence() {
+        let (mut conn, mut peer) = server_over_pipe(VisionServerMode::Tcp);
+        // Send a TLS ClientHello across 10 small Vision content chunks (more
+        // than TLS_FILTER_PACKETS = 8) before any downlink ServerHello arrives.
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01];
+        ch.extend_from_slice(&[0x55; 30]);
+        let mut uplink = feed_frame(COMMAND_PADDING_CONTINUE, true, &ch[..6], 0);
+        for chunk in ch[6..].chunks(3) {
+            uplink.extend_from_slice(&feed_frame(COMMAND_PADDING_CONTINUE, false, chunk, 0));
+        }
+        peer.write_all(&uplink).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 6];
+        while received.len() < ch.len() {
+            let n = conn.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(received, ch);
+
+        // Downlink ServerHello must still be inspected and latch enable_xtls.
+        conn.write_all(&golden_serverhello()).await.unwrap();
+        assert!(
+            conn.inspector.enable_xtls(),
+            "fragmented ClientHello chunks must not exhaust the shared budget before ServerHello"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_write_drains_frame_without_explicit_flush() {
+        let (mut conn, mut peer) = server_over_pipe(VisionServerMode::Tcp);
+        conn.write_all(b"hello-no-flush").await.unwrap();
+
+        // Reader must receive the frame immediately even though flush() was not called.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            read_response_header(&mut peer).await;
+            let (_cmd, content, _) = read_server_frame(&mut peer, true).await;
+            assert_eq!(content, b"hello-no-flush");
+        })
+        .await
+        .expect("poll_write must drain the committed frame without waiting for flush");
     }
 
     #[tokio::test]

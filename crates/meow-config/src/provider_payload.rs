@@ -561,8 +561,14 @@ fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
     );
 
     let security = params.get("security").map_or("", String::as_str);
-    if matches!(security, "tls" | "reality" | "xtls") {
-        insert_bool(&mut map, "tls", true);
+    match security {
+        "" | "none" => {}
+        "tls" | "reality" | "xtls" => {
+            insert_bool(&mut map, "tls", true);
+        }
+        other => {
+            return Err(format!("vless link has unsupported security '{other}'"));
+        }
     }
     if security == "reality" {
         let mut reality = Map::new();
@@ -662,15 +668,20 @@ fn apply_tls_common(
     Ok(())
 }
 
-/// `type=` / `path=` / `host=` / `serviceName=` — the transport knobs.
+/// `type=` / `path=` / `host=` / `serviceName=` / `mode=` — the transport knobs.
 fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, String>) {
     let network = params.get("type").map_or("", String::as_str);
-    if !matches!(network, "" | "tcp") {
-        insert_str(map, "network", network);
+    let normalized = match network {
+        "http" => "h2",
+        "splithttp" => "xhttp",
+        other => other,
+    };
+    if !matches!(normalized, "" | "tcp") {
+        insert_str(map, "network", normalized);
     }
     let path = params.get("path").cloned().unwrap_or_default();
     let host = params.get("host").cloned().unwrap_or_default();
-    match network {
+    match normalized {
         "ws" => {
             let mut ws = Map::new();
             if !path.is_empty() {
@@ -694,7 +705,7 @@ fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, St
                 map.insert("grpc-opts".to_string(), Value::Object(grpc));
             }
         }
-        "h2" | "http" => {
+        "h2" => {
             let mut h2 = Map::new();
             if !host.is_empty() {
                 h2.insert("host".to_string(), Value::Array(vec![Value::String(host)]));
@@ -703,6 +714,29 @@ fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, St
                 h2.insert("path".to_string(), Value::String(path));
             }
             map.insert("h2-opts".to_string(), Value::Object(h2));
+        }
+        "httpupgrade" => {
+            let mut hu = Map::new();
+            if !path.is_empty() {
+                hu.insert("path".to_string(), Value::String(path));
+            }
+            if !host.is_empty() {
+                hu.insert("host".to_string(), Value::String(host));
+            }
+            map.insert("http-upgrade-opts".to_string(), Value::Object(hu));
+        }
+        "xhttp" => {
+            let mut xhttp = Map::new();
+            if !path.is_empty() {
+                xhttp.insert("path".to_string(), Value::String(path));
+            }
+            if !host.is_empty() {
+                xhttp.insert("host".to_string(), Value::String(host));
+            }
+            if let Some(mode) = params.get("mode").filter(|m| !m.is_empty()) {
+                xhttp.insert("mode".to_string(), Value::String(mode.clone()));
+            }
+            map.insert("xhttp-opts".to_string(), Value::Object(xhttp));
         }
         _ => {}
     }
@@ -1087,5 +1121,73 @@ mod tests {
         let nodes = parse_share_links(&wrapped).expect("wrapped base64 must decode");
         assert_eq!(nodes.len(), 1);
         assert_eq!(string(&nodes[0], "name"), "A");
+    }
+
+    #[test]
+    fn vless_share_links_normalize_http_httpupgrade_xhttp_and_reject_unknown_security() {
+        // type=http normalizes to network=h2 so parse_vless accepts it.
+        let h2 = single(
+            "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
+             ?security=tls&type=http&host=h2.example.com&path=/v2#H2",
+        );
+        assert_eq!(string(&h2, "network"), "h2");
+        let h2_opts = h2.get("h2-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(h2_opts.get("path").and_then(Value::as_str), Some("/v2"));
+        assert_eq!(
+            h2_opts
+                .get("host")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str),
+            Some("h2.example.com")
+        );
+
+        // type=httpupgrade preserves path and host in http-upgrade-opts.
+        let hu = single(
+            "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
+             ?security=tls&type=httpupgrade&host=hu.example.com&path=/up#HU",
+        );
+        assert_eq!(string(&hu, "network"), "httpupgrade");
+        let hu_opts = hu
+            .get("http-upgrade-opts")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(hu_opts.get("path").and_then(Value::as_str), Some("/up"));
+        assert_eq!(
+            hu_opts.get("host").and_then(Value::as_str),
+            Some("hu.example.com")
+        );
+
+        // type=xhttp and type=splithttp both populate xhttp-opts with path, host, and mode.
+        for ty in ["xhttp", "splithttp"] {
+            let link = format!(
+                "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
+                 ?security=tls&type={ty}&host=xh.example.com&path=/xh&mode=stream-one#XH"
+            );
+            let xh = single(&link);
+            assert_eq!(string(&xh, "network"), "xhttp");
+            let xh_opts = xh.get("xhttp-opts").and_then(Value::as_object).unwrap();
+            assert_eq!(xh_opts.get("path").and_then(Value::as_str), Some("/xh"));
+            assert_eq!(
+                xh_opts.get("host").and_then(Value::as_str),
+                Some("xh.example.com")
+            );
+            assert_eq!(
+                xh_opts.get("mode").and_then(Value::as_str),
+                Some("stream-one")
+            );
+        }
+
+        // Unknown security value must be rejected rather than silently downgraded to plaintext.
+        let err = parse_share_links(
+            "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443?security=bogus#Bad",
+        )
+        .unwrap_err();
+        assert!(err.contains("rejected"), "{err}");
+        assert!(
+            parse_vless("22222222-3333-4444-5555-666666666666@1.2.3.4:443?security=bogus#Bad")
+                .unwrap_err()
+                .contains("unsupported security")
+        );
     }
 }
