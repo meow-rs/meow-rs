@@ -1,26 +1,3 @@
-//! Fast-path Shadowsocks AEAD-v1 stream codec (`aes-128-gcm`, `aes-256-gcm`,
-//! `chacha20-ietf-poly1305`) for TCP client (`SsFastStream`) and server
-//! ([`SsFastServerStream`]) streams.
-//!
-//! Upstream `shadowsocks` moves at most one `0x3FFF`-byte record per poll and
-//! issues one socket write per record. This codec instead:
-//! - pulls ciphertext into an adaptive `wire_buf` (`18 KiB` -> `68 KiB` on
-//!   bulk saturation) and opens as many AEAD records in place as fit in the
-//!   caller's `ReadBuf`, avoiding per-record length reads and upstream TLS
-//!   spillover copies;
-//! - seals up to `WRITE_BATCH_MAX` (`64 KiB`) caller bytes into a lazily
-//!   allocated `BytesMut` per `poll_write` call and flushes in one write;
-//! - preserves upstream wire format, nonce order, and the deferred replay
-//!   check (#442: inbound salt enters the replay filter only after the first
-//!   payload record authenticates).
-//!
-//! Write contract (synchronous acceptance, matching `tokio::io::BufWriter`):
-//! `poll_write` drains any prior batch first (`Pending` consumes nothing, so
-//! cancel-and-retry with different bytes is safe), then seals the new batch
-//! into `out_buf` and returns the accepted byte count immediately. Accepted
-//! ciphertext drains opportunistically on `poll_write`, `poll_flush`,
-//! `poll_shutdown`, and at the head of `poll_read`.
-
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,95 +11,52 @@ use shadowsocks::crypto::v1::Cipher;
 use shadowsocks::crypto::{CipherCategory, CipherKind};
 use shadowsocks::relay::Address;
 
-/// Maximum plaintext bytes in one AEAD v1 record (2-byte length field,
-/// upper bits reserved).
 const MAX_PAYLOAD: usize = 0x3FFF;
 
-/// Bulk per-record plaintext cap: 16,348 B plaintext + 34 B AEAD v1 framing
-/// (2 B length + two 16 B tags) = 16,382 B wire, so four records fit one
-/// 65,529 B AnyTLS frame and one 64 KiB (4 x 16 KiB) outer TLS write batch
-/// with zero trailing runt records.
+// 4 * (16,348 + 34 framing) = 65,528 B wire fits one 65,529 B AnyTLS frame and 64 KiB TLS batch.
 pub const SS_BULK_RECORD_PAYLOAD: usize = 16_348;
 
-/// Preferred bulk relay fill size for AEAD v1 streams (`4 * 16,348 = 65,392` B
-/// plaintext -> `65,528` B wire).
 pub const SS_PREFERRED_BULK_WRITE: usize = 4 * SS_BULK_RECORD_PAYLOAD;
 
-/// Wire size of a maximal AEAD v1 record (2-byte length + `MAX_PAYLOAD` + two 16-byte tags).
 const SS_MAX_RECORD_WIRE: usize = 2 + MAX_PAYLOAD + 2 * 16;
 
-/// Maximum caller bytes consumed (and sealed) per `poll_write` call.
-/// Matches `meow-tunnel`'s 64 KiB bulk relay buffer so each bulk turn
-/// seals and flushes in one write instead of splitting across two.
 const WRITE_BATCH_MAX: usize = 64 * 1024;
 
-/// Slab size for bulk `WriteBytes` allocations: matches AnyTLS's 64 KiB
-/// return-pool minimum so every sealed bulk batch recycles cleanly.
+// Matches AnyTLS 64 KiB return-pool minimum.
 const SS_WB_SLAB_CAP: usize = 64 * 1024;
 
-/// Threshold above which `out_buf` reserves full batch capacity up front.
-/// Short requests and idle connections keep a minimal allocation.
 const LAZY_BULK_WRITE_THRESHOLD: usize = 4 * 1024;
 
-/// Initial wire read-ahead capacity: fits salt + one full `MAX_PAYLOAD` AEAD
-/// record in one read without inflating idle connections.
 const SS_INITIAL_READ_AHEAD: usize = 18 * 1024;
 
-/// Bulk wire read-ahead capacity once a read saturates `SS_INITIAL_READ_AHEAD`:
-/// fits four full `MAX_PAYLOAD` AEAD records in one `poll_read` / `recv()`.
 const SS_BULK_READ_AHEAD: usize = 68 * 1024;
 
-/// Max serialized SOCKS target `Address` (ATYP + 1-byte len + 255-byte domain + 2-byte port).
 const MAX_SS_HEADER_LEN: usize = 1 + 1 + 255 + 2;
 
-/// Records one `poll_decrypt` call may open before yielding to the scheduler
-/// (bounds empty-record floods without affecting normal bulk reads).
+// Yield after 64 records per poll to bound empty-record floods.
 const DECRYPT_BUDGET_PER_POLL: usize = 64;
 
-/// Exact `out_buf` ceiling for a maximal `WRITE_BATCH_MAX` batch (including
-/// optional coalesced request header and one-time outbound salt).
 fn out_buf_capacity(salt_len: usize, tag_len: usize) -> usize {
     let max_plain = WRITE_BATCH_MAX + MAX_SS_HEADER_LEN;
     let max_records = max_plain.div_ceil(MAX_PAYLOAD);
     salt_len + max_plain + max_records * (2 + 2 * tag_len)
 }
 
-/// `true` for AEAD v1 ciphers — excludes `none` (`CipherCategory::None`),
-/// stream ciphers (`Stream`) and AEAD-2022 (`Aead2022`).
 pub fn is_aead_v1(kind: CipherKind) -> bool {
     kind.category() == CipherCategory::Aead
 }
 
 struct EncState {
     cipher: Cipher,
-    /// Outbound salt, prepended to `out_buf` by the first `seal_record`
-    /// call. Kept out of `out_buf` so a bare `poll_flush`/`poll_shutdown`
-    /// before the first write sends nothing — upstream's `poll_flush`/
-    /// `poll_shutdown` also go straight to the inner stream without
-    /// draining the crypto buffer.
+    /// Kept out of `out_buf` until first write so bare flush/shutdown sends nothing.
     salt: Option<Box<[u8]>>,
-    /// Sealed records awaiting the socket.
     out_buf: BytesMut,
-    /// Bytes of `out_buf` already accepted by `inner`.
     flush_pos: usize,
-    /// Non-`None` when `inner` exposes a zero-copy `WriteBytes` path; carries
-    /// the writer's required headroom prefix (e.g. 7 bytes for AnyTLS).
     wb_headroom: Option<usize>,
-    /// Cached `WriteBytes::recycles_write_bufs()` for `inner`.
     wb_recycles: bool,
-    /// Sealed `BytesMut` batch (led by `wb_headroom` zero bytes) awaiting
-    /// acceptance by `inner`'s `WriteBytes` path.
     pending_wb: Option<BytesMut>,
-    /// SOCKS-encoded target `Address`, prepended to the first record's
-    /// plaintext (the upstream "header coalesces first payload" write).
-    /// `None` for the server role — its plaintext stream carries no header.
     pending_header: Option<Bytes>,
-    /// Waker of the most recent write-side poll that returned `Pending`
-    /// while `out_buf` was undrained. A read-driven drain that pends keeps
-    /// it parked and includes it in the writable registration; completion
-    /// and errors are terminal events that must release it explicitly. A
-    /// stale waker (cancelled write future) costs at most one spurious
-    /// wake, which every task must already tolerate.
+    /// Write-side waker parked on `Pending` while `out_buf`/`pending_wb` is undrained.
     parked_write_waker: Option<Waker>,
 }
 
@@ -133,30 +67,20 @@ impl EncState {
 }
 
 struct DecState {
-    /// `None` until the inbound salt arrives; then initialized from it.
     cipher: Option<Cipher>,
     kind: CipherKind,
     key: Box<[u8]>,
     context: SharedContext,
-    /// Adaptive wire read-ahead buffer: unread ciphertext lives in
-    /// `wire_buf[wire_pos..wire_end]`, avoiding tiny 18-byte length reads and
-    /// upstream TLS spillover copies.
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_end: usize,
     grow_wire_buf: bool,
     pending_plen: Option<usize>,
-    /// Plaintext left over when the caller's `ReadBuf` was smaller than a
-    /// decrypted record.
     carry: Vec<u8>,
     carry_pos: usize,
-    /// Inbound salt awaiting the deferred replay check (upstream #442):
-    /// registered in the replay filter only after the first payload
-    /// record authenticates, so an attacker spraying unauthenticated
-    /// salts cannot flood the filter.
+    /// Deferred until first record authenticates so unauthenticated salts cannot flood the replay filter.
     pending_salt: Option<Box<[u8]>>,
-    /// Hard error parked while already-decrypted plaintext was delivered
-    /// first (see `poll_decrypt`); surfaced on the next call.
+    /// Parked until buffered plaintext in caller `ReadBuf` is returned.
     pending_err: Option<io::Error>,
     poisoned: bool,
 }
@@ -166,8 +90,6 @@ impl EncState {
         self.seal_record_parts(&[], chunk);
     }
 
-    /// Seal `prefix ‖ chunk` (total ≤ `MAX_PAYLOAD`) as one AEAD record directly
-    /// into `out_buf`. The first seal also prepends the outbound salt.
     fn seal_record_parts(&mut self, prefix: &[u8], chunk: &[u8]) {
         let total = prefix.len() + chunk.len();
         debug_assert!(total <= MAX_PAYLOAD);
@@ -236,10 +158,6 @@ impl DecState {
 
 pub(crate) type InnerWriteBytesView<S> = fn(&mut S) -> Option<&mut dyn meow_common::WriteBytes>;
 
-/// Drain `enc.out_buf` (or `enc.pending_wb` on `WriteBytes` transports) into
-/// `inner`. `Ready(Ok)` when fully written. Waiter release is the caller's
-/// responsibility: read-side and write-side completions have different
-/// self-wake rules.
 fn flush_internal<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
@@ -292,8 +210,6 @@ fn flush_write_side<S: AsyncWrite + Unpin>(
     r
 }
 
-/// Release a write-side waiter after a write-side completion. If it is the
-/// caller's own waker, the poll returning `Ready` is already the release.
 fn wake_parked_write_waker_write_side(enc: &mut EncState, cx: &mut Context<'_>) {
     if let Some(w) = enc.parked_write_waker.take() {
         if !w.will_wake(cx.waker()) {
@@ -302,10 +218,7 @@ fn wake_parked_write_waker_write_side(enc: &mut EncState, cx: &mut Context<'_>) 
     }
 }
 
-/// Release a write-side waiter after a read-driven terminal outcome. This is
-/// unconditional even when both halves share one task waker: a join/select
-/// future may have polled the writer earlier in the same outer poll, so the
-/// state change still needs one fresh task notification.
+/// Wake unconditionally: a join/select task may have polled the writer earlier in the same outer poll.
 fn wake_parked_write_waker_read_side(enc: &mut EncState) {
     if let Some(w) = enc.parked_write_waker.take() {
         w.wake();
@@ -336,9 +249,7 @@ impl Wake for FanoutWake {
     }
 }
 
-/// Snapshot a read waker and a parked write waker into one fan-out waker for
-/// an inner single-waker writable slot. Returns `None` when no distinct writer
-/// can be stranded, keeping the ordinary single-task drain allocation-free.
+/// Combine read and parked write wakers for single-waker inner writable slots (`None` if same task).
 pub(crate) fn fanout_waker_for(
     parked_write: Option<&Waker>,
     read_cx: &Context<'_>,
@@ -353,18 +264,11 @@ pub(crate) fn fanout_waker_for(
     })))
 }
 
-/// Snapshot the reader and parked writer into one waker for the inner
-/// writable slot. `None` when no distinct writer can be stranded, keeping
-/// the ordinary read-only drain allocation-free.
 fn drain_fanout_waker(enc: &EncState, cx: &Context<'_>) -> Option<Waker> {
     fanout_waker_for(enc.parked_write_waker.as_ref(), cx)
 }
 
-/// Pull ciphertext from `inner` into `dec.wire_buf` until at least `need`
-/// unread bytes are available in `wire_buf[wire_pos..wire_end]`.
-/// When `allow_io` is `false` (plaintext has already been written into the
-/// caller's `ReadBuf` in this poll), returns `Ok(false)` instead of issuing
-/// another inner `poll_read`.
+/// When `allow_io` is `false` (plaintext already written to caller `ReadBuf` this poll), never issue another inner `poll_read`.
 fn ensure_wire_bytes<S: AsyncRead + Unpin>(
     dec: &mut DecState,
     inner: &mut S,
@@ -417,10 +321,7 @@ fn ensure_wire_bytes<S: AsyncRead + Unpin>(
     Ok(true)
 }
 
-/// Shared decrypt-side `poll_read`: salt → open as many AEAD records as
-/// fit into `buf`. Once this call has added plaintext to `buf`, any
-/// later `Pending`/EOF/error exit in the same call must surface as
-/// `Ready(Ok(()))` so filled bytes are never stranded or discarded.
+/// Once plaintext is written to `buf` this call, `Pending`/EOF/error must surface as `Ready(Ok(()))` so bytes are never stranded.
 fn poll_decrypt<S: AsyncRead + Unpin>(
     dec: &mut DecState,
     inner: &mut S,
@@ -501,8 +402,6 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             }
             Ok(true) => {}
         }
-        // Upstream #442: hold the salt until the first payload record
-        // authenticates so unauthenticated salts cannot flood the replay filter.
         let salt: Box<[u8]> = dec.wire_buf[dec.wire_pos..dec.wire_pos + salt_len].into();
         dec.wire_pos += salt_len;
         dec.cipher = Some(Cipher::new(dec.kind, &dec.key, &salt));
@@ -581,8 +480,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         }
 
         let plen = dec.pending_plen.unwrap();
-        // Avoid spilling into `carry` when caller's buffer already holds
-        // plaintext (e.g. 4 * 16383 = 65532 B of a 64 KiB relay buffer).
+        // Avoid spilling into `carry` when caller's buffer already holds plaintext.
         if buf.filled().len() > filled_at_entry && buf.remaining() < plen {
             return Poll::Ready(Ok(()));
         }
@@ -623,7 +521,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         dec.wire_pos += need;
         dec.pending_plen = None;
 
-        // First authenticated record: register the salt in the replay filter (#442).
+        // Register salt only after first payload record authenticates.
         if let Some(salt) = dec.pending_salt.take() {
             if let Err(e) = dec.context.check_nonce_replay(dec.kind, &salt) {
                 return fail_fatal(
@@ -648,21 +546,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
     }
 }
 
-/// Shared encrypt-side `poll_write`: synchronous acceptance. Drain the
-/// previous batch first — a `Pending` there means this call consumed
-/// nothing, keeping cancellation harmless — then seal `buf` into as many
-/// records as `WRITE_BATCH_MAX` allows (emitting `pending_header`
-/// coalesced with the first payload record when set, client role) and
-/// report the exact accepted count without waiting on the wire: the
-/// ciphertext is already connection-owned, so a flush `Pending` behind
-/// it is ordinary backpressure, not unwritten input. Errors from the
-/// opportunistic post-seal flush are deliberately not reported: the
-/// bytes were accepted, and tokio's `write`/`write_all` treat an error
-/// as "nothing written" — surfacing one here would license a retry that
-/// re-seals the same input into duplicate ciphertext. Nothing is lost:
-/// the undrained backlog remains in `out_buf`, so a sticky error
-/// resurfaces on the next write/flush/shutdown's drain, while a
-/// transient one (`Interrupted`) is exactly what the retry there cures.
+/// Synchronous acceptance: drain prior batch first (`Pending` consumes nothing), then seal and ignore post-seal flush errors so retry never duplicates ciphertext.
 fn poll_encrypt<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
@@ -692,8 +576,7 @@ fn poll_encrypt_inner<S: AsyncWrite + Unpin, const PARK_WAKER: bool>(
     }
 
     if let Some(headroom) = enc.wb_headroom {
-        // Compute exact sealed batch size so steady-state 65,392 B bulk writes
-        // plus 7 B AnyTLS headroom (65,535 B) fit inside a recycled 64 KiB slab.
+        // Size slab so steady-state 65,392 B bulk + 7 B AnyTLS headroom fits one recycled 64 KiB slab.
         let tag_len = enc.cipher.tag_len();
         let salt_len = enc.salt.as_ref().map_or(0, |s| s.len());
         let hdr_len = enc.pending_header.as_ref().map_or(0, Bytes::len);
@@ -718,10 +601,7 @@ fn poll_encrypt_inner<S: AsyncWrite + Unpin, const PARK_WAKER: bool>(
     }
 
     let consumed = if buf.is_empty() {
-        // Empty write: emit the deferred address header alone — the
-        // documented hook for server-first protocols. Once that header is
-        // gone, an explicit empty write seals a len-0 record, matching
-        // upstream's established writer.
+        // First empty write emits deferred header alone; subsequent ones seal a len-0 record.
         if let Some(hdr) = enc.pending_header.take() {
             enc.seal_record(&hdr);
         } else {
@@ -768,10 +648,7 @@ fn poll_encrypt_inner<S: AsyncWrite + Unpin, const PARK_WAKER: bool>(
 
     if enc.wb_headroom.is_some() {
         enc.pending_wb = if enc.wb_recycles && enc.out_buf.capacity() >= SS_WB_SLAB_CAP {
-            // Move pool-eligible slabs whole so refcount stays 1 (no Arc
-            // promotion) and the downstream pool can recycle them. Smaller
-            // `<= LAZY_BULK_WRITE_THRESHOLD` slabs are not pool-eligible, so
-            // `split()` keeps the handle for in-place `try_reclaim`.
+            // Move pool-eligible slabs whole (refcount 1); `split()` small slabs to reclaim in place.
             Some(std::mem::take(&mut enc.out_buf))
         } else {
             Some(enc.out_buf.split())
@@ -782,29 +659,7 @@ fn poll_encrypt_inner<S: AsyncWrite + Unpin, const PARK_WAKER: bool>(
     Poll::Ready(Ok(consumed))
 }
 
-/// Opportunistically drive the ciphertext drain at the head of a read
-/// poll — the write-then-read caller's only drain driver. Ordering is
-/// flush-first deliberately: the tail departs at the earliest poll
-/// after writability (handshake latency), and one injection point
-/// covers every decrypt exit path, including carry-full and
-/// budget-yield early returns. Deadlock freedom: drain progress depends
-/// only on socket writability (the peer reading), never on inbound
-/// progress, and the read below is never gated on the drain outcome —
-/// so neither direction can wait on the other. Errors are deliberately
-/// dropped for the same reason as the accepting poll's opportunistic
-/// flush: the backlog stays in `out_buf`, a sticky error resurfaces on
-/// the next write-side drain, and a dead transport independently
-/// surfaces through the read path's own EOF/error.
-///
-/// A parked writer changes the context used for the drain itself: the
-/// inner writable slot is often single-waker, so a read-driven `Pending`
-/// would otherwise strand the writer if the reader went silent. Fan-out
-/// registration makes a later writability notification reach both halves
-/// without actively waking anyone now. Actively waking on `Pending` is
-/// not a substitute: layering proxies can make two wakers for one outer
-/// task compare unequal, manufacturing a no-progress reschedule loop.
-/// Completion and error remain explicit handoffs because synchronous
-/// terminal outcomes need not leave any registration or later notification.
+/// Drain at read head for write-then-read callers; drop errors and use fan-out waker without actively waking on `Pending` to avoid reschedule loops across proxy layers.
 fn drive_drain_from_read<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
@@ -824,17 +679,10 @@ fn drive_drain_from_read<S: AsyncWrite + Unpin>(
     }
 }
 
-/// Park `cx`'s waker as the write-side waiter a drain completion must
-/// release. Only write-side polls park: a read-driven drain attempt
-/// must not overwrite a legitimately parked write waker, and the read
-/// task needs no handoff — its own re-polls are already guaranteed by
-/// the socket registrations its decrypt path makes.
 fn park_write_waker(enc: &mut EncState, cx: &mut Context<'_>) {
     enc.parked_write_waker = Some(cx.waker().clone());
 }
 
-/// Drop-in replacement for the crate's `ProxyClientStream`: an
-/// `AsyncRead + AsyncWrite` AEAD-v1 codec over any transport `S`.
 pub(crate) struct SsFastStream<S> {
     inner: S,
     wb_view: Option<InnerWriteBytesView<S>>,
@@ -940,33 +788,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastStream<S> {
     }
 }
 
-/// Drop-in replacement for the crate's `ProxyServerStream` on AEAD v1
-/// ciphers. Roles are swapped vs `SsFastStream`: the inbound salt comes
-/// off the wire, and the outbound salt is generated at construction and
-/// emitted ahead of the first sealed record. `pending_header` stays
-/// `None` — the server's plaintext stream carries no address header.
 pub struct SsFastServerStream<S> {
     inner: S,
     enc: EncState,
     dec: DecState,
-    /// Mirrors the upstream gate: `handshake()` must run before I/O.
-    /// `handshake()` itself sets this first so `Address::read_from` can
-    /// drive `poll_read` (its read_exact calls land on our decrypt path).
+    /// Set before `Address::read_from` so `handshake()` can drive `poll_read`.
     handshaked: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
-    /// Wrap an accepted transport. `key` is the derived key from
-    /// `ServerConfig::key()` (what upstream `ProxyListener` hands
-    /// `ProxyServerStream::from_stream`). The outbound salt is generated
-    /// here and held in `enc.salt` until the first `seal_record` — a
-    /// server that never responds sends nothing, matching upstream.
     pub fn new(inner: S, kind: CipherKind, key: &[u8], context: SharedContext) -> Self {
         let salt_len = kind.salt_len();
         let mut salt = vec![0u8; salt_len];
-        // `unique: true` registers the salt in the replay filter and
-        // re-rolls on collision — upstream `CryptoStream::from_stream`
-        // does the same for the AEAD category (`crypto_io.rs`).
         context.generate_nonce(kind, &mut salt, true);
 
         Self {
@@ -987,8 +820,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
         }
     }
 
-    /// Read the SS v1 request header (target `Address`) at the start of the
-    /// decrypted stream; trailing coalesced bytes stay in `carry` for later reads.
     pub async fn handshake(&mut self) -> io::Result<Address> {
         if self.handshaked {
             return Err(io::Error::other("stream is already handshaked"));
@@ -1015,8 +846,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
         Ok(addr)
     }
 
-    /// Borrow the underlying transport (used by the inbound listener to drain
-    /// raw bytes after a failed handshake without exposing a byte-boundary oracle).
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }
@@ -1101,9 +930,6 @@ fn try_split_transport<S: 'static>(inner: S) -> Option<meow_common::SplitConn> {
     None
 }
 
-/// Independent decrypt half returned when splitting [`SsFastStream`] or
-/// [`SsFastServerStream`]. Never touches write state (each direction owns its
-/// own driving task).
 pub(crate) struct SsFastReadHalf<R> {
     inner: R,
     dec: DecState,
@@ -1120,9 +946,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for SsFastReadHalf<R> {
     }
 }
 
-/// Independent encrypt half returned when splitting [`SsFastStream`] or
-/// [`SsFastServerStream`]. Preserves downstream [`meow_common::WriteBytes`]
-/// slab recycling and 4-record bulk sizing across the split.
 pub(crate) struct SsFastWriteHalf<W> {
     inner: W,
     wb_view: Option<InnerWriteBytesView<W>>,
@@ -1185,9 +1008,7 @@ impl<S: 'static> SsFastStream<S> {
                 if w.write_bytes().is_some() {
                     Some(|w: &mut Box<dyn meow_common::ConnWriteHalf>| w.write_bytes())
                 } else {
-                    // Release-mode graceful degradation: drop WriteBytes state
-                    // and move any staged batch (stripping its headroom prefix)
-                    // into `out_buf` so plain `AsyncWrite` drains it cleanly.
+                    // Fallback if WriteBytes disappeared across split: strip headroom and drain via AsyncWrite.
                     self.enc.wb_headroom = None;
                     self.enc.wb_recycles = false;
                     if let Some(mut pending) = self.enc.pending_wb.take() {
@@ -1258,9 +1079,6 @@ mod tests {
 
     const KEY: &[u8] = b"bench-ss-pw-1234";
 
-    /// Seal one AEAD v1 record onto `wire` with `cipher`'s running nonce —
-    /// the wire-level counterpart of [`EncState::seal_record`], minus the
-    /// salt (callers prepend it themselves).
     fn wire_record(cipher: &mut Cipher, payload: &[u8], wire: &mut Vec<u8>) {
         let tag_len = cipher.tag_len();
         let h0 = wire.len();
@@ -1273,11 +1091,6 @@ mod tests {
         cipher.encrypt_packet(&mut wire[p0..]);
     }
 
-    /// `salt ‖ record(addr) ‖ record(payload)×…` — a raw client→server
-    /// AEAD-v1 stream for driving `SsFastServerStream`/`SsFastStream` at
-    /// wire level, no `ProxyClientStream` involved. An empty `payloads`
-    /// entry produces a len-0 record, which upstream's own
-    /// `poll_write_encrypted(&[])` emits on the wire.
     fn client_wire(
         ctx: &SharedContext,
         kind: CipherKind,
@@ -1297,7 +1110,6 @@ mod tests {
         wire
     }
 
-    /// `salt ‖ record(payload)×…` — a raw server→client AEAD-v1 stream.
     fn server_wire(
         ctx: &SharedContext,
         kind: CipherKind,
@@ -1313,8 +1125,6 @@ mod tests {
         wire
     }
 
-    /// A client-role `SsFastStream` on one half of a 1 MiB duplex; returns
-    /// the stream plus the raw peer end for injecting wire bytes.
     fn fast_client() -> (
         SsFastStream<tokio::io::DuplexStream>,
         tokio::io::DuplexStream,
@@ -1335,8 +1145,6 @@ mod tests {
         stream_pair_cap(1 << 20)
     }
 
-    /// `stream_pair` with a bounded duplex capacity, so wire bytes
-    /// backpressure the client exactly like a small kernel send buffer.
     fn stream_pair_cap(
         cap: usize,
     ) -> (
@@ -1355,8 +1163,6 @@ mod tests {
         (fast, srv)
     }
 
-    /// Client header‖payload coalesced write → server handshake yields the
-    /// address, payload readable; server reply readable by the client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn round_trip_header_and_payload() {
         let (mut cli, mut srv) = stream_pair();
@@ -1415,11 +1221,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Regression: a poll_read that already filled the caller buf must
-    /// return Ready even when the next record is still Pending upstream.
-    /// A live keep-alive server holds the connection open after its
-    /// response; returning Pending with data in buf strands it and
-    /// deadlocks the relay (observed as `down=0` on real TCP).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partial_data_returns_ready_not_pending() {
         let (mut cli, mut srv) = stream_pair();
@@ -1428,7 +1229,6 @@ mod tests {
             let mut got = vec![0u8; 4];
             srv.read_exact(&mut got).await.unwrap();
             srv.write_all(b"pong").await.unwrap();
-            // Keep the connection OPEN — no more bytes will arrive.
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         cli.write_all(b"ping").await.unwrap();
@@ -1441,8 +1241,6 @@ mod tests {
         server.abort();
     }
 
-    /// 48 KiB in one direction: three records drain into a single large
-    /// caller buffer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn multi_record_bulk() {
         let (mut cli, mut srv) = stream_pair();
@@ -1459,19 +1257,8 @@ mod tests {
         assert_eq!(got, payload);
     }
 
-    // ─────── read-driven drain (write-then-read callers) ───────
-
-    /// Production chain-handshake shape: `write_all` of a client greeting
-    /// completes synchronously under wire backpressure, then the caller
-    /// only ever reads the reply — no flush, no shutdown, no further
-    /// writes. The peer answers only after the complete request arrives,
-    /// so unless reads drive the drain, the ciphertext tail strands in
-    /// `out_buf` and the handshake deadlocks (the relay-group/dialer
-    /// `connect_over` P1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_drives_drain_completes_handshake_under_backpressure() {
-        // salt(16) ‖ len-rec(18) ‖ payload-rec(7+3+16) = 60 wire bytes
-        // against a 9-byte pipe: the drain needs many wake cycles.
         let (mut cli, mut srv) = stream_pair_cap(9);
         let server = tokio::spawn(async move {
             let addr = srv.handshake().await.unwrap();
@@ -1486,7 +1273,6 @@ mod tests {
         });
 
         cli.write_all(b"\x05\x01\x00").await.unwrap();
-        // From here on the write side is never driven again.
         let mut reply = [0u8; 2];
         tokio::time::timeout(Duration::from_secs(5), cli.read_exact(&mut reply))
             .await
@@ -1496,10 +1282,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Production relay pre-write shape: a bulk prefix is written before
-    /// the relay loop starts; with a bodyless request the upload side then
-    /// idles and only downloads reads happen. The full batch must still
-    /// reach the peer (the tcp.rs/http_proxy.rs pre-write P1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prewrite_then_read_only_delivers_full_batch() {
         let (mut cli, mut srv) = stream_pair_cap(64);
@@ -1513,8 +1295,6 @@ mod tests {
         });
 
         cli.write_all(&payload).await.unwrap();
-        // No shutdown, no flush, no more writes — pure read waiting,
-        // exactly what a GET-without-body upload side looks like.
         let mut reply = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(5), cli.read_exact(&mut reply))
             .await
@@ -1524,9 +1304,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Duplex wrapper counting write-side `Pending` registrations. Forwarding
-    /// the caller's `Context` preserves the real single writable-slot behavior
-    /// of `tokio::io::DuplexStream`, unlike the state-machine mocks below.
     struct ProbeDuplex {
         inner: tokio::io::DuplexStream,
         write_pends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1571,11 +1348,6 @@ mod tests {
         }
     }
 
-    /// Real split-task interleaving: the writer parks in `flush`, one read
-    /// poll overwrites the duplex's only writable waiter, and that read task
-    /// then stays alive without ever polling the codec again (the VMess
-    /// terminator shape). Once the peer opens capacity, the parked writer
-    /// must still resume and finish the drain.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn split_read_stall_rekeys_writable_slot_to_parked_writer() {
         let kind = CipherKind::AES_128_GCM;
@@ -1606,9 +1378,7 @@ mod tests {
             let _ = flush_tx.send(());
         });
 
-        // One `Pending` belongs to the accepting write's opportunistic
-        // drain, the second to the explicit flush. Reaching the second means
-        // the writer task is parked inside the codec.
+        // Wait until both write and flush have pended (writer parked in codec).
         tokio::time::timeout(Duration::from_secs(2), async {
             while write_pends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -1617,9 +1387,7 @@ mod tests {
         .await
         .expect("writer never parked in flush");
 
-        // Task B polls the read half exactly once, then remains alive but
-        // permanently silent toward the codec. Its drain attempt overwrites
-        // the duplex writable waiter before it goes silent.
+        // Poll read once to overwrite writable waiter, then stay silent.
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let reader = tokio::spawn(async move {
@@ -1637,8 +1405,6 @@ mod tests {
         });
         polled_rx.await.expect("read probe never polled");
 
-        // Continuously open wire capacity. If the writable slot still belongs
-        // to silent task B, the flush future never runs again.
         let drainer = tokio::spawn(async move {
             let mut buf = [0u8; 13];
             loop {
@@ -1658,8 +1424,6 @@ mod tests {
         drainer.abort();
     }
 
-    // ───────────────────────── server side ─────────────────────────
-
     use shadowsocks::config::ServerConfig;
     use shadowsocks::relay::tcprelay::proxy_stream::ProxyClientStream;
 
@@ -1668,10 +1432,6 @@ mod tests {
             .expect("server config")
     }
 
-    /// `SsFastServerStream` (new) ↔ upstream `ProxyClientStream`: address
-    /// survives the handshake, payload passes in both directions — the
-    /// same round trip `round_trip_header_and_payload` proves in the
-    /// other codec pairing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_round_trip_vs_upstream_client() {
         let (c, s) = tokio::io::duplex(1 << 20);
@@ -1706,9 +1466,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// `addr ‖ payload` sealed into ONE client record (the fast client's
-    /// coalesced first write): `handshake()` must consume exactly the
-    /// address and leave the payload readable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_coalesced_header_payload_split() {
         let (mut cli, s) = {
@@ -1732,8 +1489,6 @@ mod tests {
                 addr,
                 Address::SocketAddress("127.0.0.1:8080".parse().unwrap())
             );
-            // The client coalesced addr‖payload into one record; the
-            // payload part must still be readable post-handshake.
             let mut got = Vec::new();
             srv.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, b"coalesced-body");
@@ -1743,11 +1498,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// The server's outbound salt must precede the first sealed record.
-    /// With the lazy-salt design `out_buf` is empty until the first write,
-    /// so assert it at wire level: the server's first write must begin
-    /// with `salt_len` salt bytes that authenticate the records behind
-    /// them (an upstream client would decode the same bytes).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_emits_salt_before_first_record() {
         let (mut c, s) = tokio::io::duplex(1 << 20);
@@ -1758,7 +1508,6 @@ mod tests {
         let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
         let mut srv = SsFastServerStream::new(s, kind, cfg.key(), ctx_s);
 
-        // Drive the client end at wire level: salt ‖ addr record ‖ "q".
         let wire = client_wire(&ctx_c, kind, cfg.key(), &addr, &[b"q"]);
         c.write_all(&wire).await.unwrap();
         let got_addr = srv.handshake().await.unwrap();
@@ -1767,8 +1516,6 @@ mod tests {
         srv.write_all(b"x").await.unwrap();
         srv.flush().await.unwrap();
 
-        // Raw-read exactly `salt ‖ len-rec ‖ payload-rec` off the wire and
-        // verify the leading bytes work as a salt for what follows.
         let salt_len = kind.salt_len();
         let tag = kind.tag_len();
         let mut raw = vec![0u8; salt_len + (2 + tag) + (1 + tag)];
@@ -1795,9 +1542,6 @@ mod tests {
         assert_eq!(raw[p0], b'x');
     }
 
-    /// Mirror of the client regression: server-side `poll_read` holding
-    /// plaintext must return Ready even while the client keeps the
-    /// connection open with no more bytes in flight.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_partial_data_returns_ready_not_pending() {
         let (c, s) = tokio::io::duplex(1 << 20);
@@ -1811,7 +1555,6 @@ mod tests {
 
         let client = tokio::spawn(async move {
             cli.write_all(b"request").await.unwrap();
-            // Keep the connection OPEN — no more bytes will arrive.
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let addr = srv.handshake().await.unwrap();
@@ -1825,7 +1568,6 @@ mod tests {
         client.abort();
     }
 
-    /// Every record fragmented through an 8-byte pipe, server side.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_fragmented_record_reassembly() {
         let (c, s) = tokio::io::duplex(8);
@@ -1847,10 +1589,6 @@ mod tests {
             srv.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, b"fragmented-request-payload");
             srv.write_all(b"fragmented-pong-payload").await.unwrap();
-            // Synchronous acceptance: the pipe is narrower than the
-            // sealed batch, so the tail is still in `out_buf` when
-            // `write_all` returns. `shutdown` implies flush — the
-            // drain hook the contract puts final delivery on.
             srv.shutdown().await.unwrap();
         });
         cli.write_all(b"fragmented-request-payload").await.unwrap();
@@ -1864,8 +1602,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A wrong key fails the AEAD tag check during handshake, surfacing
-    /// as InvalidData — not a hang or a bogus address.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_wrong_key_fails_handshake() {
         let (c, s) = tokio::io::duplex(1 << 20);
@@ -1883,8 +1619,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// A peer that closes before the salt produces a handshake error
-    /// (clean EOF mid-salt or mid-record), never a hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_eof_before_salt_errors() {
         let (c, s) = tokio::io::duplex(64);
@@ -1892,7 +1626,7 @@ mod tests {
         let ctx_s = Context::new_shared(ServerType::Server);
         let cfg = server_cfg();
         let mut srv = SsFastServerStream::new(s, kind, cfg.key(), ctx_s);
-        drop(c); // close the client half immediately
+        drop(c);
         let err = srv.handshake().await.unwrap_err();
         assert!(matches!(
             err.kind(),
@@ -1900,11 +1634,6 @@ mod tests {
         ));
     }
 
-    // ─────────────── review-fix regressions ───────────────
-
-    /// Upstream emits len-0 records (its `poll_write_encrypted(&[])` seals
-    /// one), so the fast decoder must skip them transparently instead of
-    /// erroring `record length out of range`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn empty_record_tolerated() {
         let (c, s) = tokio::io::duplex(1 << 20);
@@ -1916,10 +1645,7 @@ mod tests {
         let mut cli = ProxyClientStream::from_stream(ctx_c, c, &cfg, addr.clone());
         let mut srv = SsFastServerStream::new(s, kind, cfg.key(), ctx_s);
 
-        // The first empty write is upstream's header-deferral hook (emits
-        // the addr record); the second seals a real len-0 record. `write`
-        // (not `write_all`, which skips empty buffers entirely) and the
-        // asserted `0` is the upstream "n = caller buf len" contract.
+        // First empty write emits addr header; second seals a len-0 record.
         assert_eq!(cli.write(&[]).await.unwrap(), 0);
         cli.write_all(b"before").await.unwrap();
         assert_eq!(cli.write(&[]).await.unwrap(), 0);
@@ -1936,19 +1662,13 @@ mod tests {
         assert_eq!(got, b"beforeafter");
     }
 
-    /// A hard error behind already-decrypted plaintext must not swallow
-    /// the data: the first `read` yields record1's plaintext and the
-    /// parked `UnexpectedEof` surfaces on the *next* read — matching
-    /// upstream, which produces at most one record per call so its errors
-    /// always land on a clean caller buffer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn data_then_error() {
         let (mut cli, mut s) = fast_client();
         let kind = CipherKind::AES_128_GCM;
         let ctx_s = Context::new_shared(ServerType::Server);
 
-        // salt ‖ record("record-one") ‖ len(100)‖tag ‖ only 10 of the
-        // 100+tag payload bytes — then close: record2 truncates mid-body.
+        // Truncated second record (len=100, 10 bytes present) followed by EOF.
         let mut wire = vec![0u8; kind.salt_len()];
         ctx_s.generate_nonce(kind, &mut wire, false);
         let mut cipher = Cipher::new(kind, KEY, &wire);
@@ -1962,7 +1682,7 @@ mod tests {
             wire.extend_from_slice(b"0123456789");
         }
         s.write_all(&wire).await.unwrap();
-        drop(s); // EOF right behind the truncated record
+        drop(s);
 
         let mut buf = vec![0u8; 64];
         let n = cli.read(&mut buf).await.unwrap();
@@ -1975,9 +1695,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
-    /// Server control operations are not part of the handshake-critical
-    /// data path: before `handshake()`, `flush`/`shutdown` delegate to the
-    /// inner stream just like upstream instead of failing with `Other`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_pre_handshake_flush_shutdown_delegate_to_inner() {
         let (mut c, s) = tokio::io::duplex(64);
@@ -1996,17 +1713,11 @@ mod tests {
         );
     }
 
-    /// A bare flush/shutdown must send nothing on the wire: the outbound
-    /// salt is injected lazily by the first `seal_record`, so a connection
-    /// that never writes emits zero bytes — upstream's `poll_flush`/
-    /// `poll_shutdown` go straight to the inner stream and likewise never
-    /// drain the crypto buffer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn naked_salt_not_emitted() {
         let kind = CipherKind::AES_128_GCM;
         let cfg = server_cfg();
 
-        // Client role: flush + shutdown before any write.
         {
             let (mut cli, mut s) = fast_client();
             cli.flush().await.unwrap();
@@ -2020,8 +1731,6 @@ mod tests {
             );
         }
 
-        // Server role: handshake first (the shutdown gate requires it),
-        // then flush + shutdown without a write.
         {
             let (mut c, s) = tokio::io::duplex(1 << 20);
             let ctx_c = Context::new_shared(ServerType::Local);
@@ -2043,10 +1752,6 @@ mod tests {
         }
     }
 
-    /// The address in its own record, not coalesced with payload (how a
-    /// client that doesn't pack `addr ‖ first-payload` sends it):
-    /// `handshake()` consumes exactly the address and the following
-    /// payload records stay readable — for every address form.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_coalesced_addr_and_domain() {
         let kind = CipherKind::AES_128_GCM;
@@ -2080,12 +1785,6 @@ mod tests {
         }
     }
 
-    /// Upstream #442 ordering: an *unauthenticated* salt must not enter
-    /// the replay filter (an attacker spraying it would otherwise lock
-    /// out the legitimate client that sends it with valid ciphertext),
-    /// while a replayed salt on a fully-authenticated connection must be
-    /// rejected. Three connections share one server context under
-    /// `ReplayAttackPolicy::Reject`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replay_check_deferred_until_authenticated() {
         use shadowsocks::config::ReplayAttackPolicy;
@@ -2096,7 +1795,6 @@ mod tests {
         raw_ctx.set_replay_attack_policy(ReplayAttackPolicy::Reject);
         let ctx_s = SharedContext::new(raw_ctx);
 
-        // One fixed salt reused across all three connections.
         let salt = vec![0xABu8; kind.salt_len()];
         let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
         let client_wire = |payload: &[u8]| {
@@ -2109,10 +1807,7 @@ mod tests {
             wire
         };
 
-        // Conn 1: same salt + undecryptable junk. The length record's tag
-        // check fails, so the salt must NOT land in the filter — the
-        // pre-fix ordering registered it at salt receipt and would poison
-        // conn 2.
+        // Unauthenticated junk must not pollute replay filter.
         {
             let (mut c, s) = tokio::io::duplex(1 << 20);
             let mut srv =
@@ -2124,8 +1819,7 @@ mod tests {
             assert!(srv.handshake().await.is_err());
         }
 
-        // Conn 2: same salt + valid ciphertext → ACCEPTED (the salt is
-        // registered only now, after its first record authenticated).
+        // Valid first record registers salt.
         {
             let (mut c, s) = tokio::io::duplex(1 << 20);
             let mut srv =
@@ -2139,8 +1833,7 @@ mod tests {
             assert_eq!(got, b"hi");
         }
 
-        // Conn 3: same salt + valid ciphertext again → REJECTED at the
-        // deferred checkpoint, exactly where upstream rejects it.
+        // Replayed salt is rejected.
         {
             let (mut c, s) = tokio::io::duplex(1 << 20);
             let mut srv =
@@ -2152,8 +1845,6 @@ mod tests {
         }
     }
 
-    /// One-byte reads spanning three records: the small-buf `carry` path
-    /// must deliver every byte, in order, across record boundaries.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_byte_carry_reads() {
         let (mut cli, mut s) = fast_client();
@@ -2178,12 +1869,6 @@ mod tests {
         assert_eq!(got, b"aaabbbbbcc");
     }
 
-    // ─────────── zero-copy payload reads (T-read-1..6) ───────────
-
-    /// Read-side test inner: yields at most `quota` bytes per
-    /// `poll_read` and, once the cursor position reaches `pend_at_pos`,
-    /// injects one `Pending` — waking the task so the read resumes on
-    /// the next poll. `calls` counts inner polls.
     struct FragIo {
         r: io::Cursor<Vec<u8>>,
         quota: usize,
@@ -2263,8 +1948,6 @@ mod tests {
         }
     }
 
-    /// Client-role `SsFastStream` over `FragIo`, for driving the decrypt
-    /// path at wire level without a live peer.
     fn fast_client_frag(wire: Vec<u8>, quota: usize) -> SsFastStream<FragIo> {
         let kind = CipherKind::AES_128_GCM;
         let ctx_c = Context::new_shared(ServerType::Local);
@@ -2274,8 +1957,6 @@ mod tests {
         SsFastStream::new(FragIo::new(wire, quota), kind, KEY, &salt, ctx_c, &addr)
     }
 
-    /// T-read-1: adaptive read-ahead pulls salt, length record, and a full
-    /// `MAX_PAYLOAD` record in one inner read without spilling into `carry`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fast_path_reads_into_caller_buf() {
         let kind = CipherKind::AES_128_GCM;
@@ -2287,15 +1968,11 @@ mod tests {
         let mut out = vec![0u8; 64 * 1024];
         let n = cli.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], &payload[..]);
-        // One read pulls salt + length + payload; no second inner read once plaintext is ready.
         assert_eq!(cli.inner.calls, 1);
         assert!(cli.dec.carry.is_empty());
         assert_eq!(cli.dec.wire_buffered_len(), 0);
     }
 
-    /// T-read-2: an injected `Pending` mid-salt, mid-length-record, or
-    /// mid-payload preserves buffered ciphertext in `wire_buf` and delivers
-    /// the complete plaintext in order once resumed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fast_path_pending_resumes_through_stage() {
         let kind = CipherKind::AES_128_GCM;
@@ -2378,8 +2055,6 @@ mod tests {
         let mut cipher = Cipher::new(kind, KEY, &wire);
         wire_record(&mut cipher, b"ok------", &mut wire);
         {
-            // Length record promising 100 bytes, then only 10 of the
-            // payload record's ciphertext — cursor ends mid-record.
             let tag = kind.tag_len();
             let h0 = wire.len();
             wire.extend_from_slice(&100u16.to_be_bytes());
@@ -2401,8 +2076,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
-    /// T-read-5: a small-buf read spills plaintext into `carry`; once it
-    /// drains, the next big-buf read resumes normal record decryption in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn carry_then_fast_path_alternation() {
         let kind = CipherKind::AES_128_GCM;
@@ -2426,9 +2099,6 @@ mod tests {
         assert_eq!(cli.dec.wire_buffered_len(), 0);
     }
 
-    /// T-read-6: `Pending` mid-record while plaintext already sits in the
-    /// caller buffer returns `Ready(Ok)` and keeps the partial ciphertext
-    /// buffered in `wire_buf` for the next poll.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_mid_fast_read_keeps_ready_with_data() {
         let kind = CipherKind::AES_128_GCM;
@@ -2482,13 +2152,6 @@ mod tests {
         assert_eq!(cli.dec.wire_buffered_len(), 0);
     }
 
-    /// Regression: `poll_read` may be re-entered with a `ReadBuf` that
-    /// already contains plaintext from earlier in the caller's
-    /// `read_exact`. Those bytes are not output of *this* poll: when the
-    /// next record is only partly on the wire and produces nothing new,
-    /// the codec must pend instead of returning a zero-progress `Ready`
-    /// (which `read_exact` interprets as EOF). Cover both assembly
-    /// points — inside the length record and inside the payload record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prefilled_readbuf_waits_for_incomplete_next_record() {
         let kind = CipherKind::AES_128_GCM;
@@ -2527,12 +2190,6 @@ mod tests {
         }
     }
 
-    /// End-to-end form of the same state-machine bug through tokio's
-    /// `read_exact`: two 2-byte plaintext fragments arrive in separate
-    /// AEAD records, with the second record initially truncated. The
-    /// first `read_exact` poll fills 2 bytes, re-enters the codec with
-    /// that prefilled `ReadBuf`, and must park on the incomplete second
-    /// record until the rest of the wire bytes arrive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_exact_cross_record_fragment_waits_for_wire() {
         let kind = CipherKind::AES_128_GCM;
@@ -2566,8 +2223,6 @@ mod tests {
         assert_eq!(&out, b"abcd");
     }
 
-    /// A retriable `Interrupted` error mid-payload must preserve the ciphertext
-    /// already buffered in `wire_buf` without poisoning the stream.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_direct_payload_read_resumes_from_rescued_ciphertext() {
         let kind = CipherKind::AES_128_GCM;
@@ -2590,9 +2245,6 @@ mod tests {
         assert_eq!(cli.dec.wire_buffered_len(), 0);
     }
 
-    /// Before any inbound salt byte, FIN is a truncated handshake, not a
-    /// clean end of stream — upstream `poll_read_salt` reports
-    /// `UnexpectedEof` even when zero salt bytes were read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn eof_before_salt_is_unexpected_eof() {
         let mut cli = fast_client_frag(Vec::new(), usize::MAX);
@@ -2604,17 +2256,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
-    /// A peer streaming back-to-back len-0 records must not spin one
-    /// `poll_read` forever: after `DECRYPT_BUDGET_PER_POLL` records the
-    /// call yields (self-wake → `Pending`, since no plaintext exists
-    /// yet), the flood resumes on the next poll, and real payload
-    /// behind it arrives intact.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn empty_record_budget_yields() {
         let kind = CipherKind::AES_128_GCM;
         let ctx_s = Context::new_shared(ServerType::Server);
-        // Budget + 36 len-0 records ahead of a real payload — more than
-        // one poll's budget available in a single burst.
         let mut payloads: Vec<&[u8]> = vec![&[]; DECRYPT_BUDGET_PER_POLL + 36];
         payloads.push(&b"tail"[..]);
         let wire = server_wire(&ctx_s, kind, KEY, &payloads);
@@ -2635,9 +2280,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Read-ahead pulled the whole flood into `wire_buf`, and the first poll
-        // stopped after `DECRYPT_BUDGET_PER_POLL` len-0 records, leaving the
-        // remaining 36 len-0 records plus the 4-byte tail record unread.
         let rec_wire = 2 + 2 * kind.tag_len();
         let tail_wire = 2 + kind.tag_len() + 4 + kind.tag_len();
         assert_eq!(
@@ -2649,9 +2291,6 @@ mod tests {
         assert_eq!(rb.filled(), b"tail");
     }
 
-    /// Multi-record bulk traffic widens `wire_buf` from `SS_INITIAL_READ_AHEAD`
-    /// to `SS_BULK_READ_AHEAD`, decrypts 4 buffered records per 64 KiB read
-    /// without spilling into `carry`, and never issues redundant inner polls.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wire_buf_widens_to_bulk_read_ahead() {
         let kind = CipherKind::AES_128_GCM;
@@ -2679,16 +2318,9 @@ mod tests {
         }
         assert_eq!(got, chunks.concat());
         assert_eq!(cli.dec.wire_buf.len(), SS_BULK_READ_AHEAD);
-        // 18 KiB initial + 68 KiB widened (records 2..5) + 68 KiB (record 6) + EOF.
         assert_eq!(cli.inner.calls, 4);
     }
 
-    // ─────────────── write-side seal ───────────────
-
-    /// Write-side test inner: accepts at most `max_chunk` bytes per
-    /// `poll_write` and injects one `Pending` once `pend_at_total` bytes
-    /// have been accepted. The wake keeps the mock inside tokio's
-    /// `Pending` contract even though the tests poll it manually.
     struct LimitedWriter {
         sink: Vec<u8>,
         max_chunk: usize,
@@ -2729,11 +2361,6 @@ mod tests {
         }
     }
 
-    /// Upstream compatibility detail: the first empty write is the
-    /// server-first-protocol hook and emits just the deferred header;
-    /// once established, an explicit empty write still seals a len-0
-    /// record (and consumes its nonce), even though the production
-    /// adapter suppresses such writes higher up.
     #[test]
     fn empty_write_after_header_seals_len0_record() {
         let kind = CipherKind::AES_128_GCM;
@@ -2764,10 +2391,6 @@ mod tests {
         );
     }
 
-    /// Write-side test inner with a hard byte budget: accepts at most
-    /// `max_chunk` bytes per `poll_write` and, once `budget` is exhausted,
-    /// pends (self-waking) until the test refills it — a socket whose
-    /// kernel buffer drains in test-controlled steps.
     struct GatedWriter {
         sink: Vec<u8>,
         max_chunk: usize,
@@ -2806,13 +2429,6 @@ mod tests {
         }
     }
 
-    /// Contract: `poll_write` accepts synchronously — input is sealed and
-    /// its exact count reported in the same poll even when the wire flush
-    /// cannot complete. The caller therefore never has to re-present
-    /// accepted bytes, so the tokio-legal cancel-and-retry-different-bytes
-    /// shape cannot corrupt the stream: a pending retry consumed nothing,
-    /// and the replacement input seals behind the original batch, in
-    /// order.
     #[test]
     fn sync_accept_then_cancel_retry_with_different_bytes() {
         let kind = CipherKind::AES_128_GCM;
@@ -2828,8 +2444,6 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        // The wire takes only 11 bytes before stalling, yet the batch is
-        // accepted whole: the report must be the input's own length.
         let first = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input1);
         assert!(
             matches!(first, Poll::Ready(Ok(100))),
@@ -2841,8 +2455,6 @@ mod tests {
             "test writer must have stalled mid-flush"
         );
 
-        // While the backlog is still stuck, a second write pends. tokio
-        // permits cancelling it there; nothing of it may be consumed.
         let input2 = [0x55u8; 10];
         let pended = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input2);
         assert!(
@@ -2855,8 +2467,6 @@ mod tests {
             "a pending write consumed bytes"
         );
 
-        // The legal cancellation shape: the caller abandons `input2` and
-        // retries with entirely different bytes once the wire unblocks.
         let input2b = [0x77u8; 6];
         writer.budget = 1 << 20;
         let retried = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input2b);
@@ -2865,25 +2475,17 @@ mod tests {
             "retried write must report exactly its own input: {retried:?}"
         );
 
-        // The wire must decode input1 followed by input2b — the aborted
-        // input2 nowhere, the retried bytes exactly once, in order.
         let mut want = input1.clone();
         want.extend_from_slice(&input2b);
         assert_eq!(decode_wire(kind, &key, &writer.sink).concat(), want);
     }
 
-    /// Contract: an explicit empty write seals its len-0 record and
-    /// reports `Ok(0)` in the same poll even under backpressure — it never
-    /// parks state across polls. A following non-empty `write_all` must
-    /// therefore never see the `Ok(0)` that tokio reports as `WriteZero`.
     #[test]
     fn empty_write_never_pends_and_next_write_never_write_zero() {
         let kind = CipherKind::AES_128_GCM;
         let key = vec![0x11u8; kind.key_len()];
         let salt = vec![0x22u8; kind.salt_len()];
         let mut enc = test_enc(kind, &key, &salt);
-        // salt(16) ‖ len-rec(18) ‖ empty-payload-rec(16) = 50 wire bytes,
-        // budget 11 → the flush stalls mid-record.
         let mut writer = GatedWriter {
             sink: Vec::new(),
             max_chunk: 11,
@@ -2898,8 +2500,6 @@ mod tests {
             "empty write must complete synchronously even mid-flush: {empty:?}"
         );
 
-        // `write_all`'s exact polling shape: non-empty input after the
-        // cancelled-era empty write must yield its own count, never 0.
         let payload = [0x42u8; 7];
         writer.budget = 1 << 20;
         let written = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &payload);
@@ -2914,11 +2514,6 @@ mod tests {
         );
     }
 
-    /// Contract: cancel safety in tokio's exact sense — a `poll_write`
-    /// that returns `Pending` has consumed nothing, so retrying the write
-    /// later with a shorter, longer, or different slice is always clean.
-    /// Covers the normal same-bytes retry too: since acceptance is
-    /// synchronous, there is no resend state to confuse.
     #[test]
     fn pending_admission_consumes_nothing_retry_is_clean() {
         let kind = CipherKind::AES_128_GCM;
@@ -2928,10 +2523,6 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        // Three legal retry shapes after cancellation: same length,
-        // longer, shorter — each must report exactly its own length and
-        // land exactly once. Independent iterations, because draining the
-        // gate fully leaves no backlog for a following round.
         for retry in [vec![0x55u8; 40], vec![0x66u8; 60], vec![0x77u8; 5]] {
             let mut enc = test_enc(kind, &key, &salt);
             let mut writer = GatedWriter {
@@ -2970,10 +2561,6 @@ mod tests {
         }
     }
 
-    /// Write-gated, read-idle inner for handoff tests: the write side
-    /// accepts at most `budget` bytes (test-refilled) in `max_chunk`
-    /// pieces, the read side pends forever — isolating the drain drive
-    /// from any decrypt progress.
     struct GatedReadIdle {
         sink: Vec<u8>,
         max_chunk: usize,
@@ -3027,9 +2614,6 @@ mod tests {
         }
     }
 
-    /// A waker counting its own fires — stands in for a second task in
-    /// the split-across-tasks interleavings (vmess/mux layering splits
-    /// the chained stream with `tokio::io::split`).
     struct CountWake(std::sync::atomic::AtomicUsize);
 
     impl std::task::Wake for CountWake {
@@ -3047,11 +2631,6 @@ mod tests {
         (count, waker)
     }
 
-    /// Split-task fan-out: a read-driven drain must not actively wake the
-    /// writer merely because it pended. The waker the read poll leaves in the
-    /// inner writable slot must instead reach both halves when the transport
-    /// later fires it. Drain completion remains a terminal handoff because a
-    /// synchronous completion need not produce any later readiness event.
     #[test]
     fn read_drain_registers_fanout_and_completion_releases_writer() {
         let kind = CipherKind::AES_128_GCM;
@@ -3075,18 +2654,14 @@ mod tests {
         let (count_b, waker_b) = counting_cx();
         let mut cx_b = std::task::Context::from_waker(&waker_b);
 
-        // Task A: first batch accepted synchronously, wire stalls at 11.
         let first = Pin::new(&mut stream).poll_write(&mut cx_a, &input1);
         assert!(matches!(first, Poll::Ready(Ok(100))), "{first:?}");
         assert_eq!(stream.inner.sink.len(), 11);
 
-        // Task A: second write parks in admission.
         let pended = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
         assert!(pended.is_pending(), "{pended:?}");
         assert!(stream.enc.parked_write_waker.is_some());
 
-        // Task B makes a partial drain and then pends. That pending attempt
-        // must register fan-out, not actively wake either task.
         stream.inner.budget += 20;
         let mut scratch = [0u8; 64];
         {
@@ -3107,8 +2682,6 @@ mod tests {
         );
         assert!(stream.enc.parked_write_waker.is_some());
 
-        // The registration left in the writable slot is the event-driven
-        // handoff: firing it reaches both the silent writer and the reader.
         let registered = stream
             .inner
             .write_waker
@@ -3126,8 +2699,6 @@ mod tests {
             "writable registration must also reach the reader"
         );
 
-        // Simulate A running after that notification: still no capacity, so
-        // admission pends and re-parks without counting as a handoff wake.
         let repoll = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
         assert!(repoll.is_pending(), "{repoll:?}");
         assert!(stream.enc.parked_write_waker.is_some());
@@ -3135,8 +2706,6 @@ mod tests {
         count_a.0.store(0, std::sync::atomic::Ordering::SeqCst);
         count_b.0.store(0, std::sync::atomic::Ordering::SeqCst);
 
-        // A synchronous completion inside B's read poll generates no future
-        // readiness event, so completion remains the terminal writer handoff.
         stream.inner.budget += 1 << 20;
         {
             let mut rb = ReadBuf::new(&mut scratch);
@@ -3155,8 +2724,6 @@ mod tests {
         );
         assert!(stream.enc.parked_write_waker.is_none());
 
-        // Task A re-polls: admission proceeds, the batch seals behind the
-        // drained one, and the wire decodes in order.
         let retried = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
         assert!(matches!(retried, Poll::Ready(Ok(6))), "{retried:?}");
         let mut hdr = BytesMut::new();
@@ -3171,8 +2738,6 @@ mod tests {
         );
     }
 
-    /// A hard drain error is terminal information the parked writer cannot
-    /// observe by itself when the read poll supplied the last registration.
     #[test]
     fn read_drain_error_releases_parked_writer_once() {
         let kind = CipherKind::AES_128_GCM;
@@ -3231,9 +2796,6 @@ mod tests {
         );
     }
 
-    /// A join/select-shaped task can poll its writer first, then complete the
-    /// drain from its reader in the same outer poll. Even when both halves use
-    /// the same task waker, the writer still needs one terminal re-poll.
     #[test]
     fn synchronous_read_completion_wakes_same_task_parked_writer() {
         let kind = CipherKind::AES_128_GCM;
@@ -3275,10 +2837,6 @@ mod tests {
         );
     }
 
-    /// The production layering regression: tokio-tungstenite uses distinct
-    /// read/write proxy wakers even when both lead to this one outer task.
-    /// With all I/O closed, a flush followed by `poll_next` must not manufacture
-    /// the wake that causes the next poll. HEAD's active pending handoff does.
     #[test]
     fn ws_proxy_read_drain_does_not_self_wake_without_io() {
         use futures::{Sink, Stream as _};
@@ -3336,8 +2894,6 @@ mod tests {
             "the closed write gate must remain byte-for-byte blocked"
         );
 
-        // Once capacity opens, firing only the registration left by the
-        // read-driven drain must be enough to schedule the outer task and finish.
         let registered = ws
             .get_ref()
             .inner
@@ -3357,17 +2913,6 @@ mod tests {
         assert!(!ws.get_ref().inner.sink.is_empty());
     }
 
-    /// The full production layering chain: the SS stream's lower transport
-    /// is a real websocket (the v2ray-plugin `mux=0` shape), and the caller
-    /// splits the codec into a writer task A and a reader task B. A
-    /// ciphertext batch exceeding the ws per-write accept limit strands a
-    /// suffix in the codec backlog; the read-driven drain then pends inside
-    /// the lower `WsStream` too. Neither layer may actively wake the other
-    /// on that `Pending` — with tokio-tungstenite's proxy wakers comparing
-    /// unequal to the codec fan-out, any active handoff manufactures a
-    /// no-progress reschedule loop across the layering boundary. The one
-    /// real writability event must instead reach both split halves through
-    /// the stacked registrations.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ws_lower_layer_split_drain_manufactures_no_wakeups() {
         use meow_transport::ws::{WsConfig, WsLayer};
@@ -3380,7 +2925,6 @@ mod tests {
                 .await
                 .expect("peer accepts upgrade");
             let _ = drain_rx.await;
-            // Raw drain: capacity is all the client side needs.
             let mut scratch = [0u8; 256];
             loop {
                 match tokio::io::AsyncReadExt::read(ws.get_mut(), &mut scratch).await {
@@ -3413,20 +2957,14 @@ mod tests {
         let (count_b, waker_b) = counting_cx();
         let mut cx_b = std::task::Context::from_waker(&waker_b);
 
-        // Task A: one batch larger than the ws per-write accept limit, so
-        // the drain stalls mid-batch with a ciphertext suffix in the codec.
         let input = vec![0xA5u8; 20000];
         let written = Pin::new(&mut stream).poll_write(&mut cx_a, &input);
         assert!(matches!(written, Poll::Ready(Ok(20000))), "{written:?}");
 
-        // Task A: the explicit flush pends in admission and parks the writer.
         assert!(Pin::new(&mut stream).poll_flush(&mut cx_a).is_pending());
         assert!(stream.enc.parked_write_waker.is_some());
         count_a.0.store(0, std::sync::atomic::Ordering::SeqCst);
 
-        // Task B reads: the codec fan-out drain pends inside the lower
-        // websocket, whose own read-driven flush pends at the full duplex.
-        // Neither layer may manufacture a wakeup out of that chain.
         let mut scratch = [0u8; 64];
         {
             let mut rb = ReadBuf::new(&mut scratch);
@@ -3444,9 +2982,6 @@ mod tests {
             "a pending layered drain must not self-wake the reader"
         );
 
-        // The peer opening capacity is the one real writability event: it
-        // must reach the parked writer and the reader through the stacked
-        // fan-out registrations alone.
         let _ = drain_tx.send(());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while count_a.0.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -3458,8 +2993,6 @@ mod tests {
         .await
         .expect("writability must reach both split halves through the layered fan-out");
 
-        // The woken writer re-polls: the drain now completes through the
-        // open duplex, releasing the admission it was parked on.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if Pin::new(&mut stream).poll_flush(&mut cx_a).is_ready() {
@@ -3473,13 +3006,10 @@ mod tests {
         server.abort();
     }
 
-    /// Build a bare `EncState` for write-path tests.
     fn test_enc(kind: CipherKind, key: &[u8], salt: &[u8]) -> EncState {
         EncState {
             cipher: Cipher::new(kind, key, salt),
             salt: Some(salt.into()),
-            // Production sizing (`out_buf_capacity`), so capacity
-            // assertions below observe the real configuration.
             out_buf: BytesMut::with_capacity(out_buf_capacity(salt.len(), kind.tag_len())),
             flush_pos: 0,
             pending_header: None,
@@ -3490,9 +3020,6 @@ mod tests {
         }
     }
 
-    /// Walk `salt ‖ enc(len)‖tag ‖ enc(payload)‖tag …` under a fresh
-    /// `Cipher` and return each record's plaintext — the independent
-    /// decode path the seal side is verified against.
     fn decode_wire(kind: CipherKind, key: &[u8], wire: &[u8]) -> Vec<Vec<u8>> {
         let salt_len = kind.salt_len();
         let tag = kind.tag_len();
@@ -3519,8 +3046,6 @@ mod tests {
         out
     }
 
-    /// `seal_record` runs `Cipher::encrypt_packet` in place — its wire
-    /// bytes must be identical to the `wire_record` reference shape.
     #[test]
     fn seal_byte_identical_to_cipher() {
         let kind = CipherKind::AES_128_GCM;
@@ -3536,11 +3061,6 @@ mod tests {
         assert_eq!(&enc.out_buf[..], &want[..]);
     }
 
-    /// Every record the seal side emits must open under a fresh
-    /// upstream `Cipher` — the golden wire check: batched sealing and
-    /// the coalesced header record must preserve the salt ‖
-    /// enc(len)‖tag ‖ enc(payload)‖tag shape and the nonce schedule
-    /// `Cipher` itself produces, or a multi-record stream desyncs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sealed_wire_decrypts_under_upstream_cipher() {
         let (mut cli, mut s) = fast_client();
@@ -3555,8 +3075,6 @@ mod tests {
             .unwrap();
 
         let records = decode_wire(kind, KEY, &wire);
-        // First record carries addr ‖ payload-head (the coalesced
-        // header); the rest are pure payload.
         let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
         let mut want = BytesMut::with_capacity(addr.serialized_len());
         addr.write_to_buf(&mut want);
@@ -3564,10 +3082,6 @@ mod tests {
         assert_eq!(records.concat(), &want[..]);
     }
 
-    /// `out_buf` starts empty for idle/short-lived connections, reserves
-    /// `out_buf_capacity` once a bulk write crosses `LAZY_BULK_WRITE_THRESHOLD`,
-    /// and then covers a full `WRITE_BATCH_MAX` (+ coalesced header + salt)
-    /// batch without reallocating.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn out_buf_capacity_covers_full_batch() {
         let kind = CipherKind::AES_128_GCM;
@@ -3655,8 +3169,6 @@ mod tests {
             assert_eq!(srv.handshake().await.unwrap(), addr);
         }
 
-        // Replaying the multi-record burst must poison the stream so trailing
-        // records buffered in wire_buf can never be read after handshake fails.
         {
             let (mut c, s) = tokio::io::duplex(1 << 16);
             let mut srv = SsFastServerStream::new(s, kind, cfg.key(), Arc::clone(&ctx_s));
@@ -3673,7 +3185,6 @@ mod tests {
             assert!(srv.handshake().await.is_err());
         }
 
-        // Cancelled handshake mid-address must roll back `handshaked` and poison.
         {
             let (mut c, s) = tokio::io::duplex(1 << 16);
             let mut srv = SsFastServerStream::new(s, kind, cfg.key(), Arc::clone(&ctx_s));
@@ -3836,8 +3347,6 @@ mod tests {
         let mut out = vec![0u8; 32 * 1024];
         let mut rb = ReadBuf::new(&mut out);
         assert!(Pin::new(&mut cli).poll_read(&mut cx, &mut rb).is_pending());
-        // Salt + length chunk were consumed, leaving a non-zero offset well below half
-        // with room for a full record; ensure_wire_bytes must not shift the 8 KiB payload.
         assert_eq!(cli.dec.wire_pos, kind.salt_len() + 2 + kind.tag_len());
         assert_eq!(cli.dec.wire_end, split);
 
@@ -3860,15 +3369,12 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        // First write emits the salt + handshake probe.
         assert!(matches!(
             poll_encrypt(&mut enc, &mut writer, None, &mut cx, b"init"),
             Poll::Ready(Ok(4))
         ));
         let wire_before = writer.sink.len();
 
-        // Steady-state preferred bulk chunk (65,392 B) must seal as exactly
-        // 4 records of 16,348 B = 65,528 wire bytes (zero trailing runt record).
         let bulk = vec![0x5Au8; SS_PREFERRED_BULK_WRITE];
         assert!(matches!(
             poll_encrypt(&mut enc, &mut writer, None, &mut cx, &bulk),
@@ -4007,7 +3513,6 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
 
-        // First write pends on opportunistic drain; flush completes partial + tail.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, b"hello-wb"),
             Poll::Ready(Ok(8))
@@ -4020,8 +3525,6 @@ mod tests {
         assert_eq!(stream.inner.received.len(), 2);
         assert_eq!(stream.inner.flushed, 1);
 
-        // Steady-state 65,392 B bulk writes fit in a 65,535 B slab and ping-pong
-        // between two slabs when downstream holds the previous frame.
         let bulk = vec![0x7Cu8; SS_PREFERRED_BULK_WRITE];
         let mut wire = Vec::new();
         for frame in stream.inner.received.drain(..) {
@@ -4037,7 +3540,6 @@ mod tests {
         let ptr_a = f1.as_ptr();
         wire.extend_from_slice(&f1[7..]);
 
-        // Hold f1 while writing f2 -> pool is empty so f2 allocates slab B.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, &bulk),
             Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
@@ -4047,7 +3549,6 @@ mod tests {
         assert_ne!(ptr_b, ptr_a);
         wire.extend_from_slice(&f2[7..]);
 
-        // Downstream reclaims slab A (full 64 KiB) and returns it to the pool -> f3 reuses A.
         f1.clear();
         assert!(f1.try_reclaim(SS_WB_SLAB_CAP));
         stream.inner.pool.push(f1);
@@ -4061,8 +3562,6 @@ mod tests {
         drop(f2);
         drop(f3);
 
-        // Small writes (<= LAZY_BULK_WRITE_THRESHOLD) keep `out_buf` via `split()`
-        // so consecutive small packets reclaim in place without churning the pool.
         let small = b"small rpc payload";
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, small),
