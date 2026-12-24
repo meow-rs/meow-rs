@@ -130,15 +130,24 @@ pub struct WsLayer {
     config: WsConfig,
 }
 
+#[inline(never)]
+fn invalid_ws_config(detail: &str) -> TransportError {
+    TransportError::Config(format!("ws: invalid request config: {detail}"))
+}
+
 fn is_reserved_ws_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("sec-websocket-key")
-        || name.eq_ignore_ascii_case("sec-websocket-version")
-        || name.eq_ignore_ascii_case("sec-websocket-extensions")
-        || name.eq_ignore_ascii_case("sec-websocket-protocol")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
+    [
+        "connection",
+        "upgrade",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-extensions",
+        "sec-websocket-protocol",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 impl WsLayer {
@@ -159,17 +168,15 @@ impl WsLayer {
                 .bytes()
                 .any(|b| b <= b' ' || b == 0x7f || b == b'#')
         {
-            return Err(TransportError::Config(
-                "ws: invalid request config: path must be an origin-form target starting with '/' without whitespace, control bytes, or '#'".into(),
-            ));
+            return Err(invalid_ws_config("invalid origin-form path"));
         }
 
-        for (k, _) in &config.extra_headers {
-            if is_reserved_ws_header(k) {
-                return Err(TransportError::Config(format!(
-                    "ws: invalid request config: extra header '{k}' must not override a reserved WebSocket or HTTP framing header"
-                )));
-            }
+        if config
+            .extra_headers
+            .iter()
+            .any(|(k, _)| is_reserved_ws_header(k))
+        {
+            return Err(invalid_ws_config("reserved WebSocket/framing header"));
         }
 
         let host = config
@@ -184,20 +191,13 @@ impl WsLayer {
         if early_header.eq_ignore_ascii_case("host")
             || (is_reserved_ws_header(early_header)
                 && !early_header.eq_ignore_ascii_case("sec-websocket-protocol"))
+            || (config.max_early_data > 0
+                && config
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(early_header)))
         {
-            return Err(TransportError::Config(format!(
-                "ws: invalid request config: early-data header '{early_header}' must not use Host or a reserved WebSocket/framing header"
-            )));
-        }
-        if config.max_early_data > 0
-            && config
-                .extra_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case(early_header))
-        {
-            return Err(TransportError::Config(format!(
-                "ws: invalid request config: early-data header '{early_header}' conflicts with extra_headers"
-            )));
+            return Err(invalid_ws_config("invalid early-data header"));
         }
         let early_value = if config.max_early_data > 0 {
             "ZWFybHk"

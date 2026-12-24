@@ -2744,6 +2744,38 @@ fn parse_dialered_leaf(
     let target = meow_proxy::dialer::DialerTarget::new(dialer.clone(), registry);
     let proxy_dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
         Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(key.clone()));
+    #[inline(never)]
+    fn bind_failed_leaf(
+        index: usize,
+        name: &str,
+        key: &SmolStr,
+        dialer: &str,
+        raw_proxy: &HashMap<String, serde_json::Value>,
+        proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+        err: &proxy_parser::StaticProxyError,
+    ) -> anyhow::Result<Option<(Arc<dyn Proxy>, bool)>> {
+        let msg = err.message();
+        if crate::is_offline_validate() {
+            return Err(static_leaf_terminal_error(index, name, raw_proxy, msg));
+        }
+        if proxies.contains_key(key) {
+            debug!(
+                "proxy '{name}': dialer-proxy '{dialer}' not applied ({msg}), leaving earlier binding untouched"
+            );
+            Ok(None)
+        } else {
+            let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+            warn!(
+                "proxies: '{name}' failed to parse ({msg}); keeping the name bound \
+                 to an unavailable node so no dial can fall back past it"
+            );
+            Ok(Some((
+                unavailable_placeholder(name, msg, declared, err.class()),
+                true,
+            )))
+        }
+    }
+
     match proxy_parser::parse_proxy_with_dialer_and_fp_typed(
         raw_proxy,
         &proxy_dialer,
@@ -2760,26 +2792,7 @@ fn parse_dialered_leaf(
             chain_err.message()
         )),
         Err(chain_err) if chain_err.no_relay_fallback() => {
-            let msg = chain_err.message();
-            if crate::is_offline_validate() {
-                return Err(static_leaf_terminal_error(index, name, raw_proxy, msg));
-            }
-            if proxies.contains_key(&key) {
-                debug!(
-                    "proxy '{name}': dialer-proxy '{dialer}' rejected ({msg}), leaving earlier binding untouched"
-                );
-                Ok(None)
-            } else {
-                let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                warn!(
-                    "proxies: '{name}' failed to parse ({msg}); keeping the name bound \
-                     to an unavailable node so no dial can fall back past it"
-                );
-                Ok(Some((
-                    unavailable_placeholder(name, msg, declared, chain_err.class()),
-                    true,
-                )))
-            }
+            bind_failed_leaf(index, name, &key, dialer, raw_proxy, proxies, &chain_err)
         }
         Err(chain_err) => {
             let chain_err = chain_err.into_message();
@@ -2801,38 +2814,7 @@ fn parse_dialered_leaf(
                     Ok(Some((wrapped, false)))
                 }
                 Err(parse_err) => {
-                    let parse_err_display = parse_err.message();
-                    if crate::is_offline_validate() {
-                        return Err(static_leaf_terminal_error(
-                            index,
-                            name,
-                            raw_proxy,
-                            parse_err_display,
-                        ));
-                    }
-                    if proxies.contains_key(&key) {
-                        debug!(
-                            "proxy '{name}': dialer-proxy '{dialer}' not applied; \
-                             the duplicate block failed to parse ({chain_err}; \
-                             {parse_err_display}), leaving the earlier binding untouched"
-                        );
-                        Ok(None)
-                    } else {
-                        let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                        warn!(
-                            "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
-                             to an unavailable node so no dial can fall back past it"
-                        );
-                        Ok(Some((
-                            unavailable_placeholder(
-                                name,
-                                parse_err_display,
-                                declared,
-                                parse_err.class(),
-                            ),
-                            true,
-                        )))
-                    }
+                    bind_failed_leaf(index, name, &key, dialer, raw_proxy, proxies, &parse_err)
                 }
             }
         }
