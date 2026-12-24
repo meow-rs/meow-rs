@@ -147,17 +147,24 @@ pub(crate) fn build_tagged_record(
     server_random: &[u8; 32],
     spec: &TaggedRecord<'_>,
     rng_pad: impl Fn(&mut [u8]),
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let nonce_len = if spec.tls12_gcm { GCM_NONCE_LEN } else { 0 };
     let header_len = RECORD_HDR + nonce_len;
-    // `payload_len` is the TLS record payload — nonce + auth + data + pad —
-    // so the wire record is `RECORD_HDR + payload_len`.
+    let gcm_nonce = if spec.tls12_gcm {
+        Some(
+            spec.counter
+                .checked_add(1)
+                .ok_or_else(|| TransportError::Tls("restls: GCM nonce overflow".into()))?,
+        )
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(RECORD_HDR + spec.payload_len);
     out.push(TLS_RECORD_APPLICATION_DATA);
     out.extend_from_slice(&[0x03, 0x03]);
     out.extend_from_slice(&(spec.payload_len as u16).to_be_bytes());
-    if spec.tls12_gcm {
-        out.extend_from_slice(&(spec.counter + 1).to_be_bytes());
+    if let Some(nonce) = gcm_nonce {
+        out.extend_from_slice(&nonce.to_be_bytes());
     }
     // Reserve: MAC | masked len/cmd | data | padding.
     out.resize(header_len + AUTH_HEADER_LEN, 0);
@@ -187,7 +194,7 @@ pub(crate) fn build_tagged_record(
     hmac.update(&out[header_len + LEN_OFFSET..]);
     out[header_len..header_len + APP_MAC_LEN]
         .copy_from_slice(&hmac.finalize().as_bytes()[..APP_MAC_LEN]);
-    out
+    Ok(out)
 }
 
 /// One decoded inbound tagged record.
@@ -256,7 +263,10 @@ pub(crate) fn extract_tagged_record_dir(
                 .try_into()
                 .unwrap(),
         );
-        if nonce != counter + 1 {
+        let expect_nonce = counter
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("restls: GCM nonce overflow".into()))?;
+        if nonce != expect_nonce {
             return Err(TransportError::Tls("restls: bad GCM nonce".into()));
         }
         header_len += GCM_NONCE_LEN;
@@ -328,7 +338,7 @@ mod tests {
         let sr = [0xabu8; 32];
         let data = b"hello restls";
         let s = spec(data, 100, data.len(), 100 - AUTH_HEADER_LEN - data.len());
-        let record = build_tagged_record(&secret, &sr, &s, pad_zero);
+        let record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         assert_eq!(record.len(), 5 + 100);
         let decoded =
             extract_tagged_record_dir(&record, &secret, &sr, 0, false, false, false).unwrap();
@@ -346,24 +356,20 @@ mod tests {
         let sr = [1u8; 32];
         let data = b"payload";
         let s = spec(data, 60, data.len(), 60 - AUTH_HEADER_LEN - data.len());
-        let mut record = build_tagged_record(&secret, &sr, &s, pad_zero);
+        let mut record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         record[20] ^= 1;
         assert!(extract_tagged_record_dir(&record, &secret, &sr, 0, false, false, false).is_err());
-        // Wrong counter also rejected.
-        let record = build_tagged_record(&secret, &sr, &s, pad_zero);
+        let record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         assert!(extract_tagged_record_dir(&record, &secret, &sr, 1, false, false, false).is_err());
     }
 
-    /// Corrupting only the 8-byte MAC field must reject — the masked
-    /// len/cmd field stays intact, so nothing else could catch the
-    /// tamper. (Pins the ct_eq gate itself, not just downstream bounds.)
     #[test]
     fn record_bad_mac_rejected() {
         let secret = derive_secret(b"hunter2");
         let sr = [1u8; 32];
         let data = b"payload";
         let s = spec(data, 60, data.len(), 60 - AUTH_HEADER_LEN - data.len());
-        let mut record = build_tagged_record(&secret, &sr, &s, pad_zero);
+        let mut record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         for i in 0..APP_MAC_LEN {
             let mut r = record.clone();
             r[RECORD_HDR + i] ^= 1;
@@ -372,7 +378,6 @@ mod tests {
                 "MAC byte {i} corrupted"
             );
         }
-        // And a structurally valid record with a zeroed MAC.
         record[RECORD_HDR..RECORD_HDR + APP_MAC_LEN].fill(0);
         assert!(extract_tagged_record_dir(&record, &secret, &sr, 0, false, false, false).is_err());
     }
@@ -383,7 +388,7 @@ mod tests {
         let sr = [2u8; 32];
         let mut s = spec(&[], 40, 0, 40 - AUTH_HEADER_LEN);
         s.command = Command::Respond(2);
-        let record = build_tagged_record(&secret, &sr, &s, pad_zero);
+        let record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         let decoded =
             extract_tagged_record_dir(&record, &secret, &sr, 0, false, false, false).unwrap();
         assert_eq!(decoded.command, Command::Respond(2));
@@ -398,13 +403,9 @@ mod tests {
         let data = b"first";
         let mut s = spec(data, 60, data.len(), 60 - AUTH_HEADER_LEN - data.len());
         s.client_finished = Some(fin);
-        let record = build_tagged_record(&secret, &sr, &s, pad_zero);
-        // Extraction does not take client_finished — the *server* knows it
-        // from the relayed handshake. A record built with it must NOT verify
-        // against a context lacking it; here we verify the MAC lands
-        // differently than the no-Fin variant.
+        let record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
         let s2 = spec(data, 60, data.len(), 60 - AUTH_HEADER_LEN - data.len());
-        let record2 = build_tagged_record(&secret, &sr, &s2, pad_zero);
+        let record2 = build_tagged_record(&secret, &sr, &s2, pad_zero).unwrap();
         assert_ne!(&record[5..13], &record2[5..13]);
     }
 
@@ -413,26 +414,27 @@ mod tests {
         let secret = derive_secret(b"p");
         let sr = [4u8; 32];
         let data = b"gcm-mode";
-        // payload_len covers nonce + auth + data + pad in GCM mode.
         let payload = data.len() + AUTH_HEADER_LEN + GCM_NONCE_LEN + 8;
         let mut s = spec(data, payload, data.len(), 8);
         s.tls12_gcm = true;
-        let record = build_tagged_record(&secret, &sr, &s, pad_zero);
-        assert_eq!(&record[5..13], &1u64.to_be_bytes()); // nonce = counter+1
+        let record = build_tagged_record(&secret, &sr, &s, pad_zero).unwrap();
+        assert_eq!(&record[5..13], &1u64.to_be_bytes());
         let decoded =
             extract_tagged_record_dir(&record, &secret, &sr, 0, false, true, false).unwrap();
         assert_eq!(
             &record[decoded.payload_start..decoded.payload_start + decoded.data_len],
             data
         );
-        // A mismatched nonce is rejected when the counter check is on —
-        // and also under `disable_ctr` since the nonce bytes are inside the
-        // MAC'd header.
         let mut corrupt = record.clone();
         corrupt[5..13].copy_from_slice(&9u64.to_be_bytes());
         assert!(extract_tagged_record_dir(&corrupt, &secret, &sr, 0, false, true, false).is_err());
-        // Wrong counter → different MAC even with a well-formed nonce.
         assert!(extract_tagged_record_dir(&record, &secret, &sr, 9, false, true, true).is_err());
+
+        s.counter = u64::MAX;
+        assert!(build_tagged_record(&secret, &sr, &s, pad_zero).is_err());
+        assert!(
+            extract_tagged_record_dir(&record, &secret, &sr, u64::MAX, false, true, false).is_err()
+        );
     }
 
     #[test]

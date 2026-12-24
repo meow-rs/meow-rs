@@ -25,11 +25,10 @@ use rand::Rng;
 
 use crate::{Result, TransportError};
 
-/// Upstream `defaultRestlsScript`.
 pub(crate) const DEFAULT_SCRIPT: &str = "250?100<1,350~100<1,600~100,300~200,300~100";
 
-/// `maxPlaintext` — RFC 8446 record payload cap.
 pub(crate) const MAX_PLAINTEXT: usize = 16384;
+pub(crate) const MAX_SCRIPT_LINES: usize = 256;
 
 /// Per-line command carried by the script or embedded in a tagged record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +145,9 @@ pub(crate) fn parse_record_script(script: &str) -> Result<Vec<Line>> {
         } else {
             return Err(invalid_script(raw, "unexpected content"));
         };
+        if lines.len() >= MAX_SCRIPT_LINES {
+            return Err(invalid_script(raw, "too many script lines (max 256)"));
+        }
         lines.push(Line {
             target_len,
             command,
@@ -193,8 +195,10 @@ pub(crate) fn act_according_to_script(
     let mut padding_len = 0usize;
     let mut data_len = data.len();
     let mut command = Command::Noop;
-    if (to_server_counter as usize) < script.len() {
-        let line = script[to_server_counter as usize];
+    if let Some(&line) = usize::try_from(to_server_counter)
+        .ok()
+        .and_then(|idx| script.get(idx))
+    {
         data_len = line.target_len.len();
         command = line.command;
     }
@@ -351,5 +355,27 @@ mod tests {
         assert_eq!(payload, 700 + 12);
         assert_eq!(data_len, 700);
         assert_eq!(padding, 0);
+
+        let (payload, data_len, padding, cmd) = act_according_to_script(
+            &[0u8; 700],
+            u64::MAX,
+            &parse_record_script("300<1").unwrap(),
+            12,
+        );
+        assert_eq!(payload, 700 + 12);
+        assert_eq!(data_len, 700);
+        assert_eq!(padding, 0);
+        assert_eq!(cmd, Command::Noop);
+    }
+
+    #[test]
+    fn rejects_excessive_script_lines() {
+        let ok_script = vec!["100"; MAX_SCRIPT_LINES].join(",");
+        assert_eq!(
+            parse_record_script(&ok_script).unwrap().len(),
+            MAX_SCRIPT_LINES
+        );
+        let too_many = vec!["100"; MAX_SCRIPT_LINES + 1].join(",");
+        assert!(parse_record_script(&too_many).is_err());
     }
 }

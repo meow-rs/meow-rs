@@ -87,6 +87,16 @@ pub async fn dial<S>(inner: S, config: &RestlsConfig) -> Result<Box<dyn Stream>>
 where
     S: Stream,
 {
+    if config.server_name.trim().is_empty() {
+        return Err(crate::TransportError::Config(
+            "restls: server name is required".into(),
+        ));
+    }
+    if config.password.is_empty() {
+        return Err(crate::TransportError::Config(
+            "restls: password is required".into(),
+        ));
+    }
     let script = match &config.record_script {
         Some(s) => script::parse_record_script(s)?,
         None => script::parse_record_script(script::DEFAULT_SCRIPT)?,
@@ -119,5 +129,5 @@ where
             )));
         }
     };
-    Ok(Box::new(conn::RestlsStream::new(upgraded, secret, script)?))
+    Ok(Box::new(conn::RestlsStream::new(upgraded, secret, script)))
 }

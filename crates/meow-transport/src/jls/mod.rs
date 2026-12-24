@@ -50,7 +50,7 @@ pub async fn dial<S>(inner: S, config: &JlsConfig) -> Result<Box<dyn Stream>>
 where
     S: Stream,
 {
-    if config.server_name.is_empty() {
+    if config.server_name.trim().is_empty() {
         return Err(TransportError::Config(
             "jls: server name is required".into(),
         ));

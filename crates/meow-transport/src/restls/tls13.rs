@@ -244,6 +244,22 @@ pub(crate) struct SentClientHello {
     pub(crate) ciphers: &'static [u16],
 }
 
+/// RFC 6066 §3 forbids IP literals in TLS SNI; omit the extension while keeping IP-SAN verification.
+pub(crate) fn sni_hostname(server_name: &str) -> Option<&str> {
+    let trimmed = server_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// `offer_session_ticket` is false for jls because resumption cannot recompute PSK binders over a patched random.
 pub(crate) fn build_client_hello(
     server_name: &str,
@@ -254,14 +270,19 @@ pub(crate) fn build_client_hello(
     offer_session_ticket: bool,
     shares: &[KeyShare],
 ) -> Result<SentClientHello> {
-    if server_name.len() > usize::from(u16::MAX) - 5 {
-        return Err(TransportError::Config("tls13: SNI too long".into()));
+    let sni = sni_hostname(server_name);
+    if let Some(host) = sni {
+        if host.len() > usize::from(u16::MAX) - 5 {
+            return Err(TransportError::Config("tls13: SNI too long".into()));
+        }
     }
     let mut alpn_list_len = 0usize;
     for proto in alpn {
         let len = proto.len();
-        if len > usize::from(u8::MAX) {
-            return Err(TransportError::Config("tls13: ALPN id too long".into()));
+        if len == 0 || len > usize::from(u8::MAX) {
+            return Err(TransportError::Config(
+                "tls13: invalid ALPN id length".into(),
+            ));
         }
         alpn_list_len += 1 + len;
     }
@@ -272,10 +293,10 @@ pub(crate) fn build_client_hello(
     if shares_entries_len > usize::from(u16::MAX) - 2 {
         return Err(TransportError::Tls("tls13: key_share too large".into()));
     }
-    let exact_cap = 91
+    let exact_cap = 82
         + session_id.len()
         + ciphers.len() * 2
-        + server_name.len()
+        + sni.map_or(0, |host| 9 + host.len())
         + shares.len() * 2
         + SIG_ALGS.len() * 2
         + shares_entries_len
@@ -302,12 +323,14 @@ pub(crate) fn build_client_hello(
     hello.extend_from_slice(&[0, 0]);
     let exts_start = hello.len();
 
-    put_u16(0, &mut hello);
-    put_u16((5 + server_name.len()) as u16, &mut hello);
-    put_u16((3 + server_name.len()) as u16, &mut hello);
-    hello.push(0);
-    put_u16(server_name.len() as u16, &mut hello);
-    hello.extend_from_slice(server_name.as_bytes());
+    if let Some(host) = sni {
+        put_u16(0, &mut hello);
+        put_u16((5 + host.len()) as u16, &mut hello);
+        put_u16((3 + host.len()) as u16, &mut hello);
+        hello.push(0);
+        put_u16(host.len() as u16, &mut hello);
+        hello.extend_from_slice(host.as_bytes());
+    }
 
     put_u16(10, &mut hello);
     put_u16((2 + shares.len() * 2) as u16, &mut hello);
@@ -415,8 +438,10 @@ pub(crate) fn server_name_ext(server_name: &str) -> Result<Vec<u8>> {
 pub(crate) fn alpn_ext(alpn: &[&str]) -> Result<Vec<u8>> {
     let mut list_len = 0usize;
     for proto in alpn {
-        if proto.len() > usize::from(u8::MAX) {
-            return Err(TransportError::Config("tls13: ALPN id too long".into()));
+        if proto.is_empty() || proto.len() > usize::from(u8::MAX) {
+            return Err(TransportError::Config(
+                "tls13: invalid ALPN id length".into(),
+            ));
         }
         list_len += 1 + proto.len();
     }
@@ -460,7 +485,7 @@ pub(crate) fn push_ext(out: &mut Vec<u8>, typ: u16, data: &[u8]) {
 }
 
 fn wrap_plain_record(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.len() > u16::MAX as usize {
+    if payload.len() > wire::MAX_PLAINTEXT {
         return Err(TransportError::Tls(
             "tls13: record payload too large".into(),
         ));
@@ -522,6 +547,9 @@ async fn read_plain_handshake<R: AsyncRead + Unpin>(
                 continue;
             }
             wire::TLS_RECORD_HANDSHAKE => {
+                if record.payload.is_empty() {
+                    return Err(TransportError::Tls("tls13: empty handshake record".into()));
+                }
                 buf.extend_from_slice(&record.payload);
                 if buf.len() > MAX_PRE_AUTH_TRANSCRIPT_LEN {
                     return Err(TransportError::Tls(
@@ -903,12 +931,19 @@ pub(crate) fn verify_signature(
             .map_err(|e| TransportError::Tls(format!("tls13: CV mgf1: {e}")))?;
     }
 
-    verifier
-        .update(content)
-        .map_err(|e| TransportError::Tls(format!("tls13: CV update: {e}")))?;
-    let ok = verifier
-        .verify(signature)
-        .map_err(|e| TransportError::Tls(format!("tls13: CV verify: {e}")))?;
+    let ok = if scheme == 0x0807 {
+        // BoringSSL Ed25519 does not support streaming EVP_DigestVerifyUpdate/Final.
+        verifier
+            .verify_oneshot(signature, content)
+            .map_err(|e| TransportError::Tls(format!("tls13: CV verify: {e}")))?
+    } else {
+        verifier
+            .update(content)
+            .map_err(|e| TransportError::Tls(format!("tls13: CV update: {e}")))?;
+        verifier
+            .verify(signature)
+            .map_err(|e| TransportError::Tls(format!("tls13: CV verify: {e}")))?
+    };
     if !ok {
         return Err(TransportError::Tls(
             "tls13: CertificateVerify mismatch".into(),
@@ -1218,23 +1253,11 @@ impl RecordKey {
     }
 
     /// RFC 8446: send KeyUpdate response under old key before rekeying.
-    pub(crate) fn seal_key_update_response(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn seal_key_update_response(&mut self) -> Result<Vec<u8>> {
         const KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [24, 0, 0, 1, 0];
-        let record = self
-            .seal(wire::TLS_RECORD_HANDSHAKE, &KEY_UPDATE_NOT_REQUESTED)
-            .ok()?;
+        let record = self.seal(wire::TLS_RECORD_HANDSHAKE, &KEY_UPDATE_NOT_REQUESTED)?;
         self.rekey();
-        Some(record)
-    }
-
-    fn next_nonce(&mut self) -> [u8; 12] {
-        let mut nonce = *self.iv;
-        let seq = self.seq.to_be_bytes();
-        for (dst, src) in nonce[4..].iter_mut().zip(seq) {
-            *dst ^= src;
-        }
-        self.seq += 1;
-        nonce
+        Ok(record)
     }
 
     /// Peek without advancing `seq` because the server-auth probe opens record 0 twice (masked then raw).
@@ -1248,6 +1271,10 @@ impl RecordKey {
     }
 
     pub(crate) fn seal(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("tls13: record sequence overflow".into()))?;
         let record_len = plaintext.len() + 1 + 16;
         if record_len > u16::MAX as usize {
             return Err(TransportError::Tls("tls13: record too large".into()));
@@ -1258,14 +1285,19 @@ impl RecordKey {
         put_u16(record_len as u16, &mut out);
         out.extend_from_slice(plaintext);
         out.push(inner_type);
-        let nonce = self.next_nonce();
+        let nonce = self.peek_nonce();
         let (aad, body) = out.split_at_mut(5);
         let tag = self.encrypt_detached(&nonce, aad, body)?;
+        self.seq = next_seq;
         out.extend_from_slice(&tag);
         Ok(out)
     }
 
     pub(crate) fn open(&mut self, header: &[u8; 5], ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("tls13: record sequence overflow".into()))?;
         if ciphertext.len() < 16 {
             return Err(TransportError::Tls("tls13: short ciphertext".into()));
         }
@@ -1274,7 +1306,7 @@ impl RecordKey {
         let tag = &ciphertext[split..];
         let nonce = self.peek_nonce();
         self.decrypt_detached(&nonce, header, &mut body, tag)?;
-        self.seq += 1;
+        self.seq = next_seq;
         let Some(pos) = body.iter().rposition(|b| *b != 0) else {
             return Err(TransportError::Tls("tls13: missing inner type".into()));
         };
@@ -1340,8 +1372,10 @@ impl CoverCipher for RecordKey {
         self.rekey();
     }
 
-    fn seal_key_update_response(&mut self) -> Option<Vec<u8>> {
+    fn seal_key_update_response(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         self.seal_key_update_response()
+            .map(Some)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     fn seal(&mut self, body: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -1487,8 +1521,6 @@ pub(crate) struct Tls13Outcome<S> {
     pub(crate) cipher: CipherSuite,
     pub(crate) client_ap_secret: Zeroizing<Vec<u8>>,
     pub(crate) server_ap_secret: Zeroizing<Vec<u8>>,
-    /// Buffered post-Finished handshake bytes (e.g. NST/KeyUpdate) for jls to consume.
-    pub(crate) leftover_handshake: Vec<u8>,
 }
 
 /// `sent.hello` must match the wire ClientHello hashed into the transcript; `check_sh` returning `true` skips PKI checks (jls).
@@ -1591,6 +1623,9 @@ where
                     "tls13: unexpected early application data".into()
                 }));
             }
+            if body.is_empty() {
+                return Err(TransportError::Tls("tls13: empty handshake record".into()));
+            }
             handshake_buf.extend(body);
         } else {
             let (typ, body) = server_hs.open(&record.header, &record.payload)?;
@@ -1598,6 +1633,9 @@ where
                 return Err(TransportError::Tls(
                     "tls13: unexpected mid-flight record".into(),
                 ));
+            }
+            if body.is_empty() {
+                return Err(TransportError::Tls("tls13: empty handshake record".into()));
             }
             handshake_buf.extend(body);
         }
@@ -1628,6 +1666,12 @@ where
                     if !flight.complete() {
                         return Err(TransportError::Tls(
                             "tls13: Finished before complete server flight".into(),
+                        ));
+                    }
+                    // RFC 8446 §5.1: Finished triggers a key change and must end on a record boundary.
+                    if !handshake_buf.is_empty() {
+                        return Err(TransportError::Tls(
+                            "tls13: trailing handshake bytes after Finished".into(),
                         ));
                     }
                     verify_finished(cipher, &hs.server_secret, &transcript, &msg.body)?;
@@ -1698,7 +1742,6 @@ where
         cipher,
         client_ap_secret,
         server_ap_secret,
-        leftover_handshake: handshake_buf.iter().copied().collect(),
     })
 }
 
@@ -1727,7 +1770,6 @@ where
         tls12_gcm: false,
         gcm_ctr_disabled: false,
         gcm_next_seq: 0,
-        cover_hs_pending: out.leftover_handshake,
     })
 }
 
@@ -1828,5 +1870,98 @@ mod tests {
             err.to_string().contains("missing server name"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn verify_signature_ed25519_oneshot_round_trip() {
+        let pkey = boring::pkey::PKey::generate(boring::pkey::Id::ED25519).unwrap();
+        let issuer_key =
+            boring::pkey::PKey::from_rsa(boring::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let mut x509 = boring::x509::X509Builder::new().unwrap();
+        x509.set_version(2).unwrap();
+        let serial = boring::bn::BigNum::from_u32(2)
+            .unwrap()
+            .to_asn1_integer()
+            .unwrap();
+        x509.set_serial_number(&serial).unwrap();
+        x509.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509.set_not_before(&nb).unwrap();
+        x509.set_not_after(&na).unwrap();
+        x509.sign(&issuer_key, boring::hash::MessageDigest::sha256())
+            .unwrap();
+        let der = x509.build().to_der().unwrap();
+
+        let msg = b"TLS 1.3 ed25519 transcript";
+        let mut signer = boring::sign::Signer::new_without_digest(&pkey).unwrap();
+        let mut sig = signer.sign_oneshot_to_vec(msg).unwrap();
+        verify_signature(0x0807, &sig, msg, &der).expect("valid Ed25519 signature must pass");
+        sig[0] ^= 0xff;
+        assert!(
+            verify_signature(0x0807, &sig, msg, &der).is_err(),
+            "tampered Ed25519 signature must fail"
+        );
+    }
+
+    #[test]
+    fn ip_literal_omits_sni_and_empty_alpn_rejected() {
+        let shares = hybrid_client_shares().unwrap();
+        let random = [0x42u8; 32];
+        let sid = [0x11u8; 32];
+        for ip in ["1.1.1.1", "2001:db8::1", "[2001:db8::1]"] {
+            assert!(sni_hostname(ip).is_none());
+            let sent =
+                build_client_hello(ip, &random, &sid, &RESTLS_CIPHERS, &["h2"], true, &shares)
+                    .unwrap();
+            assert_eq!(sent.hello.len(), sent.hello.capacity());
+            assert!(
+                !sent.hello.windows(ip.len()).any(|w| w == ip.as_bytes()),
+                "IP literal {ip} must not appear in ClientHello SNI"
+            );
+        }
+        assert!(build_client_hello(
+            "example.com",
+            &random,
+            &sid,
+            &RESTLS_CIPHERS,
+            &[""],
+            true,
+            &shares,
+        )
+        .is_err());
+        assert!(alpn_ext(&[""]).is_err());
+        assert!(wrap_plain_record(
+            wire::TLS_RECORD_HANDSHAKE,
+            &vec![0u8; wire::MAX_PLAINTEXT + 1]
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_plain_handshake_rejects_empty_record() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        server
+            .write_all(&[wire::TLS_RECORD_HANDSHAKE, 0x03, 0x03, 0x00, 0x00])
+            .await
+            .unwrap();
+        let mut ccs = 0;
+        let err = read_plain_handshake(&mut client, HS_SERVER_HELLO, &mut ccs)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty handshake record"), "{err}");
+    }
+
+    #[test]
+    fn record_key_rejects_sequence_overflow() {
+        let mut key = RecordKey::new(CipherSuite::Aes128GcmSha256, &[7u8; 32]);
+        key.seq = u64::MAX;
+        assert!(key.seal(wire::TLS_RECORD_APPLICATION_DATA, b"x").is_err());
+        assert!(key
+            .open(
+                &[wire::TLS_RECORD_APPLICATION_DATA, 0x03, 0x03, 0, 16],
+                &[0u8; 16]
+            )
+            .is_err());
     }
 }

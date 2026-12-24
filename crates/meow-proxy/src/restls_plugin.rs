@@ -7,6 +7,23 @@ use crate::transport_to_proxy_err;
 
 const PLUGIN: &str = "restls";
 
+fn validate_tls_host(opt: &str, value: &str) -> Result<()> {
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(value);
+    let is_ip = bare.parse::<std::net::IpAddr>().is_ok();
+    if value
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '/' || (!is_ip && c == ':'))
+    {
+        return Err(MeowError::Config(format!(
+            "{PLUGIN}: invalid '{opt}' opt {value:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct RestlsPluginConfig {
     pub host: String,
@@ -89,6 +106,10 @@ pub fn parse_opts(s: &str) -> Result<RestlsPluginConfig> {
             )));
         }
     }
+    validate_tls_host("host", &cfg.host)?;
+    if let Some(name) = &cfg.verify_name {
+        validate_tls_host("name-cert-verify", name)?;
+    }
     match cfg.version_hint.as_str() {
         "tls12" | "tls13" => {}
         other => {
@@ -106,6 +127,25 @@ pub fn parse_opts(s: &str) -> Result<RestlsPluginConfig> {
     Ok(cfg)
 }
 
+pub async fn handshake_over(
+    cfg: &RestlsPluginConfig,
+    stream: Box<dyn Stream>,
+) -> Result<Box<dyn Stream>> {
+    let config = RestlsConfig {
+        server_name: cfg.host.clone(),
+        password: cfg.password.clone(),
+        record_script: cfg.restls_script.clone(),
+        version_hint: cfg.version_hint.clone(),
+        skip_cert_verify: cfg.skip_cert_verify,
+        verify_name: cfg.verify_name.clone(),
+        cert_pin: cfg.cert_pin,
+        additional_roots: Vec::new(),
+    };
+    meow_transport::restls::dial(stream, &config)
+        .await
+        .map_err(transport_to_proxy_err)
+}
+
 pub async fn dial(
     cfg: &RestlsPluginConfig,
     server_host: &str,
@@ -121,19 +161,7 @@ pub async fn dial(
         .dial(server_host, server_port, internal)
         .await
         .map_err(MeowError::Io)?;
-    let config = RestlsConfig {
-        server_name: cfg.host.clone(),
-        password: cfg.password.clone(),
-        record_script: cfg.restls_script.clone(),
-        version_hint: cfg.version_hint.clone(),
-        skip_cert_verify: cfg.skip_cert_verify,
-        verify_name: cfg.verify_name.clone(),
-        cert_pin: cfg.cert_pin,
-        additional_roots: Vec::new(),
-    };
-    meow_transport::restls::dial(Box::new(tcp), &config)
-        .await
-        .map_err(transport_to_proxy_err)
+    handshake_over(cfg, Box::new(tcp)).await
 }
 
 #[cfg(test)]
@@ -172,6 +200,10 @@ mod tests {
             ("Host=cover.example.com;Password=p;Version-Hint=tls13", true),
             ("host=h;password=p;version-hint=tls13;skip-cert-verify=bogus", false),
             ("host=h;password=p;version-hint=tls13;force-tls12=maybe", false),
+            ("host=bad\r\nhost;password=p;version-hint=tls13", false),
+            ("host=bad:443;password=p;version-hint=tls13", false),
+            ("host=[2001:db8::1];password=p;version-hint=tls13", true),
+            ("host=h;password=p;version-hint=tls13;name-cert-verify=bad/name", false),
         ];
         for (opts, ok) in cases {
             assert_eq!(
