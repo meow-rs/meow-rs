@@ -199,23 +199,19 @@ pub fn resolve_home_contained(requested: &Path) -> Result<PathBuf, String> {
     )
 }
 
+#[inline(never)]
 fn warn_skip_active(requested: &Path, base: &Path, how: &str, redact_input: bool) {
-    if redact_input {
-        warn!(
-            "{SKIP_ENV} is set: allowing a redacted input that escapes the provider \
-             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
-             unset {SKIP_ENV} to restore it",
-            base.display(),
-        );
+    let what = if redact_input {
+        std::borrow::Cow::Borrowed("a redacted input")
     } else {
-        warn!(
-            "{SKIP_ENV} is set: allowing provider path '{}' that escapes the provider \
-             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
-             unset {SKIP_ENV} to restore it",
-            requested.display(),
-            base.display(),
-        );
-    }
+        std::borrow::Cow::Owned(format!("provider path '{}'", requested.display()))
+    };
+    warn!(
+        "{SKIP_ENV} is set: allowing {what} that escapes the provider \
+         directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
+         unset {SKIP_ENV} to restore it",
+        base.display(),
+    );
 }
 
 /// Make `path` absolute (against the current directory) and lexically fold
