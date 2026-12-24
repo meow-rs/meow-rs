@@ -3708,6 +3708,10 @@ fn serialize_plugin_opts_inner(
             _ => None,
         }
     }
+    #[inline(never)]
+    fn warn_drop(detail: &str, key: &str, suffix: &str) {
+        tracing::warn!("plugin-opts: dropping {detail}'{key}'{suffix}");
+    }
     fn push_scalar(
         parts: &mut Vec<String>,
         key: &str,
@@ -3719,15 +3723,11 @@ fn serialize_plugin_opts_inner(
                 .iter()
                 .filter_map(|i| {
                     let Some(s) = scalar_to_string(i) else {
-                        tracing::warn!(
-                            "plugin-opts: dropping non-scalar sequence element under '{key}'"
-                        );
+                        warn_drop("non-scalar sequence element under ", key, "");
                         return None;
                     };
                     if s.contains(',') {
-                        tracing::warn!(
-                            "plugin-opts: dropping sequence element under '{key}' containing ','"
-                        );
+                        warn_drop("sequence element under ", key, " containing ','");
                         return None;
                     }
                     Some(s)
@@ -3737,7 +3737,7 @@ fn serialize_plugin_opts_inner(
             other => match scalar_to_string(other) {
                 Some(s) => s,
                 None => {
-                    tracing::warn!("plugin-opts: dropping non-scalar value for '{key}'");
+                    warn_drop("non-scalar value for ", key, "");
                     return Ok(());
                 }
             },
@@ -3749,8 +3749,10 @@ fn serialize_plugin_opts_inner(
             }
         }
         if key.contains([';', '=']) {
-            tracing::warn!(
-                "plugin-opts: dropping '{key}' — ';' and '=' cannot appear in serialized opt names"
+            warn_drop(
+                "",
+                key,
+                " — ';' and '=' cannot appear in serialized opt names",
             );
             return Ok(());
         }
@@ -3790,14 +3792,14 @@ fn serialize_plugin_opts_inner(
                         for (hk, hv) in inner {
                             let hk = hk.as_str();
                             let Some(hv) = scalar_to_string(hv) else {
-                                tracing::warn!(
-                                    "plugin-opts: dropping non-scalar value for header '{hk}'"
-                                );
+                                warn_drop("non-scalar value for header ", hk, "");
                                 continue;
                             };
                             if hk.contains([';', '=', ':']) {
-                                tracing::warn!(
-                                    "plugin-opts: dropping header '{hk}' — ';', '=' and ':' cannot appear in header names"
+                                warn_drop(
+                                    "header ",
+                                    hk,
+                                    " — ';', '=' and ':' cannot appear in header names",
                                 );
                                 continue;
                             }
