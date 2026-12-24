@@ -19,10 +19,7 @@ fn proxy_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
 }
 
-// ── masque node parsing (issue #1043, spec section 2) ────────────
-
-/// Throwaway loopback-test key material — generated with openssl for
-/// the parser tests, never a credential.
+// Throwaway test key material (not a real credential).
 #[cfg(feature = "masque")]
 const MASQUE_SEC1: &str = "MHcCAQEEIJCrtswrYZwmb8p21CcYA0rvN/udndmQtFJZPKNTbEGDoAoGCCqGSM49AwEHoUQDQgAE+D4id65dWu1FAYkhNCsuxGJxjMqQ9SGjxi1TAiyotUpW03Jrm/J4Z3j7r6kx+BOyOXZG1yQNzVm8ssSSUCobBg==";
 #[cfg(feature = "masque")]
@@ -76,7 +73,6 @@ fn masque_rejects_bad_key_base64() {
     );
     let err = parse_masque("m", &node).unwrap_err();
     assert!(err.contains("private-key"), "{err}");
-    // Fixed reason only — the bad input never echoes back.
     assert!(!err.contains("!!!"), "{err}");
 }
 
@@ -92,23 +88,17 @@ fn masque_requires_at_least_one_family() {
     assert!(err.contains("ip") && err.contains("ipv6"), "{err}");
 }
 
-/// Spec §2: an empty `ip`/`ipv6` string is a compatible input —
-/// the family is simply absent, so a migrated single-stack node
-/// parses. Both empty still means no family, which must fail.
 #[cfg(feature = "masque")]
 #[test]
 fn masque_empty_tunnel_addr_strings_mean_family_absent() {
-    // v4-only via empty ipv6
     let node = masque_node("ipv6: ''\n");
     parse_masque("m", &node).expect("empty ipv6 means no v6 family");
-    // v6-only via empty ip
     let yaml = format!(
         "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
          public-key: {MASQUE_SPKI}\nip: ''\nipv6: 2606:4700:110::1/128\nmtu: 1280\n"
     );
     let node = proxy_config(&yaml);
     parse_masque("m", &node).expect("empty ip means no v4 family");
-    // both empty — no family at all
     let yaml = format!(
         "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
          public-key: {MASQUE_SPKI}\nip: ''\nipv6: ''\n"
@@ -117,8 +107,6 @@ fn masque_empty_tunnel_addr_strings_mean_family_absent() {
     assert!(parse_masque("m", &node).is_err(), "both empty = no family");
 }
 
-/// Spec §2: an explicit `null` on a protocol-specific field is an
-/// error, never the same as omitting the field.
 #[cfg(feature = "masque")]
 #[test]
 fn masque_explicit_null_protocol_fields_are_errors() {
@@ -157,14 +145,12 @@ fn masque_rejects_non_unicast_tunnel_addr() {
 #[cfg(feature = "masque")]
 #[test]
 fn masque_network_enum_contract() {
-    // h2 is known but unimplemented; nonsense is invalid.
     let node = masque_node("network: h2\n");
     let err = parse_masque("m", &node).unwrap_err();
     assert!(err.contains("not implemented"), "{err}");
     let node = masque_node("network: gre\n");
     let err = parse_masque("m", &node).unwrap_err();
     assert!(err.contains("not a valid value"), "{err}");
-    // absent/quic are fine.
     parse_masque("m", &masque_node("network: quic\n")).unwrap();
 }
 
@@ -173,7 +159,6 @@ fn masque_network_enum_contract() {
 fn masque_mtu_bounds() {
     let err = parse_masque("m", &masque_node("mtu: 100\n")).unwrap_err();
     assert!(err.contains("576..=9000"), "{err}");
-    // IPv6 configured raises the floor to 1280.
     let err =
         parse_masque("m", &masque_node("ipv6: 2606:4700:110::1/128\nmtu: 1200\n")).unwrap_err();
     assert!(err.contains("1280"), "{err}");
@@ -207,8 +192,6 @@ fn masque_congestion_controller_mapping() {
         let node = masque_node(&format!("congestion-controller: {input}\n"));
         let adapter = parse_masque("m", &node).unwrap();
         let _ = adapter;
-        // The mapping itself is validated inside the parser; the
-        // adapter accepting the node is the contract's observable half.
         let _ = expected;
     }
     let err = parse_masque("m", &masque_node("congestion-controller: hybla\n")).unwrap_err();
@@ -225,26 +208,18 @@ fn masque_feature_on_type_is_known_to_placeholder_classification() {
     );
 }
 
-/// P1-9: nested `ip-stack` fields are validated by presence, type
-/// and value — a boolean `mode` must not collapse into `None` and
-/// pass as "omitted", and a non-string congestion-controller is a
-/// type error rather than a silently skipped diagnostic.
 #[cfg(feature = "masque")]
 #[test]
 fn masque_ip_stack_nested_fields_validate_type_and_value() {
-    // Wrong-typed `mode` — previously read through `as_str()` as None.
     let err = parse_masque("m", &masque_node("ip-stack: {mode: true}\n")).unwrap_err();
     assert!(err.contains("ip-stack"), "{err}");
     let err = parse_masque("m", &masque_node("ip-stack: {mode: 7}\n")).unwrap_err();
     assert!(err.contains("ip-stack"), "{err}");
-    // gvisor remains the known-unimplemented rejection.
     let err = parse_masque("m", &masque_node("ip-stack: {mode: gvisor}\n")).unwrap_err();
     assert!(err.contains("not implemented"), "{err}");
-    // Wrong-typed congestion-controller — a type error, not silence.
     let err =
         parse_masque("m", &masque_node("ip-stack: {congestion-controller: 1}\n")).unwrap_err();
     assert!(err.contains("congestion-controller"), "{err}");
-    // Valid spellings still parse: absent mode, empty/auto/mips.
     for yaml in [
         "ip-stack: {}\n",
         "ip-stack: {mode: ''}\n",
@@ -258,9 +233,6 @@ fn masque_ip_stack_nested_fields_validate_type_and_value() {
     }
 }
 
-/// P1-9: `sni` reuses the shared DNS-name validation — an embedded
-/// port (`host.example:443`) is not a hostname and must fail at
-/// parse time, exactly like the IP/URL/control forms already do.
 #[cfg(feature = "masque")]
 #[test]
 fn masque_sni_rejects_embedded_port_and_non_hostnames() {
@@ -289,9 +261,6 @@ fn masque_sni_rejects_embedded_port_and_non_hostnames() {
     }
 }
 
-/// Omitted `smux:` pool fields resolve to `MuxOptions::default` — the
-/// parser must not carry a second copy of the 4/4/4 constants that can
-/// drift from the runtime source of truth.
 #[cfg(all(
     feature = "mux",
     any(
@@ -310,8 +279,6 @@ fn smux_omitted_pool_fields_use_muxoptions_default() {
     assert_eq!(opts, meow_proxy::mux::MuxOptions::default());
 }
 
-/// A single explicit field overrides only that field; the rest still
-/// come from `MuxOptions::default`.
 #[cfg(all(
     feature = "mux",
     any(
@@ -334,8 +301,6 @@ fn smux_partial_override_keeps_other_defaults() {
     assert_eq!(opts, expected);
 }
 
-/// The legacy `mux:` alias feeds the same parse; `smux:` wins when both
-/// are present.
 #[cfg(all(
     feature = "mux",
     any(
@@ -356,10 +321,6 @@ fn smux_key_takes_precedence_over_mux_alias() {
     assert_eq!(opts.max_streams, 2);
 }
 
-// ─── smux.brutal-opts (issue #974) ──────────────────────────────────
-
-/// String rates parse through `string_to_bps` at parse time; the
-/// weak decoder also accepts numbers and integral floats.
 #[cfg(all(
     feature = "mux",
     any(
@@ -384,8 +345,6 @@ fn smux_brutal_opts_parses_rates_and_weak_shapes() {
             receive_bps: 125_000_000,
         })
     );
-    // Numbers coerce through the weak string decoder — `100` is the
-    // bare-int Mbps form, not bytes.
     assert_eq!(
         brutal_of("brutal-opts:\n    enabled: true\n    up: 100\n    down: 200"),
         Some(meow_proxy::mux::MuxBrutal {
@@ -393,7 +352,6 @@ fn smux_brutal_opts_parses_rates_and_weak_shapes() {
             receive_bps: 25_000_000,
         })
     );
-    // Integral floats normalize to the integer repr.
     assert_eq!(
         brutal_of("brutal-opts:\n    enabled: true\n    up: 50.0"),
         Some(meow_proxy::mux::MuxBrutal {
@@ -401,7 +359,6 @@ fn smux_brutal_opts_parses_rates_and_weak_shapes() {
             receive_bps: 0,
         })
     );
-    // `enabled` accepts the upstream 0/1 numeric forms.
     assert_eq!(
         brutal_of("brutal-opts:\n    enabled: 1\n    up: 10 Mbps"),
         Some(meow_proxy::mux::MuxBrutal {
@@ -412,8 +369,6 @@ fn smux_brutal_opts_parses_rates_and_weak_shapes() {
     assert_eq!(brutal_of("brutal-opts:\n    enabled: 0"), None);
 }
 
-/// `enabled: true` yields `Some` even when both rates are zero or
-/// unparseable — the exchange still runs upstream.
 #[cfg(all(
     feature = "mux",
     any(
@@ -438,7 +393,6 @@ fn smux_brutal_opts_enabled_with_zero_or_garbage_rates_is_some() {
             receive_bps: 0,
         })
     );
-    // Unparseable rates silently fall to 0 — never a parse error.
     assert_eq!(
         brutal_of("brutal-opts:\n    enabled: true\n    up: abc\n    down: -5"),
         Some(meow_proxy::mux::MuxBrutal {
@@ -446,7 +400,6 @@ fn smux_brutal_opts_enabled_with_zero_or_garbage_rates_is_some() {
             receive_bps: 0,
         })
     );
-    // Unknown sub-keys are tolerated.
     assert_eq!(
         brutal_of("brutal-opts:\n    enabled: true\n    debug: true"),
         Some(meow_proxy::mux::MuxBrutal {
@@ -456,9 +409,6 @@ fn smux_brutal_opts_enabled_with_zero_or_garbage_rates_is_some() {
     );
 }
 
-/// The eager shape contract: a scalar/list `brutal-opts`, a bool or
-/// structured `up`/`down`, and a string `enabled` are hard errors —
-/// including under `smux.enabled: false`.
 #[cfg(all(
     feature = "mux",
     any(
@@ -499,16 +449,12 @@ fn smux_brutal_opts_malformed_shapes_hard_error() {
             "enabled={smux_enabled} string enabled"
         );
     }
-    // `smux.enabled: false` with a *well-formed* block still parses
-    // clean — the eager shape check is the only part that runs.
     let node = proxy_config(
         "name: n\ntype: trojan\nserver: s\nport: 443\npassword: p\nsmux:\n  enabled: false\n  brutal-opts:\n    enabled: true\n    up: 10\n",
     );
     assert!(parse_mux_options("n", &node).unwrap().is_none());
 }
 
-/// `brutal-opts` + `protocol: muxcool` is a node defect — the frame
-/// mux has no `_BrutalBwExchange` stream to negotiate over.
 #[cfg(all(
     feature = "mux",
     any(
@@ -527,10 +473,6 @@ fn smux_brutal_opts_rejects_muxcool() {
     assert!(err.contains("sing-mux only"), "{err}");
 }
 
-/// The quiet early gate (`check_mux_shape`) runs the same eager
-/// shape decode — a malformed `brutal-opts` under `smux.enabled:
-/// false` must reject the document there too, before ECH I/O, not
-/// only in the real parse below it.
 #[cfg(all(
     feature = "mux",
     any(
@@ -542,9 +484,6 @@ fn smux_brutal_opts_rejects_muxcool() {
 ))]
 #[test]
 fn check_mux_shape_propagates_brutal_opts_errors() {
-    // `check_mux_shape` filters nodes on their compiled `type` — pick
-    // whichever mux-capable protocol this build carries (the gate
-    // never inspects credentials, so a stub `password` satisfies all).
     let kind = if cfg!(feature = "trojan") {
         "trojan"
     } else if cfg!(feature = "vless") {
@@ -571,30 +510,23 @@ fn check_mux_shape_propagates_brutal_opts_errors() {
             "the quiet gate must surface the shape error: {bad} -> {err}"
         );
     }
-    // A well-formed block under a disabled smux still passes.
     check_mux_shape(
         &raw_of("enabled: false\n      brutal-opts:\n        enabled: true\n        up: 10"),
         true,
     )
     .unwrap();
-    // Lenient mode skips the gate entirely — malformed nodes are
-    // warn-dropped by the real parse instead.
     check_mux_shape(&raw_of("enabled: false\n      brutal-opts: [1]"), false).unwrap();
 }
 
 #[cfg(feature = "vless")]
 #[test]
 fn lenient_base64_accepts_noncanonical_trailing_bits() {
-    // The REALITY public-key from issue #301 has non-canonical base64
-    // trailing bits; Go decodes it, and so must we (32-byte X25519 key).
+    // Non-canonical base64 trailing bits accepted to match Go's decoder.
     let key = "OKkD6Wt1lC4-9avJj2t3PkvIDkvcA1Fu0b09QwJ7GGh";
     let decoded = decode_raw_url_base64_lenient(key).expect("must decode");
     assert_eq!(decoded.len(), 32);
-    // Garbage is still rejected.
     assert!(decode_raw_url_base64_lenient("!!!not base64!!!").is_none());
 }
-
-// ─── Trojan ws-opts normalization (issue #1034) ─────────────────────
 
 #[cfg(feature = "trojan")]
 fn trojan_ws_value(yaml: &str) -> serde_json::Value {
@@ -652,8 +584,6 @@ fn trojan_ws_defaults_custom_headers_and_query_are_preserved() {
     );
 }
 
-// ─── global-client-fingerprint (issue #974) ─────────────────────────
-
 #[test]
 fn normalize_client_fingerprint_trims_lowercases_and_clears() {
     for (raw, expected) in [
@@ -674,10 +604,6 @@ fn normalize_client_fingerprint_trims_lowercases_and_clears() {
     }
 }
 
-/// The per-node resolution contract (mihomo's `ClientFingerprint == ""`
-/// fallback): absent/null/empty/whitespace inherits the normalized
-/// global, an explicit `none` opts out — literally under REALITY, where
-/// no unshaped hello exists — and an explicit value always wins.
 #[test]
 fn resolve_node_client_fingerprint_precedence() {
     let node = |extra: &str| -> HashMap<String, serde_json::Value> {
@@ -735,10 +661,6 @@ fn resolve_node_client_fingerprint_rejects_non_string() {
     );
 }
 
-/// VLESS + REALITY is the headline contract: a verbatim mihomo config
-/// declares the fingerprint only at the top level, so the node must
-/// inherit it — while the same node with neither a node nor a global
-/// fingerprint keeps the uTLS hard error.
 #[cfg(feature = "vless")]
 #[test]
 fn vless_reality_inherits_global_client_fingerprint() {
@@ -757,9 +679,6 @@ fn vless_reality_inherits_global_client_fingerprint() {
     parse_proxy_with_dialer_and_fp(&bare, &direct, false, Some("chrome"), None)
         .expect("the global fingerprint must satisfy REALITY");
 
-    // An explicit node fingerprint wins over the global; an explicit
-    // `none` stays the REALITY literal (warn + Chrome fallback), which
-    // counts as set for the uTLS gate.
     let own = proxy_config(&format!("{NODE}client-fingerprint: firefox\n"));
     parse_proxy_with_dialer_and_fp(&own, &direct, false, Some("chrome"), None)
         .expect("the node fingerprint must apply");
@@ -768,9 +687,6 @@ fn vless_reality_inherits_global_client_fingerprint() {
         .expect("explicit none stays the REALITY literal, not a parse error");
 }
 
-/// `quic: true` runs over quiche — no uTLS exists to shape, so the
-/// global must not be inherited there, while a per-node
-/// `client-fingerprint` keeps its "cannot honor" rejection.
 #[cfg(feature = "trusttunnel-h3")]
 #[test]
 fn trusttunnel_quic_ignores_global_client_fingerprint() {
@@ -795,8 +711,6 @@ fn trusttunnel_quic_ignores_global_client_fingerprint() {
     assert!(err.contains("cannot honor client-fingerprint"), "{err}");
 }
 
-/// Hysteria2's `fingerprint` is certificate pinning, a different field —
-/// the global uTLS fallback must not reach it.
 #[cfg(feature = "hysteria2")]
 #[test]
 fn hysteria2_is_unaffected_by_global_client_fingerprint() {
@@ -807,11 +721,6 @@ fn hysteria2_is_unaffected_by_global_client_fingerprint() {
         .expect("hysteria2 must ignore the uTLS global entirely");
 }
 
-/// The per-site wiring (issue #974): the normalized global must reach
-/// each protocol's own TLS config — `client_fingerprint()` reads what
-/// the adapter actually baked, so a call site that dropped the global
-/// argument cannot fake it. shadow-tls v1 keeps its upstream TLS 1.2
-/// cap: even an inherited fingerprint is dropped there.
 #[cfg(any(
     feature = "vmess",
     feature = "anytls",
@@ -829,7 +738,6 @@ async fn protocol_sites_inherit_global_client_fingerprint() {
 
     #[cfg(feature = "vmess")]
     {
-        // `tls: true` — the fingerprint lands on the TLS layer.
         assert_eq!(
             baked(
                 "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\n",
@@ -838,7 +746,6 @@ async fn protocol_sites_inherit_global_client_fingerprint() {
             Ok(Some("chrome".to_string())),
             "vmess: the normalized global must reach the TLS config"
         );
-        // The node's own value still wins over the global.
         assert_eq!(
             baked(
                 "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nclient-fingerprint: firefox\n",
@@ -867,7 +774,6 @@ async fn protocol_sites_inherit_global_client_fingerprint() {
             Ok(Some("chrome".to_string())),
             "shadow-tls: the global must reach the cover handshake"
         );
-        // v1's TLS 1.2 cap drops even an inherited fingerprint.
         assert_eq!(
             baked(
                 &format!("{SS}plugin-opts:\n  host: cover.test\n  version: 1\n  password: psk\n"),
@@ -931,13 +837,10 @@ fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
 #[cfg(any(feature = "vless", feature = "vmess"))]
 #[test]
 fn default_alpn_follows_transport() {
-    // Explicit alpn always wins.
     assert_eq!(
         default_transport_alpn("grpc", vec!["custom".to_string()]),
         vec!["custom".to_string()]
     );
-    // ws → http/1.1 (CDN routing); grpc/h2 → h2 (HTTP/2 transports —
-    // xray REALITY rejects clients that don't offer it, issue #377).
     assert_eq!(
         default_transport_alpn("ws", Vec::new()),
         vec!["http/1.1".to_string()]
@@ -954,7 +857,6 @@ fn default_alpn_follows_transport() {
         default_transport_alpn("xhttp", Vec::new()),
         vec!["h2".to_string()]
     );
-    // Plain TCP keeps ALPN absent.
     assert!(default_transport_alpn("tcp", Vec::new()).is_empty());
 }
 
@@ -991,8 +893,6 @@ fn xhttp_config_resolves_fields_and_fallbacks() {
     assert_eq!(parsed.scheme, "http");
 }
 
-/// `mode: auto` resolves as Xray's client does: stream-one under REALITY
-/// without download-settings; stream-up / packet-up are refused.
 #[cfg(feature = "vless")]
 #[test]
 fn xhttp_auto_mode_resolves_like_xray() {
@@ -1031,8 +931,6 @@ fn xhttp_auto_mode_resolves_like_xray() {
         .expect_err("auto without REALITY is packet-up");
     assert!(err.contains("packet-up"), "{err}");
 
-    // `mode: ''` resolves the same way, but the error must name the
-    // user's own (empty) spelling, not 'auto'.
     let empty = proxy_config("xhttp-opts:\n  mode: ''\n");
     let err = parse_vless_xhttp_config(&empty, "203.0.113.7", "cdn.example.com", true)
         .expect_err("empty mode without REALITY is packet-up");
@@ -1044,8 +942,6 @@ fn xhttp_auto_mode_resolves_like_xray() {
 #[cfg(feature = "vless")]
 #[test]
 fn xhttp_padding_bytes_bounded() {
-    // Over-cap padding is a remotely-configurable allocation — a hostile
-    // provider/subscription node must not parse (issue #648).
     for opts in [
         "x-padding-bytes: 0-70000",
         "x-padding-bytes: \"9000000000000000000-9000000000000000000\"",
@@ -1059,13 +955,9 @@ fn xhttp_padding_bytes_bounded() {
         assert!(err.contains("exceeds"), "{opts:?}: {err}");
     }
     for opts in [
-        // Inverted range — both string and sequence forms.
         "x-padding-bytes: 800-200",
         "x-padding-bytes: [800, 200]",
-        // A bare scalar is neither a "min-max" string nor a 2-seq.
         "x-padding-bytes: 100",
-        // A u64 that wraps `usize` on 32-bit targets must not sneak
-        // under the cap via the sequence form.
         "x-padding-bytes: [0, 18446744073709551615]",
     ] {
         let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n  {opts}\n"));
@@ -1079,7 +971,6 @@ fn xhttp_padding_bytes_bounded() {
         parse_vless_xhttp_config(&ok, "203.0.113.7", "cdn.example.com", true).is_ok(),
         "at-cap padding must stay accepted"
     );
-    // `0-0` disables padding upstream — stays accepted.
     let disabled = proxy_config("xhttp-opts:\n  path: /x\n  x-padding-bytes: 0-0\n");
     assert!(
         parse_vless_xhttp_config(&disabled, "203.0.113.7", "cdn.example.com", true).is_ok(),
@@ -1090,8 +981,6 @@ fn xhttp_padding_bytes_bounded() {
 #[cfg(feature = "vless")]
 #[test]
 fn xhttp_headers_bounded() {
-    // A remote `headers` map is attacker-chosen process memory — cap the
-    // count like the padding bound (issue #648).
     use meow_transport::xhttp::MAX_EXTRA_HEADERS;
     use std::fmt::Write;
     let mut opts = String::from("xhttp-opts:\n  path: /x\n  headers:\n");
@@ -1107,7 +996,6 @@ fn xhttp_headers_bounded() {
 #[cfg(feature = "vless")]
 #[test]
 fn httpupgrade_headers_bounded() {
-    // Sibling path to xhttp-opts.headers (issue #648).
     use meow_transport::httpupgrade::MAX_EXTRA_HEADERS;
     use std::fmt::Write;
     let mut opts = String::from(
@@ -1129,18 +1017,14 @@ fn httpupgrade_headers_bounded() {
 #[test]
 fn ws_max_early_data_clamps_to_ceiling() {
     use meow_transport::ws::MAX_WS_EARLY_DATA;
-    // Absent → disabled.
     assert_eq!(ws_max_early_data(None), 0);
-    // Boundary: the ceiling itself survives.
     let at_cap = serde_saphyr::from_str::<serde_json::Value>(&format!(
         "max-early-data: {MAX_WS_EARLY_DATA}"
     ))
     .unwrap();
     assert_eq!(ws_max_early_data(Some(&at_cap)), MAX_WS_EARLY_DATA);
-    // Above → clamped (not rejected; excess bytes flow as normal frames).
     let over = serde_saphyr::from_str::<serde_json::Value>("max-early-data: 99999").unwrap();
     assert_eq!(ws_max_early_data(Some(&over)), MAX_WS_EARLY_DATA);
-    // u64::MAX must not wrap the usize conversion.
     let huge = serde_saphyr::from_str::<serde_json::Value>("max-early-data: 18446744073709551615")
         .unwrap();
     assert_eq!(ws_max_early_data(Some(&huge)), MAX_WS_EARLY_DATA);
@@ -1231,7 +1115,6 @@ tls: true
     assert!(result.contains("mode=websocket"));
     assert!(result.contains("host=example.com"));
     assert!(result.contains("tls=true"));
-    // Verify semicolon-separated format
     assert_eq!(result.matches(';').count(), 2);
 }
 
@@ -1246,9 +1129,6 @@ fn test_serialize_plugin_opts_string_passthrough() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_none_cases() {
-    // Every empty-ish YAML value must serialize to None. `empty mapping`
-    // exercises the `parts.is_empty()` branch; `null` exercises the
-    // catch-all arm of serialize_plugin_opts.
     let cases: [(&str, serde_json::Value); 2] = [
         (
             "empty mapping",
@@ -1276,16 +1156,11 @@ fn test_serialize_plugin_opts_number_value() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_nested_maps() {
-    // gost-plugin takes a `headers` map and an `ech-opts` map
-    // (issue #533).  `headers` flattens to repeated `header=K:V`
-    // tokens (SIP003 convention); any other nested map is dotted.
     let yaml: serde_json::Value = serde_saphyr::from_str(
         "mode: websocket\nheaders:\n  CF-Token: abc\n  Host: edge.example.com\nech-opts:\n  enable: true\n  config: QUJD\n",
     )
     .unwrap();
     let result = serialize_plugin_opts(&yaml).unwrap();
-    // serde_json::Map is a BTreeMap — the emitted opt order is sorted by
-    // key, not YAML document order. SIP003 opts are unordered anyway.
     assert_eq!(
         result,
         "ech-opts.config=QUJD;ech-opts.enable=true;header=CF-Token:abc;\
@@ -1296,9 +1171,6 @@ fn test_serialize_plugin_opts_nested_maps() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_token_smuggling_guard() {
-    // `;`/`=`/`:` inside key/header names are still dropped, whereas `;` inside
-    // values is SIP003-escaped (`\;`) so passwords/cookies round-trip intact
-    // without smuggling an extra top-level token.
     let yaml: serde_json::Value = serde_saphyr::from_str(
         "mode: websocket\nheaders:\n  \"x;skip-cert-verify\": true\n  Good: ok\n  Cookie: a=1;b=2\n\
          weird;key: v\nfine: a;b\n",
@@ -1326,27 +1198,22 @@ fn test_serialize_plugin_opts_token_smuggling_guard() {
 #[test]
 fn test_ss_parse_hardening_and_cert_path_detection() {
     let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> = Arc::new(meow_proxy::dialer::DirectDialer);
-    // Non-bool `udp` fails closed.
     let bad_udp = proxy_config(
         "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\nudp: \"yes\"\n",
     );
     assert!(parse_proxy_with_dialer(&bad_udp, &dialer, false).is_err());
 
-    // Whitespace-only server fails closed.
     let empty_server = proxy_config(
         "name: s\ntype: ss\nserver: \"   \"\nport: 8388\ncipher: aes-256-gcm\npassword: p\n",
     );
     assert!(parse_proxy_with_dialer(&empty_server, &dialer, false).is_err());
 
-    // Non-string/non-map `plugin-opts` fails closed when plugin is set.
     let bad_opts = proxy_config(
         "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
          plugin: obfs\nplugin-opts: 12345\n",
     );
     assert!(parse_proxy_with_dialer(&bad_opts, &dialer, false).is_err());
 
-    // `node_has_plugin_cert_path` catches both map and string file paths,
-    // while allowing inline PEM.
     let map_path = proxy_config(
         "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
          plugin: v2ray-plugin\nplugin-opts:\n  certificate: /etc/passwd\n",
@@ -1392,11 +1259,8 @@ fn serialize_plugin_opts_warning_drops_values_without_echoing_credentials() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_headers_case_insensitive() {
-    // mapstructure decodes `Headers` onto the `headers` field — match
-    // its case-insensitive key handling.
     let yaml: serde_json::Value =
         serde_saphyr::from_str("mode: websocket\nHeaders:\n  X-A: b\n").unwrap();
-    // BTreeMap key order: `Headers` sorts before `mode`.
     assert_eq!(
         serialize_plugin_opts(&yaml).unwrap(),
         "header=X-A:b;mode=websocket"
@@ -1406,8 +1270,6 @@ fn test_serialize_plugin_opts_headers_case_insensitive() {
 #[cfg(feature = "ss")]
 #[test]
 fn test_serialize_plugin_opts_sequence_join() {
-    // `alpn` arrives as a YAML sequence (upstream `alpn []string`) —
-    // joined with `,`, which the shadow-tls parser splits back out.
     let yaml: serde_json::Value =
         serde_saphyr::from_str("alpn:\n  - h2\n  - http/1.1\nversion: 3\n").unwrap();
     assert_eq!(
@@ -1416,9 +1278,6 @@ fn test_serialize_plugin_opts_sequence_join() {
     );
 }
 
-/// End-to-end junction: `plugin-opts` map → SIP003 serialization →
-/// the in-process shadow-tls parser → adapter construction, incl.
-/// the `alpn` sequence and node-level `client-fingerprint` plumbing.
 #[cfg(feature = "shadow-tls")]
 #[test]
 fn test_shadow_tls_node_parse_e2e() {
@@ -1435,8 +1294,6 @@ fn test_shadow_tls_node_parse_e2e() {
         "provider/subscription path must treat shadow-tls as built-in"
     );
 
-    // An invalid opt proves the serialized string reached the
-    // shadow-tls parser — a misrouted plugin would parse as a no-op.
     let cfg = proxy_config(
         "name: stls\ntype: ss\nserver: 1.2.3.4\nport: 8388\n\
          cipher: aes-256-gcm\npassword: pw\n\
@@ -1448,8 +1305,6 @@ fn test_shadow_tls_node_parse_e2e() {
     assert!(err.contains("version"), "msg: {err}");
 }
 
-/// End-to-end junction: `plugin-opts` map → SIP003 serialization →
-/// the in-process restls parser → adapter construction.
 #[cfg(feature = "restls")]
 #[test]
 fn test_restls_node_parse_e2e() {
@@ -1467,8 +1322,6 @@ fn test_restls_node_parse_e2e() {
         "provider/subscription path must treat restls as built-in"
     );
 
-    // A missing required opt proves the serialized string reached the
-    // restls parser — a misrouted plugin would parse as a no-op.
     let cfg = proxy_config(
         "name: restls\ntype: ss\nserver: 1.2.3.4\nport: 8388\n\
          cipher: aes-256-gcm\npassword: pw\n\
@@ -1480,8 +1333,6 @@ fn test_restls_node_parse_e2e() {
     assert!(err.contains("version-hint"), "msg: {err}");
 }
 
-/// End-to-end junction: `plugin-opts` map → SIP003 serialization →
-/// the in-process jls parser → adapter construction.
 #[cfg(feature = "jls")]
 #[test]
 fn test_jls_node_parse_e2e() {
@@ -1498,8 +1349,6 @@ fn test_jls_node_parse_e2e() {
         "provider/subscription path must treat jls as built-in"
     );
 
-    // A missing required opt proves the serialized string reached the
-    // jls parser — a misrouted plugin would parse as a no-op.
     let cfg = proxy_config(
         "name: jls\ntype: ss\nserver: 1.2.3.4\nport: 8388\n\
          cipher: aes-256-gcm\npassword: pw\n\
@@ -1511,8 +1360,6 @@ fn test_jls_node_parse_e2e() {
     assert!(err.contains("username"), "msg: {err}");
 }
 
-/// End-to-end junction: `plugin-opts` map → SIP003 serialization →
-/// the in-process kcptun parser → adapter construction.
 #[cfg(feature = "kcptun")]
 #[test]
 fn test_kcptun_node_parse_e2e() {
@@ -1529,8 +1376,6 @@ fn test_kcptun_node_parse_e2e() {
         "provider/subscription path must treat kcptun as built-in"
     );
 
-    // A rejected opt proves the serialized string reached the kcptun
-    // parser — a misrouted plugin would parse as a no-op.
     let cfg = proxy_config(
         "name: kcptun\ntype: ss\nserver: 1.2.3.4\nport: 8388\n\
          cipher: aes-256-gcm\npassword: pw\n\
@@ -1541,8 +1386,6 @@ fn test_kcptun_node_parse_e2e() {
     };
     assert!(err.contains("smuxver"), "msg: {err}");
 }
-
-// ─── direct proxy with per-proxy DNS (issue #67) ─────────────────────────
 
 fn direct_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
@@ -1634,9 +1477,6 @@ fn parse_direct_with_connect_timeout_wires_adapter() {
     );
 }
 
-/// A static `type: direct` entry without `dns:` follows the tunnel's
-/// `dns.direct-nameserver`: its UDP socket connects to the
-/// direct-resolved address, not the caller's main-resolved one.
 #[tokio::test]
 async fn static_direct_proxy_follows_direct_nameserver() {
     use meow_common::DnsMode;
@@ -1705,22 +1545,17 @@ fn parse_direct_rejects_non_integer_connect_timeout() {
 
 #[test]
 fn parse_direct_rejects_absurd_connect_timeout() {
-    // Seconds reach `tokio::time::timeout` — an out-of-range u64 panics on
-    // `Instant + Duration` at first dial (issue #648).
     let cfg = direct_config("name: bad\ntype: direct\nconnect-timeout: 18446744073709551615\n");
     let Err(err) = parse_proxy(&cfg) else {
         panic!("absurd connect-timeout must hard-error");
     };
     assert!(err.contains("connect-timeout"), "msg: {err}");
-    // The ceiling itself stays usable.
     let cfg = direct_config("name: ok\ntype: direct\nconnect-timeout: 315360000\n");
     assert!(parse_proxy(&cfg).is_ok());
 }
 
 #[test]
 fn http_headers_bounded() {
-    // The map is re-serialized into every CONNECT request — cap the count
-    // like xhttp-opts.headers (issue #648).
     use std::fmt::Write;
     let mut yaml = String::from("name: h\ntype: http\nserver: 1.2.3.4\nport: 8080\nheaders:\n");
     for i in 0..=meow_transport::MAX_EXTRA_HEADERS {
@@ -1736,14 +1571,11 @@ fn http_headers_bounded() {
 #[test]
 fn parse_direct_rejects_wrong_dns_type() {
     let cfg = direct_config("name: bad\ntype: direct\ndns: 53\n");
-    // Integer 53 is neither a string nor a list — must be rejected.
     let Err(err) = parse_proxy(&cfg) else {
         panic!("scalar non-string dns must hard-error (Class A)");
     };
     assert!(err.contains("dns must be a string or list"), "msg: {err}");
 }
-
-// ─── anytls proxy parser (issue #75) ─────────────────────────────────────
 
 #[cfg(feature = "anytls")]
 fn anytls_config(yaml: &str) -> HashMap<String, serde_json::Value> {
@@ -1772,8 +1604,6 @@ async fn parse_anytls_with_sni_and_skip_verify_ok() {
     assert!(parse_proxy(&cfg).is_ok());
 }
 
-/// mihomo's `AnyTLSOption.UDP` is `omitempty`/false by default; only an
-/// explicit `udp: true` advertises datagram support to the tunnel.
 #[cfg(feature = "anytls")]
 #[tokio::test]
 async fn parse_anytls_udp_is_opt_in() {
@@ -1787,11 +1617,6 @@ async fn parse_anytls_udp_is_opt_in() {
     assert!(parse_proxy(&on).unwrap().support_udp());
 }
 
-/// `dialer-proxy` injects into anytls (Batch 2): the vendored client
-/// threads every session's transport through the chained dialer, so
-/// the parse accepts it and `dialing_through` records the hop. A
-/// `NamedProxyDialer` reports `is_proxy()` without resolving — target
-/// lookup only happens at dial time.
 #[cfg(feature = "anytls")]
 #[tokio::test]
 async fn parse_anytls_accepts_dialer_proxy_injection() {
@@ -1806,16 +1631,12 @@ async fn parse_anytls_accepts_dialer_proxy_injection() {
         .expect("anytls must accept an injected dialer");
     assert!(chained.has_configured_dialer());
 
-    // `udp: true` still advertises UDP over the chain — UoT rides the
-    // same chained session, so it only needs the front to carry TCP.
     let cfg_udp = anytls_config(&format!("{ANYTLS_BASE}udp: true\ndialer-proxy: front\n"));
     let chained_udp = super::parse_proxy_with_dialer(&cfg_udp, &dialer, false)
         .expect("anytls + udp must accept an injected dialer");
     assert!(chained_udp.support_udp());
     assert!(chained_udp.has_configured_dialer());
 
-    // The no-op `DirectDialer` leaves the plain parse untouched: no
-    // chain is reported for an unchained node.
     let direct: Arc<dyn meow_proxy::dialer::TcpDialer> = Arc::new(meow_proxy::dialer::DirectDialer);
     let plain = super::parse_proxy_with_dialer(&cfg, &direct, false).expect("unchained parse");
     assert!(!plain.has_configured_dialer());
@@ -1824,7 +1645,6 @@ async fn parse_anytls_accepts_dialer_proxy_injection() {
 #[cfg(feature = "anytls")]
 const ANYTLS_BASE: &str = "name: jp\ntype: anytls\nserver: 1.2.3.4\nport: 443\npassword: secret\n";
 
-/// Issue #870: ECH would be silently dropped, leaking the SNI.
 #[cfg(feature = "anytls")]
 #[tokio::test]
 async fn parse_anytls_rejects_enabled_ech_opts() {
@@ -2022,8 +1842,6 @@ async fn parse_anytls_rejects_malformed_tls_options() {
     }
 }
 
-// ─── hysteria2 parser ────────────────────────────────────────────────────
-
 #[cfg(feature = "hysteria2")]
 fn hy2_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
@@ -2037,9 +1855,6 @@ fn parse_hysteria2_minimum_fields_ok() {
     assert!(parse_proxy(&cfg).is_ok());
 }
 
-/// `quic-connections` — the K-way pool knob (spec ITEM A): absent is
-/// `None` (adapter default), a present integer clamps to 1..=8, a
-/// non-integer is a hard error like the window fields.
 #[cfg(feature = "hysteria2")]
 #[test]
 fn parse_hysteria2_quic_connections() {
@@ -2066,7 +1881,6 @@ fn parse_hysteria2_quic_connections() {
         "absent stays unset for the adapter default"
     );
 
-    // End to end through the proxy block.
     let cfg = hy2_config(
         "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nport: 443\npassword: secret\nquic-connections: 3\n",
     );
@@ -2083,7 +1897,6 @@ fn parse_hysteria2_quic_connections() {
 #[cfg(feature = "hysteria2")]
 #[test]
 fn parse_hysteria2_rejects_invalid_configs() {
-    // (label, yaml, expected error substring)
     let cases: &[(&str, &str, &str)] = &[
         (
             "missing password",
@@ -2199,8 +2012,6 @@ fn parse_hysteria2_rejects_invalid_configs() {
         ),
     ];
 
-    // Collect every failure instead of asserting inline so one bad row does
-    // not mask the rest of the table.
     let mut failures: Vec<String> = Vec::new();
     for &(label, yaml, expected) in cases {
         match parse_proxy(&hy2_config(yaml)) {
@@ -2219,8 +2030,6 @@ fn parse_hysteria2_rejects_invalid_configs() {
 #[cfg(feature = "hysteria2")]
 #[test]
 fn parse_hysteria2_accepts_ports_without_port() {
-    // Airport subscriptions commonly set only a hopping range (issue #377);
-    // mihomo accepts this, so we do too — first concrete port dials.
     let cfg = hy2_config(
         "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: 20000-30000\npassword: secret\n",
     );
@@ -2236,10 +2045,6 @@ fn parse_hysteria2_accepts_zero_port_with_ports() {
     assert!(parse_proxy(&cfg).is_ok());
 }
 
-/// A `dialer-proxy` chain binds the QUIC endpoint to one front UDP
-/// association, so `ports`/`hop-interval` can never take effect: the
-/// parser warns once and drops them instead of rejecting a config the
-/// operator may share with an unchained build.
 #[cfg(feature = "hysteria2")]
 #[test]
 fn hysteria2_dialer_proxy_warns_and_drops_hopping_fields() {
@@ -2257,8 +2062,6 @@ fn hysteria2_dialer_proxy_warns_and_drops_hopping_fields() {
         logs.contains("ports`/`hop-interval` are ignored"),
         "expected the hopping warning, got: {logs}"
     );
-    // Without the chain the same fields stay: direct builds keep the
-    // hop behaviour the config asked for.
     let cfg = hy2_config(
         "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-interval: 10-30\npassword: secret\n",
     );
@@ -2269,10 +2072,6 @@ fn hysteria2_dialer_proxy_warns_and_drops_hopping_fields() {
     );
 }
 
-/// A `ports`-only hysteria2 node (and the `port: 0` spelling of one)
-/// has no `port` field for the hop record — but the chain still dials
-/// one endpoint, the range's first port. `dialing_through` must fall
-/// back to it or `dialer_hop`/`has_configured_dialer` lose the chain.
 #[cfg(feature = "hysteria2")]
 #[test]
 fn hysteria2_ports_only_chain_records_the_hop() {
@@ -2307,8 +2106,6 @@ fn hysteria2_ports_only_chain_records_the_hop() {
     }
 }
 
-/// An explicit `port:` always wins over the `ports:` range — the hop
-/// must record the address the QUIC socket actually dials.
 #[cfg(feature = "hysteria2")]
 #[test]
 fn hysteria2_explicit_port_beats_ports_range_for_the_hop() {
@@ -2338,8 +2135,6 @@ fn hysteria2_explicit_port_beats_ports_range_for_the_hop() {
 #[cfg(feature = "hysteria2")]
 #[test]
 fn parse_hysteria2_accepts_zero_and_positive_windows() {
-    // mihomo treats an explicit 0 as unset — only a present value of the
-    // wrong type is a hard error.
     let cfg = hy2_config(
         "name: jp-hy2\n\
          type: hysteria2\n\
@@ -2404,7 +2199,6 @@ fn parse_hysteria2_obfs_gecko() {
             max_packet_size: 900,
         }))
     );
-    // mihomo reads the sizes only for gecko.
     assert_eq!(
         obfs("obfs: salamander\nobfs-min-packet-size: 600\n"),
         Ok(Some(Hy2Obfs::Salamander))
@@ -2440,7 +2234,6 @@ fn parse_hysteria2_hop_interval_matches_mihomo_floor() {
         parse_hy2_hop_interval("hy2", Some(&serde_json::Value::from("1-2"))).unwrap(),
         Some((5, 5))
     );
-    // The ceiling itself stays usable.
     assert_eq!(
         parse_hy2_hop_interval("hy2", Some(&serde_json::Value::from(315360000))).unwrap(),
         Some((315360000, 315360000))
@@ -2450,9 +2243,6 @@ fn parse_hysteria2_hop_interval_matches_mihomo_floor() {
 #[cfg(feature = "hysteria2")]
 #[test]
 fn parse_hysteria2_rejects_absurd_hop_interval_and_ports() {
-    // `hop-interval` seconds feed `Instant + Duration` at rotate and
-    // `ports` ranges expand pre-dedup — both provider-controlled
-    // (issue #648). Caught at load (`-t`), not first dial.
     for (yaml, needle) in [
         (
             "name: h\ntype: hysteria2\nserver: 1.2.3.4\nport: 443\n\
@@ -2477,9 +2267,6 @@ fn parse_hysteria2_rejects_absurd_hop_interval_and_ports() {
     }
 }
 
-/// `WrappedProxy` built with an injected proxy dialer reports the issue #969
-/// fail-closed verdict directly (`chained && !support_udp()`) without needing
-/// a separate `ChainedProxy` marker layer.
 #[test]
 fn wrapped_proxy_dialing_through_pins_non_transparent_verdict() {
     let front: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
@@ -2523,11 +2310,8 @@ fn wrapped_proxy_dialing_through_pins_non_transparent_verdict() {
     assert!(!wrapped_socks.is_dialer_proxy_non_transparent());
 }
 
-// ─── Load-balance strategy parser (F1-F7) ────────────────────────────────
-
 #[test]
 fn parse_load_balance_default_strategy() {
-    // No `strategy:` field → round-robin selected.
     let s = parse_lb_strategy(None).unwrap();
     assert!(matches!(s, LbStrategy::RoundRobin));
 }
@@ -2546,15 +2330,12 @@ fn parse_load_balance_consistent_hashing() {
 
 #[test]
 fn parse_load_balance_empty_strategy_is_consistent_hashing() {
-    // Upstream `case "", "consistent-hashing"` — an explicit empty
-    // `strategy:` is CH, while absent/null defaults to round-robin.
     let s = parse_lb_strategy(Some("")).unwrap();
     assert!(matches!(s, LbStrategy::ConsistentHashing));
 }
 
 #[test]
 fn parse_load_balance_unknown_strategy_hard_errors() {
-    // upstream also hard-errors (errStrategy). ADR-0002 Class A.
     let err = parse_lb_strategy(Some("sticky")).unwrap_err();
     assert!(
         err.contains("unknown strategy"),
@@ -2568,15 +2349,11 @@ fn parse_load_balance_unknown_strategy_hard_errors() {
 
 #[test]
 fn parse_load_balance_case_insensitive_strategy() {
-    // Mixed-case is an unknown value → hard error (consistent with Class A policy).
-    // Do not panic.
     let err = parse_lb_strategy(Some("Round-Robin")).unwrap_err();
     assert!(!err.is_empty());
     let err2 = parse_lb_strategy(Some("ROUND-ROBIN")).unwrap_err();
     assert!(!err2.is_empty());
 }
-
-// ─── Relay parser tests (B1-B5) ─────────────────────────────────────────
 
 fn make_direct_proxy(_name: &str) -> Arc<dyn Proxy> {
     use meow_proxy::DirectAdapter;
@@ -2592,8 +2369,6 @@ fn relay_config(name: &str, proxies: Vec<String>) -> crate::raw::RawProxyGroup {
     }
 }
 
-// B1: single-proxy relay → hard error containing "at least 2"
-// upstream: silently acts as passthrough. NOT passthrough. ADR-0002 Class A.
 #[test]
 fn relay_single_proxy_hard_errors_at_parse() {
     let existing = {
@@ -2611,13 +2386,8 @@ fn relay_single_proxy_hard_errors_at_parse() {
     );
 }
 
-// B2: empty proxies list → hard error (NOT parse_proxy_group_inner's generic
-// "no valid proxies" error — relay fires before that path is reached when the
-// YAML list itself is empty/missing).
-// upstream: panics. NOT panic. ADR-0002 Class A.
 #[test]
 fn relay_empty_proxies_hard_errors_at_parse() {
-    // Empty existing proxies + empty config proxies list.
     let existing = std::collections::HashMap::new();
     let config = crate::raw::RawProxyGroup {
         name: "r".to_string(),
@@ -2625,15 +2395,9 @@ fn relay_empty_proxies_hard_errors_at_parse() {
         proxies: Some(vec![]),
         ..Default::default()
     };
-    // parse_proxy_group_inner will return "no valid proxies" before reaching
-    // relay-specific check (0 proxies ≠ relay-specific error, but still errors).
-    // Both paths must return Err.
     assert!(parse_proxy_group(&config, &existing, &[], &Default::default()).is_err());
 }
 
-// B3: url field on relay group → warn (NOT error). Class B per ADR-0002;
-// the capture asserts the warning actually fires (docs/specs/
-// group-relay-test-plan.md).
 #[test]
 fn relay_url_field_warns_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2652,7 +2416,6 @@ fn relay_url_field_warns_not_errors() {
     );
 }
 
-// B4: interval field on relay group → warn (NOT error)
 #[test]
 fn relay_interval_field_warns_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2671,7 +2434,6 @@ fn relay_interval_field_warns_not_errors() {
     );
 }
 
-// B5: both url and interval present → two separate warns, still not an error
 #[test]
 fn relay_url_and_interval_warn_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2695,9 +2457,6 @@ fn relay_url_and_interval_warn_not_errors() {
     }
 }
 
-// Provider-member fields on relay → warn (Class B): upstream relay
-// consumes providers; ours is static-only, so the fields were silently
-// dropped before (#555).
 #[test]
 fn relay_provider_fields_warn_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2730,10 +2489,6 @@ fn relay_provider_fields_warn_not_errors() {
     }
 }
 
-// ─── inert health fields on select/relay (issue #555) ──────────────────
-
-// `lazy`/`tolerance`/`expected-status` were accepted silently before —
-// the shared helper now warns on every inert probe field.
 #[test]
 fn relay_inert_health_fields_warn_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2757,8 +2512,6 @@ fn relay_inert_health_fields_warn_not_errors() {
     }
 }
 
-// `select` runs no probe loop — the same warn applies to all five
-// health fields (previously every one was ignored silently).
 #[test]
 fn select_with_health_fields_warns_not_errors() {
     let config = crate::raw::RawProxyGroup {
@@ -2791,7 +2544,6 @@ fn select_with_health_fields_warns_not_errors() {
     }
 }
 
-// Negative: a plain select carries no probe fields → no warning.
 #[test]
 fn select_without_health_fields_does_not_warn() {
     let config = crate::raw::RawProxyGroup {
@@ -2806,7 +2558,6 @@ fn select_without_health_fields_does_not_warn() {
     assert!(logs.is_empty(), "plain select must not warn, got: {logs}");
 }
 
-// Negative: a plain relay likewise carries no inert fields → zero warns.
 #[test]
 fn relay_without_inert_fields_does_not_warn() {
     let config = crate::raw::RawProxyGroup {
@@ -2821,11 +2572,6 @@ fn relay_without_inert_fields_does_not_warn() {
     assert!(logs.is_empty(), "plain relay must not warn, got: {logs}");
 }
 
-// Provider fields ARE consumed on `select` (slots wire into
-// SelectorGroup) — unlike relay they must not trip the dropped-field
-// warn. `include-all*`/`filter`/`exclude-*` need no provider objects
-// to exercise the consumed path (an unknown `use:` name is a strict
-// error on select, so it stays out of this negative).
 #[test]
 fn select_with_provider_fields_does_not_warn() {
     let config = crate::raw::RawProxyGroup {
@@ -2848,14 +2594,9 @@ fn select_with_provider_fields_does_not_warn() {
     );
 }
 
-// ─── load-balance provider members (issue #533 item 3) ──────────────────
-
 const LB_UNKNOWN_PROVIDER_WARN: &str = "proxy-provider 'airport' not found";
 
-/// Scoped WARN capture — `with_default` is thread-local, so parallel tests
-/// in this binary don't see each other's lines. The discard subscriber
-/// keeps a bare-thread `warn!` from caching `Interest::never` on the
-/// callsites under capture.
+// Discard subscriber prevents bare threads from caching Interest::never on captured callsites.
 fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, String) {
     crate::test_support::install_global_discard_subscriber();
     #[derive(Clone)]
@@ -2907,10 +2648,6 @@ fn direct_reject() -> HashMap<SmolStr, Arc<dyn Proxy>> {
     m
 }
 
-// `use:` naming an unknown provider → strict parse hard-errors (upstream
-// `getProviders` does the same); the lenient fallback pass warns and
-// skips the slot, keeping static members (same shape as every other
-// group type).
 #[test]
 fn load_balance_use_providers_unknown_provider_warns() {
     let config = lb_config_with_providers(Some(vec!["airport".to_string()]), None);
@@ -2933,8 +2670,6 @@ fn load_balance_use_providers_unknown_provider_warns() {
     );
 }
 
-// `include-all` with no providers loaded → empty slot set; the group
-// still builds from statics alone.
 #[test]
 fn load_balance_include_all_with_no_providers_keeps_statics() {
     let config = lb_config_with_providers(None, Some(true));
@@ -2947,8 +2682,6 @@ fn load_balance_include_all_with_no_providers_keeps_statics() {
     );
 }
 
-// `use:` provider members join the pick space — round-robin distributes
-// across statics AND slot members (issue #533 item 3).
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_use_providers_wires_slot_members() {
@@ -2968,7 +2701,6 @@ async fn load_balance_use_providers_wires_slot_members() {
         ["US 1", "US 2 expat", "HK 1"],
         "provider members appear in the member list"
     );
-    // Round-robin over three provider members must reach each in turn.
     let meta = meow_common::Metadata::default();
     let mut seen: std::collections::HashSet<String> = Default::default();
     for _ in 0..6 {
@@ -2977,9 +2709,6 @@ async fn load_balance_use_providers_wires_slot_members() {
     assert_eq!(seen.len(), 3, "every provider member gets picked");
 }
 
-// `use: [p, p]` must not double-weight the provider: the slot is wired
-// once, so its members appear once in `members()` and get one share of
-// the pick space.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_use_providers_duplicate_entry_deduped() {
@@ -3001,7 +2730,6 @@ async fn load_balance_use_providers_duplicate_entry_deduped() {
     );
 }
 
-// `use: [unknown, unknown]` warns once — dedupe happens before lookup.
 #[test]
 fn load_balance_use_providers_duplicate_unknown_warns_once() {
     let config = lb_config_with_providers(
@@ -3019,8 +2747,6 @@ fn load_balance_use_providers_duplicate_unknown_warns_once() {
     );
 }
 
-// `include-all` wires every loaded provider's slot — same coverage as
-// `use:` but through the include-all collection path.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_include_all_wires_slot_members() {
@@ -3042,8 +2768,6 @@ async fn load_balance_include_all_wires_slot_members() {
     );
 }
 
-// `include-all-providers` is the upstream providers-only alias — wired
-// identically to `include-all` (ours never pulls statics).
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_include_all_providers_alias_wires_slots() {
@@ -3065,15 +2789,11 @@ async fn load_balance_include_all_providers_alias_wires_slots() {
     );
 }
 
-// `include-all` iterates providers sorted by name — the slot order
-// (and therefore the pick space / a selector's default member) must
-// not depend on the providers map's insertion or iteration order.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_include_all_orders_slots_by_provider_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut providers = HashMap::new();
-    // Deliberately insert "zeta" before "alpha".
     providers.insert(
         "zeta".to_string(),
         file_provider_named(
@@ -3108,14 +2828,9 @@ async fn load_balance_include_all_orders_slots_by_provider_name() {
     );
 }
 
-// Config-level: an unknown `use:` provider is absorbed by the
-// multi-pass group resolver's lenient fallback — the group still
-// builds from its static members and the config loads (warn + skip),
-// rather than the strict pass's error failing the whole load.
 #[tokio::test]
 async fn load_config_unknown_use_provider_warns_and_loads() {
-    // A `direct` leaf normalizes to the built-in DIRECT name — use ss so
-    // the static member keeps its own name in `members()`.
+    // direct leaves normalize to DIRECT; use ss so the static member keeps its name.
     let yaml = "proxies:\n  - {name: p, type: ss, server: 127.0.0.1, port: 443, cipher: aes-128-gcm, password: x}\n\
         proxy-groups:\n  - {name: g, type: load-balance, proxies: [p], use: [ghost]}\n";
     let cfg = crate::load_config_from_str(yaml)
@@ -3125,7 +2840,6 @@ async fn load_config_unknown_use_provider_warns_and_loads() {
     assert_eq!(group.members().unwrap_or_default(), ["p"]);
 }
 
-// `include-all` beats `use:` — upstream `Use = AllProviders`.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_include_all_overrides_use() {
@@ -3148,8 +2862,6 @@ async fn load_balance_include_all_overrides_use() {
     );
 }
 
-// Group-level `filter:`/`exclude-filter:` apply to LB provider members
-// through the same `derived_slot` view the siblings use (issue #358).
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_filter_applies_to_slot_members() {
@@ -3169,7 +2881,6 @@ async fn load_balance_filter_applies_to_slot_members() {
     assert_eq!(group.members().unwrap_or_default(), ["US 1"]);
 }
 
-// No provider fields → no warning (the warning is keyed on the raw config).
 #[test]
 fn load_balance_without_providers_does_not_warn() {
     let config = lb_config_with_providers(None, None);
@@ -3182,9 +2893,6 @@ fn load_balance_without_providers_does_not_warn() {
     );
 }
 
-// `expected-status` on load-balance reaches the probe loop — upstream
-// `GroupCommonOption` honors it on every swept group type; previously
-// it was silently dropped (#555).
 #[test]
 fn load_balance_expected_status_reaches_probe_loop() {
     let config = crate::raw::RawProxyGroup {
@@ -3196,8 +2904,6 @@ fn load_balance_expected_status_reaches_probe_loop() {
     assert_eq!(group.expected_status(), Some("204"));
 }
 
-// `url` on load-balance is the consistent-hashing eligibility probe URL
-// (`test_url`); previously the group had no such field at all (#621).
 #[test]
 fn load_balance_url_reaches_test_url() {
     let config = crate::raw::RawProxyGroup {
@@ -3207,7 +2913,6 @@ fn load_balance_url_reaches_test_url() {
     let group = parse_proxy_group(&config, &direct_reject(), &[], &Default::default())
         .expect("load-balance with url must parse");
     assert_eq!(group.test_url(), Some("https://example.com/ping"));
-    // Absent `url` → the shared generate_204 default.
     let group = parse_proxy_group(
         &lb_config_with_providers(None, None),
         &direct_reject(),
@@ -3221,8 +2926,6 @@ fn load_balance_url_reaches_test_url() {
     );
 }
 
-// Upstream maps an explicit empty strategy to consistent-hashing
-// (`case "", "consistent-hashing"`).
 #[test]
 fn load_balance_empty_strategy_is_consistent_hashing() {
     let config = crate::raw::RawProxyGroup {
@@ -3232,9 +2935,6 @@ fn load_balance_empty_strategy_is_consistent_hashing() {
     assert!(parse_proxy_group(&config, &direct_reject(), &[], &Default::default()).is_ok());
 }
 
-// A `use:`-only relay (no `proxies:`) reaches `parse_relay_group` on
-// provider slots alone and hits the empty-`proxies` hard error — the
-// error must say *why*: provider fields do not supply relay members.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn relay_provider_only_errors_naming_dropped_fields() {
@@ -3256,9 +2956,6 @@ async fn relay_provider_only_errors_naming_dropped_fields() {
     );
 }
 
-// A `use:`-only group wires the provider slot as its whole membership —
-// previously the members were dropped at build time and only a warn
-// remained (#533 item 3).
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn load_balance_provider_only_balances_slot_members() {
@@ -3278,8 +2975,6 @@ async fn load_balance_provider_only_balances_slot_members() {
         "provider members join the pick space"
     );
 }
-
-// ─── group-level filter on provider members (issue #358) ────────────────
 
 #[cfg(feature = "ss")]
 async fn file_provider_named(
@@ -3392,8 +3087,6 @@ async fn group_filter_invalid_regex_errors_with_group_name() {
     );
 }
 
-// ─── snell proxy parser ───────────────────────────────────────────────────
-
 #[cfg(feature = "snell")]
 fn snell_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
@@ -3418,9 +3111,6 @@ fn parse_snell_full_ok() {
 #[cfg(feature = "snell")]
 #[test]
 fn parse_snell_rejects_invalid_fields() {
-    // (label, yaml, expected error substring). Every row is a Class A hard
-    // error: a required field is missing or invalid, and parsing must fail
-    // with a message naming that field.
     let cases: &[(&str, &str, &str)] = &[
         (
             "missing psk",
@@ -3449,8 +3139,6 @@ fn parse_snell_rejects_invalid_fields() {
         ),
     ];
 
-    // Collect every failure instead of asserting inline so one bad row does
-    // not mask the rest of the table.
     let mut failures: Vec<String> = Vec::new();
     for &(label, yaml, expected) in cases {
         match parse_proxy(&snell_config(yaml)) {
@@ -3589,7 +3277,6 @@ fn parse_snell_obfs_modes() {
 #[cfg(feature = "snell")]
 #[test]
 fn parse_snell_obfs_host_falls_back_to_server() {
-    // obfs-opts with mode: http but no host key → falls back to server value.
     let cfg = snell_config(
         "name: sn\ntype: snell\nserver: 1.2.3.4\nport: 8388\npsk: s\nobfs-opts:\n  mode: http\n",
     );
@@ -3599,8 +3286,6 @@ fn parse_snell_obfs_host_falls_back_to_server() {
 #[cfg(feature = "snell")]
 #[test]
 fn parse_snell_obfs_host_rejects_ctl() {
-    // `obfs-opts.host` lands verbatim in the emitted `Host:` header —
-    // provider-supplied CTLs must not parse (issue #648).
     for mode in ["http", "tls"] {
         let cfg = snell_config(&format!(
             "name: sn\ntype: snell\nserver: 1.2.3.4\nport: 8388\npsk: s\nobfs-opts:\n  mode: {mode}\n  host: \"a\\rb\\nc\"\n"
@@ -3611,8 +3296,6 @@ fn parse_snell_obfs_host_rejects_ctl() {
         assert!(err.contains("obfs-opts.host"), "{mode}: msg: {err}");
     }
 }
-
-// ─── issue #513: provider nodes cannot select a local executable ─────────
 
 #[cfg(feature = "ss")]
 fn direct_dialer() -> std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> {
@@ -3627,9 +3310,6 @@ fn external_plugin_ss() -> HashMap<String, serde_json::Value> {
     )
 }
 
-/// Default: the provider path rejects external SIP003 plugins before the
-/// adapter can reach `Command::new`. The local `proxies:` path is trusted
-/// and unaffected.
 #[cfg(feature = "ss")]
 #[test]
 fn provider_node_rejects_external_plugin_by_default() {
@@ -3639,21 +3319,15 @@ fn provider_node_rejects_external_plugin_by_default() {
     };
     assert!(err.contains("allow-external-plugin"), "msg: {err}");
 
-    // With the opt-in the gate opens: parse proceeds and fails at the
-    // *plugin spawn* boundary (the binary does not exist), proving the
-    // gate — not the plugin dispatch — did the rejecting above.
     let Err(err) = super::parse_proxy_provider_node(&cfg, true, true, &direct_dialer()) else {
         panic!("with opt-in, parse must reach adapter construction")
     };
     assert!(err.contains("failed to start ss plugin"), "msg: {err}");
 }
 
-/// Built-in in-process plugins and non-ss nodes are untouched by the gate.
 #[cfg(all(feature = "ss", feature = "trojan"))]
 #[test]
 fn provider_node_allows_builtin_plugins_and_other_types() {
-    // The `obfs` leg needs the transport compiled in — under an
-    // `ss`-only build `plugin: obfs` errors naming `ss-obfs` instead.
     #[cfg(feature = "ss-obfs")]
     {
         let cfg = proxy_config(
@@ -3663,16 +3337,12 @@ fn provider_node_allows_builtin_plugins_and_other_types() {
         assert!(super::parse_proxy_provider_node(&cfg, true, false, &direct_dialer()).is_ok());
     }
 
-    // A stray `plugin:` on a trojan node is ignored by its parser —
-    // the gate must not reject it either.
     let cfg = proxy_config(
         "name: t\ntype: trojan\nserver: 1.2.3.4\nport: 443\npassword: p\nplugin: whatever\n",
     );
     assert!(super::parse_proxy_provider_node(&cfg, true, false, &direct_dialer()).is_ok());
 }
 
-/// v2ray-plugin is a built-in in-process plugin — the gate must let it
-/// through on provider nodes too.
 #[cfg(feature = "ss-v2ray-plugin")]
 #[test]
 fn provider_node_allows_v2ray_plugin() {
@@ -3683,10 +3353,6 @@ fn provider_node_allows_v2ray_plugin() {
     assert!(super::parse_proxy_provider_node(&cfg, true, false, &direct_dialer()).is_ok());
 }
 
-/// gost-plugin is likewise built-in — the external-plugin gate must not
-/// reject it on provider nodes, and `is_external_sip003_plugin` must
-/// agree (a misclassification would silently drop subscription nodes).
-/// `mux: false` keeps the fixture valid under a `ss`-without-`mux` build.
 #[cfg(feature = "gost-plugin")]
 #[test]
 fn provider_node_allows_gost_plugin() {
@@ -3705,8 +3371,6 @@ fn provider_node_allows_gost_plugin() {
     .is_ok());
 }
 
-/// shadow-tls is a built-in in-process plugin too — the provider gate
-/// must route it through without `allow-external-plugin`.
 #[cfg(feature = "shadow-tls")]
 #[test]
 fn provider_node_allows_shadow_tls_plugin() {
@@ -3725,9 +3389,6 @@ fn provider_node_allows_shadow_tls_plugin() {
     .is_ok());
 }
 
-/// The provider opt-in key is `allow-external-plugin` (kebab-case like
-/// the rest of `RawProxyProvider`) — a rename regression would leave the
-/// gate permanently closed for users who set it.
 #[test]
 fn provider_allow_external_plugin_uses_kebab_case() {
     let raw: crate::raw::RawProxyProvider =
@@ -3735,9 +3396,6 @@ fn provider_allow_external_plugin_uses_kebab_case() {
     assert_eq!(raw.allow_external_plugin, Some(true));
 }
 
-/// Subscriptions land remote nodes in the trusted `proxies:` list —
-/// `parse_subscription_yaml` must drop external-SIP003 nodes before they
-/// reach `Command::new`, while keeping built-in plugins.
 #[cfg(feature = "ss")]
 #[test]
 fn subscription_drops_external_plugin_nodes() {
@@ -3756,15 +3414,6 @@ fn subscription_drops_external_plugin_nodes() {
     assert_eq!(names, ["ok", "plain"], "dropped: {names:?}");
 }
 
-// ─── feature-gated built-in plugins: disabled names fail cleanly ─────────
-//
-// Every name `is_builtin_sip003_plugin` lists is reserved: when its
-// feature is compiled out the adapter must return a clean Config error
-// ("not compiled into this build" — the same message that becomes the
-// runtime placeholder's dial reason), never fall through to the external
-// SIP003 `Plugin::start` spawn path. `is_external_sip003_plugin` must
-// agree — a misclassified reserved name would be treated as external
-// (spawned, or rejected/dropped by the provider gates).
 #[cfg(feature = "ss")]
 #[test]
 fn disabled_builtin_plugins_error_cleanly_and_stay_reserved() {
@@ -3789,9 +3438,6 @@ fn disabled_builtin_plugins_error_cleanly_and_stay_reserved() {
         ));
         match meow_proxy::shadowsocks_adapter::missing_plugin_feature(name) {
             Some(feature) => {
-                // Compiled out: the parse itself errors — that message is
-                // what the runtime placeholder renders into every dial —
-                // and the raw node must classify for the placeholder arm.
                 let Err(err) = parse_proxy(&cfg) else {
                     panic!("compiled-out {name} must not parse")
                 };
@@ -3808,10 +3454,6 @@ fn disabled_builtin_plugins_error_cleanly_and_stay_reserved() {
                 );
             }
             None => {
-                // Compiled in: construction may succeed outright (kcptun
-                // defaults suffice) or fail on the plugin's own opts
-                // validation — either way it must never report the
-                // missing-feature error or classify for the placeholder.
                 assert_eq!(placeholder_adapter_type(&cfg), None);
                 if let Err(err) = parse_proxy(&cfg) {
                     assert!(
@@ -3824,10 +3466,6 @@ fn disabled_builtin_plugins_error_cleanly_and_stay_reserved() {
     }
 }
 
-/// Spec §2/provider contract: a provider-carried `type: masque`
-/// node that fails parsing must keep a dead placeholder typed
-/// `Masque` — dropping it would silently reroute its group's
-/// traffic to a sibling or DIRECT, the trusttunnel failure class.
 #[cfg(feature = "masque")]
 #[test]
 fn masque_provider_failure_classifies_for_placeholder() {
@@ -3846,10 +3484,6 @@ fn masque_provider_failure_classifies_for_placeholder() {
     );
 }
 
-/// `obfs-local` is the SIP003 *binary* name, not a built-in spelling —
-/// but without `ss-obfs` it joins the reserved names all the same: the
-/// adapter errors naming the feature, the spawn gates no longer
-/// classify it as external, and the node binds an ss placeholder.
 #[cfg(all(feature = "ss", not(feature = "ss-obfs")))]
 #[test]
 fn obfs_local_without_ss_obfs_errors_like_a_reserved_name() {
@@ -3875,9 +3509,6 @@ fn obfs_local_without_ss_obfs_errors_like_a_reserved_name() {
     );
 }
 
-/// The flip side: with `ss-obfs` compiled in `obfs-local` reverts to a
-/// plain external name — the provider/dry-run spawn gates see it and
-/// `missing_plugin_feature` never claims it.
 #[cfg(feature = "ss-obfs")]
 #[test]
 fn obfs_local_with_ss_obfs_is_external_again() {
@@ -3888,11 +3519,6 @@ fn obfs_local_with_ss_obfs_is_external_again() {
     );
 }
 
-/// A `plugin:` value that is not a string is a malformed node — never
-/// silently treated as "no plugin" (that would dial plain SS while the
-/// operator configured a transport plugin). `null` is the exception:
-/// Go's `Plugin string` unmarshals it to the zero value, so the key
-/// counts as unset exactly like an absent one (mihomo parity).
 #[cfg(feature = "ss")]
 #[test]
 fn non_string_plugin_value_is_a_parse_error() {
@@ -3911,7 +3537,6 @@ fn non_string_plugin_value_is_a_parse_error() {
     }
 }
 
-/// Both YAML representations of an empty plugin select plain Shadowsocks.
 #[cfg(feature = "ss")]
 #[test]
 fn empty_or_null_plugin_value_means_no_plugin() {
@@ -3925,11 +3550,6 @@ fn empty_or_null_plugin_value_means_no_plugin() {
     }
 }
 
-/// The dispatch is exact (`"ss"` only, like mihomo) while
-/// [`node_needs_missing_plugin`] is forgiving like
-/// [`node_is_trusttunnel`]: a misspelled `type` plus a compiled-out
-/// plugin still classifies for the dead placeholder, so a group that
-/// names the node keeps it bound instead of warn-dropping.
 #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
 #[test]
 fn misspelled_ss_type_with_missing_plugin_still_classifies() {
@@ -3948,10 +3568,6 @@ fn misspelled_ss_type_with_missing_plugin_still_classifies() {
     );
 }
 
-// ─── per-node dialer opts (issue #974) ─────────────────────────────────
-
-/// Downcast a parsed leaf to its `WrappedProxy` — every `proxies:`
-/// entry lands in one.
 fn wrapped(proxy: &Arc<dyn Proxy>) -> &WrappedProxy {
     proxy
         .as_any()
@@ -3959,7 +3575,6 @@ fn wrapped(proxy: &Arc<dyn Proxy>) -> &WrappedProxy {
         .expect("a parsed leaf is a WrappedProxy")
 }
 
-/// Every field a `proxies:` entry carries reaches the wrapper.
 #[test]
 fn node_dialer_opts_parse_onto_the_leaf_wrapper() {
     let cfg = proxy_config(
@@ -3975,8 +3590,6 @@ fn node_dialer_opts_parse_onto_the_leaf_wrapper() {
     assert!(opts.mptcp);
 }
 
-/// `routing-mark: 0` and an empty `interface-name` normalize to
-/// "inherit the global", matching mihomo's zero-means-unset.
 #[test]
 fn node_dialer_opts_normalization() {
     for (yaml, want_mark, want_iface) in [
@@ -3995,7 +3608,6 @@ fn node_dialer_opts_normalization() {
         assert_eq!(opts.routing_mark, want_mark, "{yaml}");
         assert_eq!(opts.interface_name.as_deref(), want_iface, "{yaml}");
     }
-    // Absent fields keep the defaults.
     let cfg = proxy_config("name: d\ntype: direct\n");
     let binding = parse_proxy(&cfg).unwrap();
     let opts = &wrapped(&binding).node_opts;
@@ -4005,8 +3617,6 @@ fn node_dialer_opts_normalization() {
     assert!(!opts.tfo && !opts.mptcp);
 }
 
-/// An unknown `ip-version` is a hard parse error — mihomo fails the
-/// node the same way rather than silently keeping `dual`.
 #[test]
 fn node_dialer_opts_rejects_unknown_ip_version() {
     let cfg = proxy_config("name: d\ntype: direct\nip-version: quad\n");
@@ -4014,10 +3624,8 @@ fn node_dialer_opts_rejects_unknown_ip_version() {
         .err()
         .expect("unknown ip-version must error");
     assert!(err.contains("unknown `ip-version`"), "{err}");
-    // A non-string value is malformed the same way.
     let cfg = proxy_config("name: d\ntype: direct\nip-version: 4\n");
     assert!(parse_proxy(&cfg).is_err());
-    // And each accepted spelling lands (the `from_name` table).
     for (spelling, want) in [
         ("dual", meow_common::IpVersion::Dual),
         ("ipv4", meow_common::IpVersion::Ipv4),
@@ -4031,8 +3639,6 @@ fn node_dialer_opts_rejects_unknown_ip_version() {
     }
 }
 
-/// Malformed dialer fields fail the node rather than parsing past
-/// them — non-integer marks, non-string names, non-bool flags.
 #[test]
 fn node_dialer_opts_rejects_malformed_fields() {
     for yaml in [
@@ -4048,10 +3654,6 @@ fn node_dialer_opts_rejects_malformed_fields() {
     }
 }
 
-/// A NUL-bearing `interface-name` is a hard parse error, not the
-/// empty-means-unset normalization: Linux `SO_BINDTODEVICE` would
-/// silently truncate the name at the NUL and bind the *wrong*
-/// interface — the one misconfiguration worse than a missing one.
 #[test]
 fn node_dialer_opts_rejects_nul_interface_name() {
     let mut cfg = proxy_config("name: d\ntype: direct\n");
@@ -4065,9 +3667,6 @@ fn node_dialer_opts_rejects_nul_interface_name() {
     }
 }
 
-/// A `dialer-proxy` chain keeps the leaf's own opts — the wrapper
-/// carries them even when the injected dialer is a proxy. The leaf
-/// hop's socket is opened by the front under its own scope.
 #[cfg(feature = "ss")]
 #[test]
 fn node_dialer_opts_survive_dialer_proxy_parse() {
@@ -4083,10 +3682,6 @@ fn node_dialer_opts_survive_dialer_proxy_parse() {
     assert_eq!(wrapped(&proxy).node_opts.routing_mark, Some(42));
 }
 
-/// A `proxy-groups:` entry never carries dialer fields — mihomo
-/// removed group-level dialer options in v1.19. The group schema has
-/// no such keys at all, so they drop at deserialization and nothing
-/// calls `parse_node_dialer_opts` for a group block.
 #[test]
 fn groups_do_not_parse_dialer_opts() {
     let raw: crate::raw::RawProxyGroup = serde_saphyr::from_str(
@@ -4100,9 +3695,6 @@ fn groups_do_not_parse_dialer_opts() {
     assert!(group.is_ok(), "group blocks ignore dialer fields");
 }
 
-/// Records the [`meow_common::dialer_opts`] a dial ran under — the
-/// scope probe every `WrappedProxy`/`ChainedProxy` coverage test
-/// shares (issue #974).
 type Seen = std::sync::Arc<parking_lot::Mutex<Option<meow_common::DialerOpts>>>;
 
 struct Capture {
@@ -4168,16 +3760,11 @@ fn test_metadata() -> Metadata {
     }
 }
 
-/// The wrapper installs its resolved opts as the task-local scope
-/// around the adapter's dial — the mechanism every socket helper
-/// reads (issue #974). The stub captures `dialer_opts()` mid-dial to
-/// prove the scope landed and did not leak past it.
 #[tokio::test]
 async fn wrapped_dial_installs_the_scope() {
     let seen: Seen = Default::default();
     let proxy = scoped_leaf(&seen);
     let metadata = test_metadata();
-    // Both dial paths install the node's resolved opts.
     assert!(proxy.dial_tcp(&metadata).await.is_err());
     {
         let captured = seen.lock();
@@ -4191,16 +3778,12 @@ async fn wrapped_dial_installs_the_scope() {
         seen.lock().as_ref().map(|o| o.ip_version),
         Some(meow_common::IpVersion::Ipv6)
     );
-    // …and nothing leaks past the call.
     assert_eq!(
         meow_common::dialer_opts().ip_version,
         meow_common::IpVersion::Dual
     );
 }
 
-/// `connect_over` — the relay-chain dial path — installs the same
-/// scope (issue #974): an injected leaf's transport handshake and any
-/// socket it opens run under the node's fields too.
 #[tokio::test]
 async fn wrapped_connect_over_installs_the_scope() {
     let seen: Seen = Default::default();
@@ -4218,9 +3801,6 @@ async fn wrapped_connect_over_installs_the_scope() {
     assert_eq!(opts.routing_mark, Some(4242));
 }
 
-/// A `WrappedProxy` with an injected `dialer-proxy` still installs its own
-/// node dialer opts scope verbatim on both `dial_tcp` and `dial_udp`
-/// (issue #974 review).
 #[tokio::test]
 async fn wrapped_chained_leaf_preserves_node_dialer_opts_scope() {
     let seen: Seen = Default::default();
@@ -4248,9 +3828,6 @@ async fn wrapped_chained_leaf_preserves_node_dialer_opts_scope() {
     );
 }
 
-/// `type: rematch` structural gate (issue #974): `name` plus at least
-/// one `target-*` field, both strings-or-null, and never a
-/// `dialer-proxy` — a control outbound has no hop to carry.
 #[test]
 fn rematch_node_structural_gate() {
     for (yaml, why) in [
@@ -4279,7 +3856,6 @@ fn rematch_node_structural_gate() {
         "name: r\ntype: rematch\ntarget-rematch-name: stage1",
         "name: r\ntype: rematch\ntarget-sub-rule: blk",
         "name: r\ntype: rematch\ntarget-rematch-name: \"\"\ntarget-sub-rule: \"\"",
-        // `null` means leave the field unchanged — same as omitted.
         "name: r\ntype: rematch\ntarget-rematch-name:\ntarget-sub-rule: blk",
     ] {
         let node = proxy_config(yaml);
@@ -4287,8 +3863,6 @@ fn rematch_node_structural_gate() {
     }
 }
 
-/// The dispatch path builds the control leaf verbatim: no server,
-/// `udp: false` ignored, fields reach `rematch_action` untouched.
 #[test]
 fn rematch_dispatch_builds_control_leaf() {
     let node = proxy_config(
@@ -4302,10 +3876,6 @@ fn rematch_dispatch_builds_control_leaf() {
     assert_eq!(action.sub_rule, Some("second-pass"));
 }
 
-/// Transport-only keys on a rematch node are warn-ignored, never
-/// validated: the control leaf opens no sockets, so a value that
-/// would fail `parse_node_dialer_opts` on a real transport must not
-/// error the node here (issue #974).
 #[test]
 fn rematch_ignores_transport_only_options() {
     let node = proxy_config(
@@ -4318,8 +3888,6 @@ fn rematch_ignores_transport_only_options() {
     assert_eq!(action.rematch_name, Some("stage1"));
 }
 
-/// `dialer-proxy` on rematch fails through the same dispatcher the
-/// ordinary nodes use — the provider payload path included.
 #[test]
 fn rematch_dialer_proxy_rejected_at_dispatch() {
     let node =
@@ -4328,8 +3896,6 @@ fn rematch_dialer_proxy_rejected_at_dispatch() {
     assert!(err.contains("dialer-proxy"), "{err}");
 }
 
-/// `type: dns` structural gate (issue #974): `name` is the whole
-/// contract — everything else is tolerated, even ill-typed.
 #[test]
 fn dns_node_structural_gate() {
     for yaml in [
@@ -4346,8 +3912,6 @@ fn dns_node_structural_gate() {
     }
     for yaml in [
         "name: dns-out\ntype: dns",
-        // Endpoint and transport keys are tolerated — warn-ignored,
-        // never part of the structural verdict.
         "name: dns-out\ntype: dns\nserver: 8.8.8.8\nport: 53\nudp: false",
         "name: dns-out\ntype: dns\nserver: [bogus]\nport: not-a-port\nudp: nope",
         "name: dns-out\ntype: dns\ntls: true\nws-opts:\n  path: /\nsmux:\n  enabled: true",
@@ -4357,9 +3921,6 @@ fn dns_node_structural_gate() {
     }
 }
 
-/// The dispatch builds an in-process resolver leaf: `AdapterType::Dns`,
-/// no address, no transport wrapper — even with endpoint keys present
-/// (mihomo's `C.Dns` reads no node options at all).
 #[test]
 fn dns_dispatch_builds_resolver_leaf() {
     let node = proxy_config("name: dns-out\ntype: dns\nserver: 8.8.8.8\nport: 53\nudp: false\n");
@@ -4372,10 +3933,6 @@ fn dns_dispatch_builds_resolver_leaf() {
     );
 }
 
-/// `dialer-proxy` on a dns node is warn-ignored — mihomo never reads
-/// it, and `collect_dialer_edges` never emits an edge for the type —
-/// so the dispatch itself must accept the key rather than error.
-/// Malformed values are equally inert.
 #[test]
 fn dns_dialer_proxy_key_is_ignored() {
     for yaml in [
@@ -4390,8 +3947,6 @@ fn dns_dialer_proxy_key_is_ignored() {
     }
 }
 
-/// A dns node parsed without a build context binds no resolver slot —
-/// the leaf must fail closed (SERVFAIL) rather than pick an upstream.
 #[tokio::test]
 async fn dns_leaf_unbound_cell_fails_closed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4404,8 +3959,7 @@ async fn dns_leaf_unbound_cell_fails_closed() {
         ..Default::default()
     };
     let mut stream = proxy.dial_tcp(&metadata).await.expect("dial succeeds");
-    // RFC 1035 framing: 2-byte length + a minimal A query for
-    // example.com (id 0x1234).
+    // Minimal RFC 1035 TCP-framed A query (id 0x1234).
     let query: &[u8] = &[
         0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x',
         b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
@@ -4418,13 +3972,10 @@ async fn dns_leaf_unbound_cell_fails_closed() {
     stream.read_exact(&mut prefix).await.unwrap();
     let mut body = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
     stream.read_exact(&mut body).await.unwrap();
-    // RCODE is the low nibble of the second flags byte.
     assert_eq!(body[3] & 0x0f, 2, "unbound leaf answers SERVFAIL");
     assert_eq!(&body[..2], &query[..2], "SERVFAIL echoes the query id");
 }
 
-/// `connect_over` must fail — a dns leaf owns no transport to chain a
-/// front hop's exchange through.
 #[tokio::test]
 async fn dns_leaf_connect_over_fails() {
     let node = proxy_config("name: dns-out\ntype: dns");
@@ -4442,8 +3993,6 @@ async fn dns_leaf_connect_over_fails() {
 #[cfg(feature = "hysteria2")]
 #[test]
 fn hy2_ports_bare_integer_accepted_and_invalid_types_rejected() {
-    // Bare integer scalar `ports: 443` must enable hopping (and even satisfy
-    // dial port derivation when `port:` is omitted — issue #1068).
     let int_only = proxy_config(
         "name: hy2-int-ports\n\
          type: hysteria2\n\

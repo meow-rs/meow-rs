@@ -1,27 +1,7 @@
-//! Provider payloads that are not YAML: the share-link list.
-//!
-//! mihomo's provider parser falls back to `convert.ConvertsV2Ray` when the
-//! body is not YAML: it base64-decodes the payload and reads a list of
-//! share links (`ss://`, `vmess://`, `vless://`, `trojan://`,
-//! `hysteria2://`, `anytls://`). Airports commonly serve that format
-//! depending on the request's `User-Agent` — the same subscription URL
-//! answers with YAML to a clash UA and with base64 links to `mihomo` — so
-//! a kernel that only reads YAML silently ends up with an empty provider.
-//!
-//! This module owns the decoding and the per-scheme mapping into the same
-//! node maps the YAML path produces, so the rest of the provider pipeline
-//! (filters, override, strictness, dialer injection) is shared.
-
 use base64::Engine as _;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-/// Decoded payload text: base64 (padded or not, standard or URL-safe), or
-/// the payload as written when it is already plain text.
-///
-/// A body that decodes to something without a scheme is not a share-link
-/// list; returning it verbatim lets the caller fail with the same error a
-/// plain non-YAML payload always produced.
 fn decode_body(content: &str) -> String {
     let trimmed = content.trim();
     if trimmed.contains("://") {
@@ -51,11 +31,6 @@ fn decode_body(content: &str) -> String {
     trimmed.to_string()
 }
 
-/// True when `content` (after the same decode as [`parse_share_links`]) is
-/// a share-link list: every non-empty non-comment line contains `://`.
-/// YAML keys, merge markers, anchors, and indented mappings fail this
-/// check, so a malformed YAML provider never falls through to harvesting
-/// incidental `ss://` lines.
 pub(crate) fn looks_like_share_link_list(content: &str) -> bool {
     let mut saw_uri = false;
     for line in decode_body(content).lines() {
@@ -71,13 +46,6 @@ pub(crate) fn looks_like_share_link_list(content: &str) -> bool {
     saw_uri
 }
 
-/// Parse a share-link payload into node maps.
-///
-/// `Err` means the payload carried no usable link at all — the caller keeps
-/// the last-good provider generation, exactly as it does for a YAML parse
-/// failure. Individual lines that fail (an unsupported scheme, a malformed
-/// URL) are skipped with a warning: one broken line in a third-party feed
-/// must not empty the whole provider.
 pub(crate) fn parse_share_links(content: &str) -> Result<Vec<HashMap<String, Value>>, String> {
     let body = decode_body(content);
     let mut nodes = Vec::new();
@@ -118,9 +86,6 @@ fn parse_link(line: &str) -> Result<HashMap<String, Value>, String> {
     }
 }
 
-// ── shared helpers ──────────────────────────────────────────────────────
-
-/// Percent-decode `input` (RFC 3986). Invalid escapes stay literal.
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -148,7 +113,6 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// Base64 (any alphabet, padded or not) to text.
 fn base64_text(input: &str) -> Option<String> {
     let trimmed = input.trim();
     for engine in [
@@ -198,9 +162,7 @@ fn query_map(query: Option<&str>) -> HashMap<String, String> {
     map
 }
 
-/// Drop a trailing URI path (`/...`) from an authority. SIP002 and hy2
-/// links commonly write `host:port/?plugin=` / `host/?insecure=1`; after
-/// the query is split off, the `/` is still on the hostport.
+/// Strip trailing `/...` from an authority (e.g. SIP002 `host:port/?plugin=`, hy2 `host/?insecure=1`).
 fn strip_authority_path(input: &str) -> &str {
     let mut in_brackets = false;
     for (i, c) in input.char_indices() {
@@ -214,8 +176,6 @@ fn strip_authority_path(input: &str) -> &str {
     input
 }
 
-/// Split `host:port`, honouring `[::1]:443`. `default_port` is used when
-/// the authority has no port (hysteria2 URI → 443).
 fn split_host_port(input: &str) -> Result<(String, u16), String> {
     split_host_port_opt(input, None)
 }
@@ -295,10 +255,6 @@ fn truthy(value: Option<&String>) -> bool {
     matches!(value.map(String::as_str), Some("1" | "true" | "yes" | "on"))
 }
 
-// ── ss ──────────────────────────────────────────────────────────────────
-
-/// `ss://` in SIP002 form (`ss://base64(method:password)@host:port`) or the
-/// legacy fully-encoded form (`ss://base64(method:password@host:port)`).
 fn parse_ss(rest: &str) -> Result<HashMap<String, Value>, String> {
     let (body, fragment) = split_fragment(rest);
     let (body, query) = split_query(body);
@@ -340,7 +296,6 @@ fn parse_ss(rest: &str) -> Result<HashMap<String, Value>, String> {
     Ok(map)
 }
 
-/// SIP003 plugin string, e.g. `obfs-local;obfs=http;obfs-host=example.com`.
 fn apply_ss_plugin(
     map: &mut HashMap<String, Value>,
     plugin: Option<&String>,
@@ -348,8 +303,7 @@ fn apply_ss_plugin(
     let Some(plugin) = plugin else {
         return Ok(());
     };
-    // Split on unescaped `;` (SIP003 backslash escaping) so values carrying
-    // `\;` or `\\` are not truncated.
+    // Split on unescaped `;` per SIP003 escaping so `\;` and `\\` in values stay intact.
     let mut raw_parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = plugin.chars();
@@ -513,9 +467,6 @@ fn apply_ss_plugin(
     Ok(())
 }
 
-// ── vmess ───────────────────────────────────────────────────────────────
-
-/// `vmess://base64(json)`; the JSON is the v2rayN "v2" object.
 fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
     let (body, fragment) = split_fragment(rest);
     let decoded = base64_text(body).ok_or_else(|| "vmess payload is not base64".to_string())?;
@@ -616,8 +567,6 @@ fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
         let sni = {
             let sni = field("sni");
             if sni.is_empty() {
-                // Last use of `host`: the ws/h2 branches above clone it, so it
-                // can be moved here instead of cloned again.
                 host
             } else {
                 sni
@@ -640,8 +589,6 @@ fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
     }
     Ok(map)
 }
-
-// ── vless / trojan (shared query shape) ─────────────────────────────────
 
 fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
     let (body, fragment) = split_fragment(rest);
@@ -728,8 +675,7 @@ fn parse_trojan(rest: &str) -> Result<HashMap<String, Value>, String> {
     Ok(map)
 }
 
-/// Certificate-pin query keys. `query_map` lowercases names, so hy2's
-/// `pinSHA256`, mihomo trojan's `pcs`, and anytls `hpkp` all land here.
+/// Query keys are lowercased by `query_map`, so hy2 `pinSHA256`, trojan `pcs`, and anytls `hpkp` match here.
 fn cert_pin_param(params: &HashMap<String, String>) -> Option<&str> {
     ["pinsha256", "pcs", "hpkp"]
         .into_iter()
@@ -739,11 +685,7 @@ fn cert_pin_param(params: &HashMap<String, String>) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// `sni` / `insecure` / `alpn` / `fp` / certificate pin — the TLS knobs
-/// the URI schemes share. `pin_supported` is true when the node parser
-/// already reads `fingerprint` as a SHA-256 pin (hysteria2, anytls).
-/// `sni_key` is the YAML field the node parser actually reads (`sni` for
-/// trojan/hy2/anytls, `servername` for vless).
+/// Shared TLS query mapping: adapters supporting SHA-256 pins use `fingerprint`; `sni_key` differs per parser (`sni` vs `servername`).
 fn apply_tls_common(
     map: &mut HashMap<String, Value>,
     params: &HashMap<String, String>,
@@ -781,7 +723,6 @@ fn apply_tls_common(
     Ok(())
 }
 
-/// `type=` / `path=` / `host=` / `serviceName=` / `mode=` — the transport knobs.
 fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, String>) {
     let network = params.get("type").map_or("", String::as_str);
     let normalized = match network {
@@ -855,8 +796,6 @@ fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, St
     }
 }
 
-// ── hysteria2 / anytls ──────────────────────────────────────────────────
-
 fn parse_hysteria2(rest: &str) -> Result<HashMap<String, Value>, String> {
     let (body, fragment) = split_fragment(rest);
     let (authority, query) = split_query(body);
@@ -929,7 +868,6 @@ mod tests {
             .to_string()
     }
 
-    /// SIP002: base64 userinfo, explicit plugin, percent-encoded tag.
     #[test]
     fn parses_ss_sip002_with_obfs_plugin() {
         let link = "ss://YWVzLTEyOC1nY206cGFzcw==@example.com:8388\
@@ -947,7 +885,6 @@ mod tests {
         assert_eq!(opts.get("host").and_then(Value::as_str), Some("bing.com"));
     }
 
-    /// Legacy form: the whole `method:password@host:port` is base64.
     #[test]
     fn parses_ss_legacy_fully_encoded() {
         let body = base64::engine::general_purpose::STANDARD
@@ -1055,8 +992,6 @@ mod tests {
         );
     }
 
-    /// The real airport shape: a base64 body holding several links, URL-safe
-    /// alphabet without padding.
     #[test]
     fn decodes_url_safe_unpadded_base64_body() {
         let body = "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:8388#A\n\
@@ -1088,9 +1023,6 @@ mod tests {
         assert!(parse_share_links("<html><body>blocked</body></html>").is_err());
     }
 
-    /// Hysteria2 URI `pinSHA256` is a certificate pin (mihomo maps it onto
-    /// `fingerprint`). Dropping it while honouring `insecure=1` would dial
-    /// with skip-cert-verify and no pin.
     #[test]
     fn hysteria2_pinsha256_lands_on_fingerprint_with_insecure() {
         let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1104,8 +1036,6 @@ mod tests {
         );
     }
 
-    /// AnyTLS's mihomo-equivalent pin query key is `hpkp`; the adapter
-    /// already reads node `fingerprint`.
     #[test]
     fn anytls_hpkp_lands_on_fingerprint() {
         let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1115,8 +1045,6 @@ mod tests {
         assert_eq!(string(&node, "fingerprint"), pin);
     }
 
-    /// Trojan has no certificate-pin field in the parser — a requested pin
-    /// must not be dropped.
     #[test]
     fn trojan_pin_is_rejected_rather_than_dropped() {
         let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1128,7 +1056,6 @@ mod tests {
         );
     }
 
-    /// VLESS likewise has no cert-pin field (`fingerprint` there is uTLS).
     #[test]
     fn vless_pin_is_rejected_rather_than_dropped() {
         let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1187,8 +1114,6 @@ mod tests {
         assert_eq!(string(&nodes[0], "cipher"), "aes-128-gcm");
     }
 
-    /// SIP002 puts plugin options in the query; a leading `/` before `?`
-    /// must not be parsed as part of the port.
     #[test]
     fn parses_ss_sip002_with_slash_before_plugin_query() {
         let link = "ss://YWVzLTEyOC1nY206cGFzcw==@example.com:8388/\
@@ -1199,7 +1124,6 @@ mod tests {
         assert_eq!(string(&node, "plugin"), "obfs");
     }
 
-    /// Hysteria2 URI omits the port → 443 (mihomo `ConvertsV2Ray`).
     #[test]
     fn hysteria2_omitted_port_defaults_to_443() {
         let node = single("hysteria2://secret@hy2.example.com?sni=hy2.example.com#HY2");
@@ -1207,7 +1131,6 @@ mod tests {
         assert_eq!(node.get("port").and_then(Value::as_u64), Some(443));
     }
 
-    /// Bare `tls` in a v2ray-plugin option string is a flag, not a skipped token.
     #[test]
     fn v2ray_plugin_bare_tls_flag_is_true() {
         let link = "ss://YWVzLTEyOC1nY206cGFzcw==@example.com:443\
@@ -1223,7 +1146,6 @@ mod tests {
         assert_eq!(opts.get("path").and_then(Value::as_str), Some("/ws"));
     }
 
-    /// Go's base64 decoder ignores interior CR/LF; Rust's engines do not.
     #[test]
     fn decodes_crlf_wrapped_base64_body() {
         let body = "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:8388#A\n";
@@ -1238,7 +1160,6 @@ mod tests {
 
     #[test]
     fn vless_share_links_normalize_http_httpupgrade_xhttp_and_reject_unknown_security() {
-        // type=http normalizes to network=h2 so parse_vless accepts it.
         let h2 = single(
             "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
              ?security=tls&type=http&host=h2.example.com&path=/v2#H2",
@@ -1255,7 +1176,6 @@ mod tests {
             Some("h2.example.com")
         );
 
-        // type=httpupgrade preserves path and host in http-upgrade-opts.
         let hu = single(
             "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
              ?security=tls&type=httpupgrade&host=hu.example.com&path=/up#HU",
@@ -1271,7 +1191,6 @@ mod tests {
             Some("hu.example.com")
         );
 
-        // type=xhttp and type=splithttp both populate xhttp-opts with path, host, and mode.
         for ty in ["xhttp", "splithttp"] {
             let link = format!(
                 "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
@@ -1291,7 +1210,6 @@ mod tests {
             );
         }
 
-        // Unknown security value must be rejected rather than silently downgraded to plaintext.
         let err = parse_share_links(
             "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443?security=bogus#Bad",
         )
@@ -1306,7 +1224,6 @@ mod tests {
 
     #[test]
     fn ss_plugin_preserves_tls_false_mux_zero_aliases_and_builtins() {
-        // v2ray-plugin with tls=false, mux=0, skip-cert-verify=true must NOT turn tls into true.
         let v2 = single(
             "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
              /?plugin=v2ray-plugin%3Btls%3Dfalse%3Bmux%3D0%3Bskip-cert-verify%3Dtrue%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws#V2",
@@ -1320,7 +1237,6 @@ mod tests {
             Some(true)
         );
 
-        // obfs accepts mode/host aliases as well as obfs/obfs-host.
         let obfs = single(
             "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
              /?plugin=obfs%3Bmode%3Dtls%3Bhost%3Dbing.com#Obfs",
@@ -1329,7 +1245,6 @@ mod tests {
         assert_eq!(oopts.get("mode").and_then(Value::as_str), Some("tls"));
         assert_eq!(oopts.get("host").and_then(Value::as_str), Some("bing.com"));
 
-        // Built-in plugins like shadow-tls and gost-plugin are accepted.
         let stls = single(
             "ss://YWVzLTEyOC1nY206cGFzcw==@a.example.com:443\
              /?plugin=shadow-tls%3Bhost%3Dcover.example.com%3Bpassword%3Dpsk%3Bversion%3D3#STLS",

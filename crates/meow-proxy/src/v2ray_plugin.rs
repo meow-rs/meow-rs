@@ -1,21 +1,3 @@
-//! Built-in `v2ray-plugin` SIP003 client transport (M1.A-2 migration).
-//!
-//! Implements the WebSocket (and optional TLS) transport used by the
-//! `v2ray-plugin` SIP003 plugin for Shadowsocks, natively in Rust.
-//!
-//! TLS is provided by `meow_transport::tls::TlsLayer`; WebSocket by
-//! `meow_transport::ws::WsLayer`. With `mux` on (the default, as in the
-//! upstream plugin) the WebSocket carries Mux.Cool frames (`mux_cool`);
-//! with `mux` off it carries the Shadowsocks stream raw, which only a
-//! server started with `mux=0` accepts.
-//!
-//! Entry points:
-//! - [`parse_opts`] converts a SIP003 `k=v;k=v` opts string into a
-//!   [`V2rayPluginConfig`].
-//! - [`dial`] opens a TCP (optionally TLS) + WebSocket stream to the server
-//!   and returns a `Box<dyn meow_transport::Stream>` that callers layer
-//!   Shadowsocks encryption on top of via `ProxyClientStream::from_stream`.
-
 use std::collections::HashMap;
 
 use meow_common::{MeowError, Result};
@@ -36,38 +18,24 @@ const PLUGIN: &str = "v2ray-plugin";
 
 mod mux_cool;
 
-/// Transport mode.  Only WebSocket is supported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Websocket,
 }
 
-/// Parsed v2ray-plugin client options.
 #[derive(Debug, Clone)]
 pub struct V2rayPluginConfig {
     pub mode: Mode,
     pub tls: bool,
-    /// Host header and TLS SNI.  Falls back to `headers.Host` or the SS server
-    /// address if not set in the opts string.
     pub host: String,
-    /// WebSocket upgrade path.  Defaults to `/`.
     pub path: String,
     pub headers: HashMap<String, String>,
     pub skip_cert_verify: bool,
-    /// Certificate-verification hostname override (`name-cert-verify`).
     pub name_cert_verify: Option<String>,
-    /// SHA-256 certificate pin (`fingerprint` — SSL pinning, not uTLS).
     pub cert_pin: Option<[u8; 32]>,
-    /// Mutual-TLS client certificate (`certificate` + `private-key`).
     pub client_cert: Option<ClientCert>,
-    /// ECH config (`ech-opts.enable` + base64 `ech-opts.config`).
     pub ech: Option<EchOpts>,
-    /// Frame the stream as Mux.Cool, one sub-connection per WebSocket
-    /// connection. Must match the server: v2ray-plugin's `mux` defaults
-    /// to 1 on both ends, and a server started that way rejects a raw
-    /// stream (`common/mux: invalid metalen`), while a `mux=0` server
-    /// expects one. Defaults to `true`, as upstream; set `mux: false` for a
-    /// `mux=0` server.
+    /// Defaults to `true` to match upstream `v2ray-plugin` (`mux=0` servers require `false`).
     pub mux: bool,
 }
 
@@ -89,9 +57,7 @@ impl Default for V2rayPluginConfig {
     }
 }
 
-/// Parse `mux`: upstream takes a connection count (`0` off, anything else
-/// on; a single sub-connection per connection is all we open), mihomo a
-/// bool. Anything else keeps the default, as upstream does.
+// Upstream accepts an integer connection count (0 = off); mihomo accepts a bool.
 fn parse_mux(value: &str) -> bool {
     if let Ok(count) = value.parse::<u32>() {
         return count != 0;
@@ -105,11 +71,6 @@ fn parse_mux(value: &str) -> bool {
         }
     }
 }
-/// Parse a SIP003 opts string (`mode=websocket;tls;host=...;path=/ws;mux=1`).
-///
-/// - Bare keys (e.g. `tls`) are treated as `key=true`.
-/// - Unknown keys are logged at `warn` level and ignored.
-/// - Only `mode=websocket` is accepted; other modes return an error.
 pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
     let mut cfg = V2rayPluginConfig::default();
     let mut cert_pem: Option<Vec<u8>> = None;
@@ -159,16 +120,12 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                 }
             }
             "header" => {
-                // Form: header=Key:Value
                 if let Some((k, v)) = value.split_once(':') {
                     let k = if k.trim().eq_ignore_ascii_case("host") {
                         "Host"
                     } else {
                         k.trim()
                     };
-                    // Provider opts can repeat `header=` — the map is
-                    // re-serialized per dial, so bound it like the xhttp
-                    // `headers` cap (issue #648).
                     if cfg.headers.len() >= meow_transport::MAX_EXTRA_HEADERS
                         && !cfg.headers.contains_key(k)
                     {
@@ -179,10 +136,7 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                     }
                     cfg.headers.insert(k.to_string(), v.trim().to_string());
                 } else {
-                    // The value may be a credential (e.g. a bare Bearer
-                    // token) — log shape, not content; the node still
-                    // constructs, so no later redaction pass ever sees it
-                    // (codex r3; same contract as the gost-plugin branch).
+                    // Omit value from log: malformed header may hold a bare credential.
                     warn!("{PLUGIN}: ignoring malformed header entry (expected 'Key:Value')");
                 }
             }
@@ -251,9 +205,6 @@ fn effective_host<'a>(cfg: &'a V2rayPluginConfig, server_host: &'a str) -> &'a s
         .unwrap_or(server_host)
 }
 
-/// Build a reusable `TlsLayer` for a v2ray-plugin config with `tls=true`.
-///
-/// Call once at adapter construction time. Returns `None` when TLS is disabled.
 pub fn build_tls_layer(
     cfg: &V2rayPluginConfig,
     server_host: &str,
@@ -276,9 +227,6 @@ pub fn build_tls_layer(
         .map_err(transport_to_proxy_err)
 }
 
-/// Build a reusable `WsLayer` once at adapter construction time so malformed
-/// paths, headers, or host authorities fail eagerly at config load instead of
-/// after TCP+TLS handshakes on every dial.
 pub fn build_ws_layer(cfg: &V2rayPluginConfig, server_host: &str) -> Result<WsLayer> {
     let host_header = format_ws_authority(PLUGIN, effective_host(cfg, server_host))?;
     let extra_headers: Vec<(String, String)> = cfg
@@ -296,11 +244,6 @@ pub fn build_ws_layer(cfg: &V2rayPluginConfig, server_host: &str) -> Result<WsLa
     .map_err(transport_to_proxy_err)
 }
 
-/// Dial a TCP (+ optional TLS) + WebSocket connection to `server_host:server_port`
-/// and return the framed stream ready to be wrapped by the SS encryption layer.
-///
-/// When `tls_layer` is `Some`, it is reused across connections so the
-/// BoringSSL `SSL_CTX` and root cert store are allocated only once.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial(
     cfg: &V2rayPluginConfig,
@@ -311,7 +254,6 @@ pub async fn dial(
     dialer: &dyn crate::dialer::TcpDialer,
     internal: bool,
 ) -> Result<Box<dyn meow_transport::Stream>> {
-    // 1) Raw TCP.
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
@@ -320,10 +262,6 @@ pub async fn dial(
     handshake_over(cfg, tls_layer, ws_layer, server_host, server_port, tcp).await
 }
 
-/// Apply the optional TLS handshake + WebSocket upgrade on `stream`, which
-/// must already terminate at `server_host:server_port` — `dial` obtains it
-/// from `dialer.dial`, the SS adapter's `connect_over` receives it from the
-/// relay chain.
 pub async fn handshake_over(
     cfg: &V2rayPluginConfig,
     tls_layer: Option<&TlsLayer>,
@@ -348,20 +286,17 @@ pub async fn handshake_over(
         cfg.mux
     );
 
-    // 2) Optional TLS handshake via the pre-built TlsLayer (no double boxing).
     let stream: Box<dyn meow_transport::Stream> = if let Some(tls) = tls_layer {
         tls.connect(stream).await.map_err(transport_to_proxy_err)?
     } else {
         stream
     };
 
-    // 3) WebSocket upgrade via pre-built WsLayer.
     let ws = ws_layer
         .connect(stream)
         .await
         .map_err(transport_to_proxy_err)?;
 
-    // 4) Mux.Cool framing, one sub-connection per WebSocket connection.
     if cfg.mux {
         Ok(Box::new(mux_cool::MuxCoolStream::new(ws)))
     } else {
@@ -373,8 +308,6 @@ pub async fn handshake_over(
 mod tests {
     use super::*;
 
-    /// Provider-controlled `header=` opts repeat unboundedly and the map is
-    /// re-serialized per dial — same bound as xhttp `headers` (issue #648).
     #[test]
     fn parse_opts_caps_header_count() {
         let mut opts = String::from("mode=websocket");
@@ -382,7 +315,6 @@ mod tests {
             use std::fmt::Write;
             write!(opts, ";header=H{i}:v").unwrap();
         }
-        // At the cap: still parses (re-`insert` of a known key is a replace).
         assert!(parse_opts(&opts).is_ok());
         use std::fmt::Write;
         write!(opts, ";header=one-more:v").unwrap();
@@ -400,7 +332,6 @@ mod tests {
         struct Case {
             name: &'static str,
             input: &'static str,
-            /// `None` means `parse_opts` must return `Err`.
             expect: Option<V2rayPluginConfig>,
         }
 
@@ -530,8 +461,6 @@ mod tests {
         );
     }
 
-    /// `mux` is upstream's connection count or mihomo's bool; absent or
-    /// unparseable, it is on, as upstream.
     #[test]
     fn parse_opts_mux_values() {
         for (opts, want) in [
@@ -560,9 +489,7 @@ mod tests {
 
     #[test]
     fn parse_opts_hardening_ech_pin_http_upgrade_path_and_authority() {
-        // v2ray-http-upgrade=true must fail closed rather than dialing WS.
         assert!(parse_opts("mode=websocket;v2ray-http-upgrade=true").is_err());
-        // ECH requires tls=true and a non-empty config.
         assert!(parse_opts("mode=websocket;ech-opts.enable=true;ech-opts.config=QUJD").is_err());
         assert!(parse_opts("mode=websocket;tls=true;ech-opts.enable=true").is_err());
         assert!(
@@ -577,13 +504,10 @@ mod tests {
         assert_eq!(ech_cfg.path, "/ws");
         assert!(ech_cfg.cert_pin.is_some());
         assert!(ech_cfg.ech.is_some());
-        // IPv6 host brackets cleanly when building WsLayer.
         let ipv6_cfg = parse_opts("mode=websocket;host=2001:db8::1;path=/ws").unwrap();
         assert!(build_ws_layer(&ipv6_cfg, "2001:db8::1").is_ok());
-        // Authority smuggling in host is rejected.
         let bad_host = parse_opts("mode=websocket;host=evil.com/path;path=/ws").unwrap();
         assert!(build_ws_layer(&bad_host, "1.2.3.4").is_err());
-        // headers.Host takes precedence over unset host.
         let hdr_host = parse_opts("mode=websocket;header=Host:cdn.example.com").unwrap();
         assert!(build_ws_layer(&hdr_host, "1.2.3.4").is_ok());
     }

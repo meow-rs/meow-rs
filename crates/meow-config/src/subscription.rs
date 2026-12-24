@@ -3,14 +3,12 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Result of parsing a subscription YAML.
 pub struct SubscriptionData {
     pub proxies: Vec<HashMap<String, Value>>,
     pub proxy_groups: Vec<RawProxyGroup>,
     pub rules: Vec<String>,
 }
 
-/// Section totals after a subscription apply.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubscriptionCounts {
     pub proxies: usize,
@@ -131,24 +129,7 @@ fn subtract_rules_ordered(
     rules.retain(|_| iter.next().unwrap_or(true));
 }
 
-/// Merge a fetched payload into `raw` as subscription `name`'s
-/// contribution, replacing only the entries that subscription contributed
-/// on its previous apply (tracked in its `applied-*` fields). Local
-/// `proxies:`/`proxy-groups:`/`rules:` and sibling subscriptions' content
-/// survive (issue #640); entries the remote stopped shipping are removed
-/// via the tracked set, so upstream deletions still propagate.
-///
-/// `proxies`/`proxy-groups` merge by name — a remote name shadows the
-/// kept entry (remote wins). `rules` has no key to merge on, so the
-/// payload's rule strings are prepended ahead of the kept rules: the
-/// subscription's own routing table keeps working even when the local
-/// table ends in a `MATCH,` rule. A payload that ships no rules vacates
-/// the subscription's previous rule contribution.
-///
-/// Must run on the candidate inside the `CONFIG_MUTATION` lane — it reads
-/// and rewrites `raw.subscriptions` (the apply also releases names a
-/// sibling subscription now claims, so `DELETE` of that sibling does not
-/// remove this subscription's nodes).
+/// Replace only `name`'s tracked contribution in `raw` (preserving local entries and siblings); must run under `CONFIG_MUTATION` so sibling ownership transfers are atomic.
 pub fn apply_subscription(
     raw: &mut RawConfig,
     name: &str,
@@ -166,29 +147,15 @@ pub fn apply_subscription(
         .collect();
 
     let subs = raw.subscriptions.get_or_insert_with(Vec::new);
-    // Locate the entry first so a missing name exits before any sibling
-    // tracking is released.
     let idx = subs.iter().position(|s| s.name == name)?;
-    // Names tracked by ANY subscription — snapshot before the sibling
-    // release below, so a remote name in this union is either this
-    // subscription's own previous contribution or a sibling's (an
-    // ownership transfer), NOT a genuinely-local entry. Only names
-    // outside the union shadow local content and deserve a warning
-    // (issue #640 review).
+    // Snapshot all tracked names before releasing sibling claims so ownership transfers don't emit false local-shadow warnings.
     let mut tracked_proxies: HashSet<String> = HashSet::new();
     let mut tracked_groups: HashSet<String> = HashSet::new();
     for s in subs.iter() {
         tracked_proxies.extend(s.applied_proxies.iter().cloned());
         tracked_groups.extend(s.applied_groups.iter().cloned());
     }
-    // Ownership transfer for the name-keyed sections: a proxy/group name
-    // the refreshed payload ships now belongs to this subscription —
-    // release it from every sibling's applied set so the sibling's
-    // delete does not remove this subscription's fresh node. Rules are
-    // NOT transferred: they are a multiset, and shared strings are
-    // already handled correctly by per-subscription `subtract_rules`
-    // counts — stripping a sibling's tracked copies here would leak the
-    // strings it applied (issue #640 review).
+    // Transfer proxy/group claims from siblings so sibling delete won't drop our fresh node; rules stay multiset-counted per subscription.
     let prepend_rules = subs[idx].prepend_rules.unwrap_or(true);
     let mut prepended_claims: HashMap<String, usize> = HashMap::new();
     let mut post_guard_claims: HashMap<String, usize> = HashMap::new();
@@ -218,8 +185,6 @@ pub fn apply_subscription(
         .collect();
     let prev_rules = std::mem::take(&mut sub.applied_rules);
 
-    // Proxies: keep entries neither contributed by this subscription last
-    // time nor shadowed by the fresh payload; append the remote nodes.
     let mut proxies: Vec<HashMap<String, Value>> = raw.proxies.take().unwrap_or_default();
     proxies.retain(|p| {
         let Some(n) = proxy_entry_name(p) else {
@@ -279,8 +244,7 @@ pub fn apply_subscription(
     rules.splice(insert_at..insert_at, sub.applied_rules.iter().cloned());
     raw.rules = Some(rules);
 
-    // Sorted for deterministic written-back YAML — the sets iterate in
-    // arbitrary order otherwise and churn the save file every refresh.
+    // Sort applied sets for deterministic YAML serialization across refreshes.
     sub.applied_proxies = remote_proxies.into_iter().collect();
     sub.applied_proxies.sort();
     sub.applied_groups = remote_groups.into_iter().collect();
@@ -293,11 +257,6 @@ pub fn apply_subscription(
     })
 }
 
-/// Remove `name`'s tracked contribution from `raw` — the inverse of
-/// [`apply_subscription`], run by `DELETE /api/subscriptions/{name}`.
-/// Only entries the subscription actually applied are dropped; local
-/// proxies, groups, and rules it never declared stay (issue #640). The
-/// `subscriptions` entry itself is retained for the caller to remove.
 pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     let Some(subs) = raw.subscriptions.as_ref() else {
         return;
@@ -335,9 +294,7 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
         subtract_rules_ordered(rules, &prev_rules, prepend_rules, prior_zone4);
     }
 
-    // Clear the entry's tracking too: the sole caller deletes the entry
-    // next, but a future caller that keeps it must not let stale sets
-    // claim same-named local entries on the next apply.
+    // Clear tracking even if the entry is about to be deleted, preventing stale claims if reused.
     if let Some(sub) = raw
         .subscriptions
         .as_mut()
@@ -349,35 +306,7 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
     }
 }
 
-/// Reconcile `applied-*` claims against physical presence after a
-/// non-subscription edit of the sections (`PUT /configs`, rule/group
-/// CRUD). Claims must never outlive the entries they name — a stale
-/// claim would otherwise let a later apply/`DELETE` eat a user-owned
-/// entry re-created under the same name (issue #640 review). Rules are
-/// clamped as a multiset: each subscription keeps at most as many
-/// claims on a string as physical copies remain.
-///
-/// `prior_rules` is the rules list as it was BEFORE the edit. Count-based
-/// clamping alone cannot distinguish identical strings (issue #1062
-/// review): with a feed copy and an operator copy of one rule string
-/// coexisting, deleting either occurrence leaves the same post-edit
-/// document, but only the deletion of the *feed* copy would strand the
-/// operator's own rule under feed leniency/bookkeeping. Provenance of
-/// the survivors is indistinguishable, so the claims are invalidated
-/// outright — strict, never lenient — whenever BOTH:
-///
-/// - unclaimed copies of the string existed pre-edit (`claims < prior`)
-///   — pure feed-owned duplicates are unambiguous and keep their claims,
-///   since every survivor is genuinely feed-contributed, and
-/// - the edit reduced the string's physical count (`post < prior`) —
-///   additions and count-preserving rewrites keep the ownership counts
-///   fungible-consistent, and leniency can never activate while
-///   physical copies outnumber claims.
-///
-/// The cost of invalidation is deliberately fail-closed: a genuinely
-/// feed-owned survivor loses its leniency and its subtraction tracking
-/// (it is adopted as local content) rather than an operator-authored
-/// copy ever inheriting feed leniency.
+/// Clamp tracked claims to physical presence after non-subscription edits; fail-closed (drop claims) if mixed feed/operator rule copies shrink so provenance stays unambiguous.
 pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]) {
     let Some(subs) = raw.subscriptions.as_mut() else {
         return;
@@ -403,10 +332,6 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
     for r in raw.rules.as_deref().unwrap_or(&[]) {
         *available_rules.entry(r.as_str()).or_default() += 1;
     }
-    // Conservative invalidation (see the doc comment): claims are
-    // pre-edit state — the edit sections never rewrite `applied_rules` —
-    // and the aggregate across subscriptions is what leniency arithmetic
-    // compares against physical copies.
     let mut prior_physical: HashMap<&str, usize> = HashMap::new();
     for r in prior_rules {
         *prior_physical.entry(r.as_str()).or_default() += 1;
@@ -417,8 +342,6 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
             *aggregate_claims.entry(r.as_str()).or_default() += 1;
         }
     }
-    // Owned strings: the claim keys borrow the subscription entries the
-    // mutation loop below rewrites.
     let mut invalidated: HashSet<String> = HashSet::new();
     for (rule, claimed) in &aggregate_claims {
         let prior = prior_physical.get(rule).copied().unwrap_or(0);
@@ -446,17 +369,6 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
     }
 }
 
-/// Fetch a Clash YAML subscription and extract proxies, groups, and rules.
-/// `strict` (issue #533) turns payload shape defects — a `proxy-groups`
-/// section that fails to deserialize, a `proxies` entry that isn't a
-/// mapping — into [`PayloadDefect`] errors instead of warn-and-skip, so a
-/// garbled subscription cannot silently empty every group under
-/// `strict: true`. Those defects are *remote-payload* class: the caller
-/// degrades — stamps `last_updated`, retains the previously applied
-/// contribution, retries at `interval` — rather than aborting boot or a
-/// config commit over third-party bytes. `download_proxy` routes the
-/// fetch through a resolved proxy/group — the subscription's `proxy:`
-/// field, resolved by the caller against the live route map (issue #625).
 pub async fn fetch_subscription(
     url: &str,
     strict: bool,
@@ -470,16 +382,7 @@ pub async fn fetch_subscription(
         .map_err(Into::into)
 }
 
-/// Marks a subscription *payload* defect (UTF-8/YAML/shape, incl. strict
-/// mode) as opposed to a transport failure — re-fetching the same URL
-/// reproduces the same error, so periodic refreshers stamp `last_updated`
-/// and honor `interval` instead of retrying every pass (issue #533 review).
-/// The payload is remote-origin content: `strict` keeps it parseable-or-
-/// rejected inside this function, but the *consequence* belongs to the
-/// caller — degrade and retry at the configured cadence, never a
-/// daemon-wide kill switch on bytes the operator cannot edit.
-/// Reachable via `err.downcast_ref::<PayloadDefect>()` on the
-/// `anyhow::Error` [`fetch_subscription`] returns.
+/// Distinguishes deterministic payload defects (UTF-8/YAML/shape) from transport errors so periodic refreshers honor `interval` instead of retrying immediately.
 #[derive(Debug)]
 pub struct PayloadDefect(pub anyhow::Error);
 
@@ -495,22 +398,16 @@ impl std::error::Error for PayloadDefect {
     }
 }
 
-/// Parse a Clash YAML string and extract proxies, proxy-groups, and rules.
 pub fn parse_subscription_yaml(
     text: &str,
     strict: bool,
 ) -> Result<SubscriptionData, anyhow::Error> {
-    // `<<: *anchor` merge keys expand under `MergeKeyPolicy::Merge` (the
-    // shared ingest-options default) so subscriptions that share anchor
-    // blocks (rule-anchor patterns, common in upstream mihomo configs)
-    // parse.
     let root: Value =
         crate::parse_yaml_value(text).map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
     let Value::Object(mut mapping) = root else {
         return Err(anyhow::anyhow!("subscription root is not a mapping"));
     };
 
-    // Extract proxies
     let proxies_val = mapping.remove("proxies").ok_or_else(|| {
         let keys: Vec<String> = mapping.keys().cloned().collect();
         anyhow::anyhow!("subscription missing 'proxies' key; found keys: {keys:?}")
@@ -523,11 +420,7 @@ pub fn parse_subscription_yaml(
     for proxy in proxies_seq {
         if let Value::Object(map) = proxy {
             let hm: HashMap<String, Value> = map.into_iter().collect();
-            // Subscription content is remote-controlled and lands in the
-            // trusted `proxies:` list, where an `ss` node's `plugin:` would
-            // reach `Command::new` — drop external-SIP003 nodes here
-            // (issue #513). No opt-in: a local plugin belongs in local
-            // config.
+            // Security: drop remote nodes with external SIP003 plugins so untrusted YAML cannot trigger Command::new.
             if crate::proxy_parser::node_selects_external_plugin(&hm) {
                 let name = hm.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                 let plugin = hm.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
@@ -548,10 +441,7 @@ pub fn parse_subscription_yaml(
                 );
                 continue;
             }
-            // A proxy entry without a string `name` cannot be keyed,
-            // tracked in `applied-proxies`, or removed on refresh/delete —
-            // it would re-append on every apply and accumulate forever
-            // (issue #640 review). Same shape-defect gating as below.
+            // Nameless proxies cannot be keyed or tracked in applied-proxies and would accumulate on every refresh.
             if !hm.get("name").is_some_and(|v| v.as_str().is_some()) {
                 if strict {
                     return Err(anyhow::anyhow!(
@@ -564,9 +454,6 @@ pub fn parse_subscription_yaml(
             }
             proxies.push(hm);
         } else {
-            // A non-mapping `proxies:` entry is a payload shape defect — it
-            // cannot be interpreted as a node. Silent-skip under strict would
-            // let a garbled subscription drop nodes unnoticed (issue #533).
             if strict {
                 return Err(anyhow::anyhow!(
                     "subscription 'proxies' entry is not a mapping (strict mode): {proxy:?}"
@@ -576,10 +463,7 @@ pub fn parse_subscription_yaml(
         }
     }
 
-    // Extract proxy-groups. Deserialize per entry so one malformed group
-    // doesn't wipe the whole list: strict fails the subscription, lenient
-    // warn-skips the entry — a whole-section `from_value` failure used to
-    // silently yield `[]`, emptying every group on commit (issue #533).
+    // Deserialize groups per-entry so one bad entry doesn't wipe the whole section in non-strict mode.
     let mut proxy_groups: Vec<RawProxyGroup> = Vec::new();
     match mapping.get("proxy-groups") {
         None => {}
@@ -609,9 +493,6 @@ pub fn parse_subscription_yaml(
         }
     }
 
-    // Extract rules — same shape-defect gating as proxies/groups: a
-    // non-sequence `rules:` or a non-string entry is a payload defect, not a
-    // transient condition (issue #533).
     let mut rules: Vec<String> = Vec::new();
     match mapping.get("rules") {
         None => {}
@@ -691,8 +572,6 @@ mod tests {
             .collect()
     }
 
-    /// Issue #640: a proxies-only payload must not wipe the local helper
-    /// proxy, groups, or rule table — the remote node joins alongside.
     #[test]
     fn apply_proxies_only_payload_keeps_local_sections() {
         let mut raw = raw_with_sub(sub("s"));
@@ -730,10 +609,6 @@ mod tests {
         assert!(s.applied_rules.is_empty());
     }
 
-    /// A refresh replaces only the subscription's own contribution:
-    /// remote nodes that vanished are dropped, fresh ones join, local
-    /// entries are untouched — and a remote name shadowing a local entry
-    /// wins.
     #[test]
     fn apply_replaces_only_tracked_contribution() {
         let mut raw = raw_with_sub(sub("s"));
@@ -750,7 +625,6 @@ mod tests {
         .unwrap();
         assert_eq!(proxy_names(&raw), vec!["selfhop", "node-1"]);
 
-        // Refresh: remote dropped node-1, ships node-2 instead.
         apply_subscription(
             &mut raw,
             "s",
@@ -772,10 +646,6 @@ mod tests {
         );
     }
 
-    /// Remote rules prepend ahead of the kept local table so the
-    /// subscription's routing still works next to a local `MATCH,` tail;
-    /// a later payload without rules vacates the remote contribution
-    /// while leaving the local table intact.
     #[test]
     fn apply_prepends_remote_rules_then_vacates() {
         let mut raw = raw_with_sub(sub("s"));
@@ -800,8 +670,6 @@ mod tests {
             ]
         );
 
-        // Next payload ships no rules: the remote table vacates, the
-        // local rule survives.
         apply_subscription(
             &mut raw,
             "s",
@@ -821,9 +689,6 @@ mod tests {
             .is_empty());
     }
 
-    /// A local rule string identical to a remote one keeps ONE copy: the
-    /// multiset subtraction removes only the subscription's contribution,
-    /// not the user's own.
     #[test]
     fn apply_rules_multiset_subtraction_keeps_user_duplicate() {
         let mut raw = raw_with_sub(sub("s"));
@@ -860,9 +725,6 @@ mod tests {
         );
     }
 
-    /// Two subscriptions share the config: a refresh claiming a name the
-    /// sibling contributed transfers ownership, so deleting the sibling
-    /// does not remove the now-shared node.
     #[test]
     fn apply_transfers_ownership_of_sibling_names() {
         let mut raw = raw_with_sub(sub("a"));
@@ -913,9 +775,6 @@ mod tests {
         assert!(proxy_names(&raw).is_empty());
     }
 
-    /// Two subscriptions shipping the same rule string both track their
-    /// own copy — rule strings are a multiset, so ownership stays shared
-    /// (no transfer): each delete removes exactly one copy.
     #[test]
     fn shared_rule_string_stays_tracked_by_both_subs() {
         let mut raw = raw_with_sub(sub("a"));
@@ -960,9 +819,6 @@ mod tests {
         assert!(raw.rules.as_deref().unwrap_or_default().is_empty());
     }
 
-    /// `proxies:` entries without a string `name` cannot be tracked or
-    /// removed — the parser must drop them instead of letting them
-    /// accumulate on every apply.
     #[test]
     fn parse_drops_nameless_proxy_entries() {
         let yaml = "proxies:\n  - {type: http, server: 127.0.0.1, port: 1}\n  - {name: ok, type: http, server: 127.0.0.1, port: 2}\n  - {name: 123, type: http, server: 127.0.0.1, port: 3}\n";
@@ -980,10 +836,6 @@ mod tests {
         );
     }
 
-    /// `reconcile_contribution_claims` clamps `applied-*` to physical
-    /// presence after a non-subscription edit — claims must not outlive
-    /// the entries they name or a later apply/`DELETE` would eat a
-    /// user-owned entry re-created under the same name.
     #[test]
     fn reconcile_clamps_claims_to_physical_presence() {
         let mut raw = raw_with_sub(sub("s"));
@@ -1008,10 +860,6 @@ mod tests {
             &["R1".to_string(), "R1".to_string()]
         );
 
-        // An admin deletes the group and one `R1` copy — the claim must
-        // shrink to what physically remains. Both copies are feed-owned
-        // here, so the survivor's provenance is unambiguous and the
-        // claim survives clamped rather than invalidated.
         let prior = raw.rules.clone().unwrap();
         raw.proxy_groups.as_mut().unwrap().clear();
         raw.rules.as_mut().unwrap().remove(0);
@@ -1026,7 +874,6 @@ mod tests {
         );
         assert_eq!(s.applied_proxies, vec!["n1".to_string()]);
 
-        // Deleting the remaining copy releases the claim entirely.
         let prior = raw.rules.clone().unwrap();
         raw.rules.as_mut().unwrap().clear();
         raw.proxies.as_mut().unwrap().clear();
@@ -1036,13 +883,6 @@ mod tests {
         assert!(s.applied_proxies.is_empty());
     }
 
-    /// Issue #1062 review: count-based reconciliation cannot tell a
-    /// feed-contributed copy of a string apart from an identical
-    /// operator-authored one. When unclaimed copies existed before the
-    /// edit, deleting an occurrence leaves survivors of indistinguishable
-    /// provenance — the operator's copy would inherit feed leniency
-    /// (and the feed's subtraction tracking) if the claim survived.
-    /// The claims on that string must be invalidated outright instead.
     #[test]
     fn reconcile_invalidates_claims_when_mixed_copies_shrink() {
         let mut raw = raw_with_sub(sub("s"));
@@ -1056,11 +896,8 @@ mod tests {
             },
         )
         .unwrap();
-        // The operator duplicates the feed rule verbatim: one claim,
-        // two physical copies — mixed provenance.
         let prior = raw.rules.clone().unwrap();
         raw.rules.as_mut().unwrap().push("R1".into());
-        // The append itself reduces nothing: the claim survives.
         reconcile_contribution_claims(&mut raw, &prior);
         assert_eq!(
             raw.subscriptions.as_ref().unwrap()[0].applied_rules,
@@ -1068,9 +905,6 @@ mod tests {
             "appending a copy never activates leniency — the claim clamps on"
         );
 
-        // Delete ONE occurrence — indistinguishable whether the feed's
-        // or the operator's copy went away. The survivor must not
-        // inherit the feed claim: invalidate, never transfer.
         let prior = raw.rules.clone().unwrap();
         raw.rules.as_mut().unwrap().remove(0);
         reconcile_contribution_claims(&mut raw, &prior);
@@ -1080,17 +914,9 @@ mod tests {
                 .is_empty(),
             "the ambiguous survivor must be adopted as local content"
         );
-        // The string itself is still in the ruleset — only the claim
-        // was released, so a later subscription DELETE cannot eat what
-        // may be the operator's own copy.
         assert_eq!(raw.rules.as_deref().unwrap(), &["R1".to_string()]);
     }
 
-    /// The invalidation is precise, not blanket: claims on strings the
-    /// edit never touched survive, and a pure feed-owned duplicate keeps
-    /// its claim on the survivor of a deletion — provenance there is
-    /// certain (every copy is feed-contributed), so leniency and
-    /// subtraction tracking both stay correct.
     #[test]
     fn reconcile_keeps_claims_with_certain_provenance() {
         let mut raw = raw_with_sub(sub("s"));
@@ -1104,8 +930,6 @@ mod tests {
             },
         )
         .unwrap();
-        // An edit that only touches an unrelated string: both claims
-        // survive — the unedited-duplicates leniency regression guard.
         let prior = raw.rules.clone().unwrap();
         raw.rules.as_mut().unwrap().push("LOCAL".into());
         reconcile_contribution_claims(&mut raw, &prior);
@@ -1119,8 +943,6 @@ mod tests {
             "untouched strings keep their claims"
         );
 
-        // Delete one copy of the pure feed-owned duplicate: the survivor
-        // is certainly feed-contributed, so the claim clamps to it.
         let prior = raw.rules.clone().unwrap();
         let pos = raw
             .rules
@@ -1138,8 +960,6 @@ mod tests {
         );
     }
 
-    /// `DELETE` drops only the tracked contribution — a subscription that
-    /// never applied (legacy config) removes nothing.
     #[test]
     fn remove_contribution_is_surgical() {
         let mut raw = raw_with_sub(sub("s"));
@@ -1164,17 +984,12 @@ mod tests {
             &["MATCH,selfhop".to_string()]
         );
 
-        // Legacy entry (empty applied sets) — removal keeps everything.
         let mut raw = raw_with_sub(sub("legacy"));
         raw.proxies = Some(vec![proxy_entry("stale-remote")]);
         remove_subscription_contribution(&mut raw, "legacy");
         assert_eq!(proxy_names(&raw), vec!["stale-remote"]);
     }
 
-    /// `Proxy` that records each `dial_tcp` target and dials the real
-    /// destination — proves a subscription fetch transits the caller's
-    /// resolved hop instead of going direct (issue #625). Mirrors the
-    /// provider-side harness in `proxy_provider::tests`.
     struct PassthroughProxy {
         seen: Mutex<Vec<(String, u16)>>,
         health: meow_common::ProxyHealth,
@@ -1236,7 +1051,6 @@ mod tests {
         }
     }
 
-    /// Serves `body` once per connection on a loop, returning the URL.
     async fn spawn_payload_server(body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1257,8 +1071,6 @@ mod tests {
         format!("http://{addr}/sub.yaml")
     }
 
-    /// A subscription `proxy:` must carry the fetch through the resolved
-    /// hop — a regression to a direct fetch leaves `seen` empty.
     #[tokio::test]
     async fn fetch_subscription_through_download_proxy() {
         let body = "proxies:\n  - {name: n1, type: direct}\n";

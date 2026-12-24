@@ -80,8 +80,7 @@ rules: ["MATCH,Group"]
     assert_eq!(members.as_slice(), ["Static-T", "Provider-T"]);
 }
 
-// Some tests use #[tokio::test] because ShadowsocksAdapter plugin startup
-// internally requires a tokio runtime (tokio::process::Command).
+// ShadowsocksAdapter plugin startup requires a tokio runtime (`tokio::process::Command`).
 
 #[tokio::test]
 async fn test_minimal_config() {
@@ -92,9 +91,7 @@ mixed-port: 7890
     assert_eq!(config.listeners.mixed_port, Some(7890));
     assert!(config.listeners.socks_port.is_none());
     assert!(config.listeners.http_port.is_none());
-    // Default mode is Rule
     assert_eq!(config.general.mode.to_string(), "rule");
-    // Built-in proxies: DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS, PASS-RULE
     assert!(config.proxies.contains_key("DIRECT"));
     assert!(config.proxies.contains_key("REJECT"));
     assert!(config.proxies.contains_key("REJECT-DROP"));
@@ -170,12 +167,6 @@ proxy-groups:
     assert_eq!(fallback.current().as_deref(), Some("node-a"));
 }
 
-/// Issue #561: a group may not reuse the name of an existing registry
-/// entry. Before the duplicate-name check, this config built: `parent`
-/// captured the leaf `child`, then the group `child` replaced the
-/// registry entry — parent and registry disagreed about the name.
-/// Mirroring mihomo (`proxy group %s: the duplicate name`), the load now
-/// fails instead.
 #[tokio::test]
 async fn test_group_name_colliding_with_leaf_proxy_is_rejected() {
     let yaml = r#"
@@ -210,10 +201,6 @@ proxy-groups:
     );
 }
 
-/// Issue #561's minimal config: two `child` declarations, the later one
-/// unresolvable. Previously `parent` captured the first `child` while the
-/// lenient second pass replaced the registry entry with the last-built
-/// one — two different objects under one name.
 #[tokio::test]
 async fn test_duplicate_group_names_are_rejected() {
     let yaml = r#"
@@ -253,9 +240,6 @@ proxy-groups:
     );
 }
 
-/// The duplicate check is declaration-level: a later same-named block
-/// that could never build (unknown type) is still a duplicate, not a
-/// benign extra declaration.
 #[tokio::test]
 async fn test_duplicate_group_name_rejected_even_when_last_block_is_invalid() {
     let yaml = r#"
@@ -277,9 +261,6 @@ proxy-groups:
     );
 }
 
-/// The mirror ordering fails too: an unbuildable *first* declaration does
-/// not hide the duplicate — the check scans declarations, not
-/// successfully-built groups.
 #[tokio::test]
 async fn test_duplicate_group_name_rejected_even_when_first_block_is_invalid() {
     let yaml = r#"
@@ -301,11 +282,6 @@ proxy-groups:
     );
 }
 
-/// `proxies:` leaf duplicates keep the documented last-wins behavior —
-/// every leaf settles before any group captures members, so a same-named
-/// leaf cannot split the registry the way group duplicates did. This is a
-/// deliberate divergence from upstream, which hard-errors on leaf
-/// duplicates (`proxy %s is the duplicate name`).
 #[tokio::test]
 async fn test_duplicate_leaf_proxy_names_still_last_wins() {
     let yaml = r#"
@@ -334,9 +310,6 @@ rules:
     );
 }
 
-/// A group may not shadow a built-in either — every built-in is a
-/// registry entry, so a same-named group would split parents that
-/// captured the built-in from rules resolving the name.
 #[tokio::test]
 async fn test_group_name_colliding_with_builtin_is_rejected() {
     for name in [
@@ -366,8 +339,6 @@ proxy-groups:
         );
     }
 
-    // Registry keys are case-sensitive (byte-exact, like upstream's
-    // map[string]): a lowercase `direct` group is a distinct name.
     let yaml = r#"
 proxy-groups:
   - name: direct
@@ -379,12 +350,8 @@ proxy-groups:
         .expect("names are matched byte-exactly — 'direct' is not 'DIRECT'");
 }
 
-/// Issue #562: a declared group cycle must be rejected with its path —
-/// previously the lenient pass silently truncated the unresolvable edge
-/// and the result depended on declaration order.
 #[tokio::test]
 async fn test_group_cycle_is_rejected_both_declaration_orders() {
-    // The reported path starts at the first-declared cycle member.
     for (groups, want) in [
         (
             "  - {name: A, type: select, proxies: [B, DIRECT]}\n  - {name: B, type: select, proxies: [A]}",
@@ -408,7 +375,6 @@ async fn test_group_cycle_is_rejected_both_declaration_orders() {
     }
 }
 
-/// Self-reference is a degenerate cycle.
 #[tokio::test]
 async fn test_group_self_reference_is_rejected() {
     let yaml = r#"
@@ -426,8 +392,6 @@ proxy-groups:
     );
 }
 
-/// A cycle with no usable leaf members is still a declared cycle — the
-/// rejection is declaration-level, not "we happened to have a fallback".
 #[tokio::test]
 async fn test_group_cycle_without_leaf_members_is_rejected() {
     let yaml = r#"
@@ -445,9 +409,6 @@ proxy-groups:
     );
 }
 
-/// A diamond (A→B, A→C, B→D, C→D) is NOT a cycle — `Done` marks must not
-/// be misread as back-edges. And a tail feeding a cycle reports the
-/// cycle path, not the tail.
 #[tokio::test]
 async fn test_group_diamond_builds_and_tail_cycle_reports_cycle_only() {
     let yaml = r#"
@@ -474,7 +435,6 @@ proxy-groups:
         .await
         .err()
         .expect("a tail feeding a cycle must be rejected");
-    // The reported path is the cycle, excluding the `tail` prefix.
     assert!(
         err.to_string().contains("A -> B -> A"),
         "unexpected error: {err}"
@@ -485,10 +445,6 @@ proxy-groups:
     );
 }
 
-/// Edges only come from `proxies:` members naming a declared group —
-/// a member that names no declared group (missing leaf, leaf proxy,
-/// provider slot) never participates, so an acyclic forward reference
-/// with a missing leaf keeps the lenient #536 behavior.
 #[tokio::test]
 async fn test_acyclic_group_chain_with_missing_leaf_still_builds() {
     let yaml = r#"
@@ -506,7 +462,6 @@ proxy-groups:
     assert_eq!(outer.members().unwrap(), ["inner"]);
 }
 
-/// A deeper cycle (A→B→C→A) reports the full path through every hop.
 #[tokio::test]
 async fn test_group_three_node_cycle_reports_full_path() {
     let yaml = r#"
@@ -526,8 +481,6 @@ proxy-groups:
     );
 }
 
-/// A declared `GLOBAL` group is legal (it suppresses the auto-created
-/// one), but a `GLOBAL -> GLOBAL` member edge is still a declared cycle.
 #[tokio::test]
 async fn test_global_group_self_reference_is_rejected() {
     let yaml = r#"
@@ -545,10 +498,6 @@ proxy-groups:
     );
 }
 
-/// `strict: true` must not false-positive on legal `hosts:` keys: a
-/// trailing-dot spelling (`x.com.`, `x.com..`, `+.z.com.`) normalizes
-/// onto the same live trie slot as `x.com` — only genuinely dead keys
-/// (empty labels, refused bodies) are flagged.
 #[tokio::test]
 async fn test_strict_hosts_accepts_trailing_dot_keys() {
     let yaml = r#"
@@ -563,8 +512,6 @@ hosts:
         .expect("trailing-dot hosts keys are live keys — strict must not flag them");
 }
 
-/// The same strict run must still catch a key that is actually dead: an
-/// empty-label `hosts:` key builds a trie node no query can reach.
 #[tokio::test]
 async fn test_strict_hosts_rejects_empty_label_key() {
     let yaml = r#"
@@ -582,8 +529,6 @@ hosts:
     );
 }
 
-/// The check is unconditional — `strict: true` rejects the same cycle
-/// (the registry split it prevents is structural, not a parse defect).
 #[tokio::test]
 async fn test_group_cycle_is_rejected_under_strict() {
     let yaml = r#"
@@ -602,8 +547,6 @@ proxy-groups:
     );
 }
 
-/// The check is type-agnostic — a relay↔relay cycle is a declared cycle
-/// too (members still come from `proxies:`).
 #[tokio::test]
 async fn test_group_cycle_through_relay_type_is_rejected() {
     let yaml = r#"
@@ -621,9 +564,6 @@ proxy-groups:
     );
 }
 
-/// A `use:` member naming a declared group is NOT a membership edge —
-/// provider slots resolve leaf nodes only. If `use:` created edges this
-/// would read as A -> B -> A.
 #[tokio::test]
 async fn test_group_use_member_does_not_close_a_cycle() {
     let yaml = r#"
@@ -640,9 +580,6 @@ rules:
         .expect("use: resolves providers only — no group edge, no cycle");
 }
 
-/// A declared self-reference is rejected even when `exclude-filter`
-/// would have matched it — filters never apply to static `proxies:`
-/// members (upstream's DAG check reads the raw member names too).
 #[tokio::test]
 async fn test_group_self_reference_with_exclude_filter_is_rejected() {
     let yaml = r#"
@@ -660,9 +597,6 @@ proxy-groups:
     );
 }
 
-/// A missing member mixed into a cycle changes nothing — `ghost` names
-/// no declared group, so it is not an edge; the A↔B cycle is still
-/// reported.
 #[tokio::test]
 async fn test_group_cycle_with_missing_mixed_member_is_rejected() {
     let yaml = r#"
@@ -681,8 +615,6 @@ proxy-groups:
     );
 }
 
-/// An acyclic edge INTO a declared GLOBAL is fine — GLOBAL is a normal
-/// declared group when the user declares it; only cycles are rejected.
 #[tokio::test]
 async fn test_acyclic_edge_into_declared_global_builds() {
     let yaml = r#"
@@ -777,9 +709,6 @@ proxy-groups:
     );
 }
 
-/// mihomo's `hidden:` / `icon:` group keys reach every group type the
-/// parser builds; a group that sets neither is shown with no icon, and so
-/// is the auto-created `GLOBAL`.
 #[tokio::test]
 async fn test_proxy_group_hidden_and_icon() {
     let yaml = r#"
@@ -923,8 +852,6 @@ async fn test_general_config_table() {
             yaml: "",
             mode: "rule",
             log_level: "info",
-            // Default matches mihomo/Clash: IPv6 resolution is opt-in
-            // (`meow_config::effective_ipv6`).
             ipv6: false,
             allow_lan: false,
             bind_address: "127.0.0.1",
@@ -955,9 +882,6 @@ bind-address: "0.0.0.0"
         },
     ];
 
-    // Collect every mismatch instead of panicking on the first one, so both
-    // the defaults path and the override path always run and a failure names
-    // the case and the field.
     let mut failures: Vec<String> = Vec::new();
     for case in &cases {
         let config = load_config_from_str(case.yaml).await.unwrap();
@@ -1049,7 +973,6 @@ bind-address: "0.0.0.0"
 mixed-port: 7890
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // When allow-lan is false, bind_address is forced to 127.0.0.1
     assert_eq!(config.listeners.bind_address, "127.0.0.1");
 }
 
@@ -1079,7 +1002,6 @@ async fn test_api_config_none() {
 async fn test_dns_disabled_by_default() {
     let yaml = "";
     let config = load_config_from_str(yaml).await.unwrap();
-    // DNS listen addr should be None when DNS is not configured
     assert!(config.dns.listen_addr.is_none());
 }
 
@@ -1175,8 +1097,6 @@ listeners:
 
 #[tokio::test]
 async fn test_dns_config_fakeip_enabled() {
-    // `enhanced-mode: fake-ip` must be accepted, with the pool synthesising
-    // IPs from the configured CIDR.
     let yaml = r#"
 dns:
   enable: true
@@ -1191,7 +1111,6 @@ dns:
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
     assert_eq!(config.dns.resolver.mode().to_string(), "fake-ip");
-    // Skipper bypasses filtered domains: lookup returns no fake IP for them.
     let r = &config.dns.resolver;
     let v4 = r.lookup_ipv4("foo.test").await.unwrap();
     let foo_octets = match v4 {
@@ -1206,16 +1125,13 @@ dns:
     assert!(r.is_fake_ip(v4));
     let again = r.lookup_ipv4("foo.test").await.unwrap();
     assert_eq!(again, v4, "fake-IP must be stable per host");
-    // Reverse lookup recovers the hostname.
     assert_eq!(r.reverse_lookup(v4).as_deref(), Some("foo.test"));
-    // Flush wipes the pool.
     r.flush_fake_ip().unwrap();
     assert!(r.reverse_lookup(v4).is_none());
 }
 
 #[tokio::test]
 async fn test_dns_config_fakeip_default_range() {
-    // Omitting fake-ip-range should pick the upstream default 198.18.0.1/16.
     let yaml = r#"
 dns:
   enable: true
@@ -1258,10 +1174,6 @@ dns:
     );
 }
 
-/// `dns.prefer-h3` and `?h3=` need a QUIC-capable build. Without the feature
-/// the config is refused (ADR-0002 Class A) instead of silently serving plain
-/// HTTP/1.1 DoH; with it, `https://` entries carry the policy into the
-/// resolver's labels.
 #[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_requires_the_feature_and_applies() {
@@ -1308,8 +1220,6 @@ dns:
     }
 }
 
-/// A bare `?h3=true` entry is the same verdict as `prefer-h3`: no silent
-/// downgrade to HTTP/1.1 on a build without the feature.
 #[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_per_entry_h3_requires_the_feature() {
@@ -1330,10 +1240,6 @@ dns:
     }
 }
 
-/// The capability gate must read the *post-rewrite* policy map: with
-/// `prefer-h3` and DoH upstreams only under `nameserver-policy`, inspecting
-/// the raw strings misses the rewrite and a panic reaches client
-/// construction on a build without `dns-quic`.
 #[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_policy_only_is_gated() {
@@ -1361,9 +1267,6 @@ dns:
     }
 }
 
-/// A `?proxy=`-tagged QUIC upstream whose server is a hostname cannot work —
-/// QUIC must know the peer before the handshake, and a proxied hostname is
-/// resolved by the adapter. Refused at load rather than hanging.
 #[tokio::test]
 #[cfg(feature = "dns-quic")]
 async fn test_dns_proxied_quic_hostname_is_refused() {
@@ -1383,8 +1286,6 @@ dns:
     }
 }
 
-/// `quic://` nameservers parse only on a QUIC-capable build; the error names
-/// the feature rather than dropping the entry.
 #[tokio::test]
 async fn test_dns_quic_scheme_requires_the_feature() {
     let yaml = r#"
@@ -1412,7 +1313,6 @@ dns:
   listen: "0.0.0.0:5353"
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // When DNS is disabled, listen_addr should be None
     assert!(config.dns.listen_addr.is_none());
 }
 
@@ -1496,7 +1396,6 @@ proxies:
     mux:
       enabled: false
 "#;
-    // The canonical smux: key wins (warn) and the node stays usable.
     let config = load_config_from_str(yaml).await.unwrap();
     assert!(config.proxies.contains_key("trojan-double-mux"));
 }
@@ -1513,7 +1412,6 @@ proxies:
     smux:
       enabled: "true"
 "#;
-    // A string "true" must not be silently treated as disabled.
     let config = load_config_from_str(yaml).await.unwrap();
     assert_dead_placeholder(&config, "trojan-bad-mux", meow_common::AdapterType::Trojan);
 }
@@ -1537,9 +1435,6 @@ proxies:
     );
 }
 
-/// `strict: true` promotes the bad-`smux:` node defect to a document
-/// error — `check_mux_shape` gates it before the ECH pre-resolution
-/// opens sockets, so the load fails on the shape check itself.
 #[tokio::test]
 async fn test_proxy_parsing_strict_rejects_bad_mux_block() {
     for yaml in [
@@ -1783,7 +1678,6 @@ proxy-groups:
       - ss1
       - nonexistent-proxy
 "#;
-    // Should succeed even with missing proxy reference
     let config = load_config_from_str(yaml).await.unwrap();
     assert!(config.proxies.contains_key("Proxy"));
 }
@@ -1839,8 +1733,6 @@ rules:
 
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_plugin_missing_binary() {
-    // A non-existent plugin binary causes proxy construction to fail.
-    // Lenient loading binds the node dead instead of rejecting the document.
     let yaml = r#"
 proxies:
   - name: "ss-missing-plugin"
@@ -1855,7 +1747,6 @@ proxies:
       host: example.com
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // The placeholder is dead because the plugin binary doesn't exist.
     assert_dead_placeholder(
         &config,
         "ss-missing-plugin",
@@ -1865,8 +1756,6 @@ proxies:
 
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_plugin_opts_string() {
-    // Plugin opts can be passed as a pre-formatted string.
-    // Uses a non-existent plugin to verify config parsing succeeds.
     let yaml = r#"
 proxies:
   - name: "ss-plugin-str"
@@ -1879,8 +1768,6 @@ proxies:
     plugin-opts: "obfs=http;obfs-host=example.com"
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // The node stays bound dead because the plugin binary doesn't exist,
-    // but config parsing succeeds.
     assert_dead_placeholder(
         &config,
         "ss-plugin-str",
@@ -1891,13 +1778,6 @@ proxies:
 #[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
-    // Built-in simple-obfs (`plugin: obfs` / `plugin: simple-obfs`) needs no
-    // external binary, so a well-formed node must register live; a node whose
-    // obfs config cannot be resolved to a valid mode must stay bound dead
-    // (never silently falling back to the "external plugin" path).
-    //
-    // Each case supplies the `plugin:`/`plugin-opts:` tail (and, where it
-    // matters, the `server:` value) plus the expected liveness outcome.
     struct Case {
         label: &'static str,
         name: &'static str,
@@ -2009,12 +1889,6 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
 #[cfg(feature = "gost-plugin")]
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_gost_plugin() {
-    // `gost-plugin` is an in-process built-in (issue #533): a ws transport
-    // with upstream defaults host=bing.com / mux=true.  Well-formed nodes
-    // register live; a node whose `plugin-opts` is missing the required
-    // `mode: websocket` stays bound dead (never falls back to the external
-    // SIP003 path).  Nested `headers`/`ech-opts` maps must survive
-    // `plugin-opts` serialization.
     struct Case {
         label: &'static str,
         name: &'static str,
@@ -2023,8 +1897,7 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
     }
 
     let cases = [
-        // `mux: false` keeps every fixture valid under a `ss`-without-`mux`
-        // build, where the upstream `mux` default (`true`) is a parse error.
+        // `mux: false` keeps every fixture valid under `ss`-without-`mux` builds.
         Case {
             label: "yaml map, mode=websocket",
             name: "ss-gost-basic",
@@ -2104,9 +1977,6 @@ async fn test_invalid_yaml() {
 
 #[tokio::test]
 async fn test_file_rule_provider_end_to_end() {
-    // File rule-providers need a containment root for their `path:` (issue
-    // #429), so this goes through `load_config` with a real config file whose
-    // directory doubles as the provider root — the normal on-disk setup.
     let dir = tempfile::tempdir().unwrap();
     let list_path = dir.path().join("ads.yaml");
     std::fs::write(
@@ -2133,13 +2003,11 @@ rules:
     let config = meow_config::load_config(config_path.to_str().unwrap())
         .await
         .unwrap();
-    // RULE-SET rule + MATCH
     assert_eq!(config.rules.len(), 2);
     assert_eq!(config.rules[0].rule_type().to_string(), "RULE-SET");
     assert_eq!(config.rules[0].adapter(), "REJECT");
     assert_eq!(config.rules[0].payload(), "ads");
 
-    // Verify the RULE-SET rule actually matches via its backing set.
     use meow_common::{Metadata, RuleMatchHelper};
     let helper = RuleMatchHelper;
     let meta = Metadata {
@@ -2159,8 +2027,6 @@ rules:
 
 #[tokio::test]
 async fn test_missing_rule_provider_is_skipped() {
-    // Historical leniency remains available, but only when the operator
-    // explicitly opts out of strict rule admission (issue #1062).
     let yaml = r#"
 mixed-port: 7890
 strict: false
@@ -2169,7 +2035,6 @@ rules:
   - MATCH,DIRECT
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // Only the MATCH rule survives.
     assert_eq!(config.rules.len(), 1);
     assert_eq!(config.rules[0].rule_type().to_string(), "MATCH");
 }
@@ -2194,10 +2059,6 @@ rules:
     assert!(msg.contains("nonexistent"), "unexpected: {msg}");
 }
 
-// ─── SUB-RULE (M1.D-7) ─────────────────────────────────────────────
-
-/// C1 — undefined block → hard parse error (Class A per ADR-0002).
-/// upstream: upstream errors at runtime; we reject at parse.
 #[tokio::test]
 async fn sub_rule_undefined_block_hard_errors() {
     let yaml = r#"
@@ -2213,7 +2074,6 @@ rules:
     assert!(msg.contains("MISSING"), "unexpected: {msg}");
 }
 
-/// D1 — cycle (A → B → A) → hard parse error.
 #[tokio::test]
 async fn sub_rule_cycle_hard_errors() {
     let yaml = r#"
@@ -2234,7 +2094,6 @@ rules:
     assert!(msg.contains("cycle"), "unexpected: {msg}");
 }
 
-/// D2 — self-reference is a degenerate cycle.
 #[tokio::test]
 async fn sub_rule_self_reference_hard_errors() {
     let yaml = r#"
@@ -2253,7 +2112,6 @@ rules:
     assert!(msg.contains("cycle"), "unexpected: {msg}");
 }
 
-/// D5 — diamond (A → B, A → C, B → D, C → D) is NOT a cycle. Parse succeeds.
 #[tokio::test]
 async fn sub_rule_diamond_not_a_cycle() {
     let yaml = r#"
@@ -2278,7 +2136,6 @@ rules:
     assert_eq!(config.rules[1].rule_type().to_string(), "MATCH");
 }
 
-/// A1/L — block match returns inner rule's target.
 #[tokio::test]
 async fn sub_rule_block_match_returns_inner_target() {
     use meow_common::{Metadata, RuleMatchHelper};
@@ -2302,7 +2159,6 @@ rules:
     assert_eq!(target, Some("Stream"));
 }
 
-/// A2/L — block exhaustion returns None so outer loop continues.
 #[tokio::test]
 async fn sub_rule_block_exhaustion_falls_through() {
     use meow_common::{Metadata, RuleMatchHelper};
@@ -2322,18 +2178,15 @@ rules:
         dst_port: 443,
         ..Default::default()
     };
-    // SUB-RULE with non-matching inner returns None.
     assert!(config.rules[0]
         .match_and_resolve(&m, &helper, &|_: &str| true)
         .is_none());
-    // MATCH still wins.
     assert_eq!(
         config.rules[1].match_and_resolve(&m, &helper, &|_: &str| true),
         Some("DIRECT")
     );
 }
 
-/// F3 — forward reference from `rules:` to `sub-rules:` resolves.
 #[tokio::test]
 async fn sub_rules_section_parsed_before_rules_section() {
     let yaml = r#"
@@ -2350,7 +2203,6 @@ sub-rules:
     assert_eq!(config.rules[0].rule_type().to_string(), "SUB-RULE");
 }
 
-/// E1 — empty block is accepted (warn-only per spec Class B).
 #[tokio::test]
 async fn sub_rule_empty_block_accepted() {
     let yaml = r#"
@@ -2367,9 +2219,6 @@ rules:
 
 #[tokio::test]
 async fn test_expected_status_integer_accepted_end_to_end() {
-    // issue #390: `expected-status: 204` (unquoted integer, as documented)
-    // used to abort config load with "invalid type: integer `204`, expected
-    // a string" — in both proxy-groups and proxy-provider health-checks.
     let yaml = r#"
 proxies:
   - name: p1
@@ -2400,9 +2249,6 @@ proxy-providers:
 
 #[tokio::test]
 async fn test_shorthand_port_zero_means_disabled() {
-    // mihomo compat: `mixed-port: 0` (and the other shorthand port fields)
-    // means the inbound is disabled, not "bind an ephemeral port". Ephemeral
-    // ports are an explicit `listeners:`-entry opt-in.
     let yaml = r#"
 mixed-port: 0
 socks-port: 0
@@ -2411,12 +2257,6 @@ port: 0
     let config = load_config_from_str(yaml).await.unwrap();
     assert!(config.listeners.named.is_empty());
 }
-
-// ── ListenerSpec sni value tests ───────────────────────────────
-//
-// Verify that the per-listener `tproxy-sni` override and the global
-// `tproxy-sni` default are correctly folded into the `TProxy { sni }`
-// variant at config-build time.
 
 #[tokio::test]
 async fn test_tproxy_shorthand_uses_global_sni_default() {
@@ -2442,7 +2282,6 @@ tproxy-sni: true
         },
         "shorthand tproxy-port should inherit the global tproxy-sni default"
     );
-    // TProxy always hard-binds 127.0.0.1
     assert_eq!(tproxy.listen, "127.0.0.1");
 }
 
@@ -2501,12 +2340,6 @@ listeners:
         "per-listener tproxy-sni: true must override the global false default"
     );
 }
-
-// ── Issue #563: per-listener `firewall` on tproxy ────────────────
-//
-// `firewall: false` delegates nftables/pf rule management to an external
-// system. The shorthand `tproxy-port` always keeps the managed default;
-// only an explicit `listeners:` entry can opt out.
 
 #[tokio::test]
 async fn test_tproxy_firewall_defaults_true() {
@@ -2570,8 +2403,6 @@ listeners:
     }
 }
 
-/// `tproxy-port` shorthand cannot opt out — external management is an
-/// explicit `listeners:`-only feature.
 #[tokio::test]
 async fn test_tproxy_shorthand_keeps_managed_firewall() {
     let yaml = "tproxy-port: 7893\n";
@@ -2595,8 +2426,6 @@ async fn test_tproxy_shorthand_keeps_managed_firewall() {
     );
 }
 
-/// A persisted spec written before the `firewall` field existed must
-/// deserialize with the managed default, not `false`.
 #[test]
 fn test_tproxy_spec_deserialization_defaults_firewall_true() {
     let spec: ListenerSpec = serde_saphyr::from_str("!tproxy\nsni: true\n").unwrap();
@@ -2613,9 +2442,6 @@ fn test_tproxy_spec_deserialization_defaults_firewall_true() {
     );
 }
 
-/// A spec carrying the new `udp`/`udp_timeout` fields round-trips through
-/// serde with the values intact — the kebab-case config key (`udp-timeout`)
-/// and the snake_case spec field (`udp_timeout`) are different documents.
 #[test]
 fn test_tproxy_spec_deserialization_round_trips_udp() {
     let spec: ListenerSpec = serde_saphyr::from_str(
@@ -2635,11 +2461,6 @@ fn test_tproxy_spec_deserialization_round_trips_udp() {
     );
 }
 
-/// `firewall:` on a non-tproxy listener is inert — parsed with a warning
-/// rather than silently changing that listener's behaviour. The warning is
-/// captured via a scoped subscriber; the config build is driven on a
-/// current-thread runtime inside `with_default` so the thread-local
-/// dispatch is in effect when the warn fires.
 #[test]
 fn test_firewall_on_non_tproxy_listener_warns() {
     let yaml = r#"
@@ -2696,10 +2517,6 @@ listeners:
     assert_eq!(mixed.spec, ListenerSpec::Mixed);
 }
 
-/// Issue #563: `firewall:` is a `listeners:`-entry key — there is no top-level
-/// equivalent. A stray top-level `firewall: false` must warn rather than
-/// silently keep the managed firewall, and it must not disable the
-/// `tproxy-port` shorthand's managed mode.
 #[test]
 fn test_top_level_firewall_warns_and_is_ignored() {
     let yaml = r#"
@@ -2744,7 +2561,6 @@ tproxy-port: 7893
         "expected a top-level `firewall:` warning, got: {logs}"
     );
 
-    // The shorthand listener stays managed (firewall: true).
     let tproxy = config
         .listeners
         .named
@@ -2762,10 +2578,6 @@ tproxy-port: 7893
     }
 }
 
-/// Issue #564 review: misplaced UDP/tproxy-sni keys warn rather than being
-/// silently ignored — top-level `udp:`/`udp-timeout:`, `udp:` on a
-/// non-tproxy/non-ss listener, `udp-timeout:` on ss, and `tproxy-sni:` on a
-/// non-tproxy entry.
 #[test]
 fn test_misplaced_udp_and_sni_keys_warn() {
     let yaml = r#"
@@ -2828,14 +2640,6 @@ listeners:
     }
 }
 
-// ── Issue #564: opt-in `udp`/`udp-timeout` on tproxy ─────────────
-//
-// `udp: true` adds the Linux UDP TPROXY path on the same port. It requires
-// `firewall: false` (meow's managed rules are host TCP REDIRECT only and
-// cannot promise LAN UDP TPROXY policy routing), is IPv4-only in this
-// release, and defaults off — an omitted `udp` creates no socket, needs no
-// extra privileges, and changes nothing about the TCP path.
-
 #[tokio::test]
 async fn test_tproxy_udp_opt_in() {
     let yaml = r#"
@@ -2884,10 +2688,6 @@ listeners:
     assert_eq!(udp_timeout, 120);
 }
 
-/// `udp: true` without `firewall: false` is a hard error — the managed
-/// firewall only installs host TCP REDIRECT rules and cannot express UDP
-/// TPROXY policy routing, so silently degrading to TCP-only is not an
-/// option.
 #[tokio::test]
 async fn test_tproxy_udp_requires_external_firewall() {
     for firewall_line in ["", "    firewall: true\n"] {
@@ -2929,9 +2729,6 @@ listeners:
     assert!(err.to_string().contains("udp-timeout"), "got: {err}");
 }
 
-/// `udp-timeout: 0` is rejected on a TCP-only tproxy listener too — the
-/// field parse validates positivity before the `udp`/`type` checks, so an
-/// invalid value can never silently ride along inert.
 #[tokio::test]
 async fn test_tproxy_udp_timeout_zero_rejected_without_udp() {
     let yaml = r#"
@@ -2948,10 +2745,6 @@ listeners:
     assert!(err.to_string().contains("udp-timeout"), "got: {err}");
 }
 
-/// UDP TPROXY follows the family expressed by `listen`: a specific
-/// unscoped IPv6 address binds IPv6-only, while `::` asks the listener
-/// for the dual-stack pair. The parser keeps the normalized address as
-/// before — socket fan-out is a listener data-plane concern.
 #[tokio::test]
 async fn test_tproxy_udp_accepts_unscoped_ipv6_listen() {
     for (listen, port_line, want_listen) in [
@@ -2984,9 +2777,6 @@ listeners:
     }
 }
 
-/// The v1 UDP data plane carries no scope zone and uses one socket per
-/// real family: IPv4-mapped, scoped, and link-local listen spellings are
-/// explicit configuration errors rather than silent partial support.
 #[tokio::test]
 async fn test_tproxy_udp_rejects_unsupported_ipv6_listen_shapes() {
     for (listen, needle) in [
@@ -3019,8 +2809,6 @@ listeners:
     }
 }
 
-/// Without `udp: true`, an IPv6 bind is ordinary TCP listener input —
-/// the UDP-only shape rejections must not leak into the TCP contract.
 #[tokio::test]
 async fn test_tproxy_ipv6_listen_without_udp_is_legal() {
     for listen in ["[::1]:5332", "[::1%0]:5332"] {
@@ -3041,8 +2829,6 @@ listeners:
     }
 }
 
-/// `firewall: false` alone (no `udp`) stays legal — it is the #563
-/// external-management contract, orthogonal to the UDP opt-in.
 #[tokio::test]
 async fn test_tproxy_external_firewall_without_udp_is_legal() {
     let yaml = r#"
@@ -3059,8 +2845,6 @@ listeners:
     assert!(!firewall && !udp);
 }
 
-/// `udp-timeout` on a tproxy listener without `udp: true` is inert —
-/// parsed with a warning rather than silently stored.
 #[test]
 fn test_tproxy_udp_timeout_without_udp_warns() {
     let yaml = r#"
@@ -3117,8 +2901,6 @@ listeners:
     assert!(!udp && udp_timeout == 30);
 }
 
-/// `udp:` on a non-tproxy/non-shadowsocks listener is inert — parsed with
-/// a warning, never silently changing that listener's behaviour.
 #[test]
 fn test_udp_on_mixed_listener_warns() {
     let yaml = r#"
@@ -3177,8 +2959,6 @@ listeners:
     assert_eq!(mixed.spec, ListenerSpec::Mixed);
 }
 
-/// The shadowsocks listener keeps its own `udp` semantics (default true)
-/// untouched by the tproxy reuse of the same raw key.
 #[tokio::test]
 async fn test_shadowsocks_udp_semantics_unchanged() {
     for (udp_line, expected) in [("", true), ("    udp: false\n", false)] {
@@ -3231,8 +3011,6 @@ listeners:
 
 #[tokio::test]
 async fn test_tproxy_named_listener_default_listen_is_loopback() {
-    // Without an explicit `listen:`, a tproxy named listener should default
-    // to 127.0.0.1 (matching the shorthand behaviour), not the global bind.
     let yaml = r#"
 bind-address: 0.0.0.0
 listeners:
@@ -3291,9 +3069,6 @@ listeners:
     assert_eq!(s.spec, ListenerSpec::Socks5);
 }
 
-/// mihomo spells the named SOCKS inbound `type: socks`; meow-rs accepts
-/// both spellings (any case) and resolves them to the same `Socks5` spec —
-/// `socks5` stays the canonical runtime name.
 #[tokio::test]
 async fn test_socks_listener_spelling_alias() {
     for spelling in ["socks", "socks5", "SOCKS", "Socks5", "SoCkS"] {
@@ -3322,7 +3097,6 @@ listeners:
         assert_eq!(nl.max_connections, 42);
     }
 
-    // Same aliasing on the `port:`-field path, explicit ephemeral `0`.
     for spelling in ["socks", "socks5"] {
         let yaml = format!(
             r#"
@@ -3339,8 +3113,6 @@ listeners:
     }
 }
 
-/// The `socks` spelling occupies the same port space as the `socks-port`
-/// shorthand — a collision still trips the duplicate-port check.
 #[tokio::test]
 async fn test_socks_alias_collides_with_socks_port() {
     let yaml = r#"
@@ -3362,8 +3134,6 @@ listeners:
 
 #[tokio::test]
 async fn test_listener_type_name() {
-    // type_name() is the canonical string used by the API (`GET /listeners`)
-    // and startup logs. Verify it matches the upstream mihomo `type:` value.
     assert_eq!(ListenerSpec::Mixed.type_name(), "mixed");
     assert_eq!(ListenerSpec::Http.type_name(), "http");
     assert_eq!(ListenerSpec::Socks5.type_name(), "socks5");
@@ -3409,8 +3179,6 @@ listeners:
     );
 }
 
-// ── shadowsocks listener config parsing ────────────────────────────────────
-
 use meow_config::{ObfsMode, SsListenerConfig};
 
 fn ss_listener_yaml(body: &str) -> String {
@@ -3432,7 +3200,6 @@ listeners:
 
 #[tokio::test]
 async fn test_ss_listener_valid_defaults() {
-    // cipher + password required; udp defaults to true (upstream parity).
     let yaml = ss_listener_yaml("    cipher: aes-256-gcm\n    password: secret\n");
     let config = load_config_from_str(&yaml).await.unwrap();
     let nl = &config.listeners.named[0];
@@ -3443,7 +3210,6 @@ async fn test_ss_listener_valid_defaults() {
     assert_eq!(ss.password, "secret");
     assert!(ss.udp, "udp should default to true");
     assert!(ss.simple_obfs.is_none());
-    // Debug must redact plaintext password.
     let dbg = format!("{ss:?}");
     assert!(
         !dbg.contains("secret"),
@@ -3454,7 +3220,6 @@ async fn test_ss_listener_valid_defaults() {
 
 #[tokio::test]
 async fn test_ss_listener_ss_alias() {
-    // `type: ss` is the short alias for `shadowsocks`.
     let yaml = ss_listener_yaml("    cipher: aes-256-gcm\n    password: secret\n")
         .replace("shadowsocks", "ss");
     let config = load_config_from_str(&yaml).await.unwrap();
@@ -3533,8 +3298,6 @@ async fn test_ss_listener_obfs_disabled_when_enable_false() {
 
 #[tokio::test]
 async fn test_ss_listener_unsupported_suboption_warns_not_errors() {
-    // ADR-0002: unsupported upstream sub-options (shadow-tls, res-tls, …)
-    // must warn and be ignored, not hard-error, so mihomo configs still boot.
     let yaml = ss_listener_yaml(
         "    cipher: aes-256-gcm\n    password: secret\n    shadow-tls:\n      version: v3\n",
     );
@@ -3555,9 +3318,6 @@ async fn test_ss_listener_udp_explicit_false() {
     assert!(!ss.udp);
 }
 
-/// `geox-url:` is mihomo's top-level flat alias for `geodata.url.*` — serde
-/// must accept the kebab-case key and merge it per key under any explicit
-/// `geodata.url.*` value.
 #[tokio::test]
 async fn test_geox_url_top_level_alias() {
     let yaml = r#"
@@ -3572,8 +3332,6 @@ geox-url:
     assert_eq!(config.geodata.geosite_url, "https://cdn.test/geosite.dat");
 }
 
-/// Per-key precedence: an explicit `geodata.url.mmdb` beats `geox-url.mmdb`
-/// while unset keys still fall through to the alias.
 #[tokio::test]
 async fn test_geox_url_loses_to_geodata_url_per_key() {
     let yaml = r#"
@@ -3592,20 +3350,14 @@ geox-url:
     assert_eq!(config.geodata.geosite_url, "https://alias.test/geosite.dat");
 }
 
-/// mihomo's flat `geo-auto-update` / `geo-update-interval` alias onto the
-/// resolved geodata schedule — the same `parse_geodata` boundary the
-/// startup spawn gate consumes.
 #[tokio::test]
 async fn test_geo_flat_keys_alias_schedule() {
-    // Flat-only: no `geodata:` block required.
     let config = load_config_from_str("geo-auto-update: true\ngeo-update-interval: 6\n")
         .await
         .unwrap();
     assert!(config.geodata.auto_update);
     assert_eq!(config.geodata.auto_update_interval, 6);
 
-    // An explicit nested value beats the flat alias per field — including
-    // an explicit `false`.
     let config = load_config_from_str(
         "geo-auto-update: true\ngeo-update-interval: 1\n\
          geodata:\n  auto-update: false\n",
@@ -3618,7 +3370,6 @@ async fn test_geo_flat_keys_alias_schedule() {
         "nested block without an interval must not shadow the flat one"
     );
 
-    // The flat interval validates even when auto-update is off.
     let err = load_config_from_str("geo-update-interval: 0\n")
         .await
         .err()
@@ -3629,8 +3380,6 @@ async fn test_geo_flat_keys_alias_schedule() {
     );
 }
 
-/// The unsupported selectors are compatibility inputs, not errors —
-/// including under `strict: true`, where they stay warn-only.
 #[tokio::test]
 async fn test_geo_selectors_warn_only_even_under_strict() {
     for strict in ["", "strict: true\n"] {
@@ -3642,11 +3391,6 @@ async fn test_geo_selectors_warn_only_even_under_strict() {
     }
 }
 
-// ─── find-process-mode (issue #974) ────────────────────────────────────
-
-/// Omitted resolves to upstream's `strict` default; every spelling —
-/// case-insensitive — parses to its mode, and serialization is the
-/// canonical lowercase.
 #[tokio::test]
 async fn test_find_process_mode_parses_and_defaults() {
     use meow_common::ProcessLookupMode;
@@ -3667,7 +3411,6 @@ async fn test_find_process_mode_parses_and_defaults() {
             "spelling {spelling:?}"
         );
         assert_eq!(config.raw.find_process_mode, Some(mode));
-        // The raw document serializes the canonical lowercase.
         let v = serde_json::to_value(&config.raw).unwrap();
         assert_eq!(
             v["find-process-mode"].as_str().unwrap(),
@@ -3677,9 +3420,6 @@ async fn test_find_process_mode_parses_and_defaults() {
     }
 }
 
-/// An unknown spelling fails at the raw boundary — even in lenient mode
-/// there is no warn-and-continue path for this key (upstream's
-/// `ParseFindProcessMode` error propagates the same way).
 #[tokio::test]
 async fn test_find_process_mode_rejects_unknown_spelling() {
     let err = load_config_from_str("find-process-mode: sometimes\n")
@@ -3692,10 +3432,6 @@ async fn test_find_process_mode_rejects_unknown_spelling() {
     );
 }
 
-// ─── tcp-keepalive* / tcp-idle-timeout (zombie-connection bound) ───────────
-
-/// Keys absent: the defaults resolve — keepalive on at 300 s/30 s/5 probes,
-/// relay idle bound disabled (None; pre-894 behaviour preserved).
 #[tokio::test]
 async fn test_tcp_keepalive_defaults() {
     let config = load_config_from_str("mixed-port: 7890\n").await.unwrap();
@@ -3707,7 +3443,6 @@ async fn test_tcp_keepalive_defaults() {
     assert_eq!(config.general.tcp_idle_timeout, None);
 }
 
-/// Explicit values round-trip into the resolved structs.
 #[tokio::test]
 async fn test_tcp_keepalive_explicit_values() {
     let yaml = r#"
@@ -3729,16 +3464,12 @@ tcp-idle-timeout: 1800
     );
 }
 
-/// `tcp-idle-timeout: 0` is the documented off-switch: resolves to `None`.
 #[tokio::test]
 async fn test_tcp_idle_timeout_zero_disables() {
     let config = load_config_from_str("tcp-idle-timeout: 0\n").await.unwrap();
     assert_eq!(config.general.tcp_idle_timeout, None);
 }
 
-/// `tcp-keepalive: false` resolves `enabled: false` (the config-level kill
-/// switch); parameter keys set alongside it take the warn path but still
-/// resolve to the configured values.
 #[tokio::test]
 async fn test_tcp_keepalive_false_resolves_disabled() {
     let yaml = r#"
@@ -3751,8 +3482,6 @@ tcp-keepalive-idle: 120
     assert_eq!(ka.idle, std::time::Duration::from_secs(120));
 }
 
-/// Validation matrix: zero/overflow seconds and out-of-range probe counts
-/// are hard config errors.
 #[tokio::test]
 async fn test_tcp_keepalive_validation_rejects_bad_values() {
     for (yaml, needle) in [
@@ -3768,8 +3497,6 @@ async fn test_tcp_keepalive_validation_rejects_bad_values() {
             "tcp-keepalive-interval: 18446744073709551615\n",
             "tcp-keepalive-interval",
         ),
-        // One past the setsockopt (EINVAL) ceiling must be a config
-        // error, not a silent runtime fallback to OS-default timing.
         ("tcp-keepalive-idle: 32768\n", "tcp-keepalive-idle"),
         ("tcp-keepalive-interval: 32768\n", "tcp-keepalive-interval"),
         (
@@ -3788,8 +3515,6 @@ async fn test_tcp_keepalive_validation_rejects_bad_values() {
     }
 }
 
-/// Boundary accepts: the inclusive ends of each range and the exact
-/// `Instant + Duration` ceiling all resolve.
 #[tokio::test]
 async fn test_tcp_keepalive_boundaries_accept() {
     let yaml = r#"
@@ -3816,9 +3541,6 @@ tcp-idle-timeout: 1
         ))
     );
 
-    // `tcp-keepalive-idle`/`-interval` top out at the setsockopt
-    // (EINVAL) ceiling, not the timer ceiling — Linux rejects
-    // TCP_KEEPIDLE/TCP_KEEPINTVL above 32767.
     let yaml = format!(
         "tcp-keepalive-idle: {0}\ntcp-keepalive-interval: {0}\n",
         meow_common::tcp_opts::MAX_TCP_KEEPALIVE_SECS
@@ -3834,9 +3556,6 @@ tcp-idle-timeout: 1
     );
 }
 
-/// `tcp-keepalive: false` silences *valid* parameter keys with a warn —
-/// but an invalid value is still a hard error even while disabled (dead
-/// config is tolerated, defective config is not).
 #[tokio::test]
 async fn test_tcp_keepalive_disabled_still_rejects_invalid() {
     for line in [
@@ -3858,9 +3577,6 @@ async fn test_tcp_keepalive_disabled_still_rejects_invalid() {
     }
 }
 
-/// Upstream mihomo's `keep-alive-*` keys tune the OUTBOUND side here
-/// (`tcp-keepalive*` keeps the inbound side) — typed fields resolving
-/// into the `OutboundTcpKeepalive` snapshot, never silently dropped.
 #[tokio::test]
 async fn test_upstream_keepalive_keys_resolve_outbound() {
     let yaml = r#"
@@ -3869,9 +3585,6 @@ keep-alive-interval: 30
 disable-keep-alive: false
 mixed-port: 7890
 "#;
-    // The keys must be captured as typed fields — a misnamed serde field
-    // would leave `keep-alive-idle` silently ignored while the load
-    // assertions below still pass.
     let raw = meow_config::parse_raw_yaml(yaml).unwrap();
     assert_eq!(raw.keep_alive_idle, Some(15));
     assert_eq!(raw.keep_alive_interval, Some(30));
@@ -3884,7 +3597,6 @@ mixed-port: 7890
     assert_eq!(outbound.probes, 9);
 
     let config = load_config_from_str(yaml).await.unwrap();
-    // The independent inbound posture is untouched by outbound knobs.
     let ka = config.listeners.tcp_keepalive;
     assert!(ka.enabled);
     assert_eq!(ka.idle, std::time::Duration::from_secs(300));
@@ -3892,8 +3604,6 @@ mixed-port: 7890
     assert_eq!(ka.probes, 5);
 }
 
-/// Omitted and explicit-0 keepalive timings resolve to the 15 s upstream
-/// default; `disable-keep-alive` defaults to enabled policy.
 #[test]
 fn test_outbound_keepalive_defaults() {
     let raw = meow_config::parse_raw_yaml("mixed-port: 7890\n").unwrap();
@@ -3905,8 +3615,6 @@ fn test_outbound_keepalive_defaults() {
     assert_eq!(ka, meow_common::OutboundTcpKeepalive::default());
 }
 
-/// Timing bounds hold at 0–32767 s even while disabled; a negative value
-/// fails the typed field's serde before resolution.
 #[test]
 fn test_outbound_keepalive_bounds() {
     let err = meow_config::parse_raw_yaml("keep-alive-idle: 32768\n")
@@ -3920,8 +3628,6 @@ fn test_outbound_keepalive_bounds() {
         "a negative interval must fail the typed field's serde"
     );
 
-    // Disabled keeps the timing bounds — a disabled-but-invalid knob is
-    // still rejected rather than committed.
     let err = meow_config::parse_raw_yaml("disable-keep-alive: true\nkeep-alive-idle: 40000\n")
         .ok()
         .and_then(|raw| meow_config::resolve_outbound_tcp_keepalive(&raw).err())
@@ -3933,8 +3639,6 @@ fn test_outbound_keepalive_bounds() {
     assert!(!ka.enabled);
 }
 
-/// `redir-port` is mihomo's REDIRECT inbound — meow's tproxy
-/// TCP path, no managed rules, bound per allow-lan / bind-address.
 #[tokio::test]
 async fn test_redir_port_is_mihomo_redirect() {
     let yaml = "redir-port: 7892\nallow-lan: true\nbind-address: '*'\n";
@@ -3959,8 +3663,6 @@ async fn test_redir_port_is_mihomo_redirect() {
     assert_eq!(redir.port, 7892);
 }
 
-/// mihomo's `type: tproxy` is real TPROXY: `listeners:` takes
-/// `transparent`, which needs `firewall: false`.
 #[tokio::test]
 async fn test_listener_transparent_tproxy() {
     let yaml = "listeners:\n  - name: tp\n    type: tproxy\n    port: 7893\n    listen: 0.0.0.0\n    firewall: false\n    udp: true\n    transparent: true\n";
@@ -4017,20 +3719,10 @@ rules:
     assert!(!rule.match_metadata(&metadata("api1234.example"), &meow_common::RuleMatchHelper));
 }
 
-// ── Unknown-key warnings (issue #974) ───────────────────────────────────
-//
-// Class B per ADR-0002: keys no schema models warn by name — never an
-// error, so a verbatim mihomo config keeps loading. `TU-4` (top-level
-// `firewall`) is covered by `test_top_level_firewall_warns_and_is_ignored`
-// above: that key is typed on `RawConfig` and keeps its bespoke warn.
 mod unknown_key_warns {
     use meow_config::{load_config_from_str, parse_raw_yaml, rebuild_from_raw};
     use std::sync::{Arc, Mutex};
 
-    /// WARN-sink + scoped-subscriber harness: the config build runs inside
-    /// `with_default` on a current-thread runtime so the thread-local
-    /// dispatch is in effect when warns fire (same pattern as the listener
-    /// misuse tests above).
     #[derive(Clone)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -4073,9 +3765,6 @@ mod unknown_key_warns {
         })
     }
 
-    /// TU-1/TU-2/TU-3: unsupported keys name the feature and cite the
-    /// tracking issue where one exists; a bare typo aggregates under
-    /// "unknown keys".
     #[test]
     fn unknown_top_level_keys_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4094,8 +3783,6 @@ tcp-idl-timeout: 5
         );
     }
 
-    /// Issue #974: both new top-level keys are typed now — they must
-    /// produce no unknown/unsupported warning at all.
     #[test]
     fn global_client_fingerprint_and_global_ua_do_not_warn_as_unknown() {
         let (_config, logs) = load_and_capture_warns(
@@ -4110,11 +3797,6 @@ global-ua: my-client/1.0
         );
     }
 
-    /// An unsupported `global-client-fingerprint` name warns once per
-    /// rebuild pass (Class B) and still loads — nodes inheriting it would
-    /// otherwise send a silently unshaped hello. `rebuild_from_raw` runs
-    /// exactly one pass (startup's two-pass DNS build legitimately warns
-    /// twice).
     #[test]
     fn unsupported_global_client_fingerprint_warns_once() {
         let raw = meow_config::parse_raw_yaml("global-client-fingerprint: bogus-fp\n").unwrap();
@@ -4125,13 +3807,6 @@ global-ua: my-client/1.0
         assert_eq!(hits, 1, "one warn per rebuild pass, got: {logs}");
     }
 
-    /// `global-ua` with header-injection bytes is a Class A rejection —
-    /// the build fails rather than emit a second request line. NUL and
-    /// other control bytes cannot be spelled inside a YAML scalar, so
-    /// they drive the rebuild's validation gate directly. Edge-position
-    /// bytes (`"evil\r\n"`) are the smuggling case: trimming first would
-    /// strip them before the check, so the validator must inspect the
-    /// untrimmed string.
     #[test]
     fn global_ua_rejects_crlf_and_control_bytes() {
         for bad in [
@@ -4158,7 +3833,6 @@ global-ua: my-client/1.0
                 "the error must name the key, got: {err}"
             );
         }
-        // The same gate fires through the YAML/document path.
         let raw = meow_config::parse_raw_yaml("global-ua: \"a\\x0ab\"\n").unwrap();
         assert!(
             rebuild_from_raw(&raw).is_err(),
@@ -4166,10 +3840,6 @@ global-ua: my-client/1.0
         );
     }
 
-    /// Misplaced keys name the surface that honors them — `firewall` under
-    /// `dns:` is not a typed field there, so the extra-capture classify
-    /// fires (the top-level `firewall` key is typed and warned by its own
-    /// bespoke check instead).
     #[test]
     fn misplaced_keys_name_their_surface() {
         let (_config, logs) = load_and_capture_warns(
@@ -4194,8 +3864,6 @@ proxy-groups:
         assert!(logs.contains("proxies: entry"), "got: {logs}");
     }
 
-    /// TP-1/TP-2: per-node keys outside the ss inventory warn — registered
-    /// unsupported keys with their reason, open-ended `brutal-*` too.
     #[test]
     fn unknown_ss_node_keys_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4221,7 +3889,6 @@ proxies:
         );
     }
 
-    /// TP-3: a misspelling of a real key gets the spelling hint.
     #[test]
     fn trojan_near_miss_hint() {
         let (_config, logs) = load_and_capture_warns(
@@ -4243,7 +3910,6 @@ proxies:
         );
     }
 
-    /// TP-4: `smux`/`mux` are both accepted — neither warns.
     #[test]
     fn mux_smux_aliases_do_not_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4277,8 +3943,6 @@ proxies:
         assert!(!logs.contains("unknown keys"), "got: {logs}");
     }
 
-    /// TPG-1/TPG-2: group-level keys outside the group schema — a near-miss
-    /// spelling plus a plain unknown.
     #[test]
     fn proxy_group_unknown_keys_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4307,7 +3971,6 @@ proxy-groups:
         );
     }
 
-    /// TL-1: a key no listener schema models warns on `type: mixed`.
     #[test]
     fn listener_unknown_key_warns() {
         let (_config, logs) = load_and_capture_warns(
@@ -4325,7 +3988,6 @@ listeners:
         );
     }
 
-    /// TL-2: WG peer extras keep their bespoke per-peer warn.
     #[test]
     fn wg_peer_unknown_key_warns() {
         let (_config, logs) = load_and_capture_warns(
@@ -4348,7 +4010,6 @@ listeners:
         );
     }
 
-    /// TD-1/TT-1/TS-1/TG-1/TGX-1: one unknown key per section.
     #[test]
     fn section_unknown_keys_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4376,9 +4037,6 @@ geox-url:
         }
     }
 
-    /// The flat `geo-*` selectors are typed compat inputs: they warn on
-    /// their effective value with the winning key's path — never under
-    /// the generic unknown-key line.
     #[test]
     fn flat_geo_selectors_warn_by_effective_path() {
         let (_config, logs) = load_and_capture_warns(
@@ -4410,9 +4068,6 @@ geosite-matcher: mph
         }
     }
 
-    /// An explicit nested selector wins the merge, so the nested path is
-    /// the one the warning names — and `geodata-mode: false` (the
-    /// MMDB-compatible value) does not warn at all.
     #[test]
     fn geo_selector_warns_follow_the_winning_spelling() {
         let (_config, logs) = load_and_capture_warns(
@@ -4425,7 +4080,6 @@ geodata:
   geosite-matcher: succinct
 "#,
         );
-        // Nested true wins over flat false → the nested path warns.
         assert!(
             logs.contains("geodata.geodata-mode: `true` selects mihomo's geoip.dat backend"),
             "got: {logs}"
@@ -4434,12 +4088,10 @@ geodata:
             !logs.contains("geodata-mode: `false`"),
             "flat false never warns: {logs}"
         );
-        // Flat loader has no nested rival → the flat path warns.
         assert!(
             logs.contains("geodata-loader: value \"standard\" selects a DAT loader"),
             "got: {logs}"
         );
-        // Nested matcher wins over flat.
         assert!(
             logs.contains("geodata.geosite-matcher: value \"succinct\" selects a geosite matcher"),
             "got: {logs}"
@@ -4450,9 +4102,6 @@ geodata:
         );
     }
 
-    /// A legacy non-boolean nested `geodata-mode` and the nested-only
-    /// `geoip-matcher` warn without failing — the selectors never become
-    /// errors even under `strict: true`.
     #[test]
     fn geo_legacy_selector_values_warn_not_fail() {
         let (config, logs) = load_and_capture_warns(
@@ -4474,8 +4123,6 @@ geodata:
         drop(config);
     }
 
-    /// `nameserver-policy` keys are domain patterns, not config keys —
-    /// they must never warn.
     #[test]
     fn nameserver_policy_patterns_do_not_warn() {
         let (_config, logs) = load_and_capture_warns(
@@ -4493,8 +4140,6 @@ dns:
         );
     }
 
-    /// TR-1: provider-definition keys outside the schema warn with the
-    /// provider named; the provider need not load for the def-level warn.
     #[test]
     fn proxy_provider_unknown_key_warns() {
         let (_config, logs) = load_and_capture_warns(
@@ -4512,11 +4157,6 @@ proxy-providers:
         );
     }
 
-    /// TR-2 + TV-3: a loaded `file:` provider — override keys other than
-    /// `dialer-proxy` warn (pre-existing bespoke warn), and provider
-    /// payload nodes warn with provider context. `path:` providers resolve
-    /// inside the provider cache dir, so this goes through `build_config`
-    /// with a tempdir rather than the `None`-cache `load_config_from_str`.
     #[test]
     fn provider_override_and_node_unknown_keys_warn() {
         let dir = tempfile::tempdir().unwrap();
@@ -4549,8 +4189,6 @@ proxy-providers:
         );
     }
 
-    /// #1034: `network`/`ws-opts` are known Trojan keys; unknown ws-opts
-    /// subkeys stay warn-only and name their exact field path.
     #[cfg(feature = "trojan")]
     #[test]
     fn trojan_ws_keys_and_unknown_subkey_warns() {
@@ -4584,8 +4222,6 @@ rules:
         );
     }
 
-    /// TV-2: a rebuild (the `PUT`/`PATCH /configs` path) re-emits — warns
-    /// are not one-shot startup noise.
     #[test]
     fn unknown_keys_reemit_on_rebuild() {
         let raw = parse_raw_yaml("rebuild-bogus-key: 1\n").unwrap();
@@ -4601,7 +4237,6 @@ rules:
         );
     }
 
-    /// TC-1: unrecognized keys aggregate sorted into one line per context.
     #[test]
     fn unknown_keys_aggregate_sorted_into_one_line() {
         let (_config, logs) = load_and_capture_warns(
@@ -4621,8 +4256,6 @@ kappa: 5
         );
     }
 
-    /// TC-2: the same unknown key on three nodes warns three times, each
-    /// carrying its node's name.
     #[test]
     fn same_unknown_key_warns_per_proxy() {
         let (_config, logs) = load_and_capture_warns(
@@ -4658,8 +4291,6 @@ proxies:
         }
     }
 
-    /// `strict: true` promotes *defects* to errors — unknown keys are not
-    /// defects; the warns stay warns and the config still loads.
     #[test]
     fn strict_mode_keeps_unknown_keys_warn_only() {
         let (config, logs) = load_and_capture_warns(
@@ -4675,11 +4306,6 @@ strict-bogus-key: 1
         drop(config);
     }
 
-    /// TI-1: serialized `RawConfig::default()` exposes exactly the typed
-    /// fields (the `extra` flatten contributes nothing when empty). The
-    /// exact list, not a count — a `skip_serializing_if`-gated addition
-    /// would evade a bare `len()` check, as would one name for another.
-    /// (Still not airtight: a field that never serializes leaves no mark.)
     #[test]
     fn raw_config_field_inventory_is_pinned() {
         let empty = serde_json::to_value(meow_config::raw::RawConfig::default()).unwrap();
@@ -4846,8 +4472,6 @@ strict-bogus-key: 1
         );
     }
 
-    /// Unknown keys never block a load — a config carrying several of them
-    /// still builds its proxies.
     #[test]
     fn config_with_unknown_keys_still_loads() {
         let (config, _logs) = load_and_capture_warns(
@@ -4869,11 +4493,6 @@ proxies:
         );
     }
 
-    /// Review F1 regression: an unknown key whose *value* nests a map with
-    /// non-string scalar keys must still load — serde's flatten buffer
-    /// hands typed keys (`123` as `u64`) to the extra map, which used to
-    /// fail the whole parse. The nested keys stringify for the
-    /// warn + save round-trip; the outer key warns as before.
     #[test]
     fn unknown_key_with_nonstring_nested_keys_loads() {
         let (config, logs) = load_and_capture_warns(
@@ -4890,10 +4509,6 @@ proxies:
         );
     }
 
-    /// Same F1 regression through the production ingest path —
-    /// `parse_raw_yaml`'s `yaml_tree` deserializer types nested keys the
-    /// same way, so the boundary must hold there too. A null key keeps
-    /// erroring (the `String` map key rejected it before).
     #[test]
     fn parse_raw_yaml_unknown_key_nonstring_nested_keys() {
         let raw = meow_config::parse_raw_yaml("mode: rule\nx-tpl: &h {123: 1.1.1.1, true: x}\n")
@@ -4909,20 +4524,13 @@ proxies:
     }
 }
 
-/// `resolve_profile` — `profile.store-fake-ip` outranks
-/// `dns.store-fake-ip`, which outranks the `false` default; plus
-/// upstream's `store-selected: true` default and the typed-shape
-/// contract (`profile:` must be a mapping, flags booleans when
-/// non-null) — issue #974.
 #[test]
 fn test_resolve_profile_matrix() {
-    // Omitted everything → upstream defaults.
     let raw = meow_config::parse_raw_yaml("mode: rule\n").unwrap();
     let p = meow_config::resolve_profile(&raw);
     assert!(p.store_selected);
     assert!(!p.store_fake_ip);
 
-    // Explicit profile values win over dns and defaults.
     let raw = meow_config::parse_raw_yaml(
         "profile:\n  store-selected: false\n  store-fake-ip: true\ndns:\n  store-fake-ip: false\n",
     )
@@ -4931,9 +4539,6 @@ fn test_resolve_profile_matrix() {
     assert!(!p.store_selected);
     assert!(p.store_fake_ip, "profile.store-fake-ip outranks dns'");
 
-    // The alias carries over when profile omits the key — including an
-    // explicit `store-fake-ip: false` in dns (false is a value, not a
-    // fallthrough).
     let raw = meow_config::parse_raw_yaml(
         "profile:\n  store-selected: true\ndns:\n  store-fake-ip: true\n",
     )
@@ -4942,8 +4547,6 @@ fn test_resolve_profile_matrix() {
     let raw = meow_config::parse_raw_yaml("dns:\n  store-fake-ip: false\n").unwrap();
     assert!(!meow_config::resolve_profile(&raw).store_fake_ip);
 
-    // `null` falls through to the next source; a `null` profile section
-    // resolves like an absent one.
     let raw =
         meow_config::parse_raw_yaml("profile:\n  store-fake-ip: ~\ndns:\n  store-fake-ip: true\n")
             .unwrap();
@@ -4955,8 +4558,6 @@ fn test_resolve_profile_matrix() {
     let p = meow_config::resolve_profile(&raw);
     assert!(p.store_selected && !p.store_fake_ip);
 
-    // Typed shape: non-bool flags and a non-mapping section are hard
-    // failures, not warn-and-ignore.
     for doc in [
         "profile: {store-selected: 5}\n",
         "profile: {store-fake-ip: yes-but-no}\n",
@@ -4968,8 +4569,6 @@ fn test_resolve_profile_matrix() {
         );
     }
 
-    // Unmodeled children survive into `extra` for the scoped warning —
-    // `selected`/`tracing` must NOT be silently accepted as config.
     let raw = meow_config::parse_raw_yaml(
         "profile:\n  store-selected: false\n  selected: {G: X}\n  tracing: true\n",
     )
@@ -4979,9 +4578,6 @@ fn test_resolve_profile_matrix() {
     assert!(profile.extra.contains_key("tracing"));
 }
 
-/// `resolve_ntp` — upstream defaults, the disabled-section range
-/// checks, server-shape rules, and `write-to-system` compatibility
-/// (issue #974).
 mod ntp_resolution {
 
     fn resolve(yaml: &str) -> Result<meow_config::NtpConfig, anyhow::Error> {
@@ -5014,9 +4610,6 @@ mod ntp_resolution {
         assert_eq!(c.server, "pool.ntp.org");
         assert_eq!(c.port, 1123);
         assert_eq!(c.interval_minutes, 60);
-        // `dialer-proxy: DIRECT` normalizes to the absent spelling — both
-        // resolve to the direct dial path, so the two spellings must
-        // compare equal or reconcile would restart an unchanged worker.
         assert_eq!(c.dialer_proxy, None);
         assert_eq!(
             c,
@@ -5027,8 +4620,6 @@ mod ntp_resolution {
 
     #[test]
     fn dialer_proxy_matches_names_verbatim() {
-        // No trimming: `' DIRECT '` is not the DIRECT built-in — enabled,
-        // it must fail the named-target gate like any undeclared name.
         let raw = meow_config::parse_raw_yaml("ntp:\n  enable: true\n  dialer-proxy: ' DIRECT '\n")
             .unwrap();
         let c = meow_config::resolve_ntp(&raw).unwrap();
@@ -5075,15 +4666,10 @@ mod ntp_resolution {
 
     #[test]
     fn write_to_system_resolves_but_stays_out_of_the_config() {
-        // The raw field parses; the resolved config has no such knob.
         let c = resolve("ntp:\n  enable: true\n  write-to-system: true\n").unwrap();
         assert!(c.enable);
     }
 
-    /// An enabled `dialer-proxy` must name a transport: the
-    /// REJECT/REJECT-DROP/PASS/PASS-RULE built-ins sit in the proxy map
-    /// but are match-engine signals, so admission denies them by name.
-    /// DIRECT/COMPATIBLE dial direct and GLOBAL is a group — all valid.
     #[test]
     fn dialer_proxy_rejects_non_transport_builtins() {
         for name in ["REJECT", "REJECT-DROP", "PASS", "PASS-RULE"] {
@@ -5107,12 +4693,10 @@ mod ntp_resolution {
             meow_config::rebuild_from_raw(&raw)
                 .unwrap_or_else(|e| panic!("{name} must pass admission: {e}"));
         }
-        // A disabled section's dialer-proxy never reaches the gate.
         let raw =
             meow_config::parse_raw_yaml("ntp:\n  enable: false\n  dialer-proxy: REJECT\n").unwrap();
         meow_config::rebuild_from_raw(&raw)
             .expect("a disabled ntp section must not gate its dialer name");
-        // An undeclared name still fails the map check.
         let raw =
             meow_config::parse_raw_yaml("ntp:\n  enable: true\n  dialer-proxy: ghost\n").unwrap();
         let e = meow_config::rebuild_from_raw(&raw)
@@ -5124,11 +4708,6 @@ mod ntp_resolution {
         );
     }
 
-    /// `check_ntp_dialer_target_declared` — the forced verbatim-commit
-    /// fallback must prove the name can enter the built map: a declared
-    /// node/group whose `type:` the build dispatch cannot construct is
-    /// dropped by the lenient build, so name-only presence is not enough
-    /// (Codex review: same-name unbuildable node bypass).
     #[test]
     fn declared_dialer_target_requires_a_buildable_type() {
         let check = |yaml: &str| {
@@ -5136,16 +4715,12 @@ mod ntp_resolution {
             let ntp = meow_config::resolve_ntp(&raw).unwrap();
             meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         };
-        // A declared node with a known `type:` passes.
         assert!(
             check("ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: socks5\n    server: s\n    port: 1\n").is_ok()
         );
-        // A declared group with a known `type:` passes.
         assert!(
             check("ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    proxies: [DIRECT]\n").is_ok()
         );
-        // A same-name node with an unknown `type:` would be dropped by
-        // the lenient build — the raw declaration must not count.
         let e = check(
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: not-a-protocol\n    server: s\n    port: 1\n",
         )
@@ -5154,55 +4729,39 @@ mod ntp_resolution {
             e.to_string().contains("no such top-level proxy or group"),
             "unexpected error: {e}"
         );
-        // A node with no `type:` at all is dropped for the same reason.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    server: s\n    port: 1\n"
         )
         .is_err());
-        // A known `type:` with missing required fields fails the real
-        // parse the check runs — the lenient build drops the node
-        // (socks5 is not placeholder-eligible), so the name never lands.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: socks5\n"
         )
         .is_err());
-        // Same hole on the group lane: an unknown group `type:` fails.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: not-a-group\n    proxies: [DIRECT]\n"
         )
         .is_err());
-        // A group whose only member is undeliverable drops too.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    proxies: [ghost]\n"
         )
         .is_err());
-        // A relay below its two-member floor drops.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: relay\n    proxies: [DIRECT]\n"
         )
         .is_err());
-        // A group whose only member source is an UNBUILDABLE provider
-        // drops too — `materialize_proxy_providers` warn-drops a def the
-        // constructor refuses, so declared `use:` membership cannot count
-        // it (Codex review: provider-only target floor).
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    use: [p]\nproxy-providers:\n  p:\n    type: http\n"
         )
         .is_err());
-        // Same for a `file` provider when no cache dir exists to contain
-        // its path — the constructor refuses it in that posture.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    use: [p]\nproxy-providers:\n  p:\n    type: file\n    path: subs.yaml\n"
         )
         .is_err());
-        // And for an unknown provider `type:`.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    use: [p]\nproxy-providers:\n  p:\n    type: carrier-pigeon\n"
         )
         .is_err());
 
-        // A buildable provider DOES land its `use:` slot — the same gate
-        // the build applies, run against a real cache dir.
         let cache_dir = tempfile::tempdir().unwrap();
         let check_dir = |yaml: &str| {
             let raw = meow_config::parse_raw_yaml(yaml).unwrap();
@@ -5216,32 +4775,20 @@ mod ntp_resolution {
             .is_ok(),
             "a contained file provider must satisfy the provider-only target"
         );
-        // The same def with an escaping path is dropped by containment —
-        // the group no longer lands even though `use:` still names it.
         assert!(check_dir(
             "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    use: [p]\nproxy-providers:\n  p:\n    type: file\n    path: ../outside.yaml\n"
         )
         .is_err());
-        // `include-all-providers` wires the same buildable set.
         assert!(
             check_dir(
                 "ntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    include-all-providers: true\nproxy-providers:\n  p:\n    type: file\n    path: subs.yaml\n"
             )
             .is_ok()
         );
-        // A member that names a later group resolves once that group
-        // lands — the fixpoint mirrors the build's multi-pass settle.
         assert!(check(
             "ntp:\n  enable: true\n  dialer-proxy: g1\nproxy-groups:\n  - name: g1\n    type: select\n    proxies: [g2]\n  - name: g2\n    type: select\n    proxies: [DIRECT]\n"
         )
         .is_ok());
-        // But a group that only lands *late in the build's final pass*
-        // must not rescue an EARLIER group's dependency on it: the real
-        // settle never revisits, so `a` drops while `b` still lands
-        // (Codex review: the plain fixpoint revisited `a` and admitted
-        // it, letting a forced PUT commit a `dialer-proxy` the next boot
-        // fails to find). `c` is unbuildable, so `b`'s [DIRECT, c] keeps
-        // only DIRECT.
         let e = check(
             "ntp:\n  enable: true\n  dialer-proxy: a\nproxy-groups:\n  - name: a\n    type: select\n    proxies: [b]\n  - name: b\n    type: select\n    proxies: [DIRECT, c]\n  - name: c\n    type: not-a-group\n    proxies: [DIRECT]\n",
         )
@@ -5250,7 +4797,6 @@ mod ntp_resolution {
             e.to_string().contains("no such top-level proxy or group"),
             "unexpected error: {e}"
         );
-        // The built map agrees: `b` lands, `a` and `c` do not.
         let raw = meow_config::parse_raw_yaml(
             "proxy-groups:\n  - name: a\n    type: select\n    proxies: [b]\n  - name: b\n    type: select\n    proxies: [DIRECT, c]\n  - name: c\n    type: not-a-group\n    proxies: [DIRECT]\n",
         )
@@ -5259,21 +4805,13 @@ mod ntp_resolution {
         assert!(rebuilt.proxies.contains_key("b"), "b must land");
         assert!(!rebuilt.proxies.contains_key("a"), "a must drop");
         assert!(!rebuilt.proxies.contains_key("c"), "c must drop");
-        // A compiled-out spelling keeps an unavailable placeholder in
-        // the built map, but the placeholder carries no transport — it
-        // cannot serve as the NTP dialer target.
         let tt = check(
             "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: trusttunnel\n    server: s\n    port: 1\n    username: u\n    password: p\n",
         );
         assert_eq!(tt.is_ok(), cfg!(feature = "trusttunnel"));
-        // DIRECT remains the always-valid spelling.
         assert!(check("ntp:\n  enable: true\n  dialer-proxy: DIRECT\n").is_ok());
     }
 
-    /// `GLOBAL` is normally the auto-created selector, but a static leaf
-    /// can occupy that name first. The declared-side mirror must judge the
-    /// leaf binding before falling back to the auto-group rule: a dead
-    /// placeholder is not a dialer, while a live leaf binding is.
     #[test]
     fn ntp_declared_global_static_leaf_binding_decides() {
         let check = |yaml: &str| {
@@ -5303,18 +4841,10 @@ mod ntp_resolution {
         );
     }
 
-    /// The built-map side of the same gate: `proxies.contains_key` alone
-    /// cannot tell an `UnavailableAdapter` placeholder — bound by the
-    /// lenient build for a node it cannot construct — from a live leaf,
-    /// yet every dial on it fails (Codex review). A group naming the
-    /// placeholder beside a usable member stays valid: groups route
-    /// around dead members the same way they route around down nodes.
     #[test]
     fn ntp_dialer_target_rejects_placeholder_leaves_not_groups() {
         let node = "proxies:\n  - name: front\n    type: trusttunnel\n    server: s\n    port: 1\n    username: u\n    password: p\n";
 
-        // `front` parses to a dead placeholder when trusttunnel is
-        // compiled out of this build; with the feature it is a live leaf.
         let raw = meow_config::parse_raw_yaml(&format!(
             "ntp:\n  enable: true\n  dialer-proxy: front\n{node}"
         ))
@@ -5330,9 +4860,6 @@ mod ntp_resolution {
             );
         }
 
-        // The same placeholder as a group MEMBER never disqualifies the
-        // group — `placeholder_names` holds leaf bindings only, and the
-        // group dials its live sibling.
         let raw = meow_config::parse_raw_yaml(&format!(
             "ntp:\n  enable: true\n  dialer-proxy: g\n{node}\nproxy-groups:\n  - name: g\n    type: select\n    proxies: [DIRECT, front]\n"
         ))
@@ -5341,11 +4868,6 @@ mod ntp_resolution {
             .expect("a group with a usable member must pass the gate");
     }
 
-    /// `use:` names are inert when `include-all`/`include-all-providers`
-    /// supplies the provider slots — the real parser never iterates them
-    /// in that posture, so an unknown name cannot fail even `strict`
-    /// (Codex review: the fallback validator rejected them). The forced
-    /// declared-side check must mirror that precedence.
     #[test]
     fn declared_group_use_ignored_when_include_all_supplies_slots() {
         let cache_dir = tempfile::tempdir().unwrap();
@@ -5365,20 +4887,12 @@ mod ntp_resolution {
                 "{flag} must make the unknown `use:` name inert under strict"
             );
         }
-        // Without include-all the same unknown name still fails strict.
         assert!(check(&format!(
             "strict: true\nntp:\n  enable: true\n  dialer-proxy: g\nproxy-groups:\n  - name: g\n    type: select\n    use: [ghost]\n{providers}"
         ))
         .is_err());
     }
 
-    /// The forced declared-side check runs each named block's real
-    /// constructor for a verdict only — an `ss` node's external SIP003
-    /// plugin must never spawn a local subprocess for it (Codex review).
-    /// A plugin binary that does not exist makes the spawn observable:
-    /// reaching `Plugin::start` fails the parse and warn-drops the node,
-    /// where suppressing it yields the constructor's verdict modulo
-    /// process existence — the same answer `-t` gives.
     #[cfg(feature = "ss")]
     #[test]
     fn declared_dialer_target_never_spawns_external_plugins() {
@@ -5391,11 +4905,6 @@ mod ntp_resolution {
             .expect("the verdict-only parse must not spawn the plugin binary");
     }
 
-    /// Local shape/range gates precede the first candidate network work
-    /// (issue #974): `ech-opts.enable` with no `config:` and no query
-    /// source is a deterministic strict defect that never dials, yet an
-    /// out-of-range `ntp.interval` must still be the reported failure —
-    /// ECH pre-resolution may not open a socket before it.
     #[tokio::test]
     async fn build_config_local_gates_precede_ech_preresolve() {
         let raw = meow_config::parse_raw_yaml(
@@ -5412,8 +4921,6 @@ mod ntp_resolution {
         );
     }
 }
-
-// ─── issue #974: extended external-controller surface ──────────────────
 
 mod api_listener_config {
     use super::*;
@@ -5444,8 +4951,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn extended_controller_keys_weak_decode_scalars() {
-        // mihomo's Go decoder coerces scalars into string fields — `5`
-        // becomes `"5"` and never errors at parse (it fails at bind).
         for key in [
             "external-controller-tls",
             "external-controller-unix",
@@ -5462,10 +4967,6 @@ external-controller-pipe: '\\.\pipe\meow'
             };
             assert_eq!(got.as_deref(), Some("5"), "{key}");
         }
-        // YAML 1.2's core schema resolves only `true`/`false` as booleans:
-        // a legacy `yes` spelling reaches the weak decoder as a plain
-        // string and passes through verbatim — unquoted or quoted makes
-        // no difference (issue #974).
         for spelling in [
             "external-controller-tls: yes\n",
             "external-controller-tls: 'yes'\n",
@@ -5503,9 +5004,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn tls_one_sided_pair_is_shape_only_at_build() {
-        // Upstream `-t` accepts a one-sided pair — every identity
-        // failure defers to endpoint bind, so the values are kept and
-        // bind_tls fails just that endpoint at startup (issue #974).
         for yaml in [
             "external-controller-tls: '127.0.0.1:9443'\ntls:\n  certificate: x\n",
             "external-controller-tls: '127.0.0.1:9443'\ntls:\n  private-key: x\n",
@@ -5526,9 +5024,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn extended_endpoints_alone_count_as_servable() {
-        // Startup must not treat `external-controller` as the only real
-        // endpoint — TLS-only (every platform) and unix-only (unix
-        // platforms) configs keep the API up (issue #974).
         let config = load_config_from_str("external-controller-tls: '127.0.0.1:9443'\n")
             .await
             .unwrap();
@@ -5540,21 +5035,16 @@ external-controller-pipe: '\\.\pipe\meow'
                 .unwrap();
             assert!(config.api.has_servable_endpoint());
         }
-        // The pipe endpoint serves nowhere but Windows — on Darwin/Linux
-        // a pipe-only config is not servable, on Windows it is.
         let config = load_config_from_str("external-controller-pipe: '\\\\.\\pipe\\meow'\n")
             .await
             .unwrap();
         assert_eq!(config.api.has_servable_endpoint(), cfg!(windows));
-        // And nothing at all → nothing servable.
         let config = load_config_from_str("").await.unwrap();
         assert!(!config.api.has_servable_endpoint());
     }
 
     #[tokio::test]
     async fn tls_pem_file_paths_do_not_read_at_build() {
-        // `-t` parity at build: file-path PEMs resolve at endpoint bind —
-        // a nonexistent path must not be read here.
         let yaml = "external-controller-tls: '127.0.0.1:9443'\ntls:\n  certificate: /nonexistent/cert.pem\n  private-key: /nonexistent/key.pem\n";
         let config = load_config_from_str(yaml)
             .await
@@ -5567,8 +5057,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn tls_keys_without_listener_warn_but_parse() {
-        // `tls:` cert/key without `external-controller-tls` are inert:
-        // parse keeps them and startup just never binds TLS.
         let yaml = "tls:\n  certificate: x\n  private-key: y\n";
         let config = load_config_from_str(yaml).await.unwrap();
         assert_eq!(config.api.tls_certificate.as_deref(), Some("x"));
@@ -5598,8 +5086,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn top_level_certificate_private_key_are_not_tls() {
-        // Never TLS aliases — they parse as unknown/misplaced top-level
-        // keys and must not feed the TLS identity.
         let yaml = "external-controller-tls: '127.0.0.1:9443'\ncertificate: x\nprivate-key: y\n";
         let config = load_config_from_str(yaml).await.unwrap();
         assert!(config.api.tls_certificate.is_none());
@@ -5608,10 +5094,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn cors_absent_and_present_resolve_identically() {
-        // Under a configured secret the map's presence does not select
-        // middleware — absent, `{}` and `null`-only maps all resolve to
-        // the configured path's `["*"]`/`true` defaults; upstream's
-        // permissive AllowAll fires only on `secret: ""` (issue #974).
         for yaml in [
             "mode: rule\n",
             "external-controller-cors: {}\n",
@@ -5622,7 +5104,6 @@ external-controller-pipe: '\\.\pipe\meow'
             assert!(config.api.cors.allow_private_network, "{yaml}");
         }
 
-        // Partial maps merge by key.
         let config = load_config_from_str(
             "external-controller-cors:\n  allow-origins: ['https://a.example']\n  allow-private-network: false\n",
         )
@@ -5631,7 +5112,6 @@ external-controller-pipe: '\\.\pipe\meow'
         assert_eq!(config.api.cors.allow_origins, vec!["https://a.example"]);
         assert!(!config.api.cors.allow_private_network);
 
-        // Explicit empty list stays empty — the allow-all edge upstream.
         let config = load_config_from_str("external-controller-cors:\n  allow-origins: []\n")
             .await
             .unwrap();
@@ -5683,10 +5163,6 @@ external-controller-pipe: '\\.\pipe\meow'
 
     #[tokio::test]
     async fn tls_bad_inline_pem_is_shape_only_at_build() {
-        // Inline PEM material is *content*, not shape — upstream accepts
-        // a bogus pair at `-t` and fails the endpoint at bind (issue
-        // #974), so build keeps the values untouched and never parses
-        // the PEM.
         let yaml = "external-controller-tls: '127.0.0.1:9443'\ntls:\n  certificate: '-----BEGIN CERTIFICATE-----\\nbogus\\n-----END CERTIFICATE-----'\n  private-key: '-----BEGIN PRIVATE KEY-----\\nbogus\\n-----END PRIVATE KEY-----'\n";
         let config = load_config_from_str(yaml)
             .await
@@ -5830,11 +5306,6 @@ async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() 
     }
 }
 
-/// A name that can never bind (empty or all-whitespace) is skipped before
-/// parsing — so it must not contribute a `dialer-proxy` edge either. If the
-/// edge collector judged bindability differently, the dangling target of an
-/// edge owned by a node that never exists would reject the whole lenient
-/// build (codex r1: edge collection / leaf insertion disagreement).
 #[tokio::test]
 async fn unbindable_leaf_name_contributes_no_dialer_edge() {
     let yaml = r#"
@@ -5854,12 +5325,6 @@ rules:
     assert!(!config.proxies.contains_key("   "));
 }
 
-/// The mirror half of the same determination: the only static leaf has a
-/// whitespace-only name, so the real build skips it, `include-all-proxies`
-/// expands empty and the group never lands — the next startup's built-map
-/// NTP gate fails. The declared-side mirror used by the forced verbatim
-/// commit must agree, or it commits a document startup rejects (codex r1:
-/// NTP prediction counted the unbindable leaf into the group).
 #[test]
 fn ntp_declared_check_ignores_unbindable_leaf_names() {
     let yaml = "ntp:\n  enable: true\n  dialer-proxy: G\nproxies:\n  - name: \"  \"\n    type: direct\nproxy-groups:\n  - name: G\n    type: select\n    include-all-proxies: true\n";
@@ -5867,14 +5332,10 @@ fn ntp_declared_check_ignores_unbindable_leaf_names() {
     let ntp = meow_config::resolve_ntp(&raw).unwrap();
     meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
         .expect_err("the mirror must not count a leaf the build never binds");
-    // The real build agrees: the leaf never binds, the group never lands,
-    // and the built-map NTP gate then rejects the whole document — exactly
-    // the startup failure the forced verbatim commit must not persist.
     assert!(
         meow_config::rebuild_from_raw(&raw).is_err(),
         "the built-map NTP gate must reject the same document"
     );
-    // Control: the same document with a bindable leaf name passes the mirror.
     let yaml = yaml.replace("name: \"  \"", "name: leaf");
     let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
     let ntp = meow_config::resolve_ntp(&raw).unwrap();
@@ -5882,24 +5343,12 @@ fn ntp_declared_check_ignores_unbindable_leaf_names() {
         .expect("a bindable leaf feeding include-all-proxies must land the group");
 }
 
-/// Credential material must never reach the placeholder's dial-error text —
-/// it is repeated in dial logs on every failed connection. Covers the codex
-/// r1 matrix: SS AEAD-2022 key material (whose base64 decode error carries
-/// byte/offset details — a single-byte leak), iPSK lists, credential-bearing
-/// mappings misfiled under `smux`, and UUIDs. The scan hunts full values,
-/// 4-byte fragments of them, and the base64 artifact words (`symbol` /
-/// `offset`) through which single bytes leak in decimal form.
 #[cfg(feature = "ss")]
 mod placeholder_credential_hygiene {
-    /// Every secret the fixtures carry. Deliberately realistic-looking so a
-    /// leak reads as a credential in a log pipeline.
     const SS_KEY: &str = "q8uVZ3kcmE9xT2pwNzR1Qa!!";
-    // iPSK carries an invalid base64 byte (`!`); uPSK is a valid 16-byte key
-    // so decoding reaches the iPSK half of the EIH list.
     const IPSK: &str = "c2VjcmV0LWlwc2t!";
     const UPSK: &str = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
-    // No english words or field names inside the secrets: the 4-byte fragment
-    // scan must never coincide with legitimate error text.
+    // Secrets avoid English words/field names so 4-byte fragment scans cannot false-positive.
     const SMUX_PASSWORD: &str = "pwX7q9Zm2vK4wQ";
     const SMUX_KEY: &str = "kR3t8Bw5yN1pLz";
     const VLESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -5923,8 +5372,6 @@ mod placeholder_credential_hygiene {
                 !text.contains(secret),
                 "the error leaks the full secret {secret:?}: {text}"
             );
-            // Partial echoes leak too: hunt every 4-byte fragment — a
-            // base64 key spilling in chunks is as recoverable as the whole.
             if secret.len() > 4 {
                 for window in secret.as_bytes().windows(4) {
                     let fragment = std::str::from_utf8(window).unwrap();
@@ -5935,10 +5382,6 @@ mod placeholder_credential_hygiene {
                 }
             }
         }
-        // The base64 decode error renders a single key byte in decimal plus
-        // its offset ("Invalid symbol 33, offset 22.") — no alphabetic
-        // fragment scan can see it, but those artifact words never appear in
-        // a sanitized message.
         for artifact in ["symbol", "offset", "Invalid input length"] {
             assert!(
                 !text.contains(artifact),
@@ -5996,8 +5439,6 @@ mod placeholder_credential_hygiene {
         }
     }
 
-    /// The strict-mode and `-t` surfaces consume the same diagnostic — the
-    /// config error must be just as clean there.
     #[tokio::test]
     async fn strict_errors_never_carry_credentials() {
         let strict = format!("strict: true\n{}", yaml());
@@ -6010,10 +5451,6 @@ mod placeholder_credential_hygiene {
     }
 }
 
-/// SIP003 string-form `plugin-opts` carries key material as one opaque
-/// scalar. The loader must never reinterpret a missing PEM marker as a
-/// displayable filesystem path, and redaction must understand the string's
-/// `private-key=` token as well (codex r2).
 #[cfg(feature = "gost-plugin")]
 mod sip003_plugin_credential_hygiene {
     const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
@@ -6118,9 +5555,6 @@ mod sip003_plugin_credential_hygiene {
         }
     }
 
-    /// The invalid-path parse failure is the static placeholder's reason:
-    /// the lenient build warning must keep the field name and failure, but
-    /// never the query string that made the WebSocket path credential-bearing.
     #[test]
     fn lenient_warning_never_carries_path_query_credential() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6161,12 +5595,6 @@ mod sip003_plugin_credential_hygiene {
     }
 }
 
-/// A string-form `header=` opt missing the `Key:Value` separator — e.g. a
-/// Bearer credential pasted where a header pair belongs — is warn-dropped
-/// by the v2ray-plugin parser while the node still constructs, so the
-/// post-failure redaction never runs: the warning itself is the only
-/// surface and must log the shape, never the value (codex r3 — the GOST
-/// branch already does).
 #[cfg(feature = "ss-v2ray-plugin")]
 mod sip003_v2ray_header_hygiene {
     const CREDENTIAL: &str = "Bearer pk7A9f2Qm8Zx4Lw1Vc6N3y";
@@ -6238,10 +5666,6 @@ mod sip003_v2ray_header_hygiene {
     }
 }
 
-/// The failure class must come from the stage that actually rejects the
-/// node: shared dialer fields parse before the type dispatch, so a
-/// compiled-out protocol carrying an invalid `routing-mark` is an invalid
-/// configuration, not a build-capability gap.
 #[cfg(not(feature = "trusttunnel"))]
 #[tokio::test]
 async fn shared_field_failure_outranks_compiled_out_type_in_placeholder_class() {
@@ -6259,9 +5683,6 @@ async fn shared_field_failure_outranks_compiled_out_type_in_placeholder_class() 
     assert!(!err.contains("unavailable in this build"), "{err}");
 }
 
-/// Redaction is a credential backstop, not a plaintext rewrite of ordinary
-/// parser vocabulary: a low-value password that happens to spell `cipher`
-/// must not destroy the `unknown cipher` diagnostic.
 #[cfg(feature = "ss")]
 #[tokio::test]
 async fn redaction_preserves_cipher_diagnostic_vocabulary() {
@@ -6274,16 +5695,7 @@ async fn redaction_preserves_cipher_diagnostic_vocabulary() {
     assert!(!err.contains("unknown <redacted>"), "{err}");
 }
 
-/// With `SKIP_SAFE_PATH_CHECK=1` the path-containment exemption downgrades to
-/// a loud warning — and for TLS-material callers that warning is the one
-/// surface ahead of every sanitized read error: a `private-key` missing its
-/// PEM marker, misread as an out-of-root path, must not be echoed through it
-/// (codex r3). The variable is process-global, so the scenario runs in a
-/// child process; the parent scans the child's real stderr for the leak.
-/// This exercises the VLESS material-check entry
-/// (`validate_vless_security_identity` — the same resolution `PUT /configs`
-/// runs); the AnyTLS listener entry is covered end-to-end in meow-app's
-/// offline tests.
+// Runs in a child process because `SKIP_SAFE_PATH_CHECK` is process-global.
 #[test]
 fn skip_safe_path_warning_never_echoes_tls_material() {
     const CHILD: &str = "MEOW_TLS_MATERIAL_SKIP_CHILD";
@@ -6296,9 +5708,7 @@ fn skip_safe_path_warning_never_echoes_tls_material() {
             .init();
         let security = meow_config::VlessSecurity::StandardTls {
             certificate: "missing-cert.pem".to_string(),
-            // The traversal prefix carries the credential-shaped input
-            // outside every safe root on any platform, so the exemption
-            // warning is the only way it can surface.
+            // Traversal prefix forces the exemption warning path on any platform.
             private_key: format!("../../../../../../{KEY}"),
             alpn: vec![],
         };
@@ -6342,7 +5752,6 @@ fn skip_safe_path_warning_never_echoes_tls_material() {
     }
 }
 
-// ── Trojan WebSocket transport config contract (issue #1034) ─────────────
 #[cfg(feature = "trojan")]
 mod trojan_ws_config {
     use super::assert_dead_placeholder;
@@ -6455,18 +5864,12 @@ mod trojan_ws_config {
     #[tokio::test]
     async fn valid_ws_edge_forms_load() {
         for body in [
-            // `ed` in a query VALUE is not the deferred v2ray URL shorthand.
             "      path: /ws?foo=%65%64\n",
-            // Explicit authorities, including a port and bracketed IPv6.
             "      headers:\n        Host: cdn.example.org:443\n",
             "      headers:\n        Host: '[2001:db8::10]:8443'\n",
-            // Above-ceiling early data keeps the VMess warn-and-clamp contract.
             "      max-early-data: 4096\n",
-            // The default early-data header is also legal when explicit.
             "      max-early-data: 16\n      early-data-header-name: Sec-WebSocket-Protocol\n",
-            // A custom early-data header is legal when it does not collide.
             "      max-early-data: 16\n      early-data-header-name: X-Early-Data\n",
-            // Both deferred HTTP-upgrade modes are accepted only as explicit false.
             "      v2ray-http-upgrade: false\n      v2ray-http-upgrade-fast-open: false\n",
         ] {
             let yaml = ws_document(body);
@@ -6495,8 +5898,6 @@ rules:
 ",
         )
         .expect("provider config yaml");
-        // Keep the tempdir alive for the synchronous load: file providers are
-        // ingested during build_config, before the returned Config is used.
         meow_config::build_config(raw, Some(directory.path()))
             .await
             .expect("provider config must build")
@@ -6656,12 +6057,6 @@ rules:
         }
     }
 
-    /// The default WS Host is derived from `sni` (or `server` when no SNI is
-    /// set) and interpolated into the upgrade URI as the authority. A value
-    /// carrying a path, query, fragment, userinfo, or whitespace would
-    /// rewrite the request target (`sni: front.example/path` produces
-    /// `GET /path/ws` with `Host: front.example/path`), so the derived value
-    /// must pass the same authority validation as an explicit `headers.Host`.
     #[tokio::test]
     async fn invalid_derived_ws_host_authorities_are_invalid_configuration() {
         fn derived_document(server: &str, sni_line: &str) -> String {
@@ -6671,14 +6066,12 @@ rules:
         }
 
         for (server, sni, needle) in [
-            // Path/query/fragment/userinfo/whitespace in the SNI-derived Host.
             ("edge.example.org", "front.example/path", "sni"),
             ("edge.example.org", "front.example?x=1", "sni"),
             ("edge.example.org", "front.example#frag", "sni"),
             ("edge.example.org", "user@front.example", "sni"),
             ("edge.example.org", "front example.org", "sni"),
             ("edge.example.org", "front.example:abc", "sni"),
-            // No SNI: the hostile value arrives through `server` instead.
             ("edge.example/path", "", "server"),
             ("edge.example?x=1", "", "server"),
         ] {
@@ -6692,8 +6085,6 @@ rules:
         }
     }
 
-    /// Positive controls for the derived Host: a bracketed IPv6 `server`
-    /// and a plain SNI hostname must keep loading as live Trojan nodes.
     #[tokio::test]
     async fn valid_derived_ws_host_authorities_load() {
         for (server, sni_line) in [
@@ -6776,8 +6167,6 @@ rules:
         let yaml = ws_document(&format!(
             "      path: '/ws?token={PATH_SECRET}'\n      headers:\n        X-Test: \"a\\r\\n{HEADER_SECRET}\"\n"
         ));
-        // The CRLF header value is invalid before the otherwise-valid path is
-        // consumed; both inputs must stay out of every diagnostic regardless.
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
     }
 
@@ -6826,7 +6215,6 @@ async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
         Some("https://example.com/ui.zip")
     );
 
-    // Absolute `external-ui` is preserved verbatim.
     let abs = dir.path().join("custom-ui");
     let raw_abs: meow_config::raw::RawConfig = serde_saphyr::from_str(&format!(
         "external-ui: {}\nexternal-ui-name: yacd\n",
@@ -7008,7 +6396,6 @@ rules:
         let _stream = dial_res.expect("built-in DIRECT must dial localhost via OS DNS");
         let _accepted = accept_res.expect("loopback listener must accept");
 
-        // `type: dns` outbound must continue returning SERVFAIL when `dns.enable` is false.
         let dns_out = cfg.proxies.get("dns-out").expect("dns-out proxy");
         let pkt = dns_out
             .dial_udp(&Metadata {
