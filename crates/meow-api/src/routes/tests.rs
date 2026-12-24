@@ -1054,6 +1054,7 @@ mod dns_tun_handoff_tests {
             task,
             resolver_slot: slot,
             socket: Some(socket),
+            shutdown: None,
         });
         // Baseline: the retiring socket really holds the port.
         assert!(tokio::net::UdpSocket::bind(listen).await.is_err());

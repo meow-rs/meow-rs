@@ -631,7 +631,7 @@ fn run_application_inner(
     }
     let runtime = runtime_builder.build()?;
 
-    runtime.block_on(async move {
+    let mutation_guard = runtime.block_on(async move {
         let early_binding: EarlyOutboundBinding;
         // Parse before build so global-route outbound binding covers startup ECH/provider/geodata dials.
         let (raw, startup_disk_sha256) = if let Some(ref cs) = args.config_string {
@@ -760,7 +760,13 @@ fn run_application_inner(
             reclaimer,
         )
         .await
-    })
+    })?;
+    // Keep the config-mutation lane held while the Tokio runtime tears down:
+    // a reload/save request queued during the DNS drain must be cancelled with
+    // the runtime, not resume after the final fake-IP persist.
+    drop(runtime);
+    drop(mutation_guard);
+    Ok(())
 }
 
 fn read_api_secret(path: &Path) -> Result<String> {
@@ -1077,8 +1083,11 @@ async fn run(
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
     reclaimer: Option<meow_app::memory_reclaim::MemoryReclaimer>,
-) -> Result<()> {
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
+    // Startup is the first live generation: claim persistent fake-IP paths
+    // (candidate builds stay unclaimed until install/publish).
+    config.dns.resolver.activate_fake_ip_persistence();
 
     let proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>> = {
         let map = DashMap::new();
@@ -1163,6 +1172,7 @@ async fn run(
             .bind()
             .await
             .map_err(|e| anyhow::anyhow!("dns.listen {listen_addr}: {e}"))?;
+        let shutdown = bound.shutdown_handle();
         let socket = bound.socket_weak();
         let task = tokio::spawn(async move {
             if let Err(e) = bound.run().await {
@@ -1174,6 +1184,7 @@ async fn run(
             task,
             resolver_slot: slot,
             socket: Some(socket),
+            shutdown: Some(shutdown),
         });
     }
 
@@ -1986,11 +1997,47 @@ async fn run(
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;
+    // Serialize with config reloads, stop accepting DNS queries, and drain
+    // active query tasks before freezing fake-IP persistence. Otherwise a
+    // query completing after the snapshot could mutate the FileStore and be
+    // lost when the runtime drops, or race the final persist's rename.
+    let mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+    {
+        let old_dns = dns_server_handle.write().take();
+        if let Some(mut handle) = old_dns {
+            if let Some(stop) = &handle.shutdown {
+                stop.stop();
+            } else {
+                handle.task.abort();
+            }
+            const DNS_SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+            if tokio::time::timeout(DNS_SHUTDOWN_WAIT, &mut handle.task)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "DNS server did not finish graceful stop within {}s; aborting",
+                    DNS_SHUTDOWN_WAIT.as_secs()
+                );
+                handle.task.abort();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle.task).await;
+            }
+        }
+    }
+    // Global host-resolver hook holds an Arc to this resolver, so FileStore
+    // Drop would not run before process exit. Freeze + persist explicitly
+    // and surface write failures.
+    if let Err(e) = tunnel.resolver().shutdown_fake_ip() {
+        error!("fakeip: final shutdown persist failed: {e}");
+    }
+    meow_common::clear_host_resolver();
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();
     drop(controller_file);
 
-    Ok(())
+    // Caller keeps this guard until the runtime itself is dropped.
+    Ok(Some(mutation))
 }
 
 fn publish_controller(

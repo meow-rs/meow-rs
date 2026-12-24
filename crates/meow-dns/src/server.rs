@@ -223,11 +223,14 @@ impl DnsServer {
                 Ok((socket, tcp)) => {
                     let bound = socket.local_addr()?;
                     info!("DNS server listening on {bound}");
+                    let (shutdown, shutdown_rx) = new_dns_shutdown();
                     return Ok(BoundDnsServer {
                         resolver: Arc::clone(&self.resolver),
                         socket,
                         tcp: Some(tcp),
                         dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        shutdown,
+                        shutdown_rx,
                     });
                 }
                 Err(error) => {
@@ -1315,6 +1318,37 @@ impl DnsServer {
     }
 }
 
+/// Bound time to drain in-flight DNS work after a graceful stop before
+/// remaining tasks are cancelled. Kept short: shutdown persists fake-IP state
+/// only after this drain, and shutdown requests should stay responsive.
+const DNS_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Handle that stops a [`BoundDnsServer`] accepting new queries and lets its
+/// already-started work drain within the bounded shutdown-drain window.
+#[derive(Clone)]
+pub struct DnsServerShutdown {
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl DnsServerShutdown {
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+fn new_dns_shutdown() -> (DnsServerShutdown, tokio::sync::watch::Receiver<bool>) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    (DnsServerShutdown { stop: Arc::new(tx) }, rx)
+}
+
+async fn wait_for_dns_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 /// A [`DnsServer`] whose listen socket is already bound. Produced by
 /// [`DnsServer::bind`]; consumed by [`Self::run`].
 pub struct BoundDnsServer {
@@ -1324,6 +1358,8 @@ pub struct BoundDnsServer {
     /// Queries dropped because `MAX_IN_FLIGHT` upstream-bound tasks were
     /// already running. Exposed for stats/observability (issue #515).
     dropped: Arc<std::sync::atomic::AtomicU64>,
+    shutdown: DnsServerShutdown,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl BoundDnsServer {
@@ -1338,23 +1374,35 @@ impl BoundDnsServer {
     /// runtime DNS reloads should use [`BoundDnsServer::from_slot`] instead
     /// (issue #514).
     pub fn from_socket(socket: UdpSocket, resolver: Arc<Resolver>) -> Self {
+        let (shutdown, shutdown_rx) = new_dns_shutdown();
         Self {
             resolver: new_resolver_slot(resolver),
             socket: Arc::new(socket),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shutdown,
+            shutdown_rx,
         }
     }
 
     /// Variant taking a shared slot directly, for callers that hot-swap the
     /// resolver across generations (issue #514).
     pub fn from_slot(socket: UdpSocket, resolver: ResolverSlot) -> Self {
+        let (shutdown, shutdown_rx) = new_dns_shutdown();
         Self {
             resolver,
             socket: Arc::new(socket),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shutdown,
+            shutdown_rx,
         }
+    }
+
+    /// Handle for graceful stop: stops accepting new queries, drains active
+    /// work up to the bounded drain window, then releases the sockets.
+    pub fn shutdown_handle(&self) -> DnsServerShutdown {
+        self.shutdown.clone()
     }
 
     /// Queries dropped at admission since this server started — for want of
@@ -1412,27 +1460,47 @@ impl BoundDnsServer {
     /// stop→start rebind of a fixed port hit EADDRINUSE).
     pub async fn run(mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        // Keep the stop sender alive for the whole serve future: embedders
+        // without an external handle (TUN loopback DNS) never stop it.
+        let shutdown = self.shutdown.clone();
+        let udp_shutdown = self.shutdown_rx.clone();
         if let Some(tcp) = self.tcp.take() {
+            let tcp_shutdown = self.shutdown_rx.clone();
             let resolver = Arc::clone(&self.resolver);
-            tokio::select! {
-                result = self.run_udp(Arc::clone(&in_flight)) => result,
-                result = run_tcp_listener(tcp, resolver, in_flight) => result,
-            }
+            let stop_on_error = shutdown.clone();
+            let udp_inflight = Arc::clone(&in_flight);
+            let tcp_inflight = Arc::clone(&in_flight);
+            let (udp_result, ()) = tokio::join!(
+                async move {
+                    let result = self.run_udp(udp_inflight, udp_shutdown).await;
+                    if result.is_err() {
+                        stop_on_error.stop();
+                    }
+                    result
+                },
+                run_tcp_listener(tcp, resolver, tcp_inflight, tcp_shutdown),
+            );
+            udp_result
         } else {
-            self.run_udp(in_flight).await
+            self.run_udp(in_flight, udp_shutdown).await
         }
     }
 
     async fn run_udp(
         self,
         in_flight: Arc<tokio::sync::Semaphore>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let BoundDnsServer {
             resolver,
             socket,
             dropped,
             tcp: _,
+            shutdown: _,
+            shutdown_rx: _,
         } = self;
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut blocking = tokio::task::JoinSet::new();
 
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
@@ -1441,28 +1509,42 @@ impl BoundDnsServer {
         udp_reply::enable(&socket)?;
         let mut recv_backoff = meow_common::ErrorBackoff::new();
         loop {
-            let (len, reply) = match udp_reply::recv(&socket, &mut buf).await {
-                Ok(v) => {
-                    recv_backoff.succeeded();
-                    v
+            while let Some(joined) = tasks.try_join_next() {
+                if let Err(error) = joined {
+                    warn!("DNS query task failed: {error}");
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    // recvmsg consumed one unusable datagram. A later
-                    // query can still succeed immediately.
-                    recv_backoff.succeeded();
-                    dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    continue;
+            }
+            while let Some(joined) = blocking.try_join_next() {
+                if let Err(error) = joined {
+                    warn!("DNS local hook task failed: {error}");
                 }
-                Err(e) => {
-                    // Loud only when the backoff engaged — per-packet
-                    // async-ICMP errors stay at debug!.
-                    if recv_backoff.failed(&e).await {
-                        error!("DNS recv error: {}", e);
-                    } else {
-                        debug!("DNS recv error: {}", e);
+            }
+            let (len, reply) = tokio::select! {
+                biased;
+                _ = wait_for_dns_shutdown(&mut shutdown) => break,
+                recv = udp_reply::recv(&socket, &mut buf) => match recv {
+                    Ok(v) => {
+                        recv_backoff.succeeded();
+                        v
                     }
-                    continue;
-                }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        // recvmsg consumed one unusable datagram. A later
+                        // query can still succeed immediately.
+                        recv_backoff.succeeded();
+                        dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) => {
+                        // Loud only when the backoff engaged — per-packet
+                        // async-ICMP errors stay at debug!.
+                        if recv_backoff.failed(&e).await {
+                            error!("DNS recv error: {}", e);
+                        } else {
+                            debug!("DNS recv error: {}", e);
+                        }
+                        continue;
+                    }
+                },
             };
 
             // Fast path: answer entirely from local state (hosts, fake-IP,
@@ -1487,7 +1569,7 @@ impl BoundDnsServer {
                             // listener is left to answer anyway.
                             let sock = Arc::downgrade(&socket);
                             let dropped = Arc::clone(&dropped);
-                            tokio::task::spawn_blocking(move || {
+                            blocking.spawn_blocking(move || {
                                 work.run();
                                 if let Some(sock) = sock.upgrade() {
                                     send_local_answer(&sock, &response, &reply, &dropped);
@@ -1521,7 +1603,7 @@ impl BoundDnsServer {
             let data = buf[..len].to_vec();
             let resolver_slot = Arc::clone(&resolver);
             let sock: Weak<UdpSocket> = Arc::downgrade(&socket);
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let charge = Arc::new(permit);
                 // Snapshot the current resolver generation per query —
                 // a `PUT /configs` DNS reload swaps the slot (issue #514).
@@ -1557,7 +1639,58 @@ impl BoundDnsServer {
                 }
             });
         }
+
+        drain_dns_tasks(&mut tasks, &mut blocking).await;
+        drop(socket);
+        Ok(())
     }
+}
+
+/// Drain in-flight DNS query/hook tasks boundedly, then cancel any remaining
+/// async work. Called after intake stops so no mutation can land after the
+/// fake-IP snapshot is frozen.
+async fn drain_dns_tasks(
+    tasks: &mut tokio::task::JoinSet<()>,
+    blocking: &mut tokio::task::JoinSet<()>,
+) {
+    let deadline = tokio::time::Instant::now() + DNS_SHUTDOWN_DRAIN_TIMEOUT;
+    while !tasks.is_empty() || !blocking.is_empty() {
+        let joined = tokio::time::timeout_at(deadline, async {
+            if tasks.is_empty() {
+                blocking.join_next().await.map(|result| ("hook", result))
+            } else if blocking.is_empty() {
+                tasks.join_next().await.map(|result| ("query", result))
+            } else {
+                tokio::select! {
+                    result = tasks.join_next() => result.map(|result| ("query", result)),
+                    result = blocking.join_next() => result.map(|result| ("hook", result)),
+                }
+            }
+        })
+        .await;
+        match joined {
+            Ok(Some((_, Ok(())))) => {}
+            Ok(Some((kind, Err(error)))) => {
+                warn!("DNS {kind} task failed during shutdown: {error}");
+            }
+            Ok(None) => break,
+            Err(_) => {
+                warn!(
+                    "DNS shutdown drain timed out after {} ms; aborting remaining tasks",
+                    DNS_SHUTDOWN_DRAIN_TIMEOUT.as_millis()
+                );
+                break;
+            }
+        }
+    }
+    tasks.abort_all();
+    blocking.abort_all();
+    // Async query tasks cancel promptly; blocking hooks cannot be interrupted,
+    // so bound the reap and let the JoinSet drop own the rest.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 // This task set owns every accepted stream: dropping the listener future
@@ -1566,11 +1699,14 @@ async fn run_tcp_listener(
     listener: TcpListener,
     resolver: ResolverSlot,
     budget: Arc<tokio::sync::Semaphore>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut clients = tokio::task::JoinSet::new();
     let mut backoff = meow_common::ErrorBackoff::new();
     loop {
         tokio::select! {
+            biased;
+            _ = wait_for_dns_shutdown(&mut shutdown) => break,
             completed = clients.join_next(), if !clients.is_empty() => {
                 if let Some(Err(error)) = completed {
                     warn!("DNS TCP client task failed: {error}");
@@ -1582,8 +1718,16 @@ async fn run_tcp_listener(
                         backoff.succeeded();
                         let resolver = Arc::clone(&resolver);
                         let budget = Arc::clone(&budget);
+                        let mut client_shutdown = shutdown.clone();
                         clients.spawn(async move {
-                            if let Err(error) = serve_tcp_stream(stream, resolver, budget).await {
+                            if let Err(error) = serve_tcp_stream_with_shutdown(
+                                stream,
+                                resolver,
+                                budget,
+                                Some(&mut client_shutdown),
+                            )
+                            .await
+                            {
                                 debug!("DNS TCP exchange failed: {error}");
                             }
                         });
@@ -1599,6 +1743,29 @@ async fn run_tcp_listener(
             }
         }
     }
+
+    // Stop accepting immediately; drain active exchanges up to the bound.
+    drop(listener);
+    let deadline = tokio::time::Instant::now() + DNS_SHUTDOWN_DRAIN_TIMEOUT;
+    while !clients.is_empty() {
+        match tokio::time::timeout_at(deadline, clients.join_next()).await {
+            Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(error))) => warn!("DNS TCP client failed during shutdown: {error}"),
+            Ok(None) => break,
+            Err(_) => {
+                warn!(
+                    "DNS TCP shutdown drain timed out after {} ms; aborting clients",
+                    DNS_SHUTDOWN_DRAIN_TIMEOUT.as_millis()
+                );
+                break;
+            }
+        }
+    }
+    clients.abort_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        while clients.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 /// Serve length-prefixed DNS queries on a caller-owned byte stream (for
@@ -1611,14 +1778,31 @@ async fn run_tcp_listener(
 /// Dropping this future drops the stream and pending asynchronous query work;
 /// an already-running blocking response hook retains its own permit until done.
 pub async fn serve_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     resolver: ResolverSlot,
     budget: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
+    serve_tcp_stream_with_shutdown(stream, resolver, budget, None).await
+}
+
+async fn serve_tcp_stream_with_shutdown<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    resolver: ResolverSlot,
+    budget: Arc<tokio::sync::Semaphore>,
+    mut shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> std::io::Result<()> {
     loop {
         let exchange = async {
+            let frame = match shutdown.as_mut() {
+                Some(rx) => tokio::select! {
+                    biased;
+                    _ = wait_for_dns_shutdown(rx) => return Ok(false),
+                    frame = read_dns_frame(&mut stream, usize::from(u16::MAX)) => frame?,
+                },
+                None => read_dns_frame(&mut stream, usize::from(u16::MAX)).await?,
+            };
             // Distinguish orderly EOF between queries from truncated frames.
-            let Some(query) = read_dns_frame(&mut stream, usize::from(u16::MAX)).await? else {
+            let Some(query) = frame else {
                 // Queue FIN after the response; dropping lwIP without shutdown
                 // aborts unsent and unacknowledged data. This shares the deadline.
                 stream.shutdown().await?;

@@ -47,6 +47,54 @@ async fn ask(stream: &mut TcpStream, octet: u8) {
 
 // RLIMIT is process-wide. Run only this test in a fresh child; a parent watchdog
 // also detects a single-thread accept busy loop (which would starve Tokio timers).
+#[tokio::test]
+async fn graceful_stop_releases_sockets_and_drains_idle_tcp_clients() {
+    let bound = DnsServer::new(cached_resolver(3), "127.0.0.1:0".parse().unwrap())
+        .bind()
+        .await
+        .unwrap();
+    let addr = bound.local_addr().unwrap();
+    let weak = bound.socket_weak();
+    let shutdown = bound.shutdown_handle();
+    let task = tokio::spawn(bound.run());
+
+    // Prove both transports serve before shutdown, and keep an idle TCP
+    // client open so drain must stop it instead of hanging for the timeout.
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(&query(), addr).await.unwrap();
+    let mut answer = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer[n - 4..n], &[10, 0, 0, 3]);
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    ask(&mut idle, 3).await;
+
+    shutdown.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("graceful shutdown must finish within the bound")
+        .expect("server task")
+        .expect("server run result");
+    assert!(
+        weak.upgrade().is_none(),
+        "graceful stop must release the UDP socket before returning"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), idle.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "idle TCP client must observe close during shutdown"
+    );
+    DnsServer::new(cached_resolver(4), addr)
+        .bind()
+        .await
+        .expect("port must be reusable after graceful stop");
+}
+
 #[cfg(unix)]
 #[test]
 fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {

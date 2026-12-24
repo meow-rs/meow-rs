@@ -251,6 +251,9 @@ pub struct DnsServerHandle {
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meow_dns::BoundDnsServer`].
     pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    /// Graceful-stop handle for the serve loop. `None` for test/hand-made
+    /// handles; process shutdown then falls back to aborting the task.
+    pub shutdown: Option<meow_dns::DnsServerShutdown>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -3274,7 +3277,15 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    let previous = tunnel.resolver();
+    // Claim persistence for the incoming generation before retiring the old
+    // one: on a shared path the old store then sees it is no longer owner and
+    // cannot overwrite the new snapshot from its debounce task or Drop.
+    dns.resolver.activate_fake_ip_persistence();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
+    if !Arc::ptr_eq(&previous, &dns.resolver) {
+        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
+    }
 
     // Bind the dns-outbound indirection to the tunnel's live slot
     // (issue #974): `type: dns` leaves parsed under this or any earlier
@@ -3422,6 +3433,7 @@ pub fn install_dns_publish(
             }
         }
         DnsListenPlan::Bound(bound, slot) => {
+            let shutdown = bound.shutdown_handle();
             let socket = bound.socket_weak();
             let task = tokio::spawn(async move {
                 if let Err(e) = bound.run().await {
@@ -3433,6 +3445,7 @@ pub fn install_dns_publish(
                 task,
                 resolver_slot: slot,
                 socket: Some(socket),
+                shutdown: Some(shutdown),
             });
             if let Some(old) = old {
                 retire_dns_listener(old);

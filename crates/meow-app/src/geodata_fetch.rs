@@ -735,6 +735,7 @@ rules:
                 task: tokio::spawn(std::future::pending::<()>()),
                 resolver_slot: Arc::clone(&slot),
                 socket: None,
+                shutdown: None,
             })));
 
         // Production callers hold the lane; the debug_assert in
