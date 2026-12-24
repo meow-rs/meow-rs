@@ -7552,8 +7552,9 @@ fn build_named_listeners(
     if raw.firewall.is_some() {
         warn!(
             "firewall: only meaningful under a `listeners:` tproxy entry; \
-             the top-level key is ignored — the `tproxy-port` shorthand \
-             always stays managed (issue #563); `redir-port` never installs rules"
+             the top-level key is ignored — `tproxy-port` uses real TPROXY on \
+             Linux and managed REDIRECT elsewhere; `redir-port` never installs \
+             rules (issue #563)"
         );
     }
     if raw.udp.is_some() {
@@ -7588,17 +7589,36 @@ fn build_named_listeners(
         )?;
     }
     if let Some(port) = raw.tproxy_port.filter(|p| *p != 0) {
+        // Linux follows mihomo: the shorthand is a real TCP TPROXY inbound
+        // (accepted local address = original destination) whose rules are
+        // owned by the deployer, bound like the other shorthands. Non-Linux
+        // platforms keep the historical managed pf REDIRECT shorthand so
+        // macOS behavior is unchanged.
+        let linux_real_tproxy = cfg!(target_os = "linux");
+        if linux_real_tproxy {
+            warn!(
+                "tproxy-port: Linux uses a real TPROXY TCP listener \
+                 (firewall: false, transparent: true) on {default_bind}; the \
+                 deployer must install TPROXY rules. For the former managed \
+                 output-chain REDIRECT, declare a `listeners:` entry with \
+                 `type: tproxy` and `firewall: true`"
+            );
+        }
         add(
             "tproxy",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
-                firewall: true,
+                firewall: !linux_real_tproxy,
                 udp: false,
                 udp_timeout: default_udp_timeout_secs(),
-                transparent: false,
+                transparent: linux_real_tproxy,
             },
             port,
-            "127.0.0.1",
+            if linux_real_tproxy {
+                default_bind
+            } else {
+                "127.0.0.1"
+            },
             global_max_conns,
             None,
             None,

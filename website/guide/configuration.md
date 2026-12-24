@@ -16,7 +16,7 @@ Use it as a pre-flight check.
 | `port` | u16 | — | HTTP proxy listen port (shorthand) |
 | `socks-port` | u16 | — | SOCKS5 proxy listen port (shorthand) |
 | `mixed-port` | u16 | — | Mixed HTTP + SOCKS5 listen port (shorthand) |
-| `tproxy-port` | u16 | — | Transparent proxy listen port (binds `127.0.0.1`) |
+| `tproxy-port` | u16 | — | Transparent proxy listen port (Linux: real TCP TPROXY, bound per `bind-address`/`allow-lan`; macOS: managed pf REDIRECT, binds `127.0.0.1`) |
 | `bind-address` | string | `127.0.0.1` | Default bind address for listeners |
 | `allow-lan` | bool | `false` | Accept connections from non-loopback addresses |
 | `allow-inbound-loopback` | bool | `false` | Allow non-local inbound clients to dial host loopback, `0.0.0.0/8`, link-local, and cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) via `DIRECT` (`PUT`/`PATCH /configs` live) |
@@ -93,9 +93,11 @@ HTTP vs SOCKS5 from the first byte.
 
 - Listeners bind to `bind-address` (default `127.0.0.1`). Set `allow-lan: true` and a
   non-loopback `bind-address` (e.g. `0.0.0.0`) to accept LAN clients.
-- `tproxy-port` always binds `127.0.0.1`. For a LAN **gateway** you must declare the
-  TProxy listener explicitly with a non-loopback `listen`. See
-  [Transparent Proxy](./transparent-proxy).
+- On Linux `tproxy-port` is a real TCP TPROXY inbound bound like the other
+  shorthands (`bind-address`/`allow-lan`); rules are owned by the deployer. For
+  the managed output-chain REDIRECT, or for a LAN **gateway**, declare the
+  TProxy listener explicitly (see [Transparent Proxy](./transparent-proxy)).
+  On macOS `tproxy-port` binds `127.0.0.1` with the managed pf redirect.
 
 For multiple or finer-grained listeners, use the [`listeners`](./listeners) array.
 

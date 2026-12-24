@@ -12,7 +12,7 @@ The quickest setup. Each opens one listener bound to `bind-address`:
 | `mixed-port` | Mixed HTTP + SOCKS5 (auto-detects from the first byte) |
 | `port` | HTTP proxy only |
 | `socks-port` | SOCKS5 only |
-| `tproxy-port` | Transparent proxy, managed REDIRECT rules (binds `127.0.0.1`) |
+| `tproxy-port` | Transparent proxy: Linux real TCP TPROXY (deployer-owned rules, bound to `bind-address`); macOS managed pf REDIRECT (binds `127.0.0.1`) |
 | `redir-port` | REDIRECT inbound, deployer-owned rules |
 
 ```yaml
@@ -52,16 +52,16 @@ listeners:
 | `port` | u16 | | — | Unique across listeners; omit or `0` to let the OS assign an ephemeral port |
 | `listen` | string | | per type | Bind IP literal, or `host:port` (e.g. `127.0.0.1:0`); `anytls` and `vless` also accept a comma-separated list of them |
 | `tproxy-sni` | bool | | global | (tproxy) deprecated SNI shorthand — prefer [`sniffer`](./sniffer) |
-| `firewall` | bool | | `true` | (tproxy) `false` = external firewall management — no nft/pfctl calls, no cleanup; see [Transparent Proxy](./transparent-proxy) |
+| `firewall` | bool | | `true` | (tproxy) `false` = external firewall management — no nft/pfctl calls, no cleanup; the Linux `tproxy-port` shorthand uses `false`; see [Transparent Proxy](./transparent-proxy) |
 | `udp` | bool | | `false` | (tproxy, Linux only) UDP TPROXY on the same port; IPv4 or unscoped, non-link-local IPv6 `listen` (`::` covers both families); requires `firewall: false`; see [Transparent Proxy](./transparent-proxy) |
 | `udp-timeout` | secs | | `60` | (tproxy) UDP flow idle timeout; `0` is an error |
-| `transparent` | bool | | `false` | (tproxy, Linux only) real TCP TPROXY — the accepted socket's local address is the original destination; requires `firewall: false` |
+| `transparent` | bool | | `false` | (tproxy, Linux only) real TCP TPROXY — the accepted socket's local address is the original destination; requires `firewall: false`; the Linux `tproxy-port` shorthand sets this |
 | `max-connections` | usize | | global | Per-listener concurrency cap; `0` = unlimited |
 | `disallow-private` | bool | | `false` | Block host-own interface IPs (including public NIC IPs, regardless of `allow-inbound-loopback`) and private / non-global `DIRECT` egress for all flows entering this listener (even when top-level `disallow-inbound-private` is `false`) |
 | `client-allowed-ips` | list | | all | Outer peer CIDRs admitted on this socket listener (`mixed`, `http`, `socks5`, `tproxy`, `redir`, `shadowsocks`, `anytls`, `vless`, `wireguard`; rejected on `tun`) |
 | `client-disallowed-ips` | list | | `[]` | Outer peer CIDRs denied on this socket listener (wins over `client-allowed-ips`) |
 
-`listen` defaults to `127.0.0.1` for `tproxy` and to the global `bind-address` otherwise; a `redir` listener or a `tproxy` listener with `transparent: true` also defaults to the global `bind-address` (a loopback default would be dead — deployer `prerouting` rules rewrite to the inbound interface's address).
+`listen` defaults to `127.0.0.1` for an explicit `tproxy` listener and to the global `bind-address` otherwise; a `redir` listener or a `tproxy` listener with `transparent: true` also defaults to the global `bind-address` (a loopback default would be dead — deployer `prerouting` rules rewrite to the inbound interface's address). On Linux the top-level `tproxy-port` shorthand uses the global `bind-address` and `transparent: true`; on macOS it keeps `127.0.0.1` with the managed pf REDIRECT.
 
 ### Ephemeral ports
 

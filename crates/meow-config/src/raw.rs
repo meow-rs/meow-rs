@@ -859,7 +859,11 @@ pub struct RawConfig {
     /// Absent (`None`) enforces strict rule/local-payload admission while allowing unsupported remote nodes; `true` promotes non-rule operator defects too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
-    /// Legacy shorthand mapped to managed-REDIRECT (TCP); real TPROXY requires a `listeners:` `type: tproxy` entry with `transparent: true`.
+    /// Linux: real TPROXY TCP listener (`firewall: false`, `transparent: true`,
+    /// bound per `bind-address`/`allow-lan`; deployer owns the rules). Other
+    /// platforms (macOS): legacy managed-REDIRECT shorthand bound to 127.0.0.1.
+    /// Real TPROXY can also be declared explicitly with a `listeners:` `type:
+    /// tproxy` entry and `transparent: true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tproxy_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]

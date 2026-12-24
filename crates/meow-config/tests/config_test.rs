@@ -2267,14 +2267,15 @@ tproxy-sni: true
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
+    let linux_tproxy = cfg!(target_os = "linux");
     assert_eq!(
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: true,
-            firewall: true,
+            firewall: !linux_tproxy,
             udp: false,
             udp_timeout: 60,
-            transparent: false,
+            transparent: linux_tproxy,
         },
         "shorthand tproxy-port should inherit the global tproxy-sni default"
     );
@@ -2294,14 +2295,15 @@ tproxy-sni: false
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
+    let linux_tproxy = cfg!(target_os = "linux");
     assert_eq!(
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: false,
-            firewall: true,
+            firewall: !linux_tproxy,
             udp: false,
             udp_timeout: 60,
-            transparent: false,
+            transparent: linux_tproxy,
         },
         "shorthand tproxy-port with global tproxy-sni: false"
     );
@@ -2400,8 +2402,8 @@ listeners:
 }
 
 #[tokio::test]
-async fn test_tproxy_shorthand_keeps_managed_firewall() {
-    let yaml = "tproxy-port: 7893\n";
+async fn test_tproxy_shorthand_platform_semantics() {
+    let yaml = "allow-lan: true\nbind-address: 0.0.0.0\ntproxy-port: 7893\n";
     let config = load_config_from_str(yaml).await.unwrap();
     let tproxy = config
         .listeners
@@ -2409,17 +2411,36 @@ async fn test_tproxy_shorthand_keeps_managed_firewall() {
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
-    assert_eq!(
-        tproxy.spec,
-        ListenerSpec::TProxy {
-            sni: true,
-            firewall: true,
-            udp: false,
-            udp_timeout: 60,
-            transparent: false,
-        },
-        "shorthand tproxy-port must keep the managed-firewall default"
-    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            tproxy.spec,
+            ListenerSpec::TProxy {
+                sni: true,
+                firewall: false,
+                udp: false,
+                udp_timeout: 60,
+                transparent: true,
+            },
+            "Linux tproxy-port is mihomo's real TPROXY TCP inbound"
+        );
+        assert_eq!(
+            tproxy.listen, "0.0.0.0",
+            "Linux tproxy-port binds like the other shorthands"
+        );
+    } else {
+        assert_eq!(
+            tproxy.spec,
+            ListenerSpec::TProxy {
+                sni: true,
+                firewall: true,
+                udp: false,
+                udp_timeout: 60,
+                transparent: false,
+            },
+            "non-Linux tproxy-port keeps the managed-REDIRECT semantic"
+        );
+        assert_eq!(tproxy.listen, "127.0.0.1");
+    }
 }
 
 #[test]
@@ -2564,11 +2585,22 @@ tproxy-port: 7893
         .find(|nl| nl.name == "tproxy")
         .expect("tproxy shorthand listener must exist");
     match &tproxy.spec {
-        ListenerSpec::TProxy { firewall, .. } => {
-            assert!(
-                *firewall,
-                "top-level `firewall:` must not reach the shorthand"
-            );
+        ListenerSpec::TProxy {
+            firewall,
+            transparent,
+            ..
+        } => {
+            if cfg!(target_os = "linux") {
+                assert!(
+                    !*firewall && *transparent,
+                    "Linux tproxy-port is real TPROXY, not the managed REDIRECT"
+                );
+            } else {
+                assert!(
+                    *firewall && !*transparent,
+                    "non-Linux tproxy-port keeps the managed REDIRECT default"
+                );
+            }
         }
         other => panic!("expected a tproxy listener, got {other:?}"),
     }
