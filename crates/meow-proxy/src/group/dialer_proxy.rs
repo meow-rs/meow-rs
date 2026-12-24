@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::relay::relay_tcp;
-use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer, UdpTarget};
+use crate::dialer::{DialerTarget, NamedProxyDialer, UdpTarget};
 
 /// Whether `inner` is a *transparent* (direct-class) outbound: it owns no
 /// server transport of its own, so the front hop is the only
@@ -264,16 +264,12 @@ impl ProxyAdapter for DialerProxyAdapter {
                     .resolve()
                     .ok_or_else(|| MeowError::Proxy(self.dialer.missing_error()))?;
                 // `relay_tcp` resolves the front's groups against the final
-                // target, so the note's and the counters' walks use that
-                // metadata too.
+                // target, so the note's walk uses that metadata too, and
+                // `relay_tcp` attributes hop bytes to the committed hop 0.
                 crate::dialer::note_front_hop(&front, self.inner.addr(), metadata);
-                let counters = crate::dialer::front_hop_counters(
-                    &front,
-                    metadata,
-                    self.dialer.traffic().as_deref(),
-                );
+                let traffic = self.dialer.traffic();
                 let chain = [front, Arc::clone(&self.inner)];
-                relay_tcp(&chain, metadata, counters).await
+                relay_tcp(&chain, metadata, traffic.as_deref()).await
             },
         )
         .await
@@ -339,11 +335,10 @@ impl ProxyAdapter for DialerProxyAdapter {
                 }
             },
         };
-        let internal = metadata.is_internal();
         let mut lease = super::UdpSelectionLease::default();
         let dialer = NamedProxyDialer::new(self.dialer.clone());
         let dispatch = lease
-            .dial(dialer.dial_udp_conn_dispatch(target.clone(), internal))
+            .dial(dialer.dial_udp_conn_dispatch_transparent(target.clone(), metadata))
             .await;
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,
@@ -366,7 +361,7 @@ impl ProxyAdapter for DialerProxyAdapter {
                     _ => return Err(MeowError::io_with("dialer-proxy udp", e)),
                 };
                 lease
-                    .dial(dialer.dial_udp_conn_dispatch(fallback, internal))
+                    .dial(dialer.dial_udp_conn_dispatch_transparent(fallback, metadata))
                     .await
                     .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?
             }
@@ -499,6 +494,10 @@ impl Proxy for DialerProxyAdapter {
         self.inner.current()
     }
 
+    fn selection(&self) -> Option<&dyn meow_common::ProxySelection> {
+        self.inner.selection()
+    }
+
     fn test_url(&self) -> Option<&str> {
         self.inner.test_url()
     }
@@ -509,6 +508,18 @@ impl Proxy for DialerProxyAdapter {
 
     fn expected_status(&self) -> Option<&str> {
         self.inner.expected_status()
+    }
+
+    fn group_display(&self) -> Option<&meow_common::GroupDisplay> {
+        self.inner.group_display()
+    }
+
+    fn usage_generation(&self) -> u64 {
+        self.inner.usage_generation()
+    }
+
+    fn chain_health(&self) -> Option<&Arc<meow_common::ChainHealth>> {
+        self.inner.chain_health()
     }
 }
 
@@ -1119,5 +1130,152 @@ mod tests {
         assert_eq!(meow_common::reset_sessions_reachable([adapter]), 1);
         assert_eq!(inner.resets(), 1);
         assert_eq!(fast.resets(), 0);
+    }
+
+    /// Regression: transparent `type: direct, dialer-proxy: <direct-front>`
+    /// over UDP must preserve client origin and SSRF/private-target policy
+    /// fields instead of rewriting them to `ConnType::Inner`, so untrusted
+    /// remote inbounds cannot bypass `allow-inbound-loopback: false` or
+    /// `disallow-inbound-private: true`.
+    #[tokio::test]
+    async fn transparent_udp_enforces_direct_loopback_and_private_policy() {
+        use crate::direct::DirectAdapter;
+        use meow_common::{ConnType, DirectPolicyCell};
+
+        struct DirectLeaf(DirectAdapter);
+        #[async_trait]
+        impl ProxyAdapter for DirectLeaf {
+            fn name(&self) -> &str {
+                "egress"
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Direct
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                self.0.dial_tcp(m).await
+            }
+            async fn dial_udp(&self, m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                self.0.dial_udp(m).await
+            }
+            fn health(&self) -> &ProxyHealth {
+                self.0.health()
+            }
+        }
+        impl Proxy for DirectLeaf {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let policy = DirectPolicyCell::new(false, true);
+        let front_direct: Arc<dyn Proxy> =
+            Arc::new(DirectLeaf(DirectAdapter::new().with_direct_policy(policy)));
+        let (target, _registry) = publish(&front_direct);
+        let adapter = DialerProxyAdapter::new(MockProxy::new("chained-direct"), target);
+
+        for blocked_dst in ["127.0.0.1", "192.168.1.10"] {
+            let mut m = udp_meta("", Some(blocked_dst), 53);
+            m.conn_type = ConnType::Socks5;
+            m.src_ip = Some("203.0.113.5".parse().unwrap());
+            let err = adapter
+                .dial_udp(&m)
+                .await
+                .err()
+                .expect("untrusted remote UDP to loopback/private must be blocked");
+            assert!(
+                err.to_string().contains("blocked"),
+                "expected loopback/private block for {blocked_dst}, got {err:?}"
+            );
+        }
+
+        // Localhost client with `disallow_private: true` must also be blocked.
+        let mut forced = udp_meta("", Some("127.0.0.1"), 53);
+        forced.conn_type = ConnType::Socks5;
+        forced.src_ip = Some("127.0.0.1".parse().unwrap());
+        forced.disallow_private = true;
+        let err = adapter
+            .dial_udp(&forced)
+            .await
+            .err()
+            .expect("forced disallow_private must block loopback");
+        assert!(
+            err.to_string().contains("blocked"),
+            "expected disallow_private block, got {err:?}"
+        );
+
+        // Localhost client without `disallow_private` succeeds.
+        let mut trusted = udp_meta("", Some("127.0.0.1"), 53);
+        trusted.conn_type = ConnType::Socks5;
+        trusted.src_ip = Some("127.0.0.1".parse().unwrap());
+        assert!(
+            adapter.dial_udp(&trusted).await.is_ok(),
+            "trusted loopback client must still succeed"
+        );
+    }
+
+    #[test]
+    fn dialer_proxy_forwards_group_views() {
+        use crate::group::urltest::UrlTestGroup;
+        use meow_common::GroupDisplay;
+
+        let inner: Arc<dyn Proxy> = Arc::new(
+            UrlTestGroup::new("auto", vec![MockProxy::new("a") as Arc<dyn Proxy>], 50)
+                .with_display(GroupDisplay {
+                    hidden: true,
+                    icon: "icon.svg".into(),
+                }),
+        );
+        let (target, _registry) = front(MockProxy::new("fast"));
+        let adapter = DialerProxyAdapter::new(Arc::clone(&inner), target);
+        assert!(adapter.selection().is_some());
+        assert_eq!(adapter.group_display(), inner.group_display());
+        assert_eq!(adapter.usage_generation(), inner.usage_generation());
+        assert!(adapter.chain_health().is_some());
+    }
+
+    /// Regression: failing transparent UDP dials (`type: direct, dialer-proxy: <auto-group>`)
+    /// target arbitrary client destinations and must NEVER insert those client
+    /// destinations into the front group's bounded `ChainHealth` LRU table.
+    #[tokio::test]
+    async fn transparent_udp_failures_do_not_pollute_front_chain_health() {
+        use crate::group::urltest::UrlTestGroup;
+
+        let failing_member: Arc<dyn Proxy> =
+            MockProxy::new_failing("M0", AdapterType::Socks5, "udp failed");
+        let spare_member: Arc<dyn Proxy> = MockProxy::new("M1");
+        let auto_front: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+            "fast",
+            vec![failing_member, spare_member],
+            0,
+        ));
+        let (target, _registry) = publish(&auto_front);
+        let adapter = DialerProxyAdapter::new(MockProxy::new("chained-direct"), target);
+
+        for port in 1000..1010u16 {
+            let m = udp_meta("", Some("198.51.100.7"), port);
+            assert!(adapter.dial_udp(&m).await.is_err());
+        }
+        assert!(
+            auto_front.chain_health().unwrap().targets().is_empty(),
+            "arbitrary client UDP destinations must not pollute ChainHealth targets"
+        );
     }
 }

@@ -480,17 +480,15 @@ impl ProxyAdapter for UrlTestGroup {
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
-        if let Some(target) = &front_hop {
-            super::note_front_hop_member(&self.chain_health, target, &proxy);
-        }
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
-        Ok(match front_hop {
-            Some(target) => {
-                super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
-            }
-            None => conn,
-        })
+        super::dial_group_member_tcp(
+            &self.name,
+            &self.dial_failures,
+            &self.chain_health,
+            &proxy,
+            front_hop,
+            metadata,
+        )
+        .await
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {

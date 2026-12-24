@@ -106,6 +106,21 @@ impl UdpTarget {
         }
     }
 
+    /// Convert this UDP association target into a [`ChainTarget`] for
+    /// front-hop blame accounting.
+    pub(crate) fn to_chain_target(&self) -> ChainTarget {
+        match self {
+            UdpTarget::Addr(addr) => ChainTarget::Addr(*addr),
+            UdpTarget::Name { host, port } => match meow_common::metadata_ip_literal(host) {
+                Some(ip) => ChainTarget::Addr(SocketAddr::new(ip, *port)),
+                None => ChainTarget::Host {
+                    host: host.clone(),
+                    port: *port,
+                },
+            },
+        }
+    }
+
     /// Whether `src` is a plausible responder for this target.
     ///
     /// `Addr`: full canonical IP+port match (IPv4-mapped IPv6 forms
@@ -607,12 +622,12 @@ impl ProxyDialer {
     /// Dial the front proxy with a fully-formed [`Metadata`] target.
     async fn dial_metadata(&self, meta: Metadata) -> io::Result<Box<dyn Stream>> {
         note_front_hop(&self.proxy, meta.remote_address(), &meta);
-        let counters = front_hop_counters(&self.proxy, &meta, self.traffic.as_deref());
-        let conn = self
-            .proxy
-            .dial_tcp(&meta)
-            .await
-            .map_err(|e| e.into_io_error("dialer-proxy"))?;
+        let (dial, committed) = crate::group::watch_dial_pick(self.proxy.dial_tcp(&meta)).await;
+        let conn = dial.map_err(|e| e.into_io_error("dialer-proxy"))?;
+        // Attribute the hop's bytes to the member the dial actually committed
+        // to (not a pre-dial peek that can race concurrent round-robin dials).
+        let carrier = committed.unwrap_or_else(|| Arc::clone(&self.proxy));
+        let counters = hop_traffic_counters(&carrier, self.traffic.as_deref());
         // `Box<dyn ProxyConn>` is unsized (!Sized), so it cannot satisfy
         // the `Any` bound required by the blanket `Stream` impl.  `ConnStream`
         // is a sized newtype that forwards `AsyncRead`/`AsyncWrite` through
@@ -1469,6 +1484,9 @@ fn front_hop_picks<'a>(
     let mut leaf = Arc::clone(front);
     std::iter::from_fn(move || {
         let next = leaf.unwrap_proxy(metadata, false)?;
+        if Arc::ptr_eq(&leaf, &next) {
+            return None;
+        }
         leaf = Arc::clone(&next);
         Some(next)
     })
@@ -1477,23 +1495,27 @@ fn front_hop_picks<'a>(
     .take(MAX_DIALER_CHAIN_DEPTH)
 }
 
-/// The totals a hop dialed through `front` counts into: those of the member
-/// `front`'s groups pick for `metadata`, the one [`note_front_hop`] names.
-/// The tunnel credits a connection to the proxy at the end of its own chain
-/// only, so without this a `dialer-proxy` member never shows the bytes it
-/// carried. Every hop counts, probes and fetches chained through the front
-/// included, as upstream's hop tracker counts them: a pooled or multiplexed
-/// session dials with `internal` false whoever opens it, so skipping
-/// `internal` would depend on the protocol rather than the traffic. `None`
-/// for a pick that sends nothing (REJECT, PASS), which the tunnel's UDP
-/// accounting skips too.
-pub(crate) fn front_hop_counters(
-    front: &Arc<dyn Proxy>,
-    metadata: &Metadata,
+fn is_non_carrying_adapter(adapter_type: AdapterType) -> bool {
+    matches!(
+        adapter_type,
+        AdapterType::Reject
+            | AdapterType::RejectDrop
+            | AdapterType::Pass
+            | AdapterType::PassRule
+            | AdapterType::Rematch
+    )
+}
+
+/// Look up the traffic counters for `carrier`, returning `None` for
+/// non-carrying control/rejection adapters (REJECT, PASS, REMATCH).
+pub(crate) fn hop_traffic_counters(
+    carrier: &Arc<dyn Proxy>,
     traffic: Option<&dyn ProxyTrafficSource>,
 ) -> Option<Arc<ProxyTraffic>> {
-    let traffic = traffic?;
-    traffic.proxy_counters(front_hop_carrier(front, metadata)?.name())
+    if is_non_carrying_adapter(carrier.adapter_type()) {
+        return None;
+    }
+    traffic?.proxy_counters(carrier.name())
 }
 
 /// The member a hop dialed through `front` for `metadata` takes, the one
@@ -1508,14 +1530,7 @@ pub(crate) fn front_hop_carrier(
     let leaf = front_hop_picks(front, metadata)
         .last()
         .unwrap_or_else(|| Arc::clone(front));
-    match leaf.adapter_type() {
-        AdapterType::Reject
-        | AdapterType::RejectDrop
-        | AdapterType::Pass
-        | AdapterType::PassRule
-        | AdapterType::Rematch => None,
-        _ => Some(leaf),
-    }
+    (!is_non_carrying_adapter(leaf.adapter_type())).then_some(leaf)
 }
 
 /// `conn` counting into `counters`, when there are any.
@@ -1642,6 +1657,105 @@ fn inner_dial_metadata_at(addr: SocketAddr, internal: bool) -> Metadata {
     }
 }
 
+impl ProxyDialer {
+    /// Build the `Metadata` handed to the front's `dial_udp`.
+    ///
+    /// - `client_context == None` (the default for injected `dialer-proxy`
+    ///   outbounds): infrastructure traffic to a configured proxy server —
+    ///   stamped `ConnType::Inner` so local front proxies are not blocked by
+    ///   untrusted-inbound SSRF guards.
+    /// - `client_context == Some(client)` (transparent `DialerProxyAdapter`
+    ///   forwarding an end-user UDP flow): preserves the client's origin and
+    ///   security policy fields (`conn_type`, `src_ip`, `local_origin`,
+    ///   `disallow_private`, …) while replacing only the destination with
+    ///   `remote`, so a direct-class front enforces `allow-inbound-loopback`
+    ///   and `disallow-inbound-private` identically to the TCP relay path.
+    fn udp_dial_metadata(
+        remote: &UdpTarget,
+        internal: bool,
+        client_context: Option<&Metadata>,
+    ) -> Metadata {
+        let mut meta = match client_context {
+            Some(client) => {
+                let mut m = client.clone();
+                m.network = Network::Udp;
+                m.host = SmolStr::default();
+                m.dst_ip = None;
+                m.internal = internal;
+                m
+            }
+            None => Metadata {
+                network: Network::Udp,
+                conn_type: ConnType::Inner,
+                internal,
+                ..Default::default()
+            },
+        };
+        match remote {
+            UdpTarget::Addr(addr) => {
+                meta.dst_ip = Some(addr.ip());
+                meta.dst_port = addr.port();
+            }
+            UdpTarget::Name { host, port } => {
+                if let Some(ip) = meow_common::metadata_ip_literal(host) {
+                    meta.dst_ip = Some(ip);
+                } else {
+                    meta.host = host.clone();
+                }
+                meta.dst_port = *port;
+            }
+        }
+        meta
+    }
+
+    async fn dial_udp_conn_dispatch_with_context(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+        client_context: Option<&Metadata>,
+    ) -> io::Result<UdpDialDispatch> {
+        let meta = Self::udp_dial_metadata(&remote, internal, client_context);
+        let inner = async move {
+            let udp_dial_guard = crate::group::enter_udp_front_dial(&self.proxy);
+            // Capability errors keep their class across the `io::Error`
+            // boundary so the adapter can reconstitute `NotSupported`, and
+            // `MeowError::Io` chains pass their errno through — a UDP-less
+            // front or local fd exhaustion must not cost the member its
+            // health (issues #663/#668).
+            note_front_hop(&self.proxy, meta.remote_address(), &meta);
+            let conn = self
+                .proxy
+                .dial_udp(&meta)
+                .await
+                .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
+            let facts =
+                udp_dial_guard
+                    .commit()
+                    .unwrap_or_else(|| crate::group::UdpFrontDialFacts {
+                        carrier: Arc::clone(&self.proxy),
+                        path: vec![Arc::clone(&self.proxy)],
+                        transparent_child: false,
+                    });
+            let counters = (!facts.transparent_child)
+                .then_some(&facts.carrier)
+                .and_then(|carrier| hop_traffic_counters(carrier, self.traffic.as_deref()));
+            let conn = match counters {
+                Some(traffic) => {
+                    Arc::new(CountedHopPacketConn::new(conn, traffic)) as Arc<dyn ProxyPacketConn>
+                }
+                None => Arc::from(conn),
+            };
+            Ok(UdpDialDispatch {
+                conn,
+                carrier: Some(facts.carrier),
+                path: facts.path,
+                transparent: facts.transparent_child,
+            })
+        };
+        crate::group::inherit_or_scope_udp_front_lease(inner).await
+    }
+}
+
 #[async_trait]
 impl TcpDialer for ProxyDialer {
     async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
@@ -1681,96 +1795,8 @@ impl TcpDialer for ProxyDialer {
         remote: UdpTarget,
         internal: bool,
     ) -> io::Result<UdpDialDispatch> {
-        let inner = async move {
-            let udp_dial_guard = crate::group::enter_udp_front_dial(&self.proxy);
-            // `proxyDialer.ListenPacket` upstream: the datagram endpoint is the
-            // front proxy's UDP relay association to `remote`. `ConnType::Inner`
-            // like `dial()` — this is infrastructure traffic, not user inbound.
-            //
-            // A `Name` target populates `host` alone (`dst_ip` absent): the
-            // front binds an association to the *name*, resolving with its own
-            // resolver view — the front's server view, where the front's
-            // protocol can carry the domain — so the UDP leg lands on the same
-            // endpoint as the chained TCP/control leg (issue #657). Fronts
-            // that cannot express a domain target refuse with `NotSupported`,
-            // and the caller falls back to a local-resolution `Addr` dial.
-            let meta = match &remote {
-                UdpTarget::Addr(addr) => Metadata {
-                    network: Network::Udp,
-                    conn_type: ConnType::Inner,
-                    dst_ip: Some(addr.ip()),
-                    dst_port: addr.port(),
-                    internal,
-                    ..Default::default()
-                },
-                UdpTarget::Name { host, port } => {
-                    if let Some(ip) = meow_common::metadata_ip_literal(host) {
-                        Metadata {
-                            network: Network::Udp,
-                            conn_type: ConnType::Inner,
-                            dst_ip: Some(ip),
-                            dst_port: *port,
-                            internal,
-                            ..Default::default()
-                        }
-                    } else {
-                        Metadata {
-                            network: Network::Udp,
-                            conn_type: ConnType::Inner,
-                            host: host.clone(),
-                            dst_port: *port,
-                            internal,
-                            ..Default::default()
-                        }
-                    }
-                }
-            };
-            // Capability errors keep their class across the `io::Error`
-            // boundary so the adapter can reconstitute `NotSupported`, and
-            // `MeowError::Io` chains pass their errno through — a UDP-less
-            // front or local fd exhaustion must not cost the member its
-            // health (issues #663/#668).
-            note_front_hop(&self.proxy, meta.remote_address(), &meta);
-            let conn = self
-                .proxy
-                .dial_udp(&meta)
-                .await
-                .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
-            let facts =
-                udp_dial_guard
-                    .commit()
-                    .unwrap_or_else(|| crate::group::UdpFrontDialFacts {
-                        carrier: Arc::clone(&self.proxy),
-                        path: vec![Arc::clone(&self.proxy)],
-                        transparent_child: false,
-                    });
-            let counters = (!facts.transparent_child)
-                .then_some(&facts.carrier)
-                .filter(|carrier| {
-                    !matches!(
-                        carrier.adapter_type(),
-                        AdapterType::Reject
-                            | AdapterType::RejectDrop
-                            | AdapterType::Pass
-                            | AdapterType::PassRule
-                            | AdapterType::Rematch
-                    )
-                })
-                .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
-            let conn = match counters {
-                Some(traffic) => {
-                    Arc::new(CountedHopPacketConn::new(conn, traffic)) as Arc<dyn ProxyPacketConn>
-                }
-                None => Arc::from(conn),
-            };
-            Ok(UdpDialDispatch {
-                conn,
-                carrier: Some(facts.carrier),
-                path: facts.path,
-                transparent: facts.transparent_child,
-            })
-        };
-        crate::group::inherit_or_scope_udp_front_lease(inner).await
+        self.dial_udp_conn_dispatch_with_context(remote, internal, None)
+            .await
     }
 
     fn supports_udp(&self) -> bool {
@@ -1998,9 +2024,20 @@ impl NamedProxyDialer {
     /// outbound's only way out. A failure the group puts down to the
     /// server (see [`blame_front_hop`]) is the outbound's too.
     fn judge_front<T>(&self, result: &io::Result<T>) {
-        if result.is_err()
-            && self.target.resolve().is_some_and(|front| {
-                blame_front_hop(&front) == Blame::Member && has_live_member(&front)
+        let Err(err) = result else {
+            return;
+        };
+        if MeowError::io_local_resource_error(err) {
+            return;
+        }
+        if self
+            .target
+            .resolve()
+            .and_then(crate::group::active_chain_front)
+            .is_some_and(|front| {
+                let is_carrier = front_pick_is_carrier(&front);
+                let blame = blame_front_hop(&front);
+                !is_carrier && blame == Blame::Member && has_live_member(&front)
             })
         {
             crate::group::front_hop_failed();
@@ -2008,12 +2045,28 @@ impl NamedProxyDialer {
     }
 }
 
+/// Whether the member the front group just picked is already the established
+/// carrier for the front hop's target: matching [`FrontHopVerdict::settle`],
+/// a carrier failing to reach its server counts against the chained outbound
+/// rather than excusing it.
+fn front_pick_is_carrier(front: &Arc<dyn Proxy>) -> bool {
+    let (Some(health), Some(member)) = (front.chain_health(), crate::group::last_pick()) else {
+        return false;
+    };
+    if member.chain_health().is_some() {
+        return false;
+    }
+    FRONT_HOP
+        .try_with(|hop| health.carrier(&hop.target).as_deref() == Some(member.name()))
+        .unwrap_or(false)
+}
+
 /// Record a failed front hop through `front` in its chain health, for the
 /// member it took, and say who it is put down to
 /// ([`meow_common::ChainHealth::blame`]). The member, unless the group
-/// keeps verdicts and the hop has a target: not over UDP, and not through a
-/// member that is an automatic group itself, which keeps its own. A member
-/// the group took with every usable one blocked for the target
+/// keeps verdicts and the hop has a target (and not through a member that
+/// is an automatic group itself, which keeps its own). A member the group
+/// took with every usable one blocked for the target
 /// ([`FrontHop::last_resort`]) puts it down to the target.
 fn blame_front_hop(front: &Arc<dyn Proxy>) -> Blame {
     let (Some(health), Some(member)) = (front.chain_health(), crate::group::last_pick()) else {
@@ -2061,14 +2114,30 @@ tokio::task_local! {
 pub(crate) struct FrontHop {
     /// The server the front hop connects to.
     pub(crate) target: ChainTarget,
+    /// Network of this front-hop dial (`Tcp` vs `Udp`). Only TCP front hops
+    /// activate `ChainHealth` selection overrides; both TCP and UDP use
+    /// `target` for `blame_front_hop` so repeated failures across
+    /// `BLAMED_MEMBERS` converge to `Blame::Target`.
+    pub(crate) network: Network,
     /// The outbound dialling through the front, when known.
     pub(crate) owner: Option<SmolStr>,
     /// The group dialling the front hop took a member blocked for the
-    /// target, which it does only with every usable member blocked
-    /// (`front_hop_pick` in the group module). The target is the likelier
-    /// fault then, so a failure through that member counts against the
-    /// chained outbound. Set by [`note_last_resort`].
+    /// target, which it does only with every usable member blocked.
+    /// The target is the likelier fault then, so a failure through that
+    /// member counts against the chained outbound. Set by [`note_last_resort`].
     last_resort: Cell<bool>,
+}
+
+#[cfg(test)]
+impl FrontHop {
+    pub(crate) fn tcp(target: ChainTarget) -> Self {
+        Self {
+            target,
+            network: Network::Tcp,
+            owner: None,
+            last_resort: Cell::new(false),
+        }
+    }
 }
 
 /// The front hop in flight, when a dial for `metadata` is one: a group on
@@ -2076,8 +2145,14 @@ pub(crate) struct FrontHop {
 /// made while the front hop is set, such as a nested chain's front or a
 /// lookup on the way, targets something else and gets `None`.
 pub(crate) fn front_hop_for(metadata: &Metadata) -> Option<FrontHop> {
+    if metadata.network != Network::Tcp {
+        return None;
+    }
     FRONT_HOP
         .try_with(|hop| {
+            if hop.network != Network::Tcp {
+                return None;
+            }
             let target = ChainTarget::from_metadata(metadata)?;
             (target == hop.target).then(|| hop.clone())
         })
@@ -2100,7 +2175,10 @@ pub(crate) fn front_hop_last_resort() -> bool {
 }
 
 /// Run `f`, a front-hop dial, with [`FRONT_HOP`] set to `hop`.
-async fn scoped_front_hop<F: std::future::Future>(hop: Option<FrontHop>, f: F) -> F::Output {
+pub(crate) async fn scoped_front_hop<F: std::future::Future>(
+    hop: Option<FrontHop>,
+    f: F,
+) -> F::Output {
     match hop {
         Some(hop) => FRONT_HOP.scope(hop, f).await,
         None => f.await,
@@ -2190,6 +2268,47 @@ where
 }
 
 impl NamedProxyDialer {
+    /// Transparent UDP dispatch for `DialerProxyAdapter` over a direct-class
+    /// inner: preserves the client's origin and SSRF/private-target policy
+    /// fields (`conn_type`, `src_ip`, `local_origin`, `disallow_private`) so
+    /// a direct front enforces `allow-inbound-loopback` and
+    /// `disallow-inbound-private` identically to the TCP relay path.
+    ///
+    /// Deliberately does NOT scope `FRONT_HOP` for `remote`: end-user UDP
+    /// destinations are arbitrary and unbounded, so feeding them into
+    /// `ChainHealth` would pollute and evict real configured proxy-server
+    /// entries from its bounded LRU table. When called inside a nested chain
+    /// (e.g. a QUIC/WireGuard outbound dialing its fixed server through a
+    /// transparent `dialer-proxy` leaf), the outer `FRONT_HOP` is inherited.
+    pub(crate) async fn dial_udp_conn_dispatch_transparent(
+        &self,
+        remote: UdpTarget,
+        client_meta: &Metadata,
+    ) -> io::Result<UdpDialDispatch> {
+        scoped_chain_dial(
+            self.target.name(),
+            |name| {
+                io::Error::other(format!(
+                    "dialer-proxy '{name}': chain exceeds {MAX_DIALER_CHAIN_DEPTH} hops; \
+                     a provider member or group is routing the dial back into itself"
+                ))
+            },
+            async {
+                let result = self
+                    .front()?
+                    .dial_udp_conn_dispatch_with_context(
+                        remote,
+                        client_meta.is_internal(),
+                        Some(client_meta),
+                    )
+                    .await;
+                self.judge_front(&result);
+                result
+            },
+        )
+        .await
+    }
+
     async fn dial_inner(&self, meta: Metadata) -> io::Result<Box<dyn Stream>> {
         scoped_chain_dial(
             self.target.name(),
@@ -2202,6 +2321,7 @@ impl NamedProxyDialer {
             async {
                 let hop = ChainTarget::from_metadata(&meta).map(|target| FrontHop {
                     target,
+                    network: Network::Tcp,
                     owner: self.owner.clone(),
                     last_resort: Cell::new(false),
                 });
@@ -2265,9 +2385,18 @@ impl TcpDialer for NamedProxyDialer {
                 ))
             },
             async {
-                let result = self.front()?.dial_udp_conn_dispatch(remote, internal).await;
-                self.judge_front(&result);
-                result
+                let hop = FrontHop {
+                    target: remote.to_chain_target(),
+                    network: Network::Udp,
+                    owner: self.owner.clone(),
+                    last_resort: Cell::new(false),
+                };
+                scoped_front_hop(Some(hop), async {
+                    let result = self.front()?.dial_udp_conn_dispatch(remote, internal).await;
+                    self.judge_front(&result);
+                    result
+                })
+                .await
             },
         )
         .await

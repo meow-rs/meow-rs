@@ -128,9 +128,26 @@ async fn a_member_group_keeps_its_own_verdicts() {
     assert!(!health.is_blocked(&target(), "inner"));
 }
 
-#[test]
-fn a_blocked_pick_gives_way_to_the_next_usable_member() {
-    let health = ChainHealth::new();
+#[tokio::test]
+async fn a_blocked_pick_gives_way_to_the_next_usable_member() {
+    use super::fallback::FallbackGroup;
+
+    let [a, b, c]: [Arc<dyn Proxy>; 3] = ["a", "b", "c"].map(|n| MockProxy::new(n) as _);
+    let dead: Arc<dyn Proxy> = {
+        let dead = MockProxy::new("dead");
+        dead.set_alive(false);
+        dead
+    };
+    let group = FallbackGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&a),
+            Arc::clone(&dead),
+            Arc::clone(&b),
+            Arc::clone(&c),
+        ],
+    );
+    let health = group.chain_health().unwrap();
     let t = target();
     let block = |name: &str| {
         health.record_failed(
@@ -142,46 +159,27 @@ fn a_blocked_pick_gives_way_to_the_next_usable_member() {
             "timed out",
         );
     };
-    let [a, b, c]: [Arc<dyn Proxy>; 3] = ["a", "b", "c"].map(|n| MockProxy::new(n) as _);
-    let dead: Arc<dyn Proxy> = {
-        let dead = MockProxy::new("dead");
-        dead.set_alive(false);
-        dead
+    let meta = Metadata {
+        host: "snell.example.com".into(),
+        dst_port: 8443,
+        ..Default::default()
     };
-    let members = || {
-        vec![
-            Arc::clone(&a),
-            Arc::clone(&dead),
-            Arc::clone(&b),
-            Arc::clone(&c),
-        ]
-    };
-    let pick = |pick: &Arc<dyn Proxy>| {
-        front_hop_pick(
-            "fast",
-            &health,
-            &t,
-            Arc::clone(pick),
-            members,
-            |p| p.alive(),
-            true,
-        )
-        .name()
-        .to_owned()
-    };
-
-    assert_eq!(pick(&a), "a", "an unblocked pick stands");
-    block("a");
-    assert_eq!(pick(&a), "b", "the next live, unblocked member");
-    assert_eq!(pick(&c), "c");
-    block("b");
-    assert_eq!(pick(&a), "c");
-    block("c");
-    assert_eq!(
-        pick(&a),
-        "a",
-        "with every live member blocked the group's own pick stands"
-    );
+    let hop = crate::dialer::FrontHop::tcp(t.clone());
+    crate::dialer::scoped_front_hop(Some(hop), async {
+        let pick = || group.unwrap_proxy(&meta, false).unwrap().name().to_owned();
+        assert_eq!(pick(), "a", "an unblocked pick stands");
+        block("a");
+        assert_eq!(pick(), "b", "the next live, unblocked member");
+        block("b");
+        assert_eq!(pick(), "c");
+        block("c");
+        assert_eq!(
+            pick(),
+            "a",
+            "with every live member blocked the group's own pick stands"
+        );
+    })
+    .await;
 }
 
 /// `风之谷`, a fallback over `daniel`, which dials its server through
@@ -989,4 +987,370 @@ async fn a_failed_dial_through_a_last_resort_member_counts_against_the_outbound(
 
     let dials = dials_until_daniel_is_down(&w, 12).await;
     assert_eq!(dials, DIAL_FAILURE_THRESHOLD as usize);
+}
+
+/// Regression (Bug #4.1): a synchronous front proxy (HTTP / SOCKS5) that
+/// rejects the chained server during `dial_tcp` with a non-"refused" error
+/// (e.g. HTTP 403 / SOCKS5 ruleset denied) must accumulate passive strikes
+/// against that `(target, member)` in `ChainHealth` and skip it on later
+/// dials without globally dead-marking the healthy front member.
+#[tokio::test]
+async fn synchronous_front_non_refused_dial_failures_block_member_for_target() {
+    use super::test_support::StreamProxy;
+    let audited = MockProxy::new_failing("SG-01", AdapterType::Http, "http proxy: CONNECT 403");
+    audited.set_delay(10);
+    let clean = StreamProxy::new("HK-01", "10.0.0.2:443");
+    clean.set_delay(20);
+    let w = wind_over(vec![
+        Arc::clone(&audited) as Arc<dyn Proxy>,
+        Arc::clone(&clean) as Arc<dyn Proxy>,
+    ]);
+
+    let metadata = Metadata::default();
+    for _ in 0..meow_common::chain_health::PASSIVE_STRIKES {
+        assert!(w.wind.dial_tcp(&metadata).await.is_err());
+    }
+    assert!(
+        w.fast
+            .chain_health()
+            .unwrap()
+            .is_blocked(&target(), "SG-01"),
+        "non-refused dial_tcp errors must block the member for that target"
+    );
+    assert!(
+        audited.alive(),
+        "two target-specific dial failures must not globally dead-mark the member"
+    );
+    assert!(w.daniel.alive(), "风之谷 must keep daniel alive");
+    assert!(
+        w.wind.dial_tcp(&metadata).await.is_ok(),
+        "next dial must route around SG-01 to HK-01"
+    );
+    assert_eq!(clean.dials(), 1);
+}
+
+/// Regression (Bug #4.2): once a member is the established carrier for a
+/// target, an active `dial_tcp` failure (e.g. target server went down and
+/// returned `connection refused`) must count against the chained outbound
+/// rather than excusing it via `front_hop_failed()`.
+#[tokio::test]
+async fn active_dial_failure_on_established_carrier_counts_against_outbound() {
+    use super::test_support::StreamProxy;
+    let carrier = MockProxy::new_failing("SG-01", AdapterType::Hysteria2, "connection refused");
+    carrier.set_delay(10);
+    let spare = StreamProxy::new("HK-01", "10.0.0.2:443");
+    spare.set_delay(20);
+    let w = wind_over(vec![
+        Arc::clone(&carrier) as Arc<dyn Proxy>,
+        Arc::clone(&spare) as Arc<dyn Proxy>,
+    ]);
+    w.fast
+        .chain_health()
+        .unwrap()
+        .record_reached(&target(), "SG-01");
+
+    assert!(w.wind.dial_tcp(&Metadata::default()).await.is_err());
+    assert!(
+        !w.daniel.alive(),
+        "carrier active dial refusal must count against the chained outbound"
+    );
+}
+
+/// Regression (Bug #4.3): when `dialer-proxy` points to a manual `SelectorGroup`
+/// whose selected member is an automatic group (`UrlTestGroup`), an active
+/// front-member refusal must still excuse the chained outbound.
+#[tokio::test]
+async fn selector_wrapping_auto_group_excuses_active_front_refusal() {
+    use super::fallback::FallbackGroup;
+    use super::selector::SelectorGroup;
+    use super::test_support::{registry_of, ChainedProxy, StreamProxy};
+
+    let refusing = MockProxy::new_failing("SG-01", AdapterType::Vless, "connection refused");
+    refusing.set_delay(10);
+    let clean = StreamProxy::new("HK-01", "10.0.0.2:443");
+    clean.set_delay(20);
+    let auto: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "auto-front",
+        vec![Arc::clone(&refusing) as _, Arc::clone(&clean) as _],
+        0,
+    ));
+    let selector: Arc<dyn Proxy> =
+        Arc::new(SelectorGroup::new("front-sel", vec![Arc::clone(&auto)]));
+    let registry = registry_of(&[&selector, &auto]);
+    let daniel: Arc<dyn Proxy> =
+        ChainedProxy::handshaking("daniel", "snell.example.com:8443", "front-sel", &registry);
+    daniel.health().record_delay(30);
+    let wind: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("风之谷", vec![Arc::clone(&daniel)]));
+
+    assert!(wind.dial_tcp(&Metadata::default()).await.is_err());
+    assert!(!refusing.alive(), "auto-front marked refusing member dead");
+    assert!(
+        daniel.alive(),
+        "Selector -> AutoGroup active refusal must still excuse daniel"
+    );
+    assert!(wind.dial_tcp(&Metadata::default()).await.is_ok());
+    assert_eq!(clean.dials(), 1);
+}
+
+/// Regression (Bug #4.4): UDP front-hop failures through an automatic group
+/// must scope `FRONT_HOP` so `blame_front_hop` converges to `Blame::Target`
+/// after `BLAMED_MEMBERS` instead of excusing a dead chained UDP outbound
+/// forever.
+#[tokio::test]
+async fn udp_front_hop_failures_converge_to_target_blame() {
+    use super::fallback::FallbackGroup;
+    use super::test_support::registry_of;
+    use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer, UdpTarget};
+    use meow_common::chain_health::BLAMED_MEMBERS;
+
+    struct UdpChainedLeaf {
+        dialer: NamedProxyDialer,
+        health: meow_common::ProxyHealth,
+    }
+    #[async_trait::async_trait]
+    impl ProxyAdapter for UdpChainedLeaf {
+        fn name(&self) -> &str {
+            "hy2-chained"
+        }
+        fn adapter_type(&self) -> AdapterType {
+            AdapterType::Hysteria2
+        }
+        fn addr(&self) -> &str {
+            "hy2.example.com:443"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            self.dialer
+                .dial_udp_conn(UdpTarget::named("hy2.example.com", 443), false)
+                .await
+                .map_err(MeowError::Io)?;
+            unreachable!()
+        }
+        async fn dial_udp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            unreachable!()
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+    impl Proxy for UdpChainedLeaf {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            self.health.last_delay()
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    let members: Vec<Arc<dyn Proxy>> = (0..8u16)
+        .map(|i| {
+            let m =
+                MockProxy::new_failing(&format!("U{i}"), AdapterType::Socks5, "connection refused");
+            m.set_delay(10 + i);
+            m as Arc<dyn Proxy>
+        })
+        .collect();
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new("fast-udp", members, 0));
+    let registry = registry_of(&[&fast]);
+    let leaf: Arc<dyn Proxy> = Arc::new(UdpChainedLeaf {
+        dialer: NamedProxyDialer::new(DialerTarget::new("fast-udp", &registry)),
+        health: meow_common::ProxyHealth::new(),
+    });
+    let outer: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("outer", vec![Arc::clone(&leaf)]));
+
+    let mut dials = 0;
+    while leaf.alive() && dials < 10 {
+        dials += 1;
+        let _ = outer.dial_tcp(&Metadata::default()).await;
+    }
+    assert!(
+        !leaf.alive(),
+        "UDP front failures must converge to target blame"
+    );
+    assert_eq!(dials, BLAMED_MEMBERS + 1);
+}
+
+/// Regression (Bug #8): `FrontHopConn` must preserve `WriteBytes` and
+/// `preferred_bulk_write_size` (so `CountedHopConn` keeps the zero-copy path)
+/// and mark `wrote = true` on `poll_write_bytes` so a subsequent EOF before
+/// any reply settles a passive strike.
+#[tokio::test]
+async fn front_hop_conn_preserves_write_bytes_and_judges_written_bytes() {
+    use bytes::{BufMut, BytesMut};
+    use meow_common::WriteBytes;
+
+    struct WbEofConn {
+        headroom: usize,
+        bulk: usize,
+        written: Vec<Vec<u8>>,
+    }
+    impl AsyncRead for WbEofConn {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for WbEofConn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Ok(buf.len()).into()
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl WriteBytes for WbEofConn {
+        fn want_write_headroom(&self) -> usize {
+            self.headroom
+        }
+        fn poll_write_bytes(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &mut Option<BytesMut>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(buf) = bytes.take() {
+                let this = self.get_mut();
+                this.written.push(buf[this.headroom..].to_vec());
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl ProxyConn for WbEofConn {
+        fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+            Some(self)
+        }
+        fn preferred_bulk_write_size(&self) -> Option<usize> {
+            Some(self.bulk)
+        }
+    }
+
+    let health = Arc::new(ChainHealth::new());
+    let member: Arc<dyn Proxy> = MockProxy::new("SG-01");
+    for _ in 0..meow_common::chain_health::PASSIVE_STRIKES {
+        let inner = Box::new(WbEofConn {
+            headroom: 4,
+            bulk: 32_768,
+            written: Vec::new(),
+        });
+        let mut watched = watch_front_hop(inner, "fast", &health, target(), &member);
+        assert_eq!(watched.preferred_bulk_write_size(), Some(32_768));
+        {
+            let wb = watched
+                .write_bytes()
+                .expect("FrontHopConn must preserve WriteBytes");
+            assert_eq!(wb.want_write_headroom(), 4);
+            let mut slot = BytesMut::with_capacity(4 + 6);
+            slot.put_bytes(0, 4);
+            slot.extend_from_slice(b"header");
+            let mut pending = Some(slot);
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                Pin::new(&mut *wb).poll_write_bytes(&mut cx, &mut pending),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(pending.is_none());
+        }
+        let mut buf = [0u8; 8];
+        assert_eq!(watched.read(&mut buf).await.unwrap(), 0);
+    }
+    assert!(
+        health.is_blocked(&target(), "SG-01"),
+        "WriteBytes followed by EOF before reply must settle passive strikes"
+    );
+
+    // Also cover an inner `WriteBytes` that consumes `bytes` into an internal
+    // buffer and returns `Poll::Pending`: a subsequent EOF must still settle.
+    struct PendingConsumeConn;
+    impl AsyncRead for PendingConsumeConn {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for PendingConsumeConn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Ok(buf.len()).into()
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl WriteBytes for PendingConsumeConn {
+        fn poll_write_bytes(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &mut Option<BytesMut>,
+        ) -> Poll<io::Result<()>> {
+            let _ = bytes.take();
+            Poll::Pending
+        }
+    }
+    impl ProxyConn for PendingConsumeConn {
+        fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+            Some(self)
+        }
+    }
+
+    let health2 = Arc::new(ChainHealth::new());
+    let member2: Arc<dyn Proxy> = MockProxy::new("JP-01");
+    for _ in 0..meow_common::chain_health::PASSIVE_STRIKES {
+        let mut watched = watch_front_hop(
+            Box::new(PendingConsumeConn),
+            "fast",
+            &health2,
+            target(),
+            &member2,
+        );
+        {
+            let wb = watched.write_bytes().unwrap();
+            let mut pending = Some(BytesMut::from(&b"hello"[..]));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                Pin::new(&mut *wb).poll_write_bytes(&mut cx, &mut pending),
+                Poll::Pending
+            ));
+            assert!(pending.is_none());
+        }
+        let mut buf = [0u8; 8];
+        assert_eq!(watched.read(&mut buf).await.unwrap(), 0);
+    }
+    assert!(
+        health2.is_blocked(&target(), "JP-01"),
+        "WriteBytes consuming bytes before Poll::Pending must still mark wrote = true"
+    );
 }
