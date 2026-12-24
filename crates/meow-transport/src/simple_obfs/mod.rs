@@ -11,7 +11,7 @@ pub mod server;
 pub(super) const TLS_CHUNK_SIZE: usize = 1 << 14;
 pub(super) const TLS_FIRST_RESPONSE_DISCARD: usize = 105;
 const MAX_HTTP_HEADER: usize = 16 * 1024;
-const EMPTY_TLS_FRAME_BUDGET: usize = 64;
+const MAX_EMPTY_TLS_RECORDS: u8 = 32;
 
 /// Wakes both reader and parked writer so read-driven drains do not clobber a split writer's waker.
 struct ObfsFanoutWake {
@@ -104,6 +104,25 @@ impl ObfsWriteBuf {
                 self.parked_write_waker = Some(cx.waker().clone());
                 Poll::Pending
             }
+        }
+    }
+
+    /// Opportunistic drain right before `poll_write` returns `Ready(Ok(take))`: never parks `parked_write_waker`.
+    pub(super) fn poll_drain_opportunistic<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain_inner(inner, cx) {
+            Poll::Ready(res) => {
+                if let Some(w) = self.parked_write_waker.take() {
+                    if !w.will_wake(cx.waker()) {
+                        w.wake();
+                    }
+                }
+                Poll::Ready(res)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -241,6 +260,7 @@ pub(super) struct TlsAppDataReader {
     phase: TlsAppReadPhase,
     hdr_buf: [u8; 5],
     hdr_pos: usize,
+    empty_frames: u8,
     label: &'static str,
 }
 
@@ -258,6 +278,7 @@ impl TlsAppDataReader {
             phase: TlsAppReadPhase::DiscardPrefix(TLS_FIRST_RESPONSE_DISCARD),
             hdr_buf: [0u8; 5],
             hdr_pos: 0,
+            empty_frames: 0,
             label,
         }
     }
@@ -267,6 +288,7 @@ impl TlsAppDataReader {
             phase: TlsAppReadPhase::RecordHeader,
             hdr_buf: [0u8; 5],
             hdr_pos: 0,
+            empty_frames: 0,
             label,
         }
     }
@@ -277,7 +299,6 @@ impl TlsAppDataReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut empty_frames = 0usize;
         loop {
             match self.phase {
                 TlsAppReadPhase::DiscardPrefix(0) => {
@@ -317,13 +338,10 @@ impl TlsAppDataReader {
                     let length = u16::from_be_bytes([self.hdr_buf[0], self.hdr_buf[1]]) as usize;
                     self.hdr_pos = 0;
                     if length == 0 {
-                        empty_frames += 1;
-                        if empty_frames >= EMPTY_TLS_FRAME_BUDGET {
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
+                        self.empty_frames = self.empty_frames.saturating_add(1);
                         self.phase = TlsAppReadPhase::RecordHeader;
                     } else {
+                        self.empty_frames = 0;
                         self.phase = TlsAppReadPhase::Payload(length);
                     }
                 }
@@ -358,13 +376,16 @@ impl TlsAppDataReader {
                     let length = u16::from_be_bytes([self.hdr_buf[3], self.hdr_buf[4]]) as usize;
                     self.hdr_pos = 0;
                     if length == 0 {
-                        empty_frames += 1;
-                        if empty_frames >= EMPTY_TLS_FRAME_BUDGET {
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
+                        self.empty_frames = self.empty_frames.saturating_add(1);
+                        if self.empty_frames > MAX_EMPTY_TLS_RECORDS {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{}: too many consecutive empty TLS records", self.label),
+                            )));
                         }
                         continue;
                     }
+                    self.empty_frames = 0;
                     self.phase = TlsAppReadPhase::Payload(length);
                 }
                 TlsAppReadPhase::Payload(0) => {

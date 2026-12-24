@@ -141,7 +141,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
             this.first_request = false;
             this.write_buf.clear_for_stage();
             append_http_request(&mut this.write_buf.buf, &this.host, this.port, buf);
-            let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+            if let Poll::Ready(Err(e)) =
+                this.write_buf.poll_drain_opportunistic(&mut this.inner, cx)
+            {
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(buf.len()))
         } else {
             Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -234,7 +238,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
             take
         };
 
-        let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+        if let Poll::Ready(Err(e)) = this.write_buf.poll_drain_opportunistic(&mut this.inner, cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(take))
     }
 

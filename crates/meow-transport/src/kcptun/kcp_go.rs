@@ -1025,7 +1025,11 @@ impl<Output: Write> Kcp<Output> {
                 KCP_CMD_PUSH => {
                     trace!("input psh: sn={} ts={}", sn, ts);
 
-                    if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) < 0 {
+                    // Stream mode always emits frg=0; ignore non-zero frg so a spoofed/corrupt packet cannot wedge peeksize().
+                    if self.stream && frg != 0 {
+                        buf.advance(len);
+                        has_read_data = true;
+                    } else if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) < 0 {
                         self.ack_push(sn, ts);
                         if timediff(sn, self.rcv_nxt) >= 0 {
                             self.parse_data(conv, cmd, frg, wnd, ts, sn, una, &buf.chunk()[..len]);
@@ -1854,5 +1858,41 @@ mod tests {
         k.snd_buf[0].xmit = 0;
         k.snd_buf[0].resendts = 0;
         assert_eq!(k.check(15), 5, "xmit==0 seg defers to tm_flush");
+    }
+
+    #[test]
+    fn stream_mode_ignores_nonzero_frg_push_segments() {
+        let mut k = Kcp::new_stream(1, Vec::new());
+        k.update(0).unwrap();
+        let mut forged = Vec::new();
+        forged.put_u32_le(1);
+        forged.put_u8(KCP_CMD_PUSH);
+        forged.put_u8(255); // forged non-zero frg
+        forged.put_u16_le(32);
+        forged.put_u32_le(10);
+        forged.put_u32_le(0);
+        forged.put_u32_le(0);
+        forged.put_u32_le(4);
+        forged.extend_from_slice(b"evil");
+        k.input(&forged, true, false).unwrap();
+        assert!(
+            k.peeksize().is_err(),
+            "forged frg=255 must not enter rcv_queue"
+        );
+
+        let mut valid = Vec::new();
+        valid.put_u32_le(1);
+        valid.put_u8(KCP_CMD_PUSH);
+        valid.put_u8(0);
+        valid.put_u16_le(32);
+        valid.put_u32_le(10);
+        valid.put_u32_le(0);
+        valid.put_u32_le(0);
+        valid.put_u32_le(4);
+        valid.extend_from_slice(b"good");
+        k.input(&valid, true, false).unwrap();
+        let mut out = [0u8; 4];
+        assert_eq!(k.recv(&mut out).unwrap(), 4);
+        assert_eq!(&out, b"good");
     }
 }

@@ -75,7 +75,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfsServer<S> {
             this.write_buf.buf.reserve(header.len() + buf.len());
             this.write_buf.buf.extend_from_slice(header);
             this.write_buf.buf.extend_from_slice(buf);
-            let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+            if let Poll::Ready(Err(e)) =
+                this.write_buf.poll_drain_opportunistic(&mut this.inner, cx)
+            {
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(buf.len()))
         } else {
             Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -404,7 +408,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfsServer<S> {
             this.write_buf.buf.extend_from_slice(chunk);
         }
 
-        let _ = this.write_buf.poll_drain_write_side(&mut this.inner, cx);
+        if let Poll::Ready(Err(e)) = this.write_buf.poll_drain_opportunistic(&mut this.inner, cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(take))
     }
 
@@ -619,5 +625,30 @@ mod tests {
         drop(raw_client);
         let err = server.read(&mut [0u8; 16]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn tls_server_rejects_excessive_consecutive_empty_records() {
+        let (mut raw_client, server_io) = tokio::io::duplex(4096);
+        let mut server = TlsObfsServer::new(server_io);
+        // Write a real ClientHello carrying "OK" via a sink TlsObfs into a buffer, then append 33 empty records.
+        let (client_io, mut cap) = tokio::io::duplex(4096);
+        let mut obfs = TlsObfs::new(client_io, "example.com".to_string()).unwrap();
+        obfs.write_all(b"OK").await.unwrap();
+        obfs.flush().await.unwrap();
+        drop(obfs);
+        let mut ch = Vec::new();
+        cap.read_to_end(&mut ch).await.unwrap();
+        raw_client.write_all(&ch).await.unwrap();
+        let mut first = [0u8; 2];
+        server.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"OK");
+
+        let empty = [0x17, 0x03, 0x03, 0x00, 0x00];
+        for _ in 0..33 {
+            raw_client.write_all(&empty).await.unwrap();
+        }
+        let err = server.read(&mut [0u8; 16]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -1243,7 +1243,10 @@ impl SsUdpSession {
 }
 
 enum SsUdpIo {
-    Raw(ProxySocket<TokioUdpDatagram>),
+    Raw {
+        socket: ProxySocket<TokioUdpDatagram>,
+        rx_scratch: parking_lot::Mutex<Vec<u8>>,
+    },
     /// Front-proxied UDP association; `remote` is the SS server's UDP endpoint (inner targets stay encrypted in payload).
     Chained {
         conn: Arc<dyn ProxyPacketConn>,
@@ -1322,7 +1325,7 @@ impl SsPacketConn {
         };
         let control = self.next_send_control()?;
         match &self.io {
-            SsUdpIo::Raw(socket) => {
+            SsUdpIo::Raw { socket, .. } => {
                 // `send_with_ctrl` returns encrypted wire size, whereas callers expect plaintext payload length.
                 socket
                     .send_with_ctrl(target, &control, buf)
@@ -1375,22 +1378,36 @@ impl ProxyPacketConn for SsPacketConn {
     }
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        // Reserve headroom for AEAD header/tag/address + up to 900 B AEAD-2022 padding on small caller buffers.
+        const SS_UDP_OVERHEAD_HEADROOM: usize = 1024;
         match &self.io {
-            SsUdpIo::Raw(socket) => {
+            SsUdpIo::Raw { socket, .. } => {
                 use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
+                let mut wire = if buf.len() < 65536 {
+                    Some(vec![
+                        0u8;
+                        buf.len()
+                            .saturating_add(SS_UDP_OVERHEAD_HEADROOM)
+                            .min(65536)
+                    ])
+                } else {
+                    None
+                };
                 loop {
-                    let (n, addr, _raw_len, control) = match socket.recv_with_ctrl(buf).await {
-                        Ok(v) => v,
-                        // Drop per-datagram decrypt/protocol errors instead of killing the association.
-                        Err(
-                            e @ (ProxySocketError::ProtocolError(_)
-                            | ProxySocketError::ProtocolErrorWithPeer(..)),
-                        ) => {
-                            debug!("ss udp: dropped malformed reply datagram: {e}");
-                            continue;
-                        }
-                        Err(e) => return Err(map_ss_udp_err("ss udp recv", e)),
-                    };
+                    let recv_target = wire.as_deref_mut().unwrap_or(buf);
+                    let (n, addr, _raw_len, control) =
+                        match socket.recv_with_ctrl(recv_target).await {
+                            Ok(v) => v,
+                            // Drop per-datagram decrypt/protocol errors instead of killing the association.
+                            Err(
+                                e @ (ProxySocketError::ProtocolError(_)
+                                | ProxySocketError::ProtocolErrorWithPeer(..)),
+                            ) => {
+                                debug!("ss udp: dropped malformed reply datagram: {e}");
+                                continue;
+                            }
+                            Err(e) => return Err(map_ss_udp_err("ss udp recv", e)),
+                        };
                     if let Some(c) = &control {
                         if !self.accept_reply(c) {
                             continue;
@@ -1400,6 +1417,11 @@ impl ProxyPacketConn for SsPacketConn {
                         Address::SocketAddress(sa) => sa,
                         Address::DomainNameAddress(..) => continue,
                     };
+                    if let Some(scratch) = &wire {
+                        let copy_len = n.min(buf.len());
+                        buf[..copy_len].copy_from_slice(&scratch[..copy_len]);
+                        return Ok((copy_len, sock_addr));
+                    }
                     return Ok((n, sock_addr));
                 }
             }
@@ -1411,8 +1433,6 @@ impl ProxyPacketConn for SsPacketConn {
                 key,
                 ..
             } => {
-                // Reserve headroom for AEAD header/tag/address + up to 900 B AEAD-2022 padding on small caller buffers.
-                const SS_UDP_OVERHEAD_HEADROOM: usize = 1024;
                 let mut wire = vec![
                     0u8;
                     buf.len()
@@ -1458,21 +1478,21 @@ impl ProxyPacketConn for SsPacketConn {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         match &self.io {
-            SsUdpIo::Raw(socket) => socket.local_addr().map_err(MeowError::Io),
+            SsUdpIo::Raw { socket, .. } => socket.local_addr().map_err(MeowError::Io),
             SsUdpIo::Chained { conn, .. } => conn.local_addr(),
         }
     }
 
     fn close(&self) -> Result<()> {
         match &self.io {
-            SsUdpIo::Raw(_) => Ok(()),
+            SsUdpIo::Raw { .. } => Ok(()),
             SsUdpIo::Chained { conn, .. } => conn.close(),
         }
     }
 
     /// Only raw `ProxySocket` is poll-capable; chained fronts are async-only.
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
-        if matches!(&self.io, SsUdpIo::Raw(_)) {
+        if matches!(&self.io, SsUdpIo::Raw { .. }) {
             Some(self)
         } else {
             None
@@ -1487,13 +1507,30 @@ impl PollPacketConn for SsPacketConn {
         buf: &mut [u8],
     ) -> Poll<Result<(usize, SocketAddr)>> {
         use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
-        let SsUdpIo::Raw(socket) = &self.io else {
+        const SS_UDP_OVERHEAD_HEADROOM: usize = 1024;
+        let SsUdpIo::Raw { socket, rx_scratch } = &self.io else {
             return Poll::Ready(Err(MeowError::Proxy(
                 "ss udp: poll read on a chained association".into(),
             )));
         };
+        let mut scratch_guard = if buf.len() < 65536 {
+            let need = buf
+                .len()
+                .saturating_add(SS_UDP_OVERHEAD_HEADROOM)
+                .min(65536);
+            let mut g = rx_scratch.lock();
+            if g.len() < need {
+                g.resize(need, 0);
+            }
+            Some((g, need))
+        } else {
+            None
+        };
         loop {
-            let mut rb = ReadBuf::new(buf);
+            let mut rb = match &mut scratch_guard {
+                Some((g, need)) => ReadBuf::new(&mut g[..*need]),
+                None => ReadBuf::new(buf),
+            };
             let (n, addr, _raw_len, control) = match socket.poll_recv_with_ctrl(cx, &mut rb) {
                 Poll::Ready(Ok(v)) => v,
                 Poll::Ready(Err(
@@ -1516,6 +1553,11 @@ impl PollPacketConn for SsPacketConn {
             let Address::SocketAddress(sa) = addr else {
                 continue;
             };
+            if let Some((g, _)) = &scratch_guard {
+                let copy_len = n.min(buf.len());
+                buf[..copy_len].copy_from_slice(&g[..copy_len]);
+                return Poll::Ready(Ok((copy_len, sa)));
+            }
             return Poll::Ready(Ok((n, sa)));
         }
     }
@@ -1527,7 +1569,7 @@ impl PollPacketConn for SsPacketConn {
         buf: &[u8],
         addr: &SocketAddr,
     ) -> Poll<Result<usize>> {
-        let SsUdpIo::Raw(socket) = &self.io else {
+        let SsUdpIo::Raw { socket, .. } = &self.io else {
             return Poll::Ready(Err(MeowError::Proxy(
                 "ss udp: poll write on a chained association".into(),
             )));
@@ -1822,7 +1864,10 @@ impl ProxyAdapter for ShadowsocksAdapter {
         let session = SsUdpSession::maybe_new(&self.core.context, self.core.server_config.method());
         debug!("SS UDP connected via {}", remote);
         Ok(Box::new(SsPacketConn {
-            io: SsUdpIo::Raw(socket),
+            io: SsUdpIo::Raw {
+                socket,
+                rx_scratch: parking_lot::Mutex::new(Vec::new()),
+            },
             session,
             write_target,
         }))
@@ -3675,6 +3720,84 @@ mod ss_conn_tests {
         assert_eq!(n, plain.len());
         assert_eq!(src, responder);
         assert_eq!(&small_buf[..n], &plain[..]);
+    }
+
+    #[tokio::test]
+    async fn raw_ss_udp_read_and_poll_read_survive_small_caller_buffer() {
+        let ctx = Context::new_shared(ServerType::Local);
+        let method: CipherKind = "2022-blake3-aes-256-gcm".parse().unwrap();
+        let psk = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode([0x44u8; 32])
+        };
+        let server_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        client_sock.connect(server_addr).await.unwrap();
+
+        let svr = ServerConfig::new(server_addr, psk, method).unwrap();
+        let session = SsUdpSession::new(&ctx, method);
+        let responder: SocketAddr = "1.2.3.4:123".parse().unwrap();
+        let plain = vec![0xCDu8; 480];
+
+        let socket = ProxySocket::<TokioUdpDatagram>::from_socket(
+            UdpSocketType::Client,
+            Arc::clone(&ctx),
+            &svr,
+            TokioUdpDatagram(client_sock),
+        );
+        let conn = Arc::new(SsPacketConn {
+            io: SsUdpIo::Raw {
+                socket,
+                rx_scratch: parking_lot::Mutex::new(Vec::new()),
+            },
+            session: Some(session),
+            write_target: None,
+        });
+
+        let send_reply = |pid: u64| {
+            let mut ctrl = UdpSocketControlData::default();
+            ctrl.client_session_id = conn.session.as_ref().unwrap().client_session_id;
+            ctrl.server_session_id = 77;
+            ctrl.packet_id = pid;
+            let mut wire = bytes::BytesMut::new();
+            shadowsocks::relay::udprelay::crypto_io::encrypt_server_payload(
+                &ctx,
+                method,
+                svr.key(),
+                &Address::SocketAddress(responder),
+                &ctrl,
+                &plain,
+                &mut wire,
+            );
+            assert!(wire.len() > 512, "wire len was {}", wire.len());
+            wire
+        };
+
+        // 1) Async read_packet into a 512 B buffer.
+        server_sock
+            .send_to(&send_reply(1), client_addr)
+            .await
+            .unwrap();
+        let mut small_buf = [0u8; 512];
+        let (n, src) = conn.read_packet(&mut small_buf).await.unwrap();
+        assert_eq!(n, plain.len());
+        assert_eq!(src, responder);
+        assert_eq!(&small_buf[..n], &plain[..]);
+
+        // 2) Synchronous poll_read_packet into a 512 B buffer.
+        server_sock
+            .send_to(&send_reply(2), client_addr)
+            .await
+            .unwrap();
+        let mut small_buf2 = [0u8; 512];
+        let (n2, src2) = std::future::poll_fn(|cx| conn.poll_read_packet(cx, &mut small_buf2))
+            .await
+            .unwrap();
+        assert_eq!(n2, plain.len());
+        assert_eq!(src2, responder);
+        assert_eq!(&small_buf2[..n2], &plain[..]);
     }
 
     #[cfg(feature = "ss-obfs")]

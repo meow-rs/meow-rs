@@ -218,6 +218,14 @@ impl KcpStream {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
     }
 
+    /// Combines `cx.waker()` with the opposite half's parked waker so neither half clobbers single-waker socket/timer slots.
+    fn fanout_waker(&self, other: &Mutex<Option<Waker>>, cx: &Context<'_>) -> Option<Waker> {
+        let guard = other
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::record_io::fanout_waker_for(guard.as_ref(), cx)
+    }
+
     fn pump(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         let now = now_ms();
         if let Err(e) = self.kcp.update(now) {
@@ -369,8 +377,8 @@ impl KcpStream {
                     }
                     if let Ok(range) = self.crypt.open_in_place(&mut self.udp_buf[..n]) {
                         self.input_decrypted(range);
+                        got = true;
                     }
-                    got = true;
                 }
                 Poll::Ready(Err(e)) => {
                     self.progress();
@@ -417,6 +425,9 @@ impl AsyncRead for KcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let fanout = self.fanout_waker(&self.write_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
         let mut passes = 0;
         loop {
             if passes == MAX_POLL_PASSES {
@@ -443,19 +454,19 @@ impl AsyncRead for KcpStream {
                 return Poll::Ready(Ok(()));
             }
 
-            match self.poll_inbound(cx)? {
+            match self.poll_inbound(io_cx)? {
                 Poll::Ready(()) | Poll::Pending => {}
             }
-            self.pump(cx)?;
+            self.pump(io_cx)?;
 
             if !self.inbox.is_empty() {
                 continue;
             }
-            match self.timer.as_mut().poll(cx) {
+            match self.timer.as_mut().poll(io_cx) {
                 Poll::Ready(()) => continue,
                 Poll::Pending => {}
             }
-            match self.poll_inbound(cx) {
+            match self.poll_inbound(io_cx) {
                 Poll::Ready(Ok(())) => continue,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
@@ -482,6 +493,9 @@ impl AsyncWrite for KcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let fanout = self.fanout_waker(&self.read_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
         let mut passes = 0;
         while self.kcp.wait_snd() >= self.kcp.snd_wnd() as usize {
             if passes == MAX_POLL_PASSES {
@@ -490,16 +504,16 @@ impl AsyncWrite for KcpStream {
                 return Poll::Pending;
             }
             passes += 1;
-            self.pump(cx)?;
-            let _ = self.poll_inbound(cx)?;
+            self.pump(io_cx)?;
+            let _ = self.poll_inbound(io_cx)?;
             if self.kcp.wait_snd() < self.kcp.snd_wnd() as usize {
                 break;
             }
-            match self.timer.as_mut().poll(cx) {
+            match self.timer.as_mut().poll(io_cx) {
                 Poll::Ready(()) => continue,
                 Poll::Pending => {}
             }
-            match self.poll_inbound(cx)? {
+            match self.poll_inbound(io_cx)? {
                 Poll::Ready(()) => continue,
                 Poll::Pending => {
                     self.park(&self.write_park, cx);
@@ -516,12 +530,15 @@ impl AsyncWrite for KcpStream {
         // Stamp `current` before `flush` without running a full `update()`.
         self.kcp.set_current(now_ms());
         let _ = self.kcp.flush();
-        self.pump(cx)?;
+        self.pump(io_cx)?;
         self.progress();
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let fanout = self.fanout_waker(&self.read_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
         let mut passes = 0;
         loop {
             if passes == MAX_POLL_PASSES {
@@ -532,17 +549,17 @@ impl AsyncWrite for KcpStream {
             passes += 1;
             self.kcp.set_current(now_ms());
             let _ = self.kcp.flush();
-            self.pump(cx)?;
+            self.pump(io_cx)?;
             // `flush` waits for socket handoff, not remote ACKs.
             if self.outbox.is_empty() {
                 self.progress();
                 return Poll::Ready(Ok(()));
             }
-            match self.timer.as_mut().poll(cx) {
+            match self.timer.as_mut().poll(io_cx) {
                 Poll::Ready(()) => continue,
                 Poll::Pending => {}
             }
-            match self.poll_inbound(cx)? {
+            match self.poll_inbound(io_cx)? {
                 Poll::Ready(()) => continue,
                 Poll::Pending => {
                     self.park(&self.write_park, cx);

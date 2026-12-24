@@ -191,33 +191,28 @@ impl AutoTune {
         });
         sorted.sort_by_key(|&(_, s)| s.wrapping_sub(origin));
 
-        let mut left = None;
+        // Scan past historical gaps and return the newest complete contiguous transition period.
+        let mut found = None;
+        let mut left: Option<usize> = None;
         for i in 1..sorted.len() {
             let (prev_bit, prev_seq) = sorted[i - 1];
             let (cur_bit, cur_seq) = sorted[i];
-            if prev_seq.wrapping_add(1) == cur_seq {
-                if prev_bit != bit && cur_bit == bit {
+            if prev_seq.wrapping_add(1) != cur_seq {
+                left = None;
+                continue;
+            }
+            match left {
+                None if prev_bit != bit && cur_bit == bit => {
                     left = Some(i);
-                    break;
                 }
-            } else {
-                return None;
+                Some(start) if prev_bit == bit && cur_bit != bit => {
+                    found = Some(i - start);
+                    left = None;
+                }
+                _ => {}
             }
         }
-        let left = left?;
-
-        for i in left + 1..sorted.len() {
-            let (prev_bit, prev_seq) = sorted[i - 1];
-            let (cur_bit, cur_seq) = sorted[i];
-            if prev_seq.wrapping_add(1) == cur_seq {
-                if prev_bit == bit && cur_bit != bit {
-                    return Some(i - left);
-                }
-            } else {
-                return None;
-            }
-        }
-        None
+        found
     }
 }
 
@@ -231,6 +226,7 @@ pub(crate) struct FecDecoder {
 
     shard_set: HashMap<u32, ShardSet>,
     newest_shard_id: u32,
+    has_newest: bool,
     auto_tune: AutoTune,
     codec: ReedSolomon,
 }
@@ -256,6 +252,7 @@ impl FecDecoder {
             should_tune: false,
             shard_set: HashMap::new(),
             newest_shard_id: 0,
+            has_newest: false,
             auto_tune: AutoTune::new(),
             codec,
         }
@@ -297,6 +294,7 @@ impl FecDecoder {
                         }
                         self.paws = u32::MAX / self.shard_size as u32 * self.shard_size as u32;
                         self.newest_shard_id = f.seqid() / self.shard_size as u32;
+                        self.has_newest = true;
                     }
                     self.should_tune = false;
                 }
@@ -305,6 +303,24 @@ impl FecDecoder {
         }
 
         let shard_id = f.seqid() / self.shard_size as u32;
+        let max_lag = MAX_SHARD_SETS as i32 * self.shard_size as i32;
+        if self.has_newest {
+            let lag = itimediff(
+                self.newest_shard_id.wrapping_mul(self.shard_size as u32),
+                shard_id.wrapping_mul(self.shard_size as u32),
+            );
+            // Drop stale generations and the i32::MIN antipode before inserting into `shard_set`.
+            if lag > max_lag || lag == i32::MIN {
+                return Vec::new();
+            }
+            if lag < 0 {
+                self.newest_shard_id = shard_id;
+            }
+        } else {
+            self.newest_shard_id = shard_id;
+            self.has_newest = true;
+        }
+
         let shard = self.shard_set.entry(shard_id).or_default();
         if shard.completed || shard.seqids.contains(&f.seqid()) {
             return Vec::new();
@@ -352,20 +368,14 @@ impl FecDecoder {
             }
         }
 
-        if itimediff(
-            shard_id.wrapping_mul(self.shard_size as u32),
-            self.newest_shard_id.wrapping_mul(self.shard_size as u32),
-        ) > 0
-        {
-            self.newest_shard_id = shard_id;
-        }
         let shard_size = self.shard_size as u32;
         let newest = self.newest_shard_id;
         self.shard_set.retain(|&sid, _| {
-            itimediff(
+            let d = itimediff(
                 newest.wrapping_mul(shard_size),
                 sid.wrapping_mul(shard_size),
-            ) <= MAX_SHARD_SETS as i32 * shard_size as i32
+            );
+            (0..=max_lag).contains(&d)
         });
 
         recovered
@@ -513,5 +523,28 @@ mod tests {
             dec.decode(&parities[2]).is_empty(),
             "third parity must not trigger duplicate reconstruction"
         );
+    }
+
+    #[test]
+    fn autotune_recovers_past_historical_seqid_gap() {
+        let mut enc = make_encoder(3, 2);
+        let mut dec = FecDecoder::new(2, 1);
+        // Feed a burst with an early dropped packet (gap) followed by two contiguous generations.
+        let mut pkts = Vec::new();
+        for i in 0..9u8 {
+            let mut p = data_packet(&[i; 16]);
+            let par = enc.encode(&mut p, 1000);
+            pkts.push(p);
+            pkts.extend(par);
+        }
+        // Drop packet #1 to introduce a gap at the front of the ring buffer.
+        for (idx, p) in pkts.iter().enumerate() {
+            if idx == 1 {
+                continue;
+            }
+            let _ = dec.decode(p);
+        }
+        assert_eq!((dec.data_shards, dec.parity_shards), (3, 2));
+        assert!(!dec.should_tune);
     }
 }

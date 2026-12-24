@@ -724,13 +724,10 @@ impl Session {
                         debug!("smux: no inbound frame for {silence:?}; declaring session dead");
                         break;
                     }
-                    // sid 0 — NOPs are session-scoped, not stream-scoped.
-                    let sent = ka_writer_tx
-                        .send(OutMsg::Frame(encode_frame(CMD_NOP, 0, &[])))
-                        .await
-                        .is_ok();
-                    if !sent {
-                        break;
+                    // sid 0 — NOPs are session-scoped; try_send so a full outbound queue never stalls KeepAliveTimeout.
+                    match ka_writer_tx.try_send(OutMsg::Frame(encode_frame(CMD_NOP, 0, &[]))) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 ka_state.mark_dead();
