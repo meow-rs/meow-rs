@@ -807,46 +807,31 @@ async fn e2e_wrong_password_fails_impl() {
     server.await.unwrap();
 }
 
-/// A KeyUpdate coalesced into the server Finished record arrives via
-/// `leftover_handshake` — `JlsStream::new` must seed it into the
-/// post-handshake walker or the read epoch desyncs.
-async fn e2e_coalesced_keyupdate_impl() {
+/// RFC 8446 §5.1 forbids coalescing post-Finished handshake bytes into the
+/// Finished record (cross-epoch key change boundary).
+async fn e2e_trailing_bytes_after_finished_rejected_impl() {
     let (cert_der, _key, _, _) = gen_cert(&["cover.example.com"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        // KU(update_requested) spliced into the Finished record — the
-        // client's JlsStream::new must process it from the leftover.
-        let mut s = jls_handshake(
+        let _ = jls_handshake(
             tcp,
             cert_der.as_ref(),
             false,
             &[0x18, 0x00, 0x00, 0x01, 0x01],
         )
-        .await
-        .unwrap();
-        // Server rotated its send epoch on sending KU.
-        s.s_ap_secret = traffic_update(&s.s_ap_secret);
-        s.s_ap = RecordCipher::new(&s.s_ap_secret);
-        // The client's staged KU(0) response flushes on its first poll.
-        let rec = read_record(&mut s.tcp).await.unwrap();
-        let (typ, body) = s.c_ap.open(&rec).expect("client KeyUpdate(0) open");
-        assert_eq!(typ, 22);
-        assert_eq!(&body[..], &[0x18, 0x00, 0x00, 0x01, 0x00]);
-        s.c_ap_secret = traffic_update(&s.c_ap_secret);
-        s.c_ap = RecordCipher::new(&s.c_ap_secret);
-        // Appdata under the new epoch must read cleanly client-side.
-        let r = s.s_ap.seal(23, b"epoch1-data");
-        s.tcp.write_all(&r).await.unwrap();
-        s.tcp.flush().await.unwrap();
+        .await;
     });
-    let mut stream = jls::dial(TcpStream::connect(addr).await.unwrap(), &client_cfg(None))
+    let err = jls::dial(TcpStream::connect(addr).await.unwrap(), &client_cfg(None))
         .await
-        .expect("jls dial");
-    let mut buf = [0u8; 11];
-    stream.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"epoch1-data");
+        .err()
+        .expect("coalesced post-Finished KeyUpdate must be rejected per RFC 8446 §5.1");
+    assert!(
+        err.to_string()
+            .contains("trailing handshake bytes after Finished"),
+        "unexpected error: {err}"
+    );
     server.await.unwrap();
 }
 
@@ -1143,7 +1128,10 @@ timed_test!(e2e_keyupdate, e2e_keyupdate_impl);
 timed_test!(e2e_mid_record_eof, e2e_mid_record_eof_impl);
 timed_test!(e2e_close_notify, e2e_close_notify_impl);
 timed_test!(e2e_session_id_mismatch, e2e_session_id_mismatch_impl);
-timed_test!(e2e_coalesced_keyupdate, e2e_coalesced_keyupdate_impl);
+timed_test!(
+    e2e_trailing_bytes_after_finished_rejected,
+    e2e_trailing_bytes_after_finished_rejected_impl
+);
 timed_test!(
     e2e_ku_update_not_requested,
     e2e_ku_update_not_requested_impl

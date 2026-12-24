@@ -41,9 +41,8 @@ impl<S> JlsStream<S> {
         cipher: CipherSuite,
         client_secret: &[u8],
         server_secret: &[u8],
-        leftover_handshake: &[u8],
-    ) -> Result<Self> {
-        let mut s = Self {
+    ) -> Self {
+        Self {
             read_key: RecordKey::new(cipher, server_secret),
             write_key: RecordKey::new(cipher, client_secret),
             inner,
@@ -55,12 +54,7 @@ impl<S> JlsStream<S> {
             eof: false,
             sent_close_notify: false,
             useless_records: 0,
-        };
-        // Coalesced post-Finished messages may contain KeyUpdate; dropping them desyncs epochs.
-        if !leftover_handshake.is_empty() {
-            s.handle_inner(TLS_RECORD_HANDSHAKE, leftover_handshake)?;
         }
-        Ok(s)
     }
 
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
@@ -124,15 +118,25 @@ impl<S> JlsStream<S> {
                         // Ignore NewSessionTicket etc.; a jls cover never sends post-handshake CertificateRequest.
                         continue;
                     }
+                    // RFC 8446 §5.1: KeyUpdate triggers a key change and must align with a record boundary.
+                    if !self.hs_buf.is_empty() {
+                        return Err(TransportError::Tls(
+                            "jls: trailing handshake bytes after KeyUpdate".into(),
+                        ));
+                    }
                     match msg.body.as_slice() {
                         [0] => self.read_key.rekey(),
                         // Answer KeyUpdate(0) under current write key before rotating; skip after close_notify.
                         [1] => {
                             self.read_key.rekey();
                             if !self.sent_close_notify {
-                                if let Some(sealed) = self.write_key.seal_key_update_response() {
-                                    self.outbox.extend(sealed);
+                                if self.outbox.len() >= OUTBOX_CAP {
+                                    return Err(TransportError::Tls(
+                                        "jls: outbox full while answering KeyUpdate".into(),
+                                    ));
                                 }
+                                let sealed = self.write_key.seal_key_update_response()?;
+                                self.outbox.extend(sealed);
                             }
                         }
                         _ => {
@@ -334,14 +338,7 @@ mod tests {
     #[test]
     fn keyupdate_after_close_notify_rekeys_read_without_writing_and_empty_hs_rejected() {
         let (inner, _peer) = tokio::io::duplex(64);
-        let mut s = JlsStream::new(
-            inner,
-            CipherSuite::Aes128GcmSha256,
-            &[1u8; 32],
-            &[2u8; 32],
-            &[],
-        )
-        .unwrap();
+        let mut s = JlsStream::new(inner, CipherSuite::Aes128GcmSha256, &[1u8; 32], &[2u8; 32]);
         assert!(s.handle_inner(TLS_RECORD_HANDSHAKE, &[]).is_err());
         s.sent_close_notify = true;
         s.outbox.clear();
@@ -353,5 +350,29 @@ mod tests {
             s.outbox.is_empty(),
             "must not emit KeyUpdate(0) after close_notify"
         );
+    }
+
+    #[test]
+    fn keyupdate_rejects_trailing_bytes_and_full_outbox() {
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut s = JlsStream::new(inner, CipherSuite::Aes128GcmSha256, &[1u8; 32], &[2u8; 32]);
+        let err = s
+            .handle_inner(
+                TLS_RECORD_HANDSHAKE,
+                &[HS_KEY_UPDATE, 0, 0, 1, 0, 4, 0, 0, 1, 0],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("trailing handshake bytes"),
+            "{err}"
+        );
+
+        let (inner2, _peer2) = tokio::io::duplex(64);
+        let mut s2 = JlsStream::new(inner2, CipherSuite::Aes128GcmSha256, &[1u8; 32], &[2u8; 32]);
+        s2.outbox.resize(OUTBOX_CAP, 0);
+        let err = s2
+            .handle_inner(TLS_RECORD_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 1])
+            .unwrap_err();
+        assert!(err.to_string().contains("outbox full"), "{err}");
     }
 }

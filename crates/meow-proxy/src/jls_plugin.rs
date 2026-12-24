@@ -70,11 +70,10 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
             )));
         }
     }
-    // Reject invalid SNI characters before reaching the wire.
     if cfg
         .host
         .chars()
-        .any(|c| c.is_whitespace() || c == ':' || c == '/')
+        .any(|c| c.is_ascii_control() || c.is_whitespace() || c == ':' || c == '/')
     {
         return Err(MeowError::Config(format!(
             "{PLUGIN}: invalid 'host' opt {:?}",
@@ -104,6 +103,22 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
     Ok(cfg)
 }
 
+pub async fn handshake_over(
+    cfg: &JlsPluginConfig,
+    stream: Box<dyn Stream>,
+) -> Result<Box<dyn Stream>> {
+    let config = JlsConfig {
+        server_name: cfg.host.clone(),
+        username: cfg.username.clone(),
+        password: cfg.password.clone(),
+        alpn: cfg.alpn.clone(),
+        additional_roots: Vec::new(),
+    };
+    meow_transport::jls::dial(stream, &config)
+        .await
+        .map_err(transport_to_proxy_err)
+}
+
 pub async fn dial(
     cfg: &JlsPluginConfig,
     server_host: &str,
@@ -119,16 +134,7 @@ pub async fn dial(
         .dial(server_host, server_port, internal)
         .await
         .map_err(MeowError::Io)?;
-    let config = JlsConfig {
-        server_name: cfg.host.clone(),
-        username: cfg.username.clone(),
-        password: cfg.password.clone(),
-        alpn: cfg.alpn.clone(),
-        additional_roots: Vec::new(),
-    };
-    meow_transport::jls::dial(Box::new(tcp), &config)
-        .await
-        .map_err(transport_to_proxy_err)
+    handshake_over(cfg, Box::new(tcp)).await
 }
 
 #[cfg(test)]
@@ -156,6 +162,8 @@ mod tests {
             ("", false),
             ("host=h;username=u;password=p;skip-cert-verify=true", false),
             ("host=h;username=u;password=p;skip_cert_verify=false", false),
+            ("host=bad\r\nhost;username=u;password=p", false),
+            ("host=bad\0host;username=u;password=p", false),
         ];
         for (opts, ok) in cases {
             assert_eq!(

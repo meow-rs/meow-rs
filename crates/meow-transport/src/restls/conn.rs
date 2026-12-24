@@ -30,8 +30,8 @@ pub(crate) trait CoverCipher: Send + Sync {
     fn seal_close_notify(&mut self) -> Vec<u8>;
     fn rekey(&mut self) {}
     /// Seals `key_update_not_requested` and rekeys outbound (TLS 1.3 only).
-    fn seal_key_update_response(&mut self) -> Option<Vec<u8>> {
-        None
+    fn seal_key_update_response(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 
@@ -47,8 +47,6 @@ pub(crate) struct RestlsUpgraded<S> {
     pub(crate) gcm_ctr_disabled: bool,
     /// Post-handshake cover inbound seq; continues handshake count (e.g. after NST before Finished).
     pub(crate) gcm_next_seq: u64,
-    /// Decrypted handshake bytes coalesced past server Finished; must be consumed before cover records.
-    pub(crate) cover_hs_pending: Vec<u8>,
 }
 
 enum CoverOutcome {
@@ -96,12 +94,8 @@ fn rand_pad(buf: &mut [u8]) {
 }
 
 impl<S> RestlsStream<S> {
-    pub(crate) fn new(
-        up: RestlsUpgraded<S>,
-        secret: [u8; 32],
-        script: Vec<Line>,
-    ) -> io::Result<Self> {
-        let mut s = Self {
+    pub(crate) fn new(up: RestlsUpgraded<S>, secret: [u8; 32], script: Vec<Line>) -> Self {
+        Self {
             inner: up.inner,
             secret,
             server_random: up.server_random,
@@ -124,12 +118,9 @@ impl<S> RestlsStream<S> {
             inbox: VecDeque::new(),
             blocked_write_waker: None,
             useless_records: 0,
-            cover_hs_buf: VecDeque::from(up.cover_hs_pending),
+            cover_hs_buf: VecDeque::new(),
             eof: false,
-        };
-        // Consume coalesced handshake bytes now so a same-record KeyUpdate rekeys before the next cover record.
-        s.handle_cover_handshake(&[])?;
-        Ok(s)
+        }
     }
 
     /// Client always emits the 8-byte GCM nonce slot (server rejects outbound records without it, ignoring `disableCtr`).
@@ -159,7 +150,13 @@ impl<S> RestlsStream<S> {
             }
     }
 
-    fn stage_record(&mut self, data: &[u8], fake: bool) -> (usize, Command) {
+    fn stage_record(&mut self, data: &[u8], fake: bool) -> io::Result<(usize, Command)> {
+        let next_ctr = self.to_server_ctr.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "restls: outbound record counter overflow",
+            )
+        })?;
         let client_finished = self.client_finished.take();
         let (payload_len, data_len, padding_len, command) = act_according_to_script(
             data,
@@ -177,13 +174,14 @@ impl<S> RestlsStream<S> {
             client_finished: client_finished.as_deref(),
             tls12_gcm: self.out_nonce_slot(),
         };
-        let record = wire::build_tagged_record(&self.secret, &self.server_random, &spec, rand_pad);
+        let record = wire::build_tagged_record(&self.secret, &self.server_random, &spec, rand_pad)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         self.outbox.extend(&record);
-        self.to_server_ctr += 1;
+        self.to_server_ctr = next_ctr;
         if command.need_interrupt() && !fake {
             self.write_pending = true;
         }
-        (data_len, command)
+        Ok((data_len, command))
     }
 
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
@@ -211,16 +209,22 @@ impl<S> RestlsStream<S> {
     }
 
     /// Returns true if at least one record was staged (decrements `Respond(n)` fakes).
-    fn flush_send_buf(&mut self) -> bool {
+    fn flush_send_buf(&mut self) -> io::Result<bool> {
         let mut emitted = false;
         let header_len = self.out_header_len();
         let nonce_slot = self.out_nonce_slot();
         loop {
+            if self.send_buf.is_empty() {
+                break;
+            }
+            let next_ctr = self.to_server_ctr.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restls: outbound record counter overflow",
+                )
+            })?;
             let staged = {
                 let data = self.send_buf.make_contiguous();
-                if data.is_empty() {
-                    break;
-                }
                 // Take only when data is non-empty so a zero-length flush does not drop the Finished binding.
                 let client_finished = self.client_finished.take();
                 let (payload_len, data_len, padding_len, command) =
@@ -236,11 +240,12 @@ impl<S> RestlsStream<S> {
                     tls12_gcm: nonce_slot,
                 };
                 let record =
-                    wire::build_tagged_record(&self.secret, &self.server_random, &spec, rand_pad);
+                    wire::build_tagged_record(&self.secret, &self.server_random, &spec, rand_pad)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 (data_len, command, record)
             };
             self.outbox.extend(&staged.2);
-            self.to_server_ctr += 1;
+            self.to_server_ctr = next_ctr;
             emitted = true;
             self.send_buf.drain(..staged.0);
             if staged.1.need_interrupt() {
@@ -249,13 +254,16 @@ impl<S> RestlsStream<S> {
             }
             // Zero-data script lines advance `to_server_ctr`; keep looping until `send_buf` drains or `<` interrupts.
         }
-        emitted
+        Ok(emitted)
     }
 
     /// `Respond(n)` stages `n` fake all-padding records, minus one if a released write just emitted.
-    fn handle_command(&mut self, command: Command, released: bool) {
+    fn handle_command(&mut self, command: Command, released: bool) -> io::Result<()> {
+        if self.sent_close_notify || !self.send_buf.is_empty() {
+            return Ok(());
+        }
         let Command::Respond(n) = command else {
-            return;
+            return Ok(());
         };
         let n = if released { n.saturating_sub(1) } else { n };
         for _ in 0..n {
@@ -265,8 +273,9 @@ impl<S> RestlsStream<S> {
             }
             // Fake responses clear `write_pending` per upstream (`restlsRandomResponseMagic`).
             self.write_pending = false;
-            self.stage_record(&[], true);
+            self.stage_record(&[], true)?;
         }
+        Ok(())
     }
 
     /// Saturating so a post-error re-poll on non-fused `poll_read` cannot wrap.
@@ -291,9 +300,15 @@ impl<S> RestlsStream<S> {
             if record.len() < RECORD_HDR + GCM_NONCE_LEN {
                 return Ok(CoverOutcome::Rejected);
             }
+            let next_seq = self.gcm_read_seq.checked_add(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restls: cover GCM sequence overflow",
+                )
+            })?;
             record[RECORD_HDR..RECORD_HDR + GCM_NONCE_LEN]
                 .copy_from_slice(&self.gcm_read_seq.to_be_bytes());
-            self.gcm_read_seq += 1;
+            self.gcm_read_seq = next_seq;
         }
         match cover.open(record) {
             Some((typ, plain)) => {
@@ -345,6 +360,18 @@ impl<S> RestlsStream<S> {
                 ));
             }
             if msg.typ == HS_KEY_UPDATE {
+                if self.tls12_gcm {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "restls: KeyUpdate not valid in TLS 1.2",
+                    ));
+                }
+                if !self.cover_hs_buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "restls: trailing handshake bytes after KeyUpdate",
+                    ));
+                }
                 if msg.body.len() != 1 || msg.body[0] > 1 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -356,8 +383,14 @@ impl<S> RestlsStream<S> {
                 }
                 // Only reply to KeyUpdate(1) in transparent mode before `close_notify`; authed outbound carries tagged records only.
                 if msg.body[0] == 1 && !self.authed && !self.sent_close_notify {
+                    if self.outbox.len() >= OUTBOX_CAP {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "restls: outbox full while answering KeyUpdate",
+                        ));
+                    }
                     if let Some(write) = &mut self.cover_write {
-                        if let Some(record) = write.seal_key_update_response() {
+                        if let Some(record) = write.seal_key_update_response()? {
                             self.outbox.extend(&record);
                         }
                     }
@@ -389,6 +422,12 @@ impl<S> RestlsStream<S> {
             self.tls12_gcm,
             self.gcm_ctr_disabled,
         );
+        let next_client_ctr = self.to_client_ctr.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "restls: inbound record counter overflow",
+            )
+        })?;
         match tagged {
             Ok(decoded) => {
                 self.inbox.extend(
@@ -396,7 +435,7 @@ impl<S> RestlsStream<S> {
                         .iter()
                         .copied(),
                 );
-                self.to_client_ctr += 1;
+                self.to_client_ctr = next_client_ctr;
                 if decoded.data_len == 0 {
                     self.tick_useless()?;
                 } else {
@@ -405,17 +444,17 @@ impl<S> RestlsStream<S> {
                 let mut released = false;
                 if self.write_pending {
                     self.write_pending = false;
-                    released = self.flush_send_buf();
+                    released = self.flush_send_buf()?;
                     if let Some(w) = self.blocked_write_waker.take() {
                         w.wake();
                     }
                 }
-                self.handle_command(decoded.command, released);
+                self.handle_command(decoded.command, released)?;
                 Ok(())
             }
             Err(_) => match self.accept_cover_record(&mut record) {
                 Ok(CoverOutcome::Consumed(n)) => {
-                    self.to_client_ctr += 1;
+                    self.to_client_ctr = next_client_ctr;
                     self.useless_records = self.useless_records.saturating_add(n);
                     if self.useless_records > MAX_USELESS_RECORDS {
                         return Err(io::Error::new(
@@ -426,7 +465,7 @@ impl<S> RestlsStream<S> {
                     Ok(())
                 }
                 Ok(CoverOutcome::Eof) => {
-                    self.to_client_ctr += 1;
+                    self.to_client_ctr = next_client_ctr;
                     Ok(())
                 }
                 Ok(CoverOutcome::Rejected) => Err(io::Error::new(
@@ -631,8 +670,11 @@ where
             }
             return Poll::Ready(Ok(buf.len()));
         }
-        // Held behind `<`: accept partial writes up to `SEND_BUF_CAP` to avoid deadlock on oversized writes.
+        // Held behind `<`: keep draining the staged `<`-interrupting record and accept up to `SEND_BUF_CAP`.
         if self.write_pending {
+            if let Poll::Ready(Err(e)) = self.poll_drain_write(cx) {
+                return Poll::Ready(Err(e));
+            }
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
@@ -651,7 +693,9 @@ where
             Poll::Pending => return Poll::Pending,
         }
         self.send_buf.extend(buf);
-        self.flush_send_buf();
+        if let Err(e) = self.flush_send_buf() {
+            return Poll::Ready(Err(e));
+        }
         if let Poll::Ready(Err(e)) = self.poll_drain_write(cx) {
             return Poll::Ready(Err(e));
         }
@@ -669,14 +713,17 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        // Clear `<` holds in a loop so all `send_buf` data flushes before `close_notify`.
         if this.authed {
+            // Clear `<` holds in a loop so all `send_buf` data flushes as tagged records;
+            // never emit a cover TLS `close_notify` on the authed tagged-record channel.
             while !this.send_buf.is_empty() {
                 this.write_pending = false;
-                this.flush_send_buf();
+                if let Err(e) = this.flush_send_buf() {
+                    return Poll::Ready(Err(e));
+                }
             }
-        }
-        if !this.sent_close_notify {
+            this.sent_close_notify = true;
+        } else if !this.sent_close_notify {
             this.sent_close_notify = true;
             if let Some(cover) = &mut this.cover_write {
                 let rec = cover.seal_close_notify();
@@ -727,16 +774,18 @@ mod tests {
             Ok(Vec::new())
         }
         fn seal_close_notify(&mut self) -> Vec<u8> {
-            Vec::new()
+            self.rekeys
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vec![0x17, 0x03, 0x03, 0, 2, 1, 0]
         }
         fn rekey(&mut self) {
             self.rekeys
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        fn seal_key_update_response(&mut self) -> Option<Vec<u8>> {
+        fn seal_key_update_response(&mut self) -> io::Result<Option<Vec<u8>>> {
             self.rekeys
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(vec![0x16, 0x03, 0x03, 0, 5, 24, 0, 0, 1, 0])
+            Ok(Some(vec![0x16, 0x03, 0x03, 0, 5, 24, 0, 0, 1, 0]))
         }
     }
 
@@ -761,12 +810,10 @@ mod tests {
                 tls12_gcm: false,
                 gcm_ctr_disabled: false,
                 gcm_next_seq: 0,
-                cover_hs_pending: Vec::new(),
             },
             wire::derive_secret(b"pw"),
             Vec::new(),
         )
-        .unwrap()
     }
 
     fn server_record(data: &[u8], ctr: u64) -> Vec<u8> {
@@ -988,12 +1035,10 @@ mod tests {
                     tls12_gcm: false,
                     gcm_ctr_disabled: false,
                     gcm_next_seq: 0,
-                    cover_hs_pending: Vec::new(),
                 },
                 wire::derive_secret(b"pw"),
                 Vec::new(),
             )
-            .unwrap()
         };
         tokio::io::AsyncWriteExt::write_all(&mut peer, &[0x17, 0x03, 0x03, 0, 1, 0])
             .await
@@ -1028,12 +1073,10 @@ mod tests {
                     tls12_gcm: false,
                     gcm_ctr_disabled: false,
                     gcm_next_seq: 0,
-                    cover_hs_pending: Vec::new(),
                 },
                 wire::derive_secret(b"pw"),
                 Vec::new(),
             )
-            .unwrap()
         };
         for _ in 0..3 {
             peer.write_all(&CCS_RECORD).await.unwrap();
@@ -1065,12 +1108,10 @@ mod tests {
                     tls12_gcm: false,
                     gcm_ctr_disabled: false,
                     gcm_next_seq: 0,
-                    cover_hs_pending: Vec::new(),
                 },
                 wire::derive_secret(b"pw"),
                 Vec::new(),
             )
-            .unwrap()
         };
         for _ in 0..=MAX_USELESS_RECORDS {
             peer.write_all(&CCS_RECORD).await.unwrap();
@@ -1083,42 +1124,164 @@ mod tests {
 
     #[test]
     fn cover_hs_multi_message_drain() {
-        let (cover, rekeys) = MockCover::new([]);
-        let mut s = stream(true, Some(cover));
-        let buf = [24u8, 0, 0, 1, 0, 24, 0, 0, 1, 0, 24, 0];
-        s.handle_cover_handshake(&buf).unwrap();
-        assert_eq!(rekeys.load(std::sync::atomic::Ordering::Relaxed), 2);
-        assert_eq!(s.cover_hs_buf, VecDeque::from(vec![24, 0]));
-        s.handle_cover_handshake(&[0, 1, 0]).unwrap();
-        assert_eq!(rekeys.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let mut s = stream(true, None);
+        // Coalesced NewSessionTicket (type 4) messages + trailing fragment.
+        let buf = [4u8, 0, 0, 1, 0, 4, 0, 0, 1, 0, 4, 0];
+        assert_eq!(s.handle_cover_handshake(&buf).unwrap(), 2);
+        assert_eq!(s.cover_hs_buf, VecDeque::from(vec![4, 0]));
+        assert_eq!(s.handle_cover_handshake(&[0, 1, 0]).unwrap(), 1);
         assert!(s.cover_hs_buf.is_empty());
     }
 
     #[test]
-    fn pending_leftover_keyupdate_rekeys() {
-        let (read, read_rekeys) = MockCover::new([]);
-        let (write, write_rekeys) = MockCover::new([]);
-        let (inner, _peer) = tokio::io::duplex(64);
-        let s = RestlsStream::new(
+    fn cover_hs_keyupdate_enforces_boundary_tls12_and_outbox_cap() {
+        let (cover, _) = MockCover::new([]);
+        let mut s = stream(true, Some(cover));
+        let err = s
+            .handle_cover_handshake(&[24, 0, 0, 1, 0, 4, 0, 0, 1, 0])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("trailing handshake bytes"),
+            "{err}"
+        );
+
+        let (read, _) = MockCover::new([]);
+        let (write, _) = MockCover::new([]);
+        let mut s2 = stream_full(false, Some(read), Some(write));
+        s2.outbox.resize(OUTBOX_CAP, 0);
+        let err = s2.handle_cover_handshake(&[24, 0, 0, 1, 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+
+        let mut s3 = stream(true, None);
+        s3.tls12_gcm = true;
+        let err = s3.handle_cover_handshake(&[24, 0, 0, 1, 0]).unwrap_err();
+        assert!(err.to_string().contains("not valid in TLS 1.2"), "{err}");
+    }
+
+    #[test]
+    fn respond_command_preserves_write_pending_when_send_buf_non_empty() {
+        let mut s = stream(true, None);
+        s.script = crate::restls::script::parse_record_script("5<1,5<1").unwrap();
+        s.write_pending = true;
+        s.send_buf.extend(b"abcdefghij");
+        // Inbound Respond(2) releases the first 5-byte `<1` chunk and leaves 5 bytes in `send_buf`.
+        let secret = wire::derive_secret(b"pw");
+        let sr = [7u8; 32];
+        let spec = wire::TaggedRecord {
+            counter: 0,
+            data: b"x",
+            payload_len: AUTH_HEADER_LEN + 1,
+            data_len: 1,
+            padding_len: 0,
+            command: Command::Respond(2),
+            client_finished: None,
+            tls12_gcm: false,
+        };
+        let mut rec = wire::build_tagged_record(&secret, &sr, &spec, |_| {}).unwrap();
+        let mut hmask = blake3::Hasher::new_keyed(&secret);
+        hmask.update(&sr);
+        hmask.update(b"server-to-client");
+        hmask.update(&0u64.to_be_bytes());
+        hmask.update(b"x");
+        let mask = hmask.finalize();
+        let field = &mut rec[RECORD_HDR + 8..RECORD_HDR + 12];
+        field[..2].copy_from_slice(&1u16.to_be_bytes());
+        field[2..4].copy_from_slice(&Command::Respond(2).to_bytes());
+        for (b, m) in field.iter_mut().zip(mask.as_bytes().iter()) {
+            *b ^= m;
+        }
+        let mut hmac = blake3::Hasher::new_keyed(&secret);
+        hmac.update(&sr);
+        hmac.update(b"server-to-client");
+        hmac.update(&0u64.to_be_bytes());
+        hmac.update(&rec[..RECORD_HDR]);
+        hmac.update(&rec[RECORD_HDR + 8..]);
+        rec[RECORD_HDR..RECORD_HDR + 8].copy_from_slice(&hmac.finalize().as_bytes()[..8]);
+
+        s.process_record(rec).unwrap();
+        assert_eq!(s.send_buf.len(), 5);
+        assert!(
+            s.write_pending,
+            "write_pending must remain set while send_buf still holds queued payload"
+        );
+        // After close_notify, handle_command must not stage fake records.
+        s.send_buf.clear();
+        s.outbox.clear();
+        s.sent_close_notify = true;
+        s.handle_command(Command::Respond(3), false).unwrap();
+        assert!(s.outbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_pending_drains_staged_interrupt_record_under_backpressure() {
+        let (inner, mut peer) = tokio::io::duplex(16);
+        let secret = wire::derive_secret(b"pw");
+        let mut s = RestlsStream::new(
             RestlsUpgraded {
                 inner,
                 server_random: [7u8; 32],
                 client_finished: None,
-                authed: false,
-                cover_read: Some(Box::new(read)),
-                cover_write: Some(Box::new(write)),
+                authed: true,
+                cover_read: None,
+                cover_write: None,
                 tls12_gcm: false,
                 gcm_ctr_disabled: false,
                 gcm_next_seq: 0,
-                cover_hs_pending: vec![0x18, 0x00, 0x00, 0x01, 0x01],
+            },
+            secret,
+            crate::restls::script::parse_record_script("32<1").unwrap(),
+        );
+        // First write stages a >16-byte `<1` record; inner duplex(16) holds part of it in `outbox`.
+        s.write_all(&[0x11; 32]).await.unwrap();
+        assert!(s.write_pending);
+        assert!(!s.outbox.is_empty());
+
+        // Drain the first 16 bytes from peer so `inner` becomes writable again.
+        let mut got = vec![0u8; 16];
+        tokio::io::AsyncReadExt::read_exact(&mut peer, &mut got)
+            .await
+            .unwrap();
+        let before = s.outbox.len();
+        // Subsequent poll_write while write_pending must still drive `poll_drain_write`.
+        let mut wcx = Context::from_waker(std::task::Waker::noop());
+        let _ = Pin::new(&mut s).poll_write(&mut wcx, b"more");
+        assert!(
+            s.outbox.len() < before,
+            "poll_write while write_pending must keep draining outbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn authed_shutdown_does_not_emit_cover_close_notify() {
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let (cover_write, close_calls) = MockCover::new([]);
+        let mut s = RestlsStream::new(
+            RestlsUpgraded {
+                inner,
+                server_random: [7u8; 32],
+                client_finished: None,
+                authed: true,
+                cover_read: None,
+                cover_write: Some(Box::new(cover_write)),
+                tls12_gcm: false,
+                gcm_ctr_disabled: false,
+                gcm_next_seq: 0,
             },
             wire::derive_secret(b"pw"),
             Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(read_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(write_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(!s.outbox.is_empty(), "KU response must be staged");
+        );
+        s.write_all(b"hello").await.unwrap();
+        s.shutdown().await.unwrap();
+        assert_eq!(
+            close_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "authed shutdown must not emit a cover close_notify record"
+        );
+        let mut wire_bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire_bytes)
+            .await
+            .unwrap();
+        assert!(!wire_bytes.is_empty());
     }
 
     #[tokio::test]
@@ -1136,12 +1299,10 @@ mod tests {
                 tls12_gcm: false,
                 gcm_ctr_disabled: false,
                 gcm_next_seq: 0,
-                cover_hs_pending: Vec::new(),
             },
             secret,
             Vec::new(),
-        )
-        .unwrap();
+        );
         s.write_pending = true;
         let big = vec![0x42u8; SEND_BUF_CAP + 1024];
         let mut wcx = Context::from_waker(std::task::Waker::noop());
@@ -1185,12 +1346,10 @@ mod tests {
                 tls12_gcm: true,
                 gcm_ctr_disabled: true,
                 gcm_next_seq: 0,
-                cover_hs_pending: Vec::new(),
             },
             wire::derive_secret(b"pw"),
             Vec::new(),
-        )
-        .unwrap();
+        );
         s.process_record(vec![TLS_RECORD_ALERT, 0x03, 0x03, 0, 0])
             .unwrap();
         assert!(s.eof);

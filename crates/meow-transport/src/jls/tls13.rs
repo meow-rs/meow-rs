@@ -98,11 +98,10 @@ where
     if !out.random_authed {
         return Err(TransportError::Tls("jls: authentication failed".into()));
     }
-    JlsStream::new(
+    Ok(JlsStream::new(
         out.inner,
         out.cipher,
         &out.client_ap_secret,
         &out.server_ap_secret,
-        &out.leftover_handshake,
-    )
+    ))
 }

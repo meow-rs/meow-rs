@@ -675,17 +675,15 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "restls")]
-            PluginKind::Restls(..) => Err(MeowError::NotSupported(
-                "ss: restls transport does not yet support terminating \
-                     on a relay-supplied stream"
-                    .into(),
-            )),
+            PluginKind::Restls(cfg) => {
+                let transport = restls_plugin::handshake_over(cfg, stream).await?;
+                Ok(self.ss_conn(transport, addr))
+            }
             #[cfg(feature = "jls")]
-            PluginKind::Jls(..) => Err(MeowError::NotSupported(
-                "ss: jls transport does not yet support terminating on \
-                     a relay-supplied stream"
-                    .into(),
-            )),
+            PluginKind::Jls(cfg) => {
+                let transport = jls_plugin::handshake_over(cfg, stream).await?;
+                Ok(self.ss_conn(transport, addr))
+            }
             #[cfg(feature = "kcptun")]
             PluginKind::Kcptun(_) => Err(MeowError::NotSupported(
                 "ss: kcptun is a UDP transport; it cannot terminate on \

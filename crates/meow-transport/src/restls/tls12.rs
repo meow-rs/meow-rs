@@ -150,8 +150,15 @@ impl GcmAead {
     }
 
     fn seal(&mut self, typ: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let next_write = self
+            .write_ctr
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("restls12: GCM write counter overflow".into()))?;
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("restls12: GCM sequence overflow".into()))?;
         let explicit = self.write_ctr;
-        self.write_ctr += 1;
         let nonce = self.nonce(explicit);
         let mut body = plaintext.to_vec();
         let aad = self.aad(self.seq, typ, [0x03, 0x03], plaintext.len());
@@ -164,7 +171,8 @@ impl GcmAead {
             }
         }
         .map_err(|e| TransportError::Tls(format!("restls12 seal: {e}")))?;
-        self.seq += 1;
+        self.write_ctr = next_write;
+        self.seq = next_seq;
         let mut out = Vec::with_capacity(5 + 8 + body.len() + 16);
         out.push(typ);
         out.extend_from_slice(&[0x03, 0x03]);
@@ -177,6 +185,10 @@ impl GcmAead {
     }
 
     fn open(&mut self, record: &[u8]) -> Result<Vec<u8>> {
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| TransportError::Tls("restls12: GCM sequence overflow".into()))?;
         if record.len() < 5 + 8 + 16 {
             return Err(TransportError::Tls("restls12: short record".into()));
         }
@@ -203,7 +215,7 @@ impl GcmAead {
             }
         }
         .map_err(|e| TransportError::Tls(format!("restls12 open: {e}")))?;
-        self.seq += 1;
+        self.seq = next_seq;
         Ok(body)
     }
 
@@ -279,7 +291,9 @@ fn build_client_hello(
 
     // Extension set and order mirror Go's TLS 1.2 `clientHelloMsg.marshal`.
     let mut exts = Vec::new();
-    tls13::push_ext(&mut exts, 0, &tls13::server_name_ext(&cfg.server_name)?);
+    if let Some(host) = tls13::sni_hostname(&cfg.server_name) {
+        tls13::push_ext(&mut exts, 0, &tls13::server_name_ext(host)?);
+    }
     tls13::push_ext(&mut exts, 5, &[1, 0, 0, 0, 0]);
     tls13::push_ext(
         &mut exts,
@@ -480,6 +494,11 @@ where
                 record.typ
             )));
         }
+        if record.payload.is_empty() {
+            return Err(TransportError::Tls(
+                "restls12: empty handshake record".into(),
+            ));
+        }
         hs_buf.extend(record.payload.iter().copied());
         if hs_buf.len() > MAX_SERVER_FLIGHT {
             return Err(TransportError::Tls(
@@ -585,19 +604,19 @@ where
     let name = cfg.cert.verify_name.as_deref().unwrap_or(&cfg.server_name);
     tls13::verify_certificate_chain(&cfg.cert, name, &certs)?;
 
-    // Leaf public-key type must match ECDHE_RSA vs ECDHE_ECDSA (RFC 5246 §7.4.2).
+    // Leaf public-key type must match ECDHE_RSA vs ECDHE_ECDSA (RFC 5246 §7.4.2, RFC 8422 Ed25519).
     {
         let leaf = boring::x509::X509::from_der(&certs[0])
             .map_err(|e| TransportError::Tls(format!("restls12: bad leaf cert: {e}")))?;
         let pkey = leaf
             .public_key()
             .map_err(|e| TransportError::Tls(format!("restls12: leaf pubkey: {e}")))?;
-        let want_id = if cipher.expects_rsa() {
-            boring::pkey::Id::RSA
+        let key_ok = if cipher.expects_rsa() {
+            pkey.id() == boring::pkey::Id::RSA
         } else {
-            boring::pkey::Id::EC
+            matches!(pkey.id(), boring::pkey::Id::EC | boring::pkey::Id::ED25519)
         };
-        if pkey.id() != want_id {
+        if !key_ok {
             return Err(TransportError::Tls(
                 "restls12: leaf certificate key type does not match negotiated cipher suite".into(),
             ));
@@ -725,6 +744,11 @@ where
             if record.typ != wire::TLS_RECORD_HANDSHAKE {
                 return Err(TransportError::Tls("restls12: record before CCS".into()));
             }
+            if record.payload.is_empty() {
+                return Err(TransportError::Tls(
+                    "restls12: empty handshake record".into(),
+                ));
+            }
             msgs.extend(record.payload.iter().copied());
             if msgs.len() > MAX_SERVER_FLIGHT {
                 return Err(TransportError::Tls(
@@ -778,6 +802,11 @@ where
         } else {
             post_buf = server_read.open(&full)?;
         }
+        if post_buf.is_empty() {
+            return Err(TransportError::Tls(
+                "restls12: empty handshake record".into(),
+            ));
+        }
         msgs.extend(post_buf.iter().copied());
         if msgs.len() > MAX_SERVER_FLIGHT {
             return Err(TransportError::Tls(
@@ -796,6 +825,11 @@ where
                     transcript.extend_from_slice(&msg.raw);
                 }
                 HS_FINISHED => {
+                    if !msgs.is_empty() {
+                        return Err(TransportError::Tls(
+                            "restls12: trailing handshake bytes after Finished".into(),
+                        ));
+                    }
                     let expect = prf(
                         hash,
                         &master_secret,
@@ -820,7 +854,6 @@ where
                         tls12_gcm: true,
                         gcm_ctr_disabled,
                         gcm_next_seq,
-                        cover_hs_pending: msgs.iter().copied().collect(),
                     });
                 }
                 _ => {
@@ -840,7 +873,7 @@ fn wrap_record(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
 
 /// ClientHello uses `0x0301` (compat); post-ServerHello handshake records use `0x0303`.
 fn wrap_record_with_version(typ: u8, payload: &[u8], version: [u8; 2]) -> Result<Vec<u8>> {
-    if payload.len() > u16::MAX as usize {
+    if payload.len() > wire::MAX_PLAINTEXT {
         return Err(TransportError::Tls("restls12: record too large".into()));
     }
     let mut out = Vec::with_capacity(5 + payload.len());
