@@ -305,6 +305,20 @@ jobs:
             cargo build --release --locked --target ${{ matrix.target }} -p meow-cli
           fi
 
+      - name: Build OpenWrt release binary (system allocator)
+        # OpenWrt routers run on 64-512 MB RAM; the system musl allocator keeps
+        # idle/steady RSS lower than mimalloc there. The desktop/archive binary
+        # above keeps the default `alloc-mimalloc` feature.
+        if: matrix.openwrt_archs != ''
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/openwrt
+        run: |
+          cargo zigbuild --release --locked \
+            --no-default-features --features full \
+            --target ${{ matrix.target }} \
+            --bin meow
+
       # Runs the produced binary — the `file` assert proves linkage, not
       # that it executes. Legs opt in via `qemu:` (the qemu-user binary
       # name from the qemu-user package; Ubuntu 26.04 dropped
@@ -435,7 +449,7 @@ jobs:
           fi
           for arch in ${{ matrix.openwrt_archs }}; do
             bash openwrt/build-ipk.sh meow \
-              --binary "target/${{ matrix.target }}/release/meow" \
+              --binary "target/openwrt/${{ matrix.target }}/release/meow" \
               --version "${version}-1" --arch "${arch}" --outdir dist-ipk
           done
           cd dist-ipk
@@ -476,7 +490,7 @@ jobs:
           for arch in ${{ matrix.openwrt_archs }}; do
             # root so the payload is owned by root:root inside the apk
             sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meow \
-              --binary "target/${{ matrix.target }}/release/meow" \
+              --binary "target/openwrt/${{ matrix.target }}/release/meow" \
               --version "${version}-r1" --arch "${arch}" --outdir dist-apk
           done
           sudo chown -R "$(id -u):$(id -g)" dist-apk

@@ -6,20 +6,16 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // Avoids musl churn-ratchet and glibc arena fragmentation under Tokio; mirrors Cargo.toml target gates.
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 fn reclaim_mimalloc_worker() {
     extern "C" {
@@ -30,7 +26,12 @@ fn reclaim_mimalloc_worker() {
     unsafe { mi_collect(true) };
 }
 
-#[cfg(all(not(feature = "dhat-heap"), target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    feature = "alloc-mimalloc",
+    target_os = "linux",
+    target_env = "gnu"
+))]
 fn reclaim_glibc_c_heap() {
     extern "C" {
         fn malloc_trim(pad: libc::size_t) -> libc::c_int;
@@ -49,10 +50,8 @@ fn reclaim_glibc_c_heap() {
 fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer> {
     #[cfg(all(
         not(feature = "dhat-heap"),
-        any(
-            target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
-        )
+        feature = "alloc-mimalloc",
+        any(target_os = "linux", target_os = "android")
     ))]
     {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -66,10 +65,8 @@ fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer>
     }
     #[cfg(not(all(
         not(feature = "dhat-heap"),
-        any(
-            target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
-        )
+        feature = "alloc-mimalloc",
+        any(target_os = "linux", target_os = "android")
     )))]
     {
         None
