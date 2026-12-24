@@ -243,6 +243,12 @@ pub struct TlsConfig {
     /// REALITY TLS 1.3 path because the ClientHello session_id must be computed
     /// from this connection's X25519 key share before it is written.
     pub reality: Option<RealityConfig>,
+
+    /// Opt out of BoringSSL's shared client session-ticket cache (both offering
+    /// cached tickets and depositing newly received ones). Required by
+    /// `shadow-tls` so cover handshakes never inject PSK tickets whose binders
+    /// break under ClientHello session-id patching or omit a 32-byte session id.
+    pub disable_session_cache: bool,
 }
 
 impl TlsConfig {
@@ -265,6 +271,7 @@ impl TlsConfig {
             ech: None,
             ech_required: false,
             reality: None,
+            disable_session_cache: false,
         }
     }
 }

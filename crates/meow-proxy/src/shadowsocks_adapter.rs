@@ -776,16 +776,9 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "shadow-tls")]
-            PluginKind::ShadowTls(..) => {
-                // shadow-tls could terminate on a relay-supplied stream once
-                // it grows a `handshake_over` split — its `dial` currently
-                // owns the TCP dial itself. Until then, fail loudly rather
-                // than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: shadow-tls transport does not yet support \
-                     terminating on a relay-supplied stream"
-                        .into(),
-                ))
+            PluginKind::ShadowTls(cfg, tls) => {
+                let transport = shadow_tls_plugin::handshake_over(cfg, tls, stream).await?;
+                Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "restls")]
             PluginKind::Restls(..) => {
@@ -3308,7 +3301,7 @@ mod tests {
     /// through the front hop.
     #[cfg(feature = "shadow-tls")]
     #[tokio::test]
-    async fn shadow_tls_refuses_relay_supplied_stream() {
+    async fn shadow_tls_runs_handshake_over_relay_supplied_stream() {
         let adapter = ShadowsocksAdapter::new(
             "ss-test",
             "127.0.0.1",
@@ -3322,17 +3315,21 @@ mod tests {
             Arc::new(crate::dialer::DirectDialer),
         )
         .expect("shadow-tls adapter builds");
-        let (stream, _peer) = tokio::io::duplex(64);
+        // Drop the peer immediately so the TLS cover handshake fails with EOF
+        // instead of returning NotSupported — proving `connect_over` entered
+        // `shadow_tls_plugin::handshake_over`.
+        let (stream, peer) = tokio::io::duplex(4096);
+        drop(peer);
         let stream = crate::stream_conn::StreamConn(Box::new(stream));
         match adapter
             .connect_over(Box::new(stream), &Metadata::default())
             .await
         {
             Err(MeowError::NotSupported(m)) => {
-                assert!(m.contains("shadow-tls"), "refusal names itself: {m}");
+                panic!("shadow-tls must support relay-supplied streams, got NotSupported: {m}");
             }
-            Err(e) => panic!("expected NotSupported, got: {e}"),
-            Ok(_) => panic!("shadow-tls must refuse a relay-supplied stream"),
+            Err(_) => {}
+            Ok(_) => panic!("closed peer must fail the cover handshake"),
         }
     }
 

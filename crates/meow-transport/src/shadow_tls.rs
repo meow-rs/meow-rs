@@ -61,16 +61,20 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::record_io::{poll_drain_outbox, serve_pending, RecordAssembler};
+use crate::record_io::{poll_drain_outbox, serve_pending, OutboxWaker, RecordAssembler};
 use crate::tls::{ConnectTypedError, TlsLayer};
 use crate::{Result, Stream, TransportError};
 
 /// Upstream `DefaultALPN` for the cover handshake.
 pub const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 
+const RECORD_CCS: u8 = 20;
 const RECORD_HANDSHAKE: u8 = 22;
 const RECORD_APPDATA: u8 = 23;
 const RECORD_ALERT: u8 = 21;
+/// Bound consecutive zero-payload / skipped records in one `poll_read` so a
+/// hostile peer cannot pin the executor thread.
+const MAX_USELESS_RECORDS: usize = 32;
 
 const RECORD_HDR: usize = crate::record_io::RECORD_HDR;
 /// Handshake message types (`record[5]` on a handshake record).
@@ -325,13 +329,24 @@ async fn dial_v3(
                     "shadow-tls: cover handshake failed before authorization: {msg}"
                 )));
             }
-            // TLS 1.2 cover: the cert check genuinely ran — honor it.
+            // TLS 1.2 cover: the cert check genuinely ran — honor it AND
+            // require that BoringSSL progressed past ServerKeyExchange
+            // verification (emitting client ChangeCipherSpec) so an active
+            // prober sending an invalid/forged SKE cannot abort early and
+            // bypass key-exchange authentication.
             // TLS 1.3 cover: verification could not run; the expected
             // transcript-mismatch failure stands on the record tags.
-            if !state.is_tls13 && !cert_ok {
-                return Err(TransportError::Tls(format!(
-                    "shadow-tls: cover certificate verification failed: {msg}"
-                )));
+            if !state.is_tls13 {
+                if !cert_ok {
+                    return Err(TransportError::Tls(format!(
+                        "shadow-tls: cover certificate verification failed: {msg}"
+                    )));
+                }
+                if !state.client_ccs_sent {
+                    return Err(TransportError::Tls(format!(
+                        "shadow-tls: TLS 1.2 cover handshake aborted before key-exchange verification: {msg}"
+                    )));
+                }
             }
             shim
         }
@@ -438,6 +453,10 @@ struct V3State {
     /// The cover negotiated TLS 1.3, so post-ServerHello records were
     /// never decryptable and cert verification could not have run.
     is_tls13: bool,
+    /// BoringSSL emitted an outbound ChangeCipherSpec (record type 20) —
+    /// on TLS 1.2 this proves Certificate + ServerKeyExchange verification
+    /// succeeded before the expected Finished transcript divergence.
+    client_ccs_sent: bool,
 }
 
 struct V3Handshake {
@@ -447,6 +466,9 @@ struct V3Handshake {
     /// the wire — written back into the ServerHello's `session_id_echo`
     /// so BoringSSL's own echo check (`tls13_client.cc`) accepts it.
     orig_sid: Option<[u8; SESSION_ID_LEN]>,
+    /// The patched 32-byte session id sent on CH1 — reused verbatim on a
+    /// HelloRetryRequest CH2 per RFC 8446 §4.1.2 / §4.1.4.
+    patched_sid: Option<[u8; SESSION_ID_LEN]>,
     /// Rolling HMAC over de-swizzled cover records (`HMAC(password,
     /// serverRandom)` seeded), carried into the post-handshake reader as
     /// `hmac_ignore` — it absorbs a cover session-ticket record that
@@ -457,6 +479,7 @@ struct V3Handshake {
     /// the ServerHello) — upstream `isTLS13`.
     is_tls13: bool,
     authorized: bool,
+    client_ccs_sent: bool,
 }
 
 /// `Default` so `mem::take` can pull the shim (and its inner conn) back
@@ -478,10 +501,12 @@ impl HandshakeShim {
                 password: password.into(),
                 server_random: None,
                 orig_sid: None,
+                patched_sid: None,
                 read_hmac: None,
                 read_key: None,
                 is_tls13: false,
                 authorized: false,
+                client_ccs_sent: false,
             })),
             _ => Mode::V1,
         };
@@ -503,10 +528,12 @@ impl HandshakeShim {
             Mode::V3(v3) => V3State {
                 authorized: v3.authorized,
                 is_tls13: v3.is_tls13,
+                client_ccs_sent: v3.client_ccs_sent,
             },
             _ => V3State {
                 authorized: false,
                 is_tls13: false,
+                client_ccs_sent: false,
             },
         }
     }
@@ -738,11 +765,26 @@ fn rewrite_sh_session_id_echo(record: &mut Vec<u8>, orig: &[u8; SESSION_ID_LEN])
     if new_len - RECORD_HDR > u16::MAX as usize {
         return; // spliced record would overflow the u16 length field
     }
+    let orig_hs_len = u32::from_be_bytes([
+        0,
+        record[RECORD_HDR + 1],
+        record[RECORD_HDR + 2],
+        record[RECORD_HDR + 3],
+    ]) as usize;
+    let Some(new_hs_len) = orig_hs_len
+        .checked_sub(echo_len)
+        .and_then(|v| v.checked_add(SESSION_ID_LEN))
+    else {
+        return;
+    };
+    if new_hs_len > 0x00ff_ffff {
+        return;
+    }
     record.splice(echo_start..echo_start + echo_len, orig.iter().copied());
     record[CH_SID_LEN_INDEX] = SESSION_ID_LEN as u8;
     let rec_len = (new_len - RECORD_HDR) as u16;
     record[3..RECORD_HDR].copy_from_slice(&rec_len.to_be_bytes());
-    let hs_len = (new_len - RECORD_HDR - 4) as u32;
+    let hs_len = new_hs_len as u32;
     record[RECORD_HDR + 1..RECORD_HDR + 4].copy_from_slice(&hs_len.to_be_bytes()[1..]);
 }
 
@@ -782,15 +824,18 @@ fn is_server_hello_tls13(record: &[u8]) -> bool {
 }
 
 /// Rewrite `legacy_session_id` in a ClientHello record:
-/// `[28 rand][HMAC4]` where the tag authenticates the whole CH.
-/// Returns the session id BoringSSL originally generated — the shim
-/// writes it back into the ServerHello's `session_id_echo` so the local
-/// TLS stack accepts its own peer.
+/// `[28 rand][HMAC4]` where the tag authenticates the whole CH (on CH1),
+/// or copy `reuse_sid` verbatim (on a HelloRetryRequest CH2 per RFC 8446
+/// §4.1.2/§4.1.4). Returns `(orig_sid, patched_sid)`.
 ///
 /// Server-side formula (`verifyClientHello`):
 /// `HMAC-SHA1(password, hello[..39] || sid[..28] || 0x00000000 || hello[71..])`
 /// — the 4-byte tag slot is zeroed inside the MAC input.
-fn patch_client_hello(record: &mut [u8], password: &[u8]) -> io::Result<[u8; SESSION_ID_LEN]> {
+fn patch_client_hello(
+    record: &mut [u8],
+    password: &[u8],
+    reuse_sid: Option<&[u8; SESSION_ID_LEN]>,
+) -> io::Result<([u8; SESSION_ID_LEN], [u8; SESSION_ID_LEN])> {
     if record.len() <= CH_SID_LEN_INDEX
         || record[0] != RECORD_HANDSHAKE
         || record[RECORD_HDR] != HANDSHAKE_CLIENT_HELLO
@@ -815,20 +860,28 @@ fn patch_client_hello(record: &mut [u8], password: &[u8]) -> io::Result<[u8; SES
     let sid_start = CH_SID_LEN_INDEX + 1; // record offset of the 32-byte sid
     let mut orig_sid = [0u8; SESSION_ID_LEN];
     orig_sid.copy_from_slice(&record[sid_start..sid_start + SESSION_ID_LEN]);
-    let mut rand_part = [0u8; SESSION_ID_LEN - HMAC_LEN];
-    boring::rand::rand_bytes(&mut rand_part)
-        .map_err(|e| io::Error::other(format!("boring rand: {e}")))?;
+    let patched_sid = if let Some(prev) = reuse_sid {
+        *prev
+    } else {
+        let mut rand_part = [0u8; SESSION_ID_LEN - HMAC_LEN];
+        boring::rand::rand_bytes(&mut rand_part)
+            .map_err(|e| io::Error::other(format!("boring rand: {e}")))?;
 
-    let mut chain = sha1_hmac(password);
-    chain.update(&record[RECORD_HDR..sid_start]); // hello[..39] incl. sid_len
-    chain.update(&rand_part);
-    chain.update(&[0u8; HMAC_LEN]);
-    chain.update(&record[sid_start + SESSION_ID_LEN..]); // hello[71..]
-    let tag = hmac_sum::<HMAC_LEN>(&chain);
+        let mut chain = sha1_hmac(password);
+        chain.update(&record[RECORD_HDR..sid_start]); // hello[..39] incl. sid_len
+        chain.update(&rand_part);
+        chain.update(&[0u8; HMAC_LEN]);
+        chain.update(&record[sid_start + SESSION_ID_LEN..]); // hello[71..]
+        let tag = hmac_sum::<HMAC_LEN>(&chain);
 
-    record[sid_start..sid_start + rand_part.len()].copy_from_slice(&rand_part);
-    record[sid_start + rand_part.len()..sid_start + SESSION_ID_LEN].copy_from_slice(&tag);
-    Ok(orig_sid)
+        let mut sid = [0u8; SESSION_ID_LEN];
+        sid[..rand_part.len()].copy_from_slice(&rand_part);
+        sid[rand_part.len()..].copy_from_slice(&tag);
+        sid
+    };
+
+    record[sid_start..sid_start + SESSION_ID_LEN].copy_from_slice(&patched_sid);
+    Ok((orig_sid, patched_sid))
 }
 
 fn io_err(msg: impl Into<String>) -> io::Error {
@@ -922,18 +975,31 @@ impl AsyncWrite for HandshakeShim {
                 break;
             }
             // ClientHello records need a mutable copy for the session-id
-            // patch; every other record moves verbatim into the outbox.
+            // patch; on an already-authorized v3 session suppress BoringSSL's
+            // fatal `bad_record_mac` alert so no cleartext alert leaks onto
+            // the wire or into `V3Parts::outbox`.
             if total > RECORD_HDR
                 && this.wbuf[0] == RECORD_HANDSHAKE
                 && this.wbuf[RECORD_HDR] == HANDSHAKE_CLIENT_HELLO
             {
                 let mut record: Vec<u8> = this.wbuf.drain(..total).collect();
-                match patch_client_hello(&mut record, &v3.password) {
-                    Ok(orig) => v3.orig_sid = Some(orig),
+                match patch_client_hello(&mut record, &v3.password, v3.patched_sid.as_ref()) {
+                    Ok((orig, patched)) => {
+                        v3.orig_sid = Some(orig);
+                        v3.patched_sid = Some(patched);
+                    }
                     Err(e) => return Poll::Ready(Err(e)),
                 }
                 this.outbox.extend(record);
+            } else if this.wbuf[0] == RECORD_ALERT && v3.authorized {
+                // Expected fatal alert from BoringSSL's diverged transcript —
+                // swallow it rather than leaking an alert fingerprint before
+                // switching to `VerifiedStream`.
+                this.wbuf.drain(..total);
             } else {
+                if this.wbuf[0] == RECORD_CCS {
+                    v3.client_ccs_sent = true;
+                }
                 this.outbox.extend(this.wbuf.drain(..total));
             }
         }
@@ -984,6 +1050,8 @@ struct FramedStream {
     first_sum: Option<[u8; V2_SUM_LEN]>,
     /// Accepted-but-unwritten bytes (framed records).
     outbox: VecDeque<u8>,
+    /// Split-task waker preservation for read-driven outbox drains.
+    outbox_waker: OutboxWaker,
     /// Raw wire bytes read ahead by the handshake shim — consumed before
     /// touching `inner` again.
     inbox: VecDeque<u8>,
@@ -1003,22 +1071,28 @@ impl FramedStream {
             inner,
             first_sum,
             outbox: VecDeque::new(),
+            outbox_waker: OutboxWaker::default(),
             inbox,
             asm: RecordAssembler::new(),
             rec_serve: 0,
         }
     }
 
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_drain_outbox(&mut *self.inner, &mut self.outbox, cx, "shadow-tls")
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.outbox_waker.poll_drain_from_write(
+            &mut *self.inner,
+            &mut self.outbox,
+            cx,
+            "shadow-tls",
+        )
+    }
+
+    fn poll_drain_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.outbox_waker
+            .poll_drain_from_read(&mut *self.inner, &mut self.outbox, cx, "shadow-tls")
     }
 
     /// Stage one framed record into the outbox.
-    ///
-    /// Note: the first v2 record carries `prefix` + `payload` unchunked
-    /// (upstream `WriteVectorised` parity).  A buf > 65,527 bytes fails
-    /// loud — upstream's `uint16(dataLen)` silently truncates, which
-    /// desyncs the record stream.  In-tree callers pass ≤ 16 KiB.
     fn push_record(&mut self, payload: &[u8], prefix: Option<&[u8]>) -> io::Result<()> {
         let extra = prefix.map_or(0, <[u8]>::len);
         let len = u16::try_from(payload.len() + extra).map_err(|_| {
@@ -1047,9 +1121,9 @@ impl AsyncRead for FramedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Unstick a staged write tail first — a read-only caller must
-        // not strand outbox bytes an earlier poll_write could not push.
-        if let Poll::Ready(Err(e)) = self.poll_drain(cx) {
+        // Unstick a staged write tail first — preserving any parked writer's
+        // waker via `OutboxWaker`.
+        if let Poll::Ready(Err(e)) = self.poll_drain_read(cx) {
             return Poll::Ready(Err(e));
         }
         // Split borrows: `asm`, `inner`, `inbox`, `rec_serve` are
@@ -1061,6 +1135,7 @@ impl AsyncRead for FramedStream {
             rec_serve,
             ..
         } = self.as_mut().get_mut();
+        let mut useless = 0usize;
         loop {
             // Serve remaining payload of the current record first.
             // `rec_serve` stays 0 while a record is still assembling —
@@ -1095,7 +1170,19 @@ impl AsyncRead for FramedStream {
                 // truncation error.
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
                 // Serve the payload after the 5-byte header.
-                Poll::Ready(Ok(Some(()))) => *rec_serve = RECORD_HDR,
+                Poll::Ready(Ok(Some(()))) => {
+                    if asm.rec.len() <= RECORD_HDR {
+                        useless += 1;
+                        if useless >= MAX_USELESS_RECORDS {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "shadow-tls: too many consecutive empty records",
+                            )));
+                        }
+                        continue;
+                    }
+                    *rec_serve = RECORD_HDR;
+                }
             }
         }
     }
@@ -1110,28 +1197,32 @@ impl AsyncWrite for FramedStream {
         // Backpressure: drain any staged records before accepting more —
         // otherwise the outbox grows unboundedly behind a congested
         // uplink (upstream Go `Write` is synchronous per record).
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        let mut rest = buf;
         if let Some(sum) = self.first_sum.take() {
-            // Upstream emits the first record as a single writev of
-            // `sum || payload` — one record, unchunked.
-            self.push_record(buf, Some(&sum))?;
-        } else {
-            for chunk in buf.chunks(MAX_CHUNK) {
-                self.push_record(chunk, None)?;
-            }
+            // Chunk the first record at `MAX_CHUNK - V2_SUM_LEN` so the total
+            // record payload stays <= 16 KiB (RFC 8446 §5.1) and large initial
+            // writes never overflow u16 or lose `first_sum`.
+            let first_len = rest.len().min(MAX_CHUNK - V2_SUM_LEN);
+            let (head, tail) = rest.split_at(first_len);
+            self.push_record(head, Some(&sum))?;
+            rest = tail;
         }
-        match self.poll_drain(cx) {
+        for chunk in rest.chunks(MAX_CHUNK) {
+            self.push_record(chunk, None)?;
+        }
+        match self.poll_drain_write(cx) {
             Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1140,7 +1231,7 @@ impl AsyncWrite for FramedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1186,6 +1277,7 @@ struct VerifiedStream {
     asm: RecordAssembler,
     rec_serve: usize,
     outbox: VecDeque<u8>,
+    outbox_waker: OutboxWaker,
     hmac_add: HmacSha1,
     hmac_verify: HmacSha1,
     hmac_ignore: Option<HmacSha1>,
@@ -1198,14 +1290,25 @@ impl VerifiedStream {
             asm: RecordAssembler::new(),
             rec_serve: 0,
             outbox: state.outbox,
+            outbox_waker: OutboxWaker::default(),
             hmac_add: state.hmac_add,
             hmac_verify: state.hmac_verify,
             hmac_ignore: state.hmac_ignore,
         }
     }
 
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_drain_outbox(&mut *self.inner, &mut self.outbox, cx, "shadow-tls")
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.outbox_waker.poll_drain_from_write(
+            &mut *self.inner,
+            &mut self.outbox,
+            cx,
+            "shadow-tls",
+        )
+    }
+
+    fn poll_drain_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.outbox_waker
+            .poll_drain_from_read(&mut *self.inner, &mut self.outbox, cx, "shadow-tls")
     }
 
     /// Queue a random-payload alert record — upstream `sendAlert` keeps a
@@ -1226,11 +1329,12 @@ impl VerifiedStream {
     fn reject(
         inner: &mut dyn Stream,
         outbox: &mut VecDeque<u8>,
+        outbox_waker: &mut OutboxWaker,
         cx: &mut Context<'_>,
         msg: impl Into<String>,
     ) -> Poll<io::Result<()>> {
         Self::queue_alert(outbox);
-        let _ = poll_drain_outbox(inner, outbox, cx, "shadow-tls");
+        let _ = outbox_waker.poll_drain_from_read(inner, outbox, cx, "shadow-tls");
         Poll::Ready(Err(io_err(msg)))
     }
 
@@ -1256,9 +1360,9 @@ impl AsyncRead for VerifiedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Unstick a staged write tail first — a read-only caller must
-        // not strand outbox bytes (e.g. a queued alert) indefinitely.
-        if let Poll::Ready(Err(e)) = self.poll_drain(cx) {
+        // Unstick a staged write tail first — preserving any parked writer's
+        // waker via `OutboxWaker`.
+        if let Poll::Ready(Err(e)) = self.poll_drain_read(cx) {
             return Poll::Ready(Err(e));
         }
         // Split borrows — `Pin<&mut Self>` can't express disjoint fields.
@@ -1267,52 +1371,101 @@ impl AsyncRead for VerifiedStream {
             asm,
             rec_serve,
             outbox,
+            outbox_waker,
             hmac_verify,
             hmac_ignore,
             ..
         } = self.as_mut().get_mut();
+        let mut useless = 0usize;
         loop {
             // Serve remaining verified payload of the current record.
             if asm.serve(rec_serve, buf) {
                 return Poll::Ready(Ok(()));
             }
-            match asm.poll_fill(&mut **inner, cx, None, true, &mut |_| Ok(()), "shadow-tls") {
+            let mut gate_reject_with_alert: Option<String> = None;
+            let fill = asm.poll_fill(
+                &mut **inner,
+                cx,
+                None,
+                true,
+                &mut |hdr| match hdr[0] {
+                    RECORD_ALERT => Err(io_err("shadow-tls: remote alert")),
+                    RECORD_APPDATA => {
+                        let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                        if hdr[1..3] != RECORD_VER || len < HMAC_LEN {
+                            gate_reject_with_alert =
+                                Some("shadow-tls: application data verification failed".into());
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "shadow-tls: invalid record header",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    other => {
+                        gate_reject_with_alert =
+                            Some(format!("shadow-tls: unexpected TLS record type {other}"));
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "shadow-tls: unexpected record type",
+                        ))
+                    }
+                },
+                "shadow-tls",
+            );
+            match fill {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    if let Some(msg) = gate_reject_with_alert {
+                        return Self::reject(&mut **inner, outbox, outbox_waker, cx, msg);
+                    }
+                    return Poll::Ready(Err(e));
+                }
                 // Clean close at a record boundary.
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(Some(()))) => {}
             }
-            match asm.rec[0] {
-                // Upstream does NOT answer an alert with an alert.
-                RECORD_ALERT => return Poll::Ready(Err(io_err("shadow-tls: remote alert"))),
-                RECORD_APPDATA => {
-                    if let Some(ignore) = hmac_ignore.as_mut() {
-                        if Self::verify_record(&asm.rec, ignore, false) {
-                            continue; // cover session ticket — skip
-                        }
-                        *hmac_ignore = None;
-                    }
-                    if !Self::verify_record(&asm.rec, hmac_verify, true) {
+            if let Some(ignore) = hmac_ignore.as_mut() {
+                if Self::verify_record(&asm.rec, ignore, false) {
+                    useless += 1;
+                    if useless >= MAX_USELESS_RECORDS {
                         return Self::reject(
                             &mut **inner,
                             outbox,
+                            outbox_waker,
                             cx,
-                            "shadow-tls: application data verification failed",
+                            "shadow-tls: too many consecutive skipped records",
                         );
                     }
-                    // Serve the payload after header + embedded tag.
-                    *rec_serve = HMAC_HDR;
+                    continue; // cover session ticket — skip
                 }
-                other => {
+                *hmac_ignore = None;
+            }
+            if !Self::verify_record(&asm.rec, hmac_verify, true) {
+                return Self::reject(
+                    &mut **inner,
+                    outbox,
+                    outbox_waker,
+                    cx,
+                    "shadow-tls: application data verification failed",
+                );
+            }
+            if asm.rec.len() <= HMAC_HDR {
+                useless += 1;
+                if useless >= MAX_USELESS_RECORDS {
                     return Self::reject(
                         &mut **inner,
                         outbox,
+                        outbox_waker,
                         cx,
-                        format!("shadow-tls: unexpected TLS record type {other}"),
+                        "shadow-tls: too many consecutive empty records",
                     );
                 }
+                continue;
             }
+            // Serve the payload after header + embedded tag.
+            *rec_serve = HMAC_HDR;
         }
     }
 }
@@ -1326,7 +1479,7 @@ impl AsyncWrite for VerifiedStream {
         // Backpressure: drain any staged records before accepting more —
         // otherwise the outbox grows unboundedly behind a congested
         // uplink (upstream Go `Write` is synchronous per record).
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1342,14 +1495,14 @@ impl AsyncWrite for VerifiedStream {
             self.outbox.extend(&tag);
             self.outbox.extend(chunk);
         }
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1358,7 +1511,7 @@ impl AsyncWrite for VerifiedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
@@ -1438,9 +1591,10 @@ mod tests {
     #[test]
     fn patch_client_hello_rewrites_sid() {
         let mut rec = synthetic_ch(&[0u8; 32]);
-        let orig = patch_client_hello(&mut rec, PASSWORD).unwrap();
+        let (orig, patched) = patch_client_hello(&mut rec, PASSWORD, None).unwrap();
         assert_eq!(orig, [0u8; 32], "returns the sid BoringSSL generated");
         let sid_start = CH_SID_LEN_INDEX + 1;
+        assert_eq!(&rec[sid_start..sid_start + 32], &patched[..]);
         let tag = server_tag(&rec, PASSWORD);
         assert_eq!(
             &rec[sid_start + 28..sid_start + 32],
@@ -1454,14 +1608,14 @@ mod tests {
     fn patch_client_hello_rejects_non_ch() {
         let mut rec = synthetic_ch(&[0u8; 32]);
         rec[RECORD_HDR] = 2; // server_hello
-        assert!(patch_client_hello(&mut rec, PASSWORD).is_err());
+        assert!(patch_client_hello(&mut rec, PASSWORD, None).is_err());
         let mut rec = synthetic_ch(&[0u8; 32]);
         rec[0] = RECORD_APPDATA;
-        assert!(patch_client_hello(&mut rec, PASSWORD).is_err());
+        assert!(patch_client_hello(&mut rec, PASSWORD, None).is_err());
         // No 32-byte session id (TLS 1.2-style CH).
         let mut rec = synthetic_ch(&[0u8; 32]);
         rec[CH_SID_LEN_INDEX] = 0;
-        let err = patch_client_hello(&mut rec, PASSWORD).unwrap_err();
+        let err = patch_client_hello(&mut rec, PASSWORD, None).unwrap_err();
         assert!(err.to_string().contains("session id"), "{err}");
     }
 
@@ -1503,12 +1657,30 @@ mod tests {
     async fn v2_write_chunks_large_payload() {
         let (inner, mut peer) = tokio::io::duplex(1 << 20);
         let mut s = framed(Box::new(inner), Some([1; 8]), VecDeque::new());
-        s.write_all(&vec![7u8; 16384 + 100]).await.unwrap();
-        // First record: sum + whole payload in ONE record (upstream
-        // emits `sum || p` unchunked).
+        // Even a >64 KiB first write succeeds and stays within 16 KiB per record
+        // while preserving `first_sum` on the opening record.
+        let payload = vec![7u8; 70_000];
+        s.write_all(&payload).await.unwrap();
         let mut hdr = [0u8; 5];
         read_exact_duplex(&mut peer, &mut hdr).await;
-        assert_eq!(u16::from_be_bytes([hdr[3], hdr[4]]), 8 + 16384 + 100);
+        assert_eq!(
+            u16::from_be_bytes([hdr[3], hdr[4]]) as usize,
+            MAX_CHUNK,
+            "first record carries 8-byte sum + (MAX_CHUNK - 8) payload"
+        );
+        let mut first_body = vec![0u8; MAX_CHUNK];
+        read_exact_duplex(&mut peer, &mut first_body).await;
+        assert_eq!(&first_body[..V2_SUM_LEN], &[1; 8]);
+        let mut received = first_body[V2_SUM_LEN..].to_vec();
+        while received.len() < payload.len() {
+            read_exact_duplex(&mut peer, &mut hdr).await;
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            assert!(len <= MAX_CHUNK, "chunk exceeds MAX_CHUNK: {len}");
+            let mut body = vec![0u8; len];
+            read_exact_duplex(&mut peer, &mut body).await;
+            received.extend_from_slice(&body);
+        }
+        assert_eq!(received, payload);
     }
 
     /// Once the first-sum record is spent, subsequent writes chunk at
@@ -2077,8 +2249,8 @@ mod tests {
             "HRR neither seeds nor authorizes"
         );
 
-        // Upstream sends a second ClientHello after HRR — it must be
-        // re-patched on the wire with a fresh tagged sid.
+        // Upstream sends a second ClientHello after HRR — RFC 8446 §4.1.2
+        // requires CH2 to carry the exact same legacy_session_id as CH1.
         shim.write_all(&synthetic_ch(&orig_sid)).await.unwrap();
         shim.flush().await.unwrap();
         let mut wire_ch2 = vec![0u8; RECORD_HDR];
@@ -2087,11 +2259,9 @@ mod tests {
         wire_ch2.resize(RECORD_HDR + ch2_len, 0);
         peer.read_exact(&mut wire_ch2[RECORD_HDR..]).await.unwrap();
         let wire_sid2: [u8; 32] = wire_ch2[sid_start..sid_start + 32].try_into().unwrap();
-        assert_ne!(wire_sid2, orig_sid, "CH2 sid must be re-patched");
         assert_eq!(
-            &wire_sid2[28..],
-            &server_tag(&wire_ch2, PASSWORD)[..],
-            "CH2 sid tag must verify server-side"
+            wire_sid2, wire_sid,
+            "CH2 must reuse CH1's patched sid per RFC 8446 §4.1.2"
         );
 
         // The real ServerHello follows — echoing CH2's patched sid (a
@@ -2392,5 +2562,168 @@ mod tests {
         let state = shim.v3_state();
         assert!(state.is_tls13, "spliced 1.3 SH must still report is_tls13");
         assert!(!state.authorized, "1.3 must not authorize on the SH alone");
+    }
+
+    #[tokio::test]
+    async fn shim_v3_suppresses_outbound_alert_and_tracks_client_ccs() {
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let mut shim = HandshakeShim::new(Box::new(inner), 3, PASSWORD);
+        let sh = server_hello_record(&[9u8; 32], false); // TLS 1.2 → authorized=true
+        peer.write_all(&sh).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = shim.read(&mut buf).await.unwrap();
+        assert!(shim.v3_state().authorized);
+        assert!(!shim.v3_state().client_ccs_sent);
+
+        // Outbound CCS flips client_ccs_sent and reaches wire.
+        let ccs = [RECORD_CCS, 3, 3, 0, 1, 1];
+        shim.write_all(&ccs).await.unwrap();
+        // Outbound fatal alert after authorization is silently dropped.
+        let alert = [RECORD_ALERT, 3, 3, 0, 2, 2, 20];
+        shim.write_all(&alert).await.unwrap();
+        shim.flush().await.unwrap();
+        assert!(shim.v3_state().client_ccs_sent);
+
+        let mut got = [0u8; 6];
+        read_exact_duplex(&mut peer, &mut got).await;
+        assert_eq!(got, ccs);
+        let parts = shim.into_v3_parts().unwrap();
+        assert!(
+            parts.outbox.is_empty(),
+            "suppressed alert must not linger in V3Parts::outbox"
+        );
+    }
+
+    #[test]
+    fn rewrite_sh_session_id_echo_preserves_coalesced_handshake_messages() {
+        // Build a record containing ServerHello (sid_len=0) + a trailing 10-byte
+        // coalesced handshake message (e.g. Certificate).
+        let mut sh_body = vec![2u8, 0, 0, 0, 3, 3];
+        sh_body.extend([9u8; 32]);
+        sh_body.push(0); // sid_len = 0
+        sh_body.extend([0x13, 0x01, 0, 0, 0]);
+        let orig_sh_hs_len = (sh_body.len() - 4) as u32;
+        sh_body[1..4].copy_from_slice(&orig_sh_hs_len.to_be_bytes()[1..]);
+        let coalesced_tail = [11u8, 0, 0, 6, 1, 2, 3, 4, 5, 6];
+        let mut rec = vec![RECORD_HANDSHAKE, 3, 3];
+        rec.extend(((sh_body.len() + coalesced_tail.len()) as u16).to_be_bytes());
+        rec.extend(&sh_body);
+        rec.extend(&coalesced_tail);
+
+        rewrite_sh_session_id_echo(&mut rec, &[0xCC; 32]);
+        let new_hs_len = u32::from_be_bytes([0, rec[6], rec[7], rec[8]]);
+        assert_eq!(
+            new_hs_len,
+            orig_sh_hs_len + 32,
+            "ServerHello handshake length must grow by +32 without absorbing coalesced messages"
+        );
+        assert_eq!(&rec[rec.len() - coalesced_tail.len()..], &coalesced_tail);
+    }
+
+    #[tokio::test]
+    async fn v2_and_v3_reject_excessive_empty_records_and_bad_headers_early() {
+        // v2: > MAX_USELESS_RECORDS consecutive empty records must error.
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let mut empty_burst = Vec::new();
+        for _ in 0..MAX_USELESS_RECORDS {
+            empty_burst.extend([RECORD_APPDATA, 3, 3, 0, 0]);
+        }
+        peer.write_all(&empty_burst).await.unwrap();
+        let mut s = framed(Box::new(inner), None, VecDeque::new());
+        let mut out = [0u8; 8];
+        assert!(s.read(&mut out).await.is_err());
+
+        // v3: header_gate rejects invalid record type on just 5 bytes (no payload sent).
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let (state, _) = mk_v3_parts(Box::new(inner));
+        let mut v3 = VerifiedStream::new(state);
+        peer.write_all(&[RECORD_HANDSHAKE, 3, 3, 0x40, 0x00])
+            .await
+            .unwrap();
+        let err = v3.read(&mut out).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unexpected TLS record type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn v3_split_read_drain_preserves_parked_write_waker() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::task::{Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct StallWrite {
+            waker: Arc<std::sync::Mutex<Option<Waker>>>,
+        }
+        impl AsyncRead for StallWrite {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for StallWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stored = Arc::new(std::sync::Mutex::new(None));
+        let (state, _) = mk_v3_parts(Box::new(StallWrite {
+            waker: Arc::clone(&stored),
+        }));
+        let mut v3 = VerifiedStream::new(state);
+        let w_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+        let r_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+        let w_waker = Waker::from(Arc::clone(&w_cnt));
+        let r_waker = Waker::from(Arc::clone(&r_cnt));
+        let mut wcx = Context::from_waker(&w_waker);
+        let mut rcx = Context::from_waker(&r_waker);
+
+        // Writer queues a record and parks in poll_flush.
+        assert!(matches!(
+            Pin::new(&mut v3).poll_write(&mut wcx, b"hi"),
+            Poll::Ready(Ok(2))
+        ));
+        assert!(matches!(
+            Pin::new(&mut v3).poll_flush(&mut wcx),
+            Poll::Pending
+        ));
+        // Reader polls and drives the drain: stored waker must wake BOTH.
+        let mut buf = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(
+            Pin::new(&mut v3).poll_read(&mut rcx, &mut rb),
+            Poll::Pending
+        ));
+        stored.lock().unwrap().take().expect("waker").wake();
+        assert_eq!(w_cnt.0.load(Ordering::SeqCst), 1);
+        assert_eq!(r_cnt.0.load(Ordering::SeqCst), 1);
     }
 }

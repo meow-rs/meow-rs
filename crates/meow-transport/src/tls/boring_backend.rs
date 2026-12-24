@@ -635,6 +635,9 @@ pub(super) struct BoringInner {
     /// `SSL_set_custom_verify` state — like `verify_name`, it stays out
     /// of the connector cache key.
     cert_pin: Option<[u8; 32]>,
+    /// Disable session-ticket offering and caching on this connection (e.g.
+    /// shadow-tls cover handshakes).
+    disable_session_cache: bool,
     /// Per-connection version bounds (`ConnectConfiguration` carries
     /// them, not the `SSL_CTX`, so they stay out of the connector key).
     min_version: Option<boring::ssl::SslVersion>,
@@ -749,6 +752,7 @@ impl BoringInner {
                 .as_deref()
                 .map(|v| unbracket_ip_literal(v).to_owned()),
             cert_pin: config.cert_pin,
+            disable_session_cache: config.disable_session_cache,
             min_version: config.min_version.map(TlsVersion::to_ssl),
             max_version: config.max_version.map(TlsVersion::to_ssl),
             ech: std::sync::Mutex::new(config.ech.clone()),
@@ -974,7 +978,7 @@ impl BoringInner {
         // would silently skip their check.  These configs are rare;
         // lose the resumption, keep the guarantee.  (Their own deposits
         // are withheld in the new-session callback — see VERIFY_OVERRIDE.)
-        if self.cert_pin.is_some() || self.verify_name.is_some() {
+        if self.disable_session_cache || self.cert_pin.is_some() || self.verify_name.is_some() {
             return false;
         }
         let Some(session) = self.take_session() else {
@@ -1091,6 +1095,10 @@ impl BoringInner {
             .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
             .map_err(ConnectTypedError::Transport)?;
         let session_offered = self.offer_cached_session(&mut ssl);
+        if self.disable_session_cache {
+            // Suppress ticket deposits into the shared `SSL_CTX` cache too.
+            ssl.set_ex_data(*VERIFY_OVERRIDE, true);
+        }
 
         // `name-cert-verify` (mihomo `NameCertVerify`): the certificate is
         // verified against `verify_name` while SNI keeps `server_name`.

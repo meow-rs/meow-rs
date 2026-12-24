@@ -136,12 +136,16 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
             "skip-cert-verify" => {
                 cfg.skip_cert_verify = parse_bool_strict(&value, PLUGIN, "skip-cert-verify")?;
             }
-            "name-cert-verify" if !value.is_empty() => cfg.verify_name = Some(value),
-            "fingerprint" if !value.is_empty() => {
-                cfg.cert_pin = Some(parse_cert_pin(&value, PLUGIN)?);
+            "name-cert-verify" => {
+                cfg.verify_name = (!value.is_empty()).then_some(value);
             }
-            // Explicit-empty value clears the opt — same as absent.
-            "name-cert-verify" | "fingerprint" => {}
+            "fingerprint" => {
+                cfg.cert_pin = if value.is_empty() {
+                    None
+                } else {
+                    Some(parse_cert_pin(&value, PLUGIN)?)
+                };
+            }
             "strict-mode" => {
                 cfg.strict_mode = parse_bool_strict(&value, PLUGIN, "strict-mode")?;
             }
@@ -248,6 +252,10 @@ fn tls_config_for(cfg: &ShadowTlsConfig, client_fingerprint: Option<&str>) -> Tl
         fingerprint,
         min_version: Some(TlsVersion::Tls12),
         max_version: (cfg.version == 1).then_some(TlsVersion::Tls12),
+        // Never offer or cache session tickets on shadow-tls cover handshakes:
+        // PSK binders break under ClientHello session-id patching and resumed
+        // handshakes can omit a 32-byte legacy_session_id.
+        disable_session_cache: true,
         ..TlsConfig::new(&cfg.host)
     }
 }
@@ -270,8 +278,18 @@ pub async fn dial(
         .dial(server_host, server_port, internal)
         .await
         .map_err(MeowError::Io)?;
+    handshake_over(cfg, tls, Box::new(tcp)).await
+}
+
+/// Run the shadow-tls cover handshake over an already-established stream
+/// (used by both [`dial`] and Relay `connect_over` chains).
+pub async fn handshake_over(
+    cfg: &ShadowTlsConfig,
+    tls: &TlsLayer,
+    stream: Box<dyn Stream>,
+) -> Result<Box<dyn Stream>> {
     shadow_tls::dial(
-        Box::new(tcp),
+        stream,
         tls,
         cfg.version,
         cfg.password.as_bytes(),
@@ -422,7 +440,21 @@ mod tests {
                 "v{v} hybrid-group strip applies to v2"
             );
             assert!(c.curves.is_none(), "v{v} must not replace the group list");
+            assert!(
+                c.disable_session_cache,
+                "v{v} must opt out of BoringSSL's shared session cache"
+            );
         }
+        // Explicit empty name-cert-verify / fingerprint clears earlier values.
+        let cleared = parse_opts(
+            "host=cover.example.com;version=2;\
+             name-cert-verify=real.example.com;name-cert-verify=;\
+             fingerprint=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;\
+             fingerprint=",
+        )
+        .unwrap();
+        assert!(cleared.verify_name.is_none());
+        assert!(cleared.cert_pin.is_none());
         // A resolved v2 fingerprint keeps its name so the backend can
         // strip that profile's list. v1 drops the fingerprint entirely
         // (upstream parity).

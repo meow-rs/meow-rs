@@ -8,12 +8,106 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// TLS record header size.
 pub(crate) const RECORD_HDR: usize = 5;
+
+/// Fan-out waker that notifies both the reader and a parked writer when a
+/// read-driven opportunistic outbox drain becomes writable.
+struct FanoutWake(Waker, Waker);
+
+impl Wake for FanoutWake {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+}
+
+/// Preserves a parked write-half waker when `poll_read` opportunistically
+/// drives a pending outbox drain (e.g. under `tokio::io::split` /
+/// `copy_bidirectional` / `smux`).
+#[derive(Default)]
+pub(crate) struct OutboxWaker {
+    parked_write: Option<Waker>,
+}
+
+impl OutboxWaker {
+    pub(crate) fn park_write(&mut self, cx: &Context<'_>) {
+        match &mut self.parked_write {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+    }
+
+    pub(crate) fn wake_write(&mut self) {
+        if let Some(w) = self.parked_write.take() {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn on_write_ready(&mut self, cx: &Context<'_>) {
+        if let Some(w) = self.parked_write.take() {
+            if !w.will_wake(cx.waker()) {
+                w.wake();
+            }
+        }
+    }
+
+    /// Drain `outbox` on behalf of `poll_write` / `poll_flush` / `poll_shutdown`.
+    pub(crate) fn poll_drain_from_write<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        outbox: &mut VecDeque<u8>,
+        cx: &mut Context<'_>,
+        label: &'static str,
+    ) -> Poll<io::Result<()>> {
+        match poll_drain_outbox(inner, outbox, cx, label) {
+            Poll::Ready(res) => {
+                self.on_write_ready(cx);
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                self.park_write(cx);
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Opportunistically drain `outbox` from `poll_read` without clobbering a
+    /// distinct parked write waker on `inner`.
+    pub(crate) fn poll_drain_from_read<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        outbox: &mut VecDeque<u8>,
+        cx: &mut Context<'_>,
+        label: &'static str,
+    ) -> Poll<io::Result<()>> {
+        if outbox.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let res = match &self.parked_write {
+            Some(w) if !w.will_wake(cx.waker()) => {
+                let fanout = Waker::from(Arc::new(FanoutWake(cx.waker().clone(), w.clone())));
+                let mut fanout_cx = Context::from_waker(&fanout);
+                poll_drain_outbox(inner, outbox, &mut fanout_cx, label)
+            }
+            _ => poll_drain_outbox(inner, outbox, cx, label),
+        };
+        if matches!(res, Poll::Ready(_)) {
+            self.wake_write();
+        }
+        res
+    }
+}
 
 /// Incremental TLS-record assembler.
 pub(crate) struct RecordAssembler {
@@ -57,7 +151,6 @@ impl RecordAssembler {
                 self.want = RECORD_HDR;
                 self.rec.clear();
             }
-            let mut tmp = [0u8; 8192];
             while self.rec.len() < self.want {
                 if let Some(inbox) = inbox.as_deref_mut() {
                     if !inbox.is_empty() {
@@ -75,15 +168,20 @@ impl RecordAssembler {
                 // Cap the read at the record boundary — a bigger slice
                 // would glue head bytes of the *next* record onto this
                 // one and corrupt both parsing and the record MAC.
+                // Read directly into `self.rec`'s spare capacity via
+                // `ReadBuf::uninit` to avoid per-loop stack zeroing and copy.
                 let need = (self.want - self.rec.len()).min(8192);
-                let mut rb = ReadBuf::new(&mut tmp[..need]);
+                self.rec.reserve(need);
+                let cur = self.rec.len();
+                let spare = self.rec.spare_capacity_mut();
+                let mut rb = ReadBuf::uninit(&mut spare[..need]);
                 match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {
-                        let filled = rb.filled();
-                        if filled.is_empty() {
-                            if boundary_eof_ok && self.rec.is_empty() && self.want == RECORD_HDR {
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            if boundary_eof_ok && cur == 0 && self.want == RECORD_HDR {
                                 return Poll::Ready(Ok(None));
                             }
                             return Poll::Ready(Err(io::Error::new(
@@ -91,7 +189,11 @@ impl RecordAssembler {
                                 format!("{label}: EOF mid-record"),
                             )));
                         }
-                        self.rec.extend_from_slice(filled);
+                        // SAFETY: `ReadBuf::filled()` guarantees the first `n`
+                        // bytes of `spare[..need]` were initialized by `poll_read`.
+                        unsafe {
+                            self.rec.set_len(cur + n);
+                        }
                     }
                 }
             }
@@ -148,7 +250,7 @@ pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     label: &'static str,
 ) -> Poll<io::Result<()>> {
     while !outbox.is_empty() {
-        let slice = outbox.make_contiguous();
+        let slice = outbox.as_slices().0;
         match Pin::new(&mut *inner).poll_write(cx, slice) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
