@@ -65,6 +65,8 @@ pub struct Tunn {
     handshake_retries: u8,
     /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
     sessions: [Option<session::Session>; N_SESSIONS],
+    /// Monotonically increasing sequence number stamped on each new session
+    next_session_seq: u64,
     /// Index of most recently used session
     current: usize,
     /// Queue to store blocked packets
@@ -187,25 +189,25 @@ impl SessionHandle {
         self.0.mark_rx(counter)
     }
 
-    /// PATCH(19): block-reserve `n` sending counters on this session,
-    /// returning the base — a TX drain calls it once in Phase A and
-    /// hands `base + i` to each `TxCryptoJob`. `pub` (unlike
-    /// `open_in_place`/`seal_at`) because the *caller* of the pool —
-    /// the pump or the listener actor, in different crates — does the
-    /// reserving; the job's `seal` is the only side that stays
-    /// in-crate.
-    pub fn reserve_tx_counters(&self, n: usize) -> u64 {
+    /// PATCH(19)/PATCH(23): block-reserve `n` sending counters on this session,
+    /// returning `Some(base)` while below `REJECT_AFTER_MESSAGES` or `None` if
+    /// the session's message budget is exhausted.
+    pub fn reserve_tx_counters(&self, n: usize) -> Option<u64> {
         self.0.reserve_tx_counters(n)
     }
 
-    /// PATCH(19): the seal the TX side of the crypto pool runs —
+    /// PATCH(19)/PATCH(23): the seal the TX side of the crypto pool runs —
     /// `format_packet_data` with the counter already block-reserved
     /// (`reserve_tx_counters`), exposed on the shared crypto so
     /// `&mut Tunn` is not required. Writes the whole wire datagram
     /// `type‖sending_index‖counter‖ciphertext‖tag` into `dst` and
-    /// returns its length; panics like `format_packet_data` on an
-    /// undersized `dst` (the job guards first).
-    pub(crate) fn seal_at(&self, src: &[u8], dst: &mut [u8], counter: u64) -> usize {
+    /// returns its length, or `Err` on undersized `dst` / exhausted counter.
+    pub(crate) fn seal_at(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        counter: u64,
+    ) -> Result<usize, WireGuardError> {
         self.0.format_packet_data_at(src, dst, counter)
     }
 }
@@ -336,6 +338,7 @@ impl Tunn {
             ),
             handshake_retries: 0,
             sessions: Default::default(),
+            next_session_seq: 0,
             current: Default::default(),
             tx_bytes: Default::default(),
             rx_bytes: Default::default(),
@@ -347,6 +350,13 @@ impl Tunn {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
         }
+    }
+
+    /// Mark this tunnel as responder-only (e.g. a WireGuard server inbound
+    /// peer): never initiates handshakes on timer expiry or outbound packets
+    /// when no session is established.
+    pub fn set_responder_only(&mut self, responder_only: bool) {
+        self.timers.responder_only = responder_only;
     }
 
     /// Update the private key and clear existing sessions
@@ -362,26 +372,32 @@ impl Tunn {
         });
         self.handshake
             .set_static_private(static_private, static_public);
+        self.handshake.reset();
+        self.handshake_retries = 0;
+        self.packet_queue.clear();
         for s in &mut self.sessions {
             *s = None;
         }
     }
 
     /// Encapsulate a single packet from the tunnel interface.
-    /// Returns TunnResult.
-    ///
-    /// # Panics
-    /// Panics if dst buffer is too small.
-    /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
+    /// Returns TunnResult (`Err(DestinationBufferTooSmall)` if `dst` is too small).
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
             // Send the packet using an established session
-            let packet = session.format_packet_data(src, dst);
+            let packet = match session.format_packet_data(src, dst) {
+                Ok(packet) => packet,
+                Err(e) => return TunnResult::Err(e),
+            };
             // PATCH(19): the bookkeeping tail lives in `handle_sent_data`
             // now — the crypto pool's post-pass replays it per sealed job.
             self.handle_sent_data(src.len());
             return TunnResult::WriteToNetwork(packet);
+        }
+
+        if self.timers.responder_only {
+            return TunnResult::Err(WireGuardError::NoCurrentSession);
         }
 
         // If there is no session, queue the packet for future retry
@@ -427,6 +443,9 @@ impl Tunn {
         {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
+                if dst.len() < cookie.len() {
+                    return WireClass::Drop(WireGuardError::DestinationBufferTooSmall);
+                }
                 dst[..cookie.len()].copy_from_slice(cookie);
                 return WireClass::CookieReply(cookie.len());
             }
@@ -586,16 +605,25 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
+        let (packet, mut session) = self.handshake.receive_handshake_initialization(p, dst)?;
         self.handshake_retries = 0;
 
-        // Store new session in ring buffer
+        self.next_session_seq = self.next_session_seq.wrapping_add(1);
+        session.set_seq(self.next_session_seq);
+
+        // Store new session in ring buffer (unconfirmed until the initiator
+        // sends its first transport/keepalive packet; do not overwrite
+        // `timers.is_initiator` or `TimeSessionEstablished` for an existing
+        // live session until `set_current_session` promotes this session).
         let index = session.local_index();
         self.sessions[index % N_SESSIONS] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
-        self.timer_tick_session_established(false, index); // New session established, we are not the initiator
+        self.timer_tick_session_created(index);
+        if self.sessions[self.current % N_SESSIONS].is_none() {
+            self.timer_tick_session_established(false);
+        }
 
         tracing::debug!(message = "Sending handshake_response", local_idx = index);
 
@@ -613,17 +641,21 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        let session = self.handshake.receive_handshake_response(p)?;
+        let mut session = self.handshake.receive_handshake_response(p)?;
         self.handshake_retries = 0;
 
-        let keepalive_packet = session.format_packet_data(&[], dst);
+        self.next_session_seq = self.next_session_seq.wrapping_add(1);
+        session.set_seq(self.next_session_seq);
+
+        let keepalive_packet = session.format_packet_data(&[], dst)?;
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
         self.sessions[index] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
-        self.timer_tick_session_established(true, index); // New session established, we are the initiator
+        self.timer_tick(TimerName::TimeLastPacketSent);
+        self.timer_tick_session_created(index);
         self.set_current_session(l_idx);
 
         tracing::debug!("Sending keepalive");
@@ -641,7 +673,10 @@ impl Tunn {
         );
 
         self.handshake.receive_cookie_reply(p)?;
-        self.timer_tick(TimerName::TimeLastPacketReceived);
+        // Do NOT tick `TimeLastPacketReceived` on a CookieReply: per WG §5.4.7
+        // any on-path observer who knows the responder's public key can forge
+        // a valid CookieReply, so updating last-authenticated-packet would let
+        // an attacker suppress dead-peer detection.
         self.timer_tick(TimerName::TimeCookieReceived);
 
         tracing::debug!("Did set cookie");
@@ -652,16 +687,33 @@ impl Tunn {
     /// Update the index of the currently used session, if needed
     fn set_current_session(&mut self, new_idx: usize) {
         let cur_idx = self.current;
-        if cur_idx == new_idx {
-            // There is nothing to do, already using this session, this is the common case
+        let Some(new_session) = self.sessions[new_idx % N_SESSIONS]
+            .as_ref()
+            .filter(|s| s.local_index() == new_idx)
+        else {
             return;
-        }
-        if self.sessions[cur_idx % N_SESSIONS].is_none()
-            || self.timers.session_timers[new_idx % N_SESSIONS]
-                >= self.timers.session_timers[cur_idx % N_SESSIONS]
-        {
+        };
+        let new_seq = new_session.seq();
+        let new_is_initiator = new_session.is_initiator();
+
+        let cur_session = self.sessions[cur_idx % N_SESSIONS]
+            .as_ref()
+            .filter(|s| s.local_index() == cur_idx);
+        let should_promote = match cur_session {
+            None => true,
+            Some(cur) if cur_idx == new_idx => {
+                // First promotion after `handle_handshake_response` or already current.
+                let _ = cur;
+                false
+            }
+            Some(cur) => new_seq > cur.seq(),
+        };
+        if should_promote {
             self.current = new_idx;
+            self.timer_tick_session_established(new_is_initiator);
             tracing::debug!(message = "New session", session = new_idx);
+        } else if cur_idx == new_idx && new_is_initiator && !self.timers.is_initiator() {
+            self.timer_tick_session_established(true);
         }
     }
 
@@ -743,13 +795,35 @@ impl Tunn {
         pt_len: usize,
         buf: &'a mut [u8],
     ) -> TunnResult<'a> {
+        let Some(end) = DATA_PAYLOAD_OFF.checked_add(pt_len) else {
+            return TunnResult::Err(WireGuardError::InvalidPacket);
+        };
+        if end > buf.len() {
+            return TunnResult::Err(WireGuardError::InvalidPacket);
+        }
         let r_idx = receiver_idx as usize;
 
         self.set_current_session(r_idx);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
 
-        self.validate_decapsulated_packet(&mut buf[DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + pt_len])
+        self.validate_decapsulated_packet(&mut buf[DATA_PAYLOAD_OFF..end])
+    }
+
+    /// Atomically mark a parallel-decrypted [`CryptoJob`](crate::CryptoJob)'s
+    /// replay counter in wire order and run [`handle_decrypted_data`](Self::handle_decrypted_data).
+    /// Prefer this over calling `job.mark_received()` + `handle_decrypted_data`
+    /// separately so callers cannot accidentally skip replay protection.
+    pub fn finish_decrypted_job<'a>(&mut self, job: &'a mut crate::CryptoJob) -> TunnResult<'a> {
+        let pt_len = match job.result {
+            Some(Ok(n)) => n,
+            Some(Err(e)) => return TunnResult::Err(e),
+            None => return TunnResult::Err(WireGuardError::InvalidPacket),
+        };
+        if let Err(e) = job.mark_received() {
+            return TunnResult::Err(e);
+        }
+        self.handle_decrypted_data(job.receiver_idx, pt_len, &mut job.buf)
     }
 
     /// Formats a new handshake initiation message and store it in dst. If force_resend is true will send
@@ -792,17 +866,19 @@ impl Tunn {
         let (computed_len, src_ip_address) = match packet.len() {
             0 => return TunnResult::Done, // This is keepalive, and not an error
             _ if packet[0] >> 4 == 4 && packet.len() >= IPV4_MIN_HEADER_SIZE => {
+                let ihl = usize::from(packet[0] & 0x0f) * 4;
                 let len_bytes: [u8; IP_LEN_SZ] = packet[IPV4_LEN_OFF..IPV4_LEN_OFF + IP_LEN_SZ]
                     .try_into()
                     .unwrap();
+                let total_len = u16::from_be_bytes(len_bytes) as usize;
+                if ihl < IPV4_MIN_HEADER_SIZE || total_len < ihl {
+                    return TunnResult::Err(WireGuardError::InvalidPacket);
+                }
                 let addr_bytes: [u8; IPV4_IP_SZ] = packet
                     [IPV4_SRC_IP_OFF..IPV4_SRC_IP_OFF + IPV4_IP_SZ]
                     .try_into()
                     .unwrap();
-                (
-                    u16::from_be_bytes(len_bytes) as usize,
-                    IpAddr::from(addr_bytes),
-                )
+                (total_len, IpAddr::from(addr_bytes))
             }
             _ if packet[0] >> 4 == 6 && packet.len() >= IPV6_MIN_HEADER_SIZE => {
                 let len_bytes: [u8; IP_LEN_SZ] = packet[IPV6_LEN_OFF..IPV6_LEN_OFF + IP_LEN_SZ]
@@ -1688,5 +1764,183 @@ mod tests {
                 &inners[i][..]
             );
         }
+    }
+
+    #[test]
+    fn replay_window_rejects_u64_max_and_reject_after_messages() {
+        let (mut a, mut b) = create_two_tuns_and_handshake();
+        let inner = create_ipv4_udp_packet();
+        let mut wire = [0u8; 2048];
+        let TunnResult::WriteToNetwork(w) = a.encapsulate(&inner, &mut wire) else {
+            unreachable!();
+        };
+        let mut forged = w.to_vec();
+        // Stamp u64::MAX into the counter field; even before AEAD tag check,
+        // quick-check must reject with InvalidCounter without overflowing.
+        forged[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut dst = [0u8; 2048];
+        assert!(matches!(
+            b.decapsulate(None, &forged, &mut dst),
+            TunnResult::Err(WireGuardError::InvalidCounter)
+        ));
+        forged[8..16].copy_from_slice(&session::REJECT_AFTER_MESSAGES.to_le_bytes());
+        assert!(matches!(
+            b.decapsulate(None, &forged, &mut dst),
+            TunnResult::Err(WireGuardError::InvalidCounter)
+        ));
+    }
+
+    #[test]
+    fn short_dst_returns_error_instead_of_panicking() {
+        let (mut a, mut b) = create_two_tuns_and_handshake();
+        let inner = create_ipv4_udp_packet();
+        let mut wire = [0u8; 2048];
+        let wire_len = {
+            let TunnResult::WriteToNetwork(w) = a.encapsulate(&inner, &mut wire) else {
+                unreachable!();
+            };
+            w.len()
+        };
+        // Undersized dst on decapsulate returns DestinationBufferTooSmall.
+        let mut tiny = [0u8; 4];
+        assert!(matches!(
+            b.decapsulate(None, &wire[..wire_len], &mut tiny),
+            TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
+        ));
+        // Undersized dst on encapsulate returns DestinationBufferTooSmall.
+        assert!(matches!(
+            a.encapsulate(&inner, &mut tiny),
+            TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
+        ));
+        // Undersized dst on handle_handshake_init must not strand state.
+        let (mut c, mut d) = create_two_tuns();
+        let init = create_handshake_init(&mut c);
+        assert!(matches!(
+            d.decapsulate(None, &init, &mut tiny),
+            TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
+        ));
+        assert!(!d.handshake_in_progress());
+    }
+
+    #[test]
+    fn delayed_handshake_response_clears_active_init_state() {
+        let (mut init_tun, mut resp_tun) = create_two_tuns();
+        let init1 = create_handshake_init(&mut init_tun);
+        let resp1 = create_handshake_response(&mut resp_tun, &init1);
+
+        // Forced re-init moves init1 to `previous` and mints init2 in `state`.
+        let mut wire = [0u8; 2048];
+        assert!(matches!(
+            init_tun.format_handshake_initiation(&mut wire, true),
+            TunnResult::WriteToNetwork(_)
+        ));
+        assert!(init_tun.handshake_in_progress());
+
+        // Delayed resp1 matching `previous` must establish the session AND
+        // clear `state` so no further handshake is in progress.
+        let keepalive = parse_handshake_resp(&mut init_tun, &resp1);
+        assert!(!init_tun.handshake_in_progress());
+        assert_eq!(init_tun.unanswered_handshake_retries(), 0);
+        parse_keepalive(&mut resp_tun, &keepalive);
+    }
+
+    #[test]
+    fn ipv4_truncated_total_len_is_rejected() {
+        let (mut a, mut b) = create_two_tuns_and_handshake();
+        let mut bad_ip = create_ipv4_udp_packet();
+        // Set IPv4 total_len = 10 (< 20-byte header minimum).
+        bad_ip[2] = 0;
+        bad_ip[3] = 10;
+        let mut wire = [0u8; 2048];
+        let wire_len = {
+            let TunnResult::WriteToNetwork(w) = a.encapsulate(&bad_ip, &mut wire) else {
+                unreachable!();
+            };
+            w.len()
+        };
+        let mut dst = [0u8; 2048];
+        assert!(matches!(
+            b.decapsulate(None, &wire[..wire_len], &mut dst),
+            TunnResult::Err(WireGuardError::InvalidPacket)
+        ));
+    }
+
+    #[test]
+    fn low_order_ephemeral_key_is_rejected_in_handshake() {
+        let (mut a, mut b) = create_two_tuns();
+        let mut init = create_handshake_init(&mut a);
+        // Zero out the unencrypted ephemeral key (low-order Curve25519 point).
+        init[8..40].fill(0);
+        // Recompute mac1 so it passes the rate limiter and hits handshake DH.
+        let b_pub = x25519::PublicKey::from(b.handshake.local_static_public_bytes());
+        let mac1_key = handshake::b2s_hash(handshake::LABEL_MAC1, b_pub.as_bytes());
+        let mac1 = handshake::b2s_keyed_mac_16(&mac1_key, &init[..init.len() - 32]);
+        let off = init.len() - 32;
+        init[off..off + 16].copy_from_slice(&mac1);
+
+        let mut dst = [0u8; 2048];
+        assert!(matches!(
+            b.decapsulate(None, &init, &mut dst),
+            TunnResult::Err(WireGuardError::WrongKey)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn same_tick_events_preserve_keepalive_and_dead_peer_ordering() {
+        let _clock = TIMER_CLOCK_LOCK.lock();
+        let (mut a, mut b) = create_two_tuns_and_handshake();
+        let inner = create_ipv4_udp_packet();
+        let mut wire = [0u8; 2048];
+        let mut dst = [0u8; 2048];
+
+        // Establish then immediately send & receive within the SAME tick (no
+        // update_timers call between them — TimeCurrent is frozen).
+        let w = {
+            let TunnResult::WriteToNetwork(w) = a.encapsulate(&inner, &mut wire) else {
+                unreachable!();
+            };
+            w.to_vec()
+        };
+        assert!(matches!(
+            b.decapsulate(None, &w, &mut dst),
+            TunnResult::WriteToTunnelV4(_, _)
+        ));
+
+        // After 10s of silence, `b` received data after its last send and
+        // must emit a passive keepalive even though both happened in tick 0.
+        crate::mock_instant::MockClock::advance(Duration::from_secs(10));
+        let res = b.update_timers(&mut dst);
+        assert!(
+            matches!(res, TunnResult::WriteToNetwork(_)),
+            "passive keepalive must fire despite same-tick send/recv, got {res:?}"
+        );
+
+        // After 15s of silence, `a` sent data without reply and must initiate
+        // a dead-peer re-handshake even though send & handshake were in tick 0.
+        crate::mock_instant::MockClock::advance(Duration::from_secs(5));
+        update_timer_results_in_handshake(&mut a);
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn responder_only_never_initiates_handshake() {
+        let _clock = TIMER_CLOCK_LOCK.lock();
+        let (client, mut server) = create_two_tuns_and_handshake();
+        server.set_responder_only(true);
+        let inner = create_ipv4_udp_packet();
+        let mut wire = [0u8; 2048];
+        let mut dst = [0u8; 2048];
+
+        // Server sends data, client goes silent for 20s -> server must NOT
+        // initiate a handshake.
+        assert!(matches!(
+            server.encapsulate(&inner, &mut wire),
+            TunnResult::WriteToNetwork(_)
+        ));
+        crate::mock_instant::MockClock::advance(Duration::from_secs(20));
+        assert!(matches!(server.update_timers(&mut dst), TunnResult::Done));
+        assert!(!server.handshake_in_progress());
+        let _ = client;
     }
 }

@@ -39,10 +39,13 @@ pub(crate) struct SessionCrypto {
 }
 
 /// One noise session. The struct itself only wraps the shared
-/// [`SessionCrypto`] — `Tunn`'s ring keeps owning it, workers borrow it
-/// through `SessionHandle`.
+/// [`SessionCrypto`] plus per-ring ownership metadata (`seq` for strict
+/// monotonic session promotion, `is_initiator` so an unconfirmed responder
+/// handshake never clobbers an active initiator session's rekey ownership).
 pub struct Session {
     pub(crate) crypto: Arc<SessionCrypto>,
+    seq: u64,
+    is_initiator: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -54,6 +57,12 @@ impl std::fmt::Debug for Session {
         )
     }
 }
+
+/// WireGuard §6.2 message-count limits: initiate rekey after 2^60 messages
+/// and hard-reject any counter >= 2^64 - 2^4 - 1 on both TX and RX so nonces
+/// never wrap and replay-window arithmetic can never overflow `u64`.
+pub(crate) const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
+pub(crate) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 4);
 
 /// Where encrypted data resides in a data packet
 const DATA_OFFSET: usize = 16;
@@ -112,12 +121,15 @@ impl ReceivingKeyCounterValidator {
     /// Returns true if the counter was not yet received, and is not too far back
     #[inline(always)]
     fn will_accept(&self, counter: u64) -> Result<(), WireGuardError> {
+        if counter >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::InvalidCounter);
+        }
         if counter >= self.next {
             // As long as the counter is growing no replay took place for sure
             return Ok(());
         }
-        if counter + N_BITS < self.next {
-            // Drop if too far back
+        if self.next.saturating_sub(N_BITS) > counter {
+            // Drop if too far back (overflow-free: avoids `counter + N_BITS`)
             return Err(WireGuardError::InvalidCounter);
         }
         // PATCH(lint): if_not_else — arms swapped, same behavior
@@ -132,7 +144,10 @@ impl ReceivingKeyCounterValidator {
     /// decryption something changed)
     #[inline(always)]
     fn mark_did_receive(&mut self, counter: u64) -> Result<(), WireGuardError> {
-        if counter + N_BITS < self.next {
+        if counter >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::InvalidCounter);
+        }
+        if self.next.saturating_sub(N_BITS) > counter {
             // Drop if too far back
             return Err(WireGuardError::InvalidCounter);
         }
@@ -162,7 +177,7 @@ impl ReceivingKeyCounterValidator {
                 self.clear_bit(i);
                 i += 1;
             }
-            while i + WORD_SIZE < counter {
+            while counter - i > WORD_SIZE {
                 // Clear whole word at a time
                 self.clear_word(i);
                 i = (i + WORD_SIZE) & 0u64.wrapping_sub(WORD_SIZE);
@@ -185,6 +200,7 @@ impl Session {
         peer_index: u32,
         receiving_key: [u8; 32],
         sending_key: [u8; 32],
+        is_initiator: bool,
     ) -> Session {
         Session {
             crypto: Arc::new(SessionCrypto {
@@ -207,7 +223,25 @@ impl Session {
                 sending_key_counter: AtomicU64::new(0),
                 receiving_key_counter: Mutex::new(Default::default()),
             }),
+            seq: 0,
+            is_initiator,
         }
+    }
+
+    pub(super) fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
+    pub(super) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(super) fn is_initiator(&self) -> bool {
+        self.is_initiator
+    }
+
+    pub(super) fn sending_counter(&self) -> u64 {
+        self.crypto.sending_counter()
     }
 
     pub(super) fn local_index(&self) -> usize {
@@ -216,8 +250,12 @@ impl Session {
 
     /// src - an IP packet from the interface
     /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
-    /// returns the size of the formatted packet
-    pub(super) fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
+    /// returns the formatted packet slice, or `Err` on undersized `dst` or exhausted counter
+    pub(super) fn format_packet_data<'a>(
+        &self,
+        src: &[u8],
+        dst: &'a mut [u8],
+    ) -> Result<&'a mut [u8], WireGuardError> {
         self.crypto.format_packet_data(src, dst)
     }
 
@@ -268,48 +306,69 @@ impl SessionCrypto {
         ret
     }
 
-    /// PATCH(19): block-reserve `n` sending counters, returning the base
-    /// — a TX batch's job_i seals with `base + i`, so one `fetch_add`
-    /// serves the whole pass instead of one per packet. `Relaxed`
-    /// suffices: the counter is a nonce, so disjointness is all the
-    /// wire needs — it carries no ordering dependency the memory model
-    /// must publish (the receiver's replay window accepts any unseen
-    /// counter inside N_BITS of its high-water mark).
-    pub(crate) fn reserve_tx_counters(&self, n: usize) -> u64 {
-        self.sending_key_counter
-            .fetch_add(n as u64, Ordering::Relaxed)
+    pub(crate) fn sending_counter(&self) -> u64 {
+        self.sending_key_counter.load(Ordering::Relaxed)
+    }
+
+    /// PATCH(19)/PATCH(23): block-reserve `n` sending counters, returning
+    /// `Some(base)` while the reservation stays below `REJECT_AFTER_MESSAGES`,
+    /// or `None` if reserving `n` would reach/exceed the §6.2 message cap.
+    /// `Relaxed` suffices because nonces require disjointness only.
+    pub(crate) fn reserve_tx_counters(&self, n: usize) -> Option<u64> {
+        let count = n as u64;
+        let mut cur = self.sending_key_counter.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(count)?;
+            if next > REJECT_AFTER_MESSAGES {
+                return None;
+            }
+            match self.sending_key_counter.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// src - an IP packet from the interface
     /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
-    /// returns the size of the formatted packet
-    fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
-        // PATCH(19): the undersize check stays *ahead* of the counter
-        // fetch, the same order the pre-delegation body ran — a panic
-        // after `fetch_add` would burn a nonce the serial contract
-        // never burned. `format_packet_data_at` keeps its own copy of
-        // the check as the job path's guard.
+    /// returns the formatted packet slice, or `Err` on undersized `dst` or exhausted counter
+    fn format_packet_data<'a>(
+        &self,
+        src: &[u8],
+        dst: &'a mut [u8],
+    ) -> Result<&'a mut [u8], WireGuardError> {
+        // Check `dst` size ahead of counter reservation so a short buffer
+        // never burns a nonce.
         if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
-            panic!("The destination buffer is too small");
+            return Err(WireGuardError::DestinationBufferTooSmall);
         }
-        let counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed);
-        let n = self.format_packet_data_at(src, dst, counter);
-        &mut dst[..n]
+        let counter = self
+            .reserve_tx_counters(1)
+            .ok_or(WireGuardError::InvalidCounter)?;
+        let n = self.format_packet_data_at(src, dst, counter)?;
+        Ok(&mut dst[..n])
     }
 
-    /// PATCH(19): `format_packet_data`'s body with the counter supplied
-    /// by the caller — the `&self` shape a crypto-pool worker needs
-    /// (the batch's Phase A block-reserved the counter through
-    /// [`reserve_tx_counters`](Self::reserve_tx_counters), so the seal
-    /// never touches the atomic itself). Writes
-    /// `type‖sending_index‖counter‖ciphertext‖tag` into `dst` exactly
-    /// as the fetching form does and returns the wire length
-    /// (`DATA_OFFSET + src.len() + AEAD_SIZE`). Same panic contract:
-    /// `dst` must hold `src.len() + DATA_OVERHEAD_SZ` — the job layer
-    /// guards before calling.
-    pub(crate) fn format_packet_data_at(&self, src: &[u8], dst: &mut [u8], counter: u64) -> usize {
+    /// PATCH(19)/PATCH(23): `format_packet_data`'s body with the counter
+    /// supplied by the caller. Returns `Err(DestinationBufferTooSmall)` or
+    /// `Err(InvalidCounter)` instead of panicking on undersized buffers or
+    /// counters >= `REJECT_AFTER_MESSAGES`.
+    pub(crate) fn format_packet_data_at(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        counter: u64,
+    ) -> Result<usize, WireGuardError> {
+        if counter >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::InvalidCounter);
+        }
         if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
-            panic!("The destination buffer is too small");
+            return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
         let (message_type, rest) = dst.split_at_mut(4);
@@ -346,25 +405,27 @@ impl SessionCrypto {
             src.len() + AEAD_SIZE
         };
 
-        DATA_OFFSET + n
+        Ok(DATA_OFFSET + n)
     }
 
     /// packet - a data packet we received from the network
     /// dst - pre-allocated space to hold the encapsulated IP packet, to send to the interface
     ///       dst will always take less space than src
-    /// return the size of the encapsulated packet on success
+    /// return the encapsulated packet slice on success
     fn receive_packet_data<'a>(
         &self,
         packet: PacketData,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        let ct_len = packet.encrypted_encapsulated_packet.len();
-        if dst.len() < ct_len {
-            // This is a very incorrect use of the library, therefore panic and not error
-            panic!("The destination buffer is too small");
-        }
         if packet.receiver_idx != self.receiving_index {
             return Err(WireGuardError::WrongIndex);
+        }
+        let ct_len = packet.encrypted_encapsulated_packet.len();
+        let pt_len = ct_len
+            .checked_sub(AEAD_SIZE)
+            .ok_or(WireGuardError::InvalidPacket)?;
+        if dst.len() < pt_len {
+            return Err(WireGuardError::DestinationBufferTooSmall);
         }
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;
@@ -547,13 +608,13 @@ mod tests {
     #[test]
     fn rustcrypto_cached_cipher_round_trip() {
         // a seals under key [7] toward b; b opens under the same key.
-        let a = Session::new(1, 11, [9u8; 32], [7u8; 32]);
-        let b = Session::new(11, 1, [7u8; 32], [9u8; 32]);
+        let a = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
+        let b = Session::new(11, 1, [7u8; 32], [9u8; 32], false);
         let mut first = None;
         for i in 0..100u64 {
             let src = format!("packet-{i}").into_bytes();
             let mut dst = vec![0u8; src.len() + crate::noise::DATA_OVERHEAD_SZ];
-            let wire_len = a.format_packet_data(&src, &mut dst).len();
+            let wire_len = a.format_packet_data(&src, &mut dst).unwrap().len();
             if i == 0 {
                 first = Some(dst[..wire_len].to_vec());
             }
@@ -582,12 +643,14 @@ mod tests {
     /// callers interleave on the shared crypto.
     #[test]
     fn tx_reserve_counters_disjoint() {
-        let s = Session::new(1, 11, [9u8; 32], [7u8; 32]);
+        let s = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
         let bases = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    bases.lock().push(s.crypto.reserve_tx_counters(16));
+                    bases
+                        .lock()
+                        .push(s.crypto.reserve_tx_counters(16).expect("below limit"));
                 });
             }
         });
@@ -606,14 +669,17 @@ mod tests {
     /// Runs under both backends — the seal path is shared.
     #[test]
     fn format_packet_data_at_equivalence() {
-        let a_fetch = Session::new(1, 11, [9u8; 32], [7u8; 32]);
-        let a_at = Session::new(1, 11, [9u8; 32], [7u8; 32]);
+        let a_fetch = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
+        let a_at = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
         for counter in 0..32u64 {
             let src = format!("packet-{counter}").into_bytes();
             let mut d1 = vec![0u8; src.len() + crate::noise::DATA_OVERHEAD_SZ];
             let mut d2 = vec![0u8; src.len() + crate::noise::DATA_OVERHEAD_SZ];
-            let n1 = a_fetch.format_packet_data(&src, &mut d1).len();
-            let n2 = a_at.crypto.format_packet_data_at(&src, &mut d2, counter);
+            let n1 = a_fetch.format_packet_data(&src, &mut d1).unwrap().len();
+            let n2 = a_at
+                .crypto
+                .format_packet_data_at(&src, &mut d2, counter)
+                .unwrap();
             assert_eq!(n1, n2);
             assert_eq!(&d1[..n1], &d2[..n2], "counter {counter} diverged");
         }
@@ -627,13 +693,13 @@ mod tests {
     /// backends.
     #[test]
     fn format_packet_data_at_round_trip() {
-        let a = Session::new(1, 11, [9u8; 32], [7u8; 32]);
-        let b = Session::new(11, 1, [7u8; 32], [9u8; 32]);
+        let a = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
+        let b = Session::new(11, 1, [7u8; 32], [9u8; 32], false);
         let mut datagrams: Vec<Vec<u8>> = Vec::new();
         for i in 0..100u64 {
             let src = format!("packet-{i}").into_bytes();
             let mut dst = vec![0u8; src.len() + crate::noise::DATA_OVERHEAD_SZ];
-            let n = a.crypto.format_packet_data_at(&src, &mut dst, i);
+            let n = a.crypto.format_packet_data_at(&src, &mut dst, i).unwrap();
             dst.truncate(n);
             datagrams.push(dst);
         }

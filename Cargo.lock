@@ -2821,7 +2821,6 @@ name = "meow-wireguard"
 version = "0.33.3"
 dependencies = [
  "aead 0.5.2",
- "base64 0.22.1",
  "blake2",
  "boring",
  "chacha20poly1305",
@@ -2833,6 +2832,7 @@ dependencies = [
  "subtle",
  "tracing",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

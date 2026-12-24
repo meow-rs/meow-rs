@@ -149,6 +149,11 @@ impl PeerTable {
         let mut peers = Vec::with_capacity(cfg.peers.len());
         let mut peer_by_pubkey = HashMap::with_capacity(cfg.peers.len());
         for (index, peer_cfg) in cfg.peers.iter().enumerate() {
+            if peer_cfg.public_key == [0u8; 32] {
+                return Err(format!(
+                    "wireguard listener: peer at index {index} has all-zero public key"
+                ));
+            }
             // A peer keyed by the listener's own public key is a
             // self-peer — `X25519(secret, own_pub)` would echo our
             // traffic back. meow-config rejects this only under its
@@ -290,16 +295,6 @@ impl PeerTable {
             TunnResult::WriteToNetwork(b) => {
                 let len = b.len();
                 self.enqueue_wire(actions, slot, src, len, dst, recharge);
-                // boringtun's chained-empty-datagram contract: packets
-                // queued behind the handshake this result just answered
-                // flush through `decapsulate` until it stops producing.
-                while let TunnResult::WriteToNetwork(b) =
-                    self.peers[slot].tunn.decapsulate(None, &[], dst)
-                {
-                    let addr = self.peers[slot].endpoint.unwrap_or(src);
-                    let len = b.len();
-                    self.enqueue_wire(actions, slot, addr, len, dst, recharge);
-                }
             }
             // Roaming is decided *inside* `handle_result`, after the
             // inner-packet ACL verdict it produces: an
@@ -451,13 +446,6 @@ impl PeerTable {
                     };
                     let len = b.len();
                     self.enqueue_wire(&mut actions, slot, addr, len, dst, recharge);
-                    while let TunnResult::WriteToNetwork(b) =
-                        self.peers[slot].tunn.decapsulate(None, &[], dst)
-                    {
-                        let addr = self.peers[slot].endpoint.unwrap_or(addr);
-                        let len = b.len();
-                        self.enqueue_wire(&mut actions, slot, addr, len, dst, recharge);
-                    }
                 }
                 TunnResult::Err(e) => {
                     // A responder never re-initiates — the initiator

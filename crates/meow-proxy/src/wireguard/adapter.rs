@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PumpHandle {
     tx: mpsc::Sender<ActorMsg>,
+    shutdown: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -29,11 +32,17 @@ impl PumpHandle {
             .as_ref()
             .is_some_and(tokio::task::JoinHandle::is_finished)
     }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.tx.try_send(ActorMsg::Shutdown);
+        self.wake.notify_one();
+    }
 }
 
 impl Drop for PumpHandle {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(ActorMsg::Shutdown);
+        self.shutdown();
         drop(self.task.take());
     }
 }
@@ -46,18 +55,20 @@ struct WireGuardCore {
     dialer: parking_lot::RwLock<Option<Arc<dyn TcpDialer>>>,
     pump: Mutex<Option<Arc<PumpHandle>>>,
     spawn_lock: tokio::sync::Mutex<()>,
-    pump_gen: std::sync::atomic::AtomicU64,
+    pump_gen: AtomicU64,
+    endpoint_cursor: AtomicUsize,
     health: ProxyHealth,
 }
 
 impl WireGuardCore {
     fn can_carry_ip(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         self.allowed.iter().any(|net| net.contains(&ip))
             && self.config.tunnel_addr_for(ip).is_some()
     }
 
     fn check_tunnel_target(&self, addr: SocketAddr) -> Result<()> {
-        let ip = addr.ip();
+        let ip = addr.ip().to_canonical();
         if !self.allowed.iter().any(|net| net.contains(&ip)) {
             return Err(MeowError::Proxy(format!(
                 "wireguard {}: {ip} outside allowed-ips",
@@ -83,16 +94,17 @@ impl WireGuardCore {
         }
         let eligible: Vec<SocketAddr> = ips
             .iter()
-            .copied()
+            .map(IpAddr::to_canonical)
             .filter(|&ip| self.can_carry_ip(ip))
             .map(|ip| SocketAddr::new(ip, port))
             .collect();
         if !eligible.is_empty() {
             return Ok(eligible);
         }
-        if let Some(&ip) = ips
+        if let Some(ip) = ips
             .iter()
-            .find(|&&ip| self.allowed.iter().any(|net| net.contains(&ip)))
+            .map(IpAddr::to_canonical)
+            .find(|ip| self.allowed.iter().any(|net| net.contains(ip)))
         {
             return Err(MeowError::NotSupported(format!(
                 "wireguard {}: no {} tunnel address configured",
@@ -132,20 +144,26 @@ impl WireGuardCore {
         let std_sock = socket.into_std()?;
         std_sock.connect(peer)?;
         std_sock.set_nonblocking(true)?;
-        Ok(Endpoint::Batch(BridgedEndpoint::connected(
+        // Size wire RX slots for configured jumbo MTUs (>4096) so the kernel
+        // never truncates the trailing Poly1305 tag.
+        let slot_size = usize::from(self.config.mtu).max(4096) + 64;
+        Ok(Endpoint::Batch(BridgedEndpoint::connected_with_slot(
             tokio::net::UdpSocket::from_std(std_sock)?,
             peer,
+            slot_size,
         )))
     }
 
     async fn bind_via_dialer(&self, dialer: &Arc<dyn TcpDialer>) -> Result<(Endpoint, SocketAddr)> {
         let target = UdpTarget::named(&self.config.server, self.config.port);
         let label = format!("wireguard {}", self.config.name);
+        // `resolve_cosmetic_peer = false`: when the front proxy accepts
+        // `UdpTarget::Name`, do not leak the outer server domain to local DNS.
         let (conn, endpoint_addr) = match crate::dialer::dial_udp_with_name_fallback(
             dialer.as_ref(),
             target,
             false,
-            true,
+            false,
             &label,
             || self.resolve_checked(&self.config.server, self.config.port),
         )
@@ -182,18 +200,21 @@ impl WireGuardCore {
     fn install_pump(
         &self,
         gen: u64,
-        tx: mpsc::Sender<ActorMsg>,
+        ctrl: pump::PumpControl,
         task: tokio::task::JoinHandle<()>,
     ) -> Result<Arc<PumpHandle>> {
         let handle = Arc::new(PumpHandle {
-            tx,
+            tx: ctrl.tx,
+            shutdown: ctrl.shutdown,
+            wake: ctrl.wake,
             task: Some(task),
         });
         let mut guard = self
             .pump
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.pump_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+        if self.pump_gen.load(Ordering::Acquire) != gen {
+            handle.shutdown();
             return Err(MeowError::Proxy(format!(
                 "wireguard {}: sessions reset during startup",
                 self.config.name
@@ -245,24 +266,32 @@ impl WireGuardCore {
                 _ => {}
             }
         }
-        let gen = self.pump_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let gen = self.pump_gen.load(Ordering::Acquire);
 
         let dialer = self.dialer.read().as_ref().map(Arc::clone);
         if let Some(dialer) = &dialer {
             let (endpoint, addr) = self.bind_via_dialer(dialer).await?;
-            let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-            return self.install_pump(gen, tx, task).map(|h| (h, false));
+            let addr = meow_common::canonical_socket_addr(addr);
+            let (ctrl, task) = pump::spawn_pump(&self.config, endpoint, addr);
+            return self.install_pump(gen, ctrl, task).map(|h| (h, false));
         }
 
         let endpoints = self
             .resolve_checked(&self.config.server, self.config.port)
             .await?;
+        let count = endpoints.len();
+        let start = if count > 1 {
+            self.endpoint_cursor.fetch_add(1, Ordering::Relaxed) % count
+        } else {
+            0
+        };
         let mut last_err: Option<std::io::Error> = None;
-        for addr in endpoints {
+        for &raw_addr in endpoints.iter().cycle().skip(start).take(count) {
+            let addr = meow_common::canonical_socket_addr(raw_addr);
             match self.bind_endpoint(addr).await {
                 Ok(endpoint) => {
-                    let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-                    return self.install_pump(gen, tx, task).map(|h| (h, false));
+                    let (ctrl, task) = pump::spawn_pump(&self.config, endpoint, addr);
+                    return self.install_pump(gen, ctrl, task).map(|h| (h, false));
                 }
                 Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
             }
@@ -281,20 +310,66 @@ impl WireGuardCore {
         op: &str,
         mut make_msg: impl FnMut(oneshot::Sender<Result<T>>) -> ActorMsg,
     ) -> Result<T> {
+        let start_gen = self.pump_gen.load(Ordering::Acquire);
+        let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
         for _ in 0..2 {
-            let (handle, reused) = self.ensure_pump_state().await?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if handle.tx.send(make_msg(reply_tx)).await.is_err() {
-                self.evict_pump_if_same(&handle);
-                if reused {
-                    continue;
-                }
-                return Err(Self::dead_pump());
+            if self.pump_gen.load(Ordering::Acquire) != start_gen {
+                return Err(MeowError::Proxy(format!(
+                    "wireguard {}: sessions reset during {op}",
+                    self.config.name
+                )));
             }
-            return match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-                Ok(Ok(res)) => res,
+            let (handle, reused) = tokio::time::timeout_at(deadline, self.ensure_pump_state())
+                .await
+                .map_err(|_| {
+                    MeowError::Proxy(format!(
+                        "wireguard {}: {op} timed out after {DIAL_TIMEOUT:?}",
+                        self.config.name
+                    ))
+                })??;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_res =
+                tokio::time::timeout_at(deadline, handle.tx.send(make_msg(reply_tx))).await;
+            match send_res {
+                Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     self.evict_pump_if_same(&handle);
+                    if self.pump_gen.load(Ordering::Acquire) != start_gen {
+                        return Err(MeowError::Proxy(format!(
+                            "wireguard {}: sessions reset during {op}",
+                            self.config.name
+                        )));
+                    }
+                    if reused {
+                        continue;
+                    }
+                    return Err(Self::dead_pump());
+                }
+                Err(_) => {
+                    return Err(MeowError::Proxy(format!(
+                        "wireguard {}: {op} timed out after {DIAL_TIMEOUT:?}",
+                        self.config.name
+                    )));
+                }
+            }
+            return match tokio::time::timeout_at(deadline, reply_rx).await {
+                Ok(Ok(res)) => {
+                    if self.pump_gen.load(Ordering::Acquire) != start_gen {
+                        return Err(MeowError::Proxy(format!(
+                            "wireguard {}: sessions reset during {op}",
+                            self.config.name
+                        )));
+                    }
+                    res
+                }
+                Ok(Err(_)) => {
+                    self.evict_pump_if_same(&handle);
+                    if self.pump_gen.load(Ordering::Acquire) != start_gen {
+                        return Err(MeowError::Proxy(format!(
+                            "wireguard {}: sessions reset during {op}",
+                            self.config.name
+                        )));
+                    }
                     if reused {
                         continue;
                     }
@@ -310,6 +385,7 @@ impl WireGuardCore {
     }
 
     async fn dial_tcp_addr(&self, remote: SocketAddr, display: &str) -> Result<Box<dyn ProxyConn>> {
+        let remote = meow_common::canonical_socket_addr(remote);
         self.check_tunnel_target(remote)?;
         self.request_pump("dial", |reply| ActorMsg::DialTcp {
             remote,
@@ -324,11 +400,25 @@ impl WireGuardCore {
         candidates: &[SocketAddr],
         display: &str,
     ) -> Result<Box<dyn ProxyConn>> {
+        let start_gen = self.pump_gen.load(Ordering::Acquire);
         let mut last_err: Option<MeowError> = None;
         for &remote in candidates {
             match self.dial_tcp_addr(remote, display).await {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
+                    // If the session was reset or the pump itself is down
+                    // (handshake never established), trying further destination
+                    // IPs cannot succeed and would multiply handshake timeouts.
+                    let pump_dead = self.pump_gen.load(Ordering::Acquire) != start_gen
+                        || self
+                            .pump
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .is_none_or(|h| h.is_dead());
+                    if pump_dead {
+                        return Err(err);
+                    }
                     last_err = Some(match (last_err, err) {
                         (Some(MeowError::Io(prev)), MeowError::Io(curr)) => MeowError::Io(
                             MeowError::prefer_errno_io(Some(prev), curr).expect("some"),
@@ -357,14 +447,17 @@ impl WireGuardCore {
     }
 
     fn reset_pump(&self) {
-        self.pump_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pump_gen.fetch_add(1, Ordering::Release);
         let handle = self
             .pump
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(handle);
+        // Explicitly signal shutdown even if an in-flight `request_pump` still
+        // holds a cloned `Arc<PumpHandle>`, preventing dual competing pumps.
+        if let Some(h) = handle {
+            h.shutdown();
+        }
     }
 
     fn dead_pump() -> MeowError {
@@ -375,6 +468,7 @@ impl WireGuardCore {
 struct PinnedWgPacketConn {
     inner: Box<dyn ProxyPacketConn>,
     peer: SocketAddr,
+    local_ip: Option<IpAddr>,
 }
 
 #[async_trait::async_trait]
@@ -393,7 +487,11 @@ impl ProxyPacketConn for PinnedWgPacketConn {
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        self.inner.local_addr()
+        let inner_local = self.inner.local_addr()?;
+        Ok(match self.local_ip {
+            Some(ip) => SocketAddr::new(ip, inner_local.port()),
+            None => inner_local,
+        })
     }
 
     fn close(&self) -> Result<()> {
@@ -476,8 +574,13 @@ impl ProxyAdapter for WgTunnelTransport {
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let targets = self.resolve_targets(metadata).await?;
         let peer = meow_common::canonical_socket_addr(targets[0]);
+        let local_ip = self.core.config.tunnel_addr_for(peer.ip());
         let inner = self.core.bind_udp_raw().await?;
-        Ok(Box::new(PinnedWgPacketConn { inner, peer }))
+        Ok(Box::new(PinnedWgPacketConn {
+            inner,
+            peer,
+            local_ip,
+        }))
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -698,19 +801,23 @@ impl WireGuardAdapter {
             return Err("wireguard: public_key must not be all-zero".into());
         }
         if let Some(ip) = config.ip {
-            if ip.is_unspecified() {
+            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_loopback() {
                 return Err("wireguard: ip must be a unicast tunnel address".into());
             }
         }
         if let Some(ip) = config.ipv6 {
-            if ip.is_unspecified() {
+            if ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some()
+            {
                 return Err("wireguard: ipv6 must be a unicast tunnel address".into());
             }
         }
         if config.ip.is_none() && config.ipv6.is_none() {
             warn!(
-                "wireguard {}: no ip/ipv6 tunnel address configured — TCP dials will fail \
-                 (smoltcp cannot pick a source address)",
+                "wireguard {}: no ip/ipv6 tunnel address configured — all TCP and UDP dials \
+                 will fail (no tunnel source address)",
                 config.name
             );
         }
@@ -740,7 +847,8 @@ impl WireGuardAdapter {
             dialer: parking_lot::RwLock::new(None),
             pump: Mutex::new(None),
             spawn_lock: tokio::sync::Mutex::new(()),
-            pump_gen: std::sync::atomic::AtomicU64::new(0),
+            pump_gen: AtomicU64::new(0),
+            endpoint_cursor: AtomicUsize::new(0),
             health: ProxyHealth::new(),
         });
         let entries = parse_tunnel_dns_entries(&core, &core.config.dns)?;
@@ -809,6 +917,11 @@ impl WireGuardAdapter {
     }
 
     async fn resolve_in_tunnel(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        // Ensure the pump exists on the caller's task BEFORE invoking
+        // `tunnel_dns` so outer endpoint resolution and UDP socket binding
+        // inherit task-local `DialerOpts` (critical for DoQ/DoH3 spawned
+        // tasks) and never execute inside `dns_via_proxy_dial_scope`.
+        self.core.ensure_pump_state().await?;
         let tunnel_dns = self.tunnel_dns.as_ref().expect("checked");
         let ips = tunnel_dns
             .resolve_ips_direct(host)
@@ -931,8 +1044,13 @@ impl ProxyAdapter for WireGuardAdapter {
                 .resolve_in_tunnel(metadata.host.as_str(), metadata.dst_port)
                 .await?;
             let peer = meow_common::canonical_socket_addr(candidates[0]);
+            let local_ip = self.core.config.tunnel_addr_for(peer.ip());
             let inner = self.core.bind_udp_raw().await?;
-            return Ok(Box::new(PinnedWgPacketConn { inner, peer }));
+            return Ok(Box::new(PinnedWgPacketConn {
+                inner,
+                peer,
+                local_ip,
+            }));
         }
         if let Some((host, _)) = metadata.domain_udp_target() {
             if !self.core.config.remote_dns_resolve {
@@ -941,17 +1059,25 @@ impl ProxyAdapter for WireGuardAdapter {
                     self.core.config.name
                 )));
             }
-            return Err(MeowError::NotSupported(format!(
-                "wireguard {}: domain UDP target",
-                self.core.config.name
-            )));
+            // Resolve locally with `filter_candidates` so dual-stack, IPv6-only,
+            // and restricted `allowed-ips` tunnels pick a tunnel-compatible IP
+            // instead of bouncing to a single-IP tunnel-level retry.
+            let candidates = self.resolve_candidates(metadata).await?;
+            let peer = meow_common::canonical_socket_addr(candidates[0]);
+            let local_ip = self.core.config.tunnel_addr_for(peer.ip());
+            let inner = self.core.bind_udp_raw().await?;
+            return Ok(Box::new(PinnedWgPacketConn {
+                inner,
+                peer,
+                local_ip,
+            }));
         }
         if let Some(ip) = metadata
             .dst_ip
             .or_else(|| meow_common::metadata_ip_literal(metadata.host.as_str()))
         {
             self.core
-                .check_tunnel_target(SocketAddr::new(ip, metadata.dst_port))?;
+                .check_tunnel_target(SocketAddr::new(ip.to_canonical(), metadata.dst_port))?;
         }
         self.core.bind_udp_raw().await
     }
@@ -1348,13 +1474,21 @@ mod tests {
             reason = "the Arc<CapturingDialer> -> Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_) — its generic T is pinned by the argument's concrete type"
         )]
         let dialer_dyn: Arc<dyn TcpDialer> = dialer.clone();
-        let resolved: IpAddr = "198.51.100.5".parse().unwrap();
+        let resolver = Arc::new(RotatingResolver {
+            addrs: Mutex::new(vec![IpAddr::V4("198.51.100.5".parse().unwrap())]),
+            calls: AtomicUsize::new(0),
+        });
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "Arc<RotatingResolver> -> Arc<dyn HostResolver> unsize coercion"
+        )]
+        let resolver_dyn: Arc<dyn meow_common::HostResolver> = resolver.clone();
         let adapter = WireGuardAdapter::new(WireGuardConfig {
             server: "wg.example".into(),
             ..test_config()
         })
         .expect("valid config")
-        .with_resolver(Arc::new(FixedResolver(vec![resolved])));
+        .with_resolver(resolver_dyn);
 
         let (endpoint, endpoint_addr) = adapter
             .bind_via_dialer(&dialer_dyn)
@@ -1373,10 +1507,11 @@ mod tests {
             "the endpoint dial delegates the name before any literal fallback"
         );
         assert_eq!(
-            endpoint_addr,
-            SocketAddr::new(resolved, TEST_ENDPOINT.port()),
-            "endpoint_addr must be a real address, not 0.0.0.0:port"
+            resolver.calls.load(Ordering::Relaxed),
+            0,
+            "name-bound front conn must not leak outer server domain to local DNS"
         );
+        assert_eq!(endpoint_addr.port(), TEST_ENDPOINT.port());
         drop(endpoint);
     }
 
@@ -1741,5 +1876,101 @@ mod tests {
             "pump rebuild must re-query HostResolver for DDNS updates"
         );
         adapter.reset_sessions();
+    }
+
+    #[test]
+    fn non_unicast_tunnel_addresses_are_rejected() {
+        for bad_v4 in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            let Err(err) = WireGuardAdapter::new(WireGuardConfig {
+                ip: Some(bad_v4),
+                ..test_config()
+            }) else {
+                panic!("non-unicast v4 {bad_v4} must be rejected");
+            };
+            assert!(err.contains("unicast"), "{bad_v4}: {err}");
+        }
+        for bad_v6 in [
+            Ipv6Addr::UNSPECIFIED,
+            Ipv6Addr::LOCALHOST,
+            "ff02::1".parse::<Ipv6Addr>().unwrap(),
+            "::ffff:10.0.0.2".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            let Err(err) = WireGuardAdapter::new(WireGuardConfig {
+                ipv6: Some(bad_v6),
+                ..test_config()
+            }) else {
+                panic!("non-unicast v6 {bad_v6} must be rejected");
+            };
+            assert!(err.contains("unicast"), "{bad_v6}: {err}");
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_in_target_and_candidate_checks() {
+        let adapter = WireGuardAdapter::new(WireGuardConfig {
+            ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            ipv6: None,
+            allowed_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            ..test_config()
+        })
+        .expect("valid v4-only config");
+        let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+        assert!(adapter.core.can_carry_ip(mapped));
+        adapter
+            .core
+            .check_tunnel_target(SocketAddr::new(mapped, 443))
+            .expect("mapped v4 inside allowed-ips must pass on v4-only tunnel");
+        let cands = adapter
+            .core
+            .filter_candidates("mapped.example", 443, &[mapped])
+            .expect("mapped v4 candidate must filter to canonical v4");
+        assert_eq!(cands, vec!["10.1.2.3:443".parse().unwrap()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_sessions_stops_pump_immediately_even_with_inflight_request() {
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let port = peer_sock.local_addr().expect("addr").port();
+        let mut cfg = test_config();
+        cfg.server = "127.0.0.1".into();
+        cfg.port = port;
+        let adapter = Arc::new(WireGuardAdapter::new(cfg).expect("valid config"));
+
+        let h1 = adapter.ensure_pump().await.expect("initial pump");
+        // Start an in-flight dial that holds a cloned Arc<PumpHandle> while
+        // waiting for the silent peer.
+        let dial_adapter = Arc::clone(&adapter);
+        let dial = tokio::spawn(async move {
+            dial_adapter
+                .core
+                .dial_tcp_addr("10.0.0.1:443".parse().unwrap(), "peer")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // `reset_sessions()` must immediately stop `h1` via explicit shutdown
+        // even though `dial` holds a live `Arc<PumpHandle>`, AND `dial` must
+        // fail without respawning a replacement pump.
+        adapter.reset_sessions();
+        wait_until(|| h1.is_dead(), "old pump exits immediately on reset").await;
+        let err = tokio::time::timeout(Duration::from_secs(2), dial)
+            .await
+            .expect("in-flight dial must abort promptly on reset")
+            .expect("task joins");
+        assert!(err.is_err(), "reset-interrupted dial must return Err");
+        assert!(
+            adapter
+                .core
+                .pump
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "reset-interrupted dial must not respawn a new pump"
+        );
     }
 }

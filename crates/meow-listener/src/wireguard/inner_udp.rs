@@ -220,6 +220,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
                     // expiry, flush and a dead reader can cancel a
                     // blocked write (#893 pattern).
                     let write_result = tokio::select! {
+                        () = &mut closed => break Ok(()),
                         () = &mut idle => break Ok(()),
                         () = flush.flushed() => break Ok(()),
                         done = &mut reply_task => break Err(match done {

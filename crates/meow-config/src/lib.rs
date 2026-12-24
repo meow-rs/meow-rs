@@ -7241,6 +7241,12 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
             rp.public_key.as_deref(),
             &format!("listeners[{}].peers[{i}].public-key", raw_l.name),
         )?;
+        if public_key == [0u8; 32] {
+            anyhow::bail!(
+                "listeners[{}].peers[{i}].public-key: the all-zero key is not a valid WireGuard key",
+                raw_l.name
+            );
+        }
         if !seen_keys.insert(public_key) {
             anyhow::bail!(
                 "listeners[{}].peers[{i}].public-key: duplicates an earlier peer",

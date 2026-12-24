@@ -23,8 +23,6 @@ pub(crate) mod crypto;
 // serial for everything except the AEAD pass itself.
 mod crypto_pool;
 
-pub(crate) mod serialization;
-
 pub use crypto_pool::{CryptoJob, CryptoPool, TxCryptoJob};
 pub use noise::errors::WireGuardError;
 pub use noise::{SessionHandle, Tunn, TunnResult, WireClass, DATA_OVERHEAD_SZ, DATA_PAYLOAD_OFF};

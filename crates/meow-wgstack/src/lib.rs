@@ -606,6 +606,7 @@ fn poll_burst_budgeted(
     // the length per iteration and sum only the newly emitted tail.
     let mut tx_len_before = device.tx_queue.len();
     for i in 0..POLL_BURST {
+        device.fill_rx_queue();
         match iface.poll(now, device, sockets) {
             PollResult::SocketStateChanged => {
                 for pkt in device.tx_queue.iter().skip(tx_len_before) {
@@ -616,7 +617,12 @@ fn poll_burst_budgeted(
                     return i + 1;
                 }
             }
-            PollResult::None => return i + 1,
+            PollResult::None
+                if device.rx_hold.is_empty() || device.rx_queue.len() >= RX_INGRESS_CAP =>
+            {
+                return i + 1;
+            }
+            PollResult::None => {}
         }
     }
     POLL_BURST
@@ -738,7 +744,9 @@ pub fn udp_dst_port(pkt: &[u8]) -> Option<u16> {
     match *pkt.first()? >> 4 {
         4 => {
             let ihl = usize::from(pkt[0] & 0x0f) * 4;
-            if ihl < 20 || pkt.len() < ihl + 4 || pkt[9] != 17 {
+            // Require the full 8-byte UDP header so truncated L4 headers are
+            // never attributed to a socket.
+            if ihl < 20 || pkt.len() < ihl + 8 || pkt[9] != 17 {
                 return None;
             }
             // Non-first fragments carry no port fields.
@@ -748,8 +756,8 @@ pub fn udp_dst_port(pkt: &[u8]) -> Option<u16> {
             Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]))
         }
         6 => {
-            // Fixed 40-byte header; `next_header` at [6], no ext walk.
-            if pkt.len() < 44 || pkt[6] != 17 {
+            // Fixed 40-byte header + full 8-byte UDP header; `next_header` at [6].
+            if pkt.len() < 48 || pkt[6] != 17 {
                 return None;
             }
             Some(u16::from_be_bytes([pkt[42], pkt[43]]))
@@ -798,9 +806,6 @@ pub struct WgStream {
     /// instead of queuing N unit items.
     pub wake: Arc<tokio::sync::Notify>,
     pub pending_read: Option<Bytes>,
-    /// A `TcpIo` item the shared path couldn't push yet — retried ahead of
-    /// accepting new write bytes so ordering survives.
-    pub pending_write: Option<TcpIo>,
     /// In-flight channel-capacity reservation while the conn→actor queue
     /// is full. The future is *stored*, not dropped on `Pending`, so its
     /// waker stays registered in the mpsc semaphore — the wake arrives.
@@ -814,6 +819,25 @@ pub struct WgStream {
 }
 
 impl WgStream {
+    /// Construct a new stream bound to a smoltcp TCP socket's channel halves.
+    pub fn new(
+        remote: String,
+        rx: mpsc::Receiver<StreamEvent>,
+        tx: mpsc::Sender<TcpIo>,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            remote,
+            rx,
+            tx,
+            wake,
+            pending_read: None,
+            write_reserve: None,
+            write_permit: None,
+            read_eof: false,
+            write_done: false,
+        }
+    }
     /// Wake the actor so it services this flow's queues now rather than at
     /// the next timer tick. Also nudged on every read pop — that is what
     /// re-arms a full-channel read backlog in `pending_read`.
@@ -877,6 +901,10 @@ impl WgStream {
 
 impl Drop for WgStream {
     fn drop(&mut self) {
+        // Release any held permit/reservation first so `try_send(Close)`
+        // does not starve on a permit owned by this very stream.
+        self.write_permit = None;
+        self.write_reserve = None;
         if !self.write_done {
             let _ = self.tx.try_send(TcpIo::Close);
             self.nudge();
@@ -935,37 +963,23 @@ impl AsyncWrite for WgStream {
         if self.write_done {
             return Poll::Ready(Err(stream_broken()));
         }
+        // Never enqueue a 0-byte `TcpIo::Data`: `socket.send_slice(&[])`
+        // returns `Ok(0)` and would stall `pump_tcp_tx` if left on the queue.
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         loop {
-            if self.pending_write.is_some() {
-                let item = self.pending_write.take().expect("checked is_some above");
-                match self.send_item(item) {
-                    Ok(()) => {
-                        // The stash *is* this call's bytes — a retry after
-                        // `Pending` hands back the same `buf`, so flushing
-                        // it completes the write. Falling through to
-                        // `try_send(Data(buf))` here would put the payload
-                        // on the wire twice.
-                        self.nudge();
-                        return Poll::Ready(Ok(buf.len()));
-                    }
-                    Err(mpsc::error::TrySendError::Full(item)) => {
-                        self.pending_write = Some(item);
-                        // Park on a channel reservation — not a Notify —
-                        // so the waker survives a `Pending` poll (see
-                        // `poll_write_wait`).
-                        match self.poll_write_wait(cx) {
-                            Poll::Ready(true) => continue,
-                            Poll::Ready(false) => {
-                                self.write_done = true;
-                                return Poll::Ready(Err(stream_broken()));
-                            }
-                            Poll::Pending => return Poll::Pending,
-                        }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+            // Wait for channel capacity BEFORE copying `buf` so we never
+            // stash caller bytes across a `Pending` return (a subsequent
+            // `poll_write` may pass a different or larger slice, or cancel).
+            if self.write_permit.is_none() && self.tx.capacity() == 0 {
+                match self.poll_write_wait(cx) {
+                    Poll::Ready(true) => continue,
+                    Poll::Ready(false) => {
                         self.write_done = true;
                         return Poll::Ready(Err(stream_broken()));
                     }
+                    Poll::Pending => return Poll::Pending,
                 }
             }
             let n = buf.len();
@@ -974,9 +988,14 @@ impl AsyncWrite for WgStream {
                     self.nudge();
                     return Poll::Ready(Ok(n));
                 }
-                Err(mpsc::error::TrySendError::Full(item)) => {
-                    self.pending_write = Some(item);
-                }
+                Err(mpsc::error::TrySendError::Full(_)) => match self.poll_write_wait(cx) {
+                    Poll::Ready(true) => continue,
+                    Poll::Ready(false) => {
+                        self.write_done = true;
+                        return Poll::Ready(Err(stream_broken()));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.write_done = true;
                     return Poll::Ready(Err(stream_broken()));
@@ -994,35 +1013,31 @@ impl AsyncWrite for WgStream {
         if self.write_done {
             return Poll::Ready(Ok(()));
         }
-        // Same backpressure contract as `poll_write`: drain anything parked
-        // there, then queue the FIN — a full channel parks on the channel
-        // reservation instead of silently dropping `Shutdown`.
         loop {
-            let item = self.pending_write.take().unwrap_or(TcpIo::Shutdown);
-            let is_shutdown = matches!(item, TcpIo::Shutdown);
-            match self.send_item(item) {
-                Ok(()) => {
-                    // `poll_write` symmetry: every queued item is fresh
-                    // conn→actor work — nudge per send, not only on the
-                    // terminal FIN, or a flushed stash item waits out
-                    // the 250 ms timer tick.
-                    self.nudge();
-                    if is_shutdown {
+            if self.write_permit.is_none() && self.tx.capacity() == 0 {
+                match self.poll_write_wait(cx) {
+                    Poll::Ready(true) => continue,
+                    Poll::Ready(false) => {
                         self.write_done = true;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(stream_broken()));
                     }
+                    Poll::Pending => return Poll::Pending,
                 }
-                Err(mpsc::error::TrySendError::Full(item)) => {
-                    self.pending_write = Some(item);
-                    match self.poll_write_wait(cx) {
-                        Poll::Ready(true) => continue,
-                        Poll::Ready(false) => {
-                            self.write_done = true;
-                            return Poll::Ready(Err(stream_broken()));
-                        }
-                        Poll::Pending => return Poll::Pending,
+            }
+            match self.send_item(TcpIo::Shutdown) {
+                Ok(()) => {
+                    self.nudge();
+                    self.write_done = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => match self.poll_write_wait(cx) {
+                    Poll::Ready(true) => continue,
+                    Poll::Ready(false) => {
+                        self.write_done = true;
+                        return Poll::Ready(Err(stream_broken()));
                     }
-                }
+                    Poll::Pending => return Poll::Pending,
+                },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.write_done = true;
                     return Poll::Ready(Err(stream_broken()));
@@ -1057,37 +1072,16 @@ impl WriteBytes for WgStream {
             return Poll::Ready(Err(stream_broken()));
         }
         loop {
-            // Anything stashed from an earlier `poll_write`/`poll_shutdown`
-            // drains ahead of the slot's bytes — ordering is the channel's.
-            if self.pending_write.is_some() {
-                let item = self.pending_write.take().expect("checked is_some above");
-                match self.send_item(item) {
-                    Ok(()) => {
-                        self.nudge();
-                        continue;
-                    }
-                    Err(mpsc::error::TrySendError::Full(item)) => {
-                        self.pending_write = Some(item);
-                        match self.poll_write_wait(cx) {
-                            Poll::Ready(true) => continue,
-                            Poll::Ready(false) => {
-                                self.write_done = true;
-                                return Poll::Ready(Err(stream_broken()));
-                            }
-                            Poll::Pending => return Poll::Pending,
-                        }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        self.write_done = true;
-                        return Poll::Ready(Err(stream_broken()));
-                    }
-                }
-            }
             // The caller's slot is the in-flight marker: `None` means an
             // earlier poll already handed the bytes to the channel (or
             // the caller had nothing) — the write is done either way.
-            if bytes.is_none() {
-                return Poll::Ready(Ok(()));
+            match bytes.as_ref() {
+                None => return Poll::Ready(Ok(())),
+                Some(b) if b.is_empty() => {
+                    *bytes = None;
+                    return Poll::Ready(Ok(()));
+                }
+                Some(_) => {}
             }
             // Claim a send slot BEFORE taking the buffer: the channel
             // item is `Bytes`-typed, so a `Full` bounce would have to
@@ -1116,21 +1110,9 @@ impl WriteBytes for WgStream {
                     return Poll::Ready(Ok(()));
                 }
                 Err(mpsc::error::TrySendError::Full(item)) => {
-                    // Hand the bytes back to the caller's slot: unlike
-                    // `pending_write` (which the stream retries itself),
-                    // the item stays reachable through this poll entry —
-                    // the relay only re-enters the write arm while its
-                    // `pos` is unconsumed, so the parked bytes would
-                    // never drain if they moved into `pending_write`
-                    // with `pos` already at `cap`.
                     let TcpIo::Data(b) = item else {
                         unreachable!("the item was built from Data above");
                     };
-                    // The channel item round-trips as `Bytes`; re-typing
-                    // it back into the caller's `BytesMut` slot is the
-                    // one copy on this path — kept for completeness:
-                    // the capacity pre-check above makes `Full` here
-                    // unreachable absent a second competing sender.
                     *bytes = Some(BytesMut::from(&b[..]));
                     match self.poll_write_wait(cx) {
                         Poll::Ready(true) => continue,
@@ -1168,14 +1150,19 @@ impl ProxyConn for WgStream {
 /// pages only on use, so asking is cheap.
 const ENDPOINT_RECV_BUFFER: usize = 4 * TCP_SOCKET_BUF;
 
+/// Floor for the socket buffer halving ladder — low enough to succeed on
+/// constrained macOS/BSD hosts whose `kern.ipc.maxsockbuf` is <= 4 MiB so
+/// `SO_SNDBUF` never falls all the way back to Darwin's 9 KiB default.
+const ENDPOINT_BUFFER_FLOOR: usize = 256 * 1024;
+
 /// Grow the endpoint socket's `SO_RCVBUF`, best effort — the same
 /// contract as the hysteria2 enlarger: never fatal, halve until the OS
-/// accepts one, floor at a single-burst size. Anything the OS grants
+/// accepts one, floor at `ENDPOINT_BUFFER_FLOOR`. Anything the OS grants
 /// above the unconfigured default is a win.
 pub fn enlarge_recv_buffer(socket: &tokio::net::UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let mut size = ENDPOINT_RECV_BUFFER;
-    while size >= TCP_SOCKET_BUF && sock.set_recv_buffer_size(size).is_err() {
+    while size >= ENDPOINT_BUFFER_FLOOR && sock.set_recv_buffer_size(size).is_err() {
         size /= 2;
     }
     // getsockopt reports twice the size taken on Linux.
@@ -1189,31 +1176,24 @@ pub fn enlarge_recv_buffer(socket: &tokio::net::UdpSocket) {
     tracing::debug!(size = ?sock.recv_buffer_size(), "wireguard endpoint receive buffer");
 }
 
-/// The send side needs the same headroom as the receive side: one
-/// [`poll_burst`] pass can stage up to `POLL_TX_BYTES_BUDGET` (~4 MiB,
-/// ≈2 800 datagrams at ~1.5 KB) of wire-bound inner segments before its
-/// soft budget trips, handed to the kernel as [`WIRE_DRAIN_BUDGET`]-sized
-/// `send_batch` batches back to back — and the default send buffer is
-/// far smaller than one batch on some platforms: macOS grants only
-/// `9216` bytes of `SO_SNDBUF` out of the box, so a burst beyond ~6
-/// datagrams dies on `ENOBUFS` *inside* `send_batch_to` (a short count,
-/// not a `WouldBlock`) and the inner TCP sees the dropped tail as a
-/// hole to retransmit. 4×[`TCP_SOCKET_BUF`] absorbs a full-window burst
-/// from several saturated flows; the kernel commits pages only on use.
+/// Grow the endpoint socket's `SO_SNDBUF`, best effort.
 pub fn enlarge_send_buffer(socket: &tokio::net::UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let mut size = ENDPOINT_RECV_BUFFER;
-    while size >= TCP_SOCKET_BUF && sock.set_send_buffer_size(size).is_err() {
+    while size >= ENDPOINT_BUFFER_FLOOR && sock.set_send_buffer_size(size).is_err() {
         size /= 2;
     }
-    if size < TCP_SOCKET_BUF {
-        // The halving ladder exhausted without a single success — the
-        // socket keeps its platform default (9 KiB on macOS), which
-        // drops a `poll_burst` egress tail on ENOBUFS. Loud, not the
-        // quiet line a granted raise gets.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if sock
+        .send_buffer_size()
+        .is_ok_and(|got| got < 2 * ENDPOINT_RECV_BUFFER)
+    {
+        force_send_buffer(socket);
+    }
+    if size < ENDPOINT_BUFFER_FLOOR {
         tracing::warn!(
             "wireguard endpoint send buffer: SO_SNDBUF raise rejected at \
-             every size down to {TCP_SOCKET_BUF} — burst egress may lose \
+             every size down to {ENDPOINT_BUFFER_FLOOR} — burst egress may lose \
              tail datagrams to ENOBUFS"
         );
     }
@@ -1221,37 +1201,38 @@ pub fn enlarge_send_buffer(socket: &tokio::net::UdpSocket) {
 }
 
 /// Reset `buf` (a pooled crypto-scratch Vec, or a fresh `Vec::new()`)
-/// into a `scratch_len`-byte crypto dst for the next `Tunn` call —
-/// shared by the proxy pump's `take_scratch` and the listener actor's
-/// `take_scratch`/`recharge` so the unsafe lives in exactly one place.
-/// `Tunn` takes `&mut [u8]` and panics on undersize, so *length* — not
-/// capacity — is the contract.
+/// into an initialized `scratch_len`-byte crypto dst for the next `Tunn` call.
 ///
-/// When `buf` already has the capacity this skips the `resize`'s
-/// per-checkout zeroing memset. SAFETY contract (why exposing
-/// uninitialised bytes is sound here): `Tunn` only ever *writes* into
-/// the dst slice — header, ciphertext or plaintext lands through
-/// `copy_from_slice`/in-place AEAD before any of it is read — and
-/// reports the produced length, after which every consumer truncates
-/// the Vec (or slices the returned region) to the produced bytes.
-/// Stale bytes past the produced length are never read: the outbox
-/// send goes through the truncated Vec, and the in-place decapsulation
-/// path never touches `dst` at all.
+/// Uses safe `resize`/`truncate` (never `unsafe set_len` over uninitialized
+/// spare capacity), preserving existing allocation capacity while keeping
+/// every byte in `0..scratch_len` initialized.
 #[inline]
 pub fn reset_scratch(mut buf: Vec<u8>, scratch_len: usize) -> Vec<u8> {
-    buf.clear();
-    if buf.capacity() >= scratch_len {
-        // SAFETY: `buf`'s allocation covers `scratch_len`, so the new
-        // length stays inside it; the bytes are uninitialised-or-stale
-        // but every reader sees only regions a `Tunn` call wrote first
-        // (see the contract above).
-        unsafe { buf.set_len(scratch_len) };
-    } else {
-        // Fresh or undersized allocation — grow zeroed (the rare path:
-        // first checkout and any Vec that fell below `scratch_len`).
+    if buf.len() < scratch_len {
         buf.resize(scratch_len, 0);
+    } else {
+        buf.truncate(scratch_len);
     }
     buf
+}
+
+/// `SO_SNDBUFFORCE` needs `CAP_NET_ADMIN`, so it fails harmlessly (EPERM)
+/// for an unprivileged meow.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn force_send_buffer(socket: &tokio::net::UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let size = ENDPOINT_RECV_BUFFER as libc::c_int;
+    // SAFETY: the socket stays open for the call, and the option value is
+    // a c_int of the size passed.
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUFFORCE,
+            (&size as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
 }
 
 /// `SO_RCVBUFFORCE` needs `CAP_NET_ADMIN`, so it fails harmlessly (EPERM)
@@ -1661,7 +1642,6 @@ mod tests {
             tx,
             wake: Arc::new(tokio::sync::Notify::new()),
             pending_read: None,
-            pending_write: None,
             write_reserve: None,
             write_permit: None,
             read_eof: false,
@@ -1979,5 +1959,47 @@ mod tests {
         assert_eq!(chained.next_buf_size(), CHAINED_TCP_SOCK_BUF);
         let tiny = TcpBufBudget::new(4096);
         assert_eq!(tiny.next_buf_size(), 4096);
+    }
+
+    #[tokio::test]
+    async fn wg_stream_zero_len_write_and_changed_buffer_after_pending() {
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWrite;
+
+        let (_read_tx, read_rx) = mpsc::channel(4);
+        let (write_tx, mut write_rx) = mpsc::channel(1);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let mut stream = WgStream::new("peer".into(), read_rx, write_tx, wake);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // Zero-length write returns Ready(Ok(0)) without enqueuing empty Data.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(write_rx.try_recv().is_err());
+
+        // Fill the 1-slot channel, then attempt a write that parks Pending.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"first"),
+            Poll::Ready(Ok(5))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"cancelled-buf"),
+            Poll::Pending
+        ));
+
+        // Drain the channel; retry with a DIFFERENT, larger buffer — must send
+        // the new buffer verbatim (not the cancelled bytes with wrong count).
+        let _ = write_rx.recv().await.unwrap();
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"new-larger-payload"),
+            Poll::Ready(Ok(18))
+        ));
+        match write_rx.recv().await.unwrap() {
+            TcpIo::Data(b) => assert_eq!(&b[..], b"new-larger-payload"),
+            other => panic!("expected Data, got {other:?}"),
+        }
     }
 }

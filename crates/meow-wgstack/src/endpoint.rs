@@ -233,7 +233,11 @@ impl BatchEndpoint {
             "recv_batch_from pays per-datagram names — unconnected endpoints only"
         );
         debug_assert!(addrs.len() >= bufs.len());
-        let n = bufs.len().min(budget).min(WIRE_DRAIN_BUDGET);
+        let n = bufs
+            .len()
+            .min(addrs.len())
+            .min(budget)
+            .min(WIRE_DRAIN_BUDGET);
         #[cfg(target_os = "linux")]
         {
             self.recv_batch_mmsg_from(&mut bufs[..n], &mut addrs[..n])
@@ -250,12 +254,8 @@ impl BatchEndpoint {
             let mut got = 0;
             for (buf, addr) in bufs[..n].iter_mut().zip(&mut addrs[..n]) {
                 buf.clear();
-                // Extend over the slot's whole spare capacity so the
-                // kernel's window matches the batch paths' `iov_len`.
-                buf.resize(buf.capacity(), 0);
-                match self.inner.try_recv_from(buf) {
-                    Ok((m, src)) => {
-                        buf.truncate(m);
+                match self.inner.try_recv_buf_from(buf) {
+                    Ok((_, src)) => {
                         *addr = src;
                         got += 1;
                     }
@@ -474,7 +474,7 @@ impl BatchEndpoint {
             };
             if ret < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted && sent == 0 {
+                if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 break;
@@ -605,7 +605,7 @@ impl BatchEndpoint {
             };
             if ret < 0 {
                 let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted && sent == 0 {
+                if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 break;
@@ -702,7 +702,10 @@ const PROXY_ENDPOINT_QUEUE: usize = 4 * WIRE_DRAIN_BUDGET;
 /// `recv_batch` the socket is nearly dry, so re-poll briefly for more
 /// arrivals instead of spending a fresh `poll`+`recvmsg_x` round on
 /// every straggler.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
 const RX_COALESCE_USEC: libc::useconds_t = 200;
 
 /// Accumulation sleep after a short drain: parks the bridge thread for
@@ -710,7 +713,10 @@ const RX_COALESCE_USEC: libc::useconds_t = 200;
 /// queue. Readiness is not re-checked — under a continuous stream the
 /// window itself is the coalescer, and a dry follow-up batch exits the
 /// drain loop back onto the parked `poll`.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
 fn rx_coalesce() {
     unsafe { libc::usleep(RX_COALESCE_USEC) };
 }
@@ -846,17 +852,34 @@ impl Drop for NotifyOnDrop {
 /// `MSG_NOSIGNAL` so a `stop()` landing after the thread already
 /// exited (read end closed) is a harmless `EPIPE`, never a fatal
 /// `SIGPIPE` to the process.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
 struct WakeFd(std::os::fd::RawFd);
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
 impl WakeFd {
     /// `(write end, read end)` — write lives in `RxStop`, read is
     /// handed to the thread (which owns and closes it on exit).
-    fn pair() -> (Arc<Self>, std::os::fd::RawFd) {
+    fn pair() -> io::Result<(Arc<Self>, std::os::fd::RawFd)> {
         let mut fds = [0i32; 2];
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-        assert!(rc == 0, "wg-rx wake socketpair");
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             // Darwin honors `MSG_NOSIGNAL` per-send; `SO_NOSIGPIPE`
@@ -872,13 +895,23 @@ impl WakeFd {
                     std::mem::size_of_val(&on) as libc::socklen_t,
                 )
             };
-            assert!(rc == 0, "SO_NOSIGPIPE on wg-rx wake socket");
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(err);
+            }
         }
-        (Arc::new(Self(fds[1])), fds[0])
+        Ok((Arc::new(Self(fds[1])), fds[0]))
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
 impl Drop for WakeFd {
     fn drop(&mut self) {
         unsafe {
@@ -896,7 +929,10 @@ impl Drop for WakeFd {
 struct RxStop {
     flag: Arc<AtomicBool>,
     pulse: Arc<Notify>,
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
     wake: Option<Arc<WakeFd>>,
 }
 
@@ -905,12 +941,18 @@ impl RxStop {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             pulse: Arc::new(Notify::new()),
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "linux",
+                all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+            ))]
             wake: None,
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
     fn with_wake(wake: Arc<WakeFd>) -> Self {
         let mut s = Self::new();
         s.wake = Some(wake);
@@ -920,7 +962,10 @@ impl RxStop {
     fn stop(&self) {
         self.flag.store(true, Ordering::Relaxed);
         self.pulse.notify_one();
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+        ))]
         if let Some(w) = &self.wake {
             unsafe {
                 libc::send(w.0, [1u8].as_ptr().cast(), 1, libc::MSG_NOSIGNAL);
@@ -1300,36 +1345,57 @@ pub struct BridgedEndpoint {
     _bridge: (Option<RxJoin>, tokio::task::JoinHandle<()>),
 }
 
-/// The RX leg's join handle — one variant per platform leg:
-/// [`Os`](Self::Os) is the dedicated `poll`-parked thread,
-/// [`Tokio`](Self::Tokio) the `readable().await` task that runs
-/// where `libc` isn't a dependency (the pre-thread behaviour, so
-/// nothing regresses on platforms the thread never reached).
-#[allow(
-    dead_code,
-    reason = "held for ownership only — dropping the \
-    handle detaches the leg, which is intentional; nothing joins it"
-)]
+/// The RX leg's join handle: [`Os`](Self::Os) is the dedicated `poll`-parked
+/// thread on batched-syscall platforms (`linux` and `macos` without
+/// `no-macos-sendmsg-x`), and [`Tokio`](Self::Tokio) is the async
+/// `readable().await` task used on all other platforms (Android, Windows,
+/// *BSD, `no-macos-sendmsg-x`) or as a graceful fallback if OS thread spawn
+/// fails.
 enum RxJoin {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
     Os(std::thread::JoinHandle<()>),
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     Tokio(tokio::task::JoinHandle<()>),
 }
 
 impl BridgedEndpoint {
-    /// Bridge a socket bound to one peer (the outbound pump).
-    /// `peer` stamps the source reported for every received datagram —
-    /// `recv_batch` discards kernel names, and a connected socket can
-    /// only have received from that peer anyway.
+    /// Bridge a socket bound to one peer (the outbound pump) using the
+    /// default `BRIDGE_SLOT` (4096 B) receive buffer size.
     pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> Self {
-        Self::spawn(BatchEndpoint::connected(socket), Some(peer))
+        Self::connected_with_slot(socket, peer, BRIDGE_SLOT)
     }
 
-    /// Bridge an unconnected socket (the inbound listener): every
-    /// datagram's real source rides the RX channel for peer demux.
+    /// Bridge a connected socket with an explicit per-datagram wire slot size
+    /// (floored at `BRIDGE_SLOT`, 4096 B) so jumbo-MTU WireGuard links
+    /// (`mtu > 4096`) are never truncated by `recvmmsg`/`recvmsg_x`.
+    pub fn connected_with_slot(
+        socket: tokio::net::UdpSocket,
+        peer: SocketAddr,
+        slot_size: usize,
+    ) -> Self {
+        Self::spawn(
+            BatchEndpoint::connected(socket),
+            Some(peer),
+            slot_size.max(BRIDGE_SLOT),
+        )
+    }
+
+    /// Bridge an unconnected socket (the inbound listener) using the default
+    /// `BRIDGE_SLOT` (4096 B) receive buffer size.
     pub fn unconnected(socket: tokio::net::UdpSocket) -> Self {
-        Self::spawn(BatchEndpoint::unconnected(socket), None)
+        Self::unconnected_with_slot(socket, BRIDGE_SLOT)
+    }
+
+    /// Bridge an unconnected socket with an explicit per-datagram wire slot
+    /// size (floored at `BRIDGE_SLOT`, 4096 B) for jumbo-MTU listeners.
+    pub fn unconnected_with_slot(socket: tokio::net::UdpSocket, slot_size: usize) -> Self {
+        Self::spawn(
+            BatchEndpoint::unconnected(socket),
+            None,
+            slot_size.max(BRIDGE_SLOT),
+        )
     }
 
     fn is_terminal_connected_udp_send_error(e: &io::Error) -> bool {
@@ -1375,13 +1441,13 @@ impl BridgedEndpoint {
     /// Build the channel pair and spawn both bridge tasks. Must be
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
-    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> Self {
+    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> Self {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
         let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
         let shutdown_tx = Arc::new(Notify::new());
 
-        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx);
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size);
 
         let tx_task = tokio::spawn({
             let ep = Arc::clone(&ep);
@@ -1470,61 +1536,51 @@ impl BridgedEndpoint {
         }
     }
 
-    /// RX leg, dedicated-thread variant — everywhere `libc` is a
-    /// dependency. A dedicated OS thread owns the kernel drain — not
-    /// a runtime task. Tokio can queue a woken task behind a
-    /// synchronous actor pass on the same worker, and every
-    /// millisecond the socket goes unread is kernel buffer a wire
-    /// burst turns into drops (observed: channel never full, Recv-Q
-    /// still overflowed — the bridge itself, not the channel, was the
-    /// stall). A `poll` on the raw fd parks the thread on kernel
-    /// state directly: no scheduler stands between the wire and the
-    /// drain. `blocking_send` is the same backpressure edge the async
-    /// `send().await` was — the channel-full park moves from executor
-    /// bookkeeping to a plain futex.
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    /// RX leg, dedicated-thread variant — enabled ONLY on platforms where
+    /// `BatchEndpoint::recv_batch*` issues raw batched syscalls (`linux`,
+    /// `macos` without `no-macos-sendmsg-x`). On Android / `no-macos-sendmsg-x`
+    /// `recv_batch*` calls Tokio's readiness-gated `try_recv_*`, which MUST
+    /// run under the async `readable().await` task below so it cannot livelock.
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
     fn spawn_rx(
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+        slot_size: usize,
     ) -> (RxJoin, RxStop) {
-        // The wake socketpair lets `stop()` interrupt `poll`
-        // immediately — `Drop` joins the thread and teardown cannot
-        // return while the socket fd is still owned (the
-        // `listener_shutdown_drain` port-rebind contract).
-        let (wake_w, wake_r) = WakeFd::pair();
+        let (wake_w, wake_r) = match WakeFd::pair() {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(
+                    "wg-rx-bridge wake socketpair failed ({e}); falling back to async RX task"
+                );
+                return Self::spawn_rx_tokio(ep, peer, wire_tx, slot_size);
+            }
+        };
         let stop = RxStop::with_wake(wake_w);
         let shutdown = stop.clone();
-        let join = std::thread::Builder::new()
+        // Request a 512 KiB stack so musl Linux (128 KiB default) never risks
+        // stack overflow across batched syscall frames.
+        let spawned = std::thread::Builder::new()
             .name("wg-rx-bridge".into())
+            .stack_size(512 * 1024)
             .spawn({
                 let ep = Arc::clone(ep);
+                let wire_tx = wire_tx.clone();
                 move || {
-                    // Both socket shapes batch the kernel drain —
-                    // `recv_batch` connected, `recv_batch_from`
-                    // unconnected (the listener's demux keeps every
-                    // real source) — then one `try_recv*` tail confirms
-                    // a short batch really means dry and catches a
-                    // straggler that landed mid-drain.
                     let mut staged: Vec<Vec<u8>> = (0..WIRE_DRAIN_BUDGET)
-                        .map(|_| Vec::with_capacity(BRIDGE_SLOT))
+                        .map(|_| Vec::with_capacity(slot_size))
                         .collect();
                     let mut staged_addrs: Vec<SocketAddr> =
                         vec![
                             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                             WIRE_DRAIN_BUDGET
                         ];
+                    let mut consecutive_pollerr = 0u8;
                     'outer: loop {
-                        // Wait on the fd itself *and* the wake edge;
-                        // the timeout only bounds how often the
-                        // shutdown flag is re-checked if the byte is
-                        // ever lost. `poll` returns early with `-1` on
-                        // a caught signal — re-poll on EINTR instead of
-                        // falling through to a WouldBlock drain
-                        // round-trip. POLLNVAL/POLLHUP mean the socket
-                        // fd itself is closed/invalid — exit the bridge
-                        // instead of spinning at 100% CPU because
-                        // `recv_batch*` swallows errors into `n == 0`.
                         let mut pfds = [
                             libc::pollfd {
                                 fd: ep.raw_fd(),
@@ -1537,13 +1593,21 @@ impl BridgedEndpoint {
                                 revents: 0,
                             },
                         ];
-                        while unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) } < 0 {
-                            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                                break;
+                        let rc = loop {
+                            let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+                            if r < 0 {
+                                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                    for p in &mut pfds {
+                                        p.revents = 0;
+                                    }
+                                    continue;
+                                }
+                                break r;
                             }
-                            for p in &mut pfds {
-                                p.revents = 0;
-                            }
+                            break r;
+                        };
+                        if rc < 0 {
+                            break;
                         }
 
                         if shutdown.flag.load(Ordering::Relaxed)
@@ -1551,6 +1615,13 @@ impl BridgedEndpoint {
                             || pfds[0].revents & (libc::POLLNVAL | libc::POLLHUP) != 0
                         {
                             break;
+                        }
+                        // Skip the drain completely on idle 50 ms timeouts when
+                        // the socket fd is not readable (avoids 20 Hz idle
+                        // syscall + array-zeroing wakeups).
+                        if pfds[0].revents & (libc::POLLIN | libc::POLLERR) == 0 {
+                            consecutive_pollerr = 0;
+                            continue;
                         }
                         let mut spent = 0usize;
                         while spent < RX_WAKE_CAP {
@@ -1571,7 +1642,7 @@ impl BridgedEndpoint {
                                 if n == 0 {
                                     break;
                                 }
-                                if n < staged.len() {
+                                if n >= 4 && n < staged.len() {
                                     rx_coalesce();
                                 }
                             } else {
@@ -1590,69 +1661,90 @@ impl BridgedEndpoint {
                                 if n == 0 {
                                     break;
                                 }
-                                if n < staged.len() {
+                                if n >= 4 && n < staged.len() {
                                     rx_coalesce();
                                 }
                             }
                         }
+                        // A transient ICMP error clears on the first `recv_batch`;
+                        // a persistent `POLLERR` that yields zero packets twice in
+                        // a row indicates a broken fd — exit instead of spinning.
+                        if spent == 0
+                            && pfds[0].revents & libc::POLLERR != 0
+                            && pfds[0].revents & libc::POLLIN == 0
+                        {
+                            consecutive_pollerr = consecutive_pollerr.saturating_add(1);
+                            if consecutive_pollerr >= 2 {
+                                break;
+                            }
+                        } else {
+                            consecutive_pollerr = 0;
+                        }
                     }
-                    // Thread owns the read end — closing it here means
-                    // a later `stop()` write is `EPIPE` (harmless with
-                    // `MSG_NOSIGNAL`), never a stale-fd poll.
                     unsafe {
                         libc::close(wake_r);
                     }
                 }
-            })
-            .expect("spawn wg-rx-bridge");
-        (RxJoin::Os(join), stop)
+            });
+        match spawned {
+            Ok(join) => (RxJoin::Os(join), stop),
+            Err(e) => {
+                unsafe {
+                    libc::close(wake_r);
+                }
+                tracing::warn!(
+                    "wg-rx-bridge thread spawn failed ({e}); falling back to async RX task"
+                );
+                Self::spawn_rx_tokio(ep, peer, wire_tx, slot_size)
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    )))]
+    fn spawn_rx(
+        ep: &Arc<BatchEndpoint>,
+        peer: Option<SocketAddr>,
+        wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+        slot_size: usize,
+    ) -> (RxJoin, RxStop) {
+        Self::spawn_rx_tokio(ep, peer, wire_tx, slot_size)
     }
 
     /// UDP receive errors that reflect peer/ICMP reachability noise rather than a
     /// permanently broken local socket fd (connected UDP returns ConnectionRefused /
     /// ConnectionReset on ICMP Port Unreachable; Windows unconnected UDP also
     /// returns WSAECONNRESET 10054).
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     fn is_transient_udp_recv_error(e: &io::Error) -> bool {
-        if matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::Interrupted
-        ) {
-            return true;
-        }
         #[cfg(windows)]
         if e.raw_os_error() == Some(10054) {
             return true;
         }
-        false
+        matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::Interrupted
+        )
     }
 
-    /// RX leg, tokio-task variant — the pre-thread shape, kept for
-    /// platforms without `libc` (Windows, *BSD): the same batch drain
-    /// parked on `readable().await` instead of `poll(fd)`. Scheduling
-    /// starvation can still queue it behind a synchronous actor pass,
-    /// so the channel-full backpressure edge is unchanged — this is a
-    /// carryover, not a regression.
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    fn spawn_rx(
+    /// RX leg, tokio-task variant — used on Android, Windows, *BSD,
+    /// `no-macos-sendmsg-x`, and as a fallback if OS thread creation fails.
+    fn spawn_rx_tokio(
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+        slot_size: usize,
     ) -> (RxJoin, RxStop) {
         let stop = RxStop::new();
         let shutdown = stop.clone();
         let task = tokio::spawn({
             let ep = Arc::clone(ep);
             async move {
-                // Both socket shapes batch the kernel drain —
-                // `recv_batch` connected, `recv_batch_from`
-                // unconnected (the listener's demux keeps every real
-                // source) — then one gated `try_recv*` tail clears the
-                // cached readiness the raw-fd batch can't touch.
                 let mut staged: Vec<Vec<u8>> = (0..WIRE_DRAIN_BUDGET)
-                    .map(|_| Vec::with_capacity(BRIDGE_SLOT))
+                    .map(|_| Vec::with_capacity(slot_size))
                     .collect();
                 let mut staged_addrs: Vec<SocketAddr> =
                     vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); WIRE_DRAIN_BUDGET];
@@ -1902,21 +1994,29 @@ impl BridgedEndpoint {
 }
 
 impl Drop for BridgedEndpoint {
-    /// The `ProxyEndpoint` contract, extended for the dedicated RX
-    /// thread: `rx.close()` errors any `blocking_send` parked on a
-    /// full channel (the receiver field can't drop until this `Drop`
-    /// returns — the thread would out-wait `join` without this),
-    /// `stop()`'s wake byte pulls the thread out of `poll`
-    /// immediately, and `join` waits it out so the socket fd is
-    /// actually released before teardown returns — the
-    /// port-is-free-on-shutdown contract, not a ~50 ms race.
     fn drop(&mut self) {
         self.rx.close();
         self.shutdown_rx.stop();
         self.shutdown_tx.notify_one();
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        if let Some(RxJoin::Os(join)) = self._bridge.0.take() {
-            let _ = join.join();
+        self._bridge.1.abort();
+        match self._bridge.0.take() {
+            #[cfg(any(
+                target_os = "linux",
+                all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+            ))]
+            Some(RxJoin::Os(join)) => {
+                if tokio::runtime::Handle::try_current()
+                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                {
+                    let _ = tokio::task::block_in_place(|| join.join());
+                } else {
+                    let _ = join.join();
+                }
+            }
+            Some(RxJoin::Tokio(handle)) => {
+                handle.abort();
+            }
+            None => {}
         }
     }
 }
@@ -2133,10 +2233,12 @@ fn read_sockaddr(storage: &libc::sockaddr_storage) -> SocketAddr {
             let sa = unsafe {
                 &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
             };
-            SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(sa.sin6_addr.s6_addr),
                 u16::from_be(sa.sin6_port),
-            )
+                sa.sin6_flowinfo,
+                sa.sin6_scope_id,
+            ))
         }
         _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     }
@@ -3366,5 +3468,45 @@ mod tests {
 
         let got = drain_peer(&receiver, 1).await;
         assert_eq!(got, vec![b"still-alive".to_vec()]);
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
+    #[test]
+    fn read_sockaddr_preserves_ipv6_scope_id_and_flowinfo() {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let v6 = std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            51820,
+            0x1234,
+            7,
+        );
+        let addr = SocketAddr::V6(v6);
+        write_sockaddr(&mut storage, &addr);
+        assert_eq!(read_sockaddr(&storage), addr);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridged_connected_with_slot_receives_jumbo_datagram() {
+        let peer = std_sock();
+        let peer_addr = peer.local_addr().expect("peer addr");
+        let ep_sock = std_sock();
+        ep_sock.connect(peer_addr).expect("connect");
+        let ep_addr = ep_sock.local_addr().expect("ep addr");
+        let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
+        let mut ep = BridgedEndpoint::connected_with_slot(sock, peer_addr, 9064);
+
+        let payload = vec![0x5Au8; 6000];
+        peer.send_to(&payload, ep_addr).expect("send jumbo");
+
+        let mut buf = vec![0u8; 9064];
+        let n = tokio::time::timeout(Duration::from_secs(2), ep.recv(&mut buf))
+            .await
+            .expect("jumbo recv timeout")
+            .expect("jumbo recv ok");
+        assert_eq!(n, payload.len());
+        assert_eq!(&buf[..n], &payload[..]);
     }
 }
