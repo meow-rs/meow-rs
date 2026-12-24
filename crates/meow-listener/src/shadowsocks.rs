@@ -1,31 +1,3 @@
-//! Shadowsocks encrypted-server inbound listener.
-//!
-//! Terminates SS encryption on an inbound TCP (and, with `udp: true`, UDP)
-//! flow, reads the SOCKS target address from the decrypted header, and hands
-//! the decrypted stream to the tunnel via [`route_inbound_tcp`] / [`route_inbound_tcp_conn`]. Mirrors
-//! upstream mihomo's `type: shadowsocks` listener.
-//!
-//! The cipher codec is chosen per listener by the configured cipher:
-//! AEAD v1 ciphers (`aes-*-gcm`, `chacha20-ietf-poly1305`) take the
-//! in-tree fast codec `meow_proxy::shadowsocks_fast::SsFastServerStream`,
-//! while every other cipher (AEAD-2022, `none`, stream ciphers) is
-//! delegated to the `shadowsocks` crate's server-side
-//! [`ProxyServerStream`] (the same crate the outbound `ss` adapter uses
-//! on the client side). This module owns no crypto of its own — only
-//! accept-loop orchestration, target-address → `Metadata` mapping, and
-//! the optional simple-obfs wrapper injection.
-//!
-//! # obfs injection
-//!
-//! `simple-obfs` wraps the *raw* TCP stream before SS decryption (it is the
-//! outer layer). [`SsTcpListener::accept`] yields the raw `TcpStream` so
-//! outer client-ACL admission and socket keepalive/obfs wrapping run
-//! before [`ProxyServerStream`] or [`SsFastServerStream`] sees the
-//! stream. The obfs mode is fixed per listener, so the accept loop is
-//! monomorphised per concrete stream type (`TcpStream` /
-//! `HttpObfsServer` / `TlsObfsServer`) rather than type-erased, keeping
-//! the relay hot path dispatch-free.
-
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network, TcpKeepaliveConfig};
 use meow_proxy::shadowsocks_fast::{is_aead_v1, SsFastServerStream};
 use meow_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
@@ -49,23 +21,14 @@ use tracing::{debug, error, info, warn};
 
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
-/// `simple-obfs` mode for the SS listener (mirrors `meow_config::ObfsMode`
-/// without pulling meow-config into this crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsObfsMode {
     Http,
     Tls,
 }
 
-/// Convenience alias for the listener-wide obfs setting.
 type ObfsKind = Option<SsObfsMode>;
 
-/// Default cap on in-flight inbound connections (and, with `udp: true`,
-/// concurrent UDP flows) per listener when the listener config doesn't set
-/// `max-connections` (mirrors `mixed::DEFAULT_MAX_CONNECTIONS` — kept as a
-/// separate constant rather than an import so `listener-shadowsocks` stays
-/// usable without `listener-mixed` enabled, same rationale as tproxy's
-/// copy). `0` explicitly disables the cap.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
 pub struct ShadowsocksListener {
@@ -73,26 +36,17 @@ pub struct ShadowsocksListener {
     listen_addr: SocketAddr,
     name: String,
     svr_cfg: Arc<ServerConfig>,
-    /// Raw password + cipher kept separately so the UDP relay can rebuild a
-    /// `ServerConfig` bound to the *resolved* TCP port (the TCP listener may
-    /// bind `port: 0` and receive an ephemeral port; UDP must share that port).
+    /// Kept separately from `svr_cfg` so `bind_udp` can rebuild `ServerConfig` on the resolved ephemeral TCP port.
     password: String,
     method: CipherKind,
     ctx: shadowsocks::context::SharedContext,
     udp: bool,
     obfs: ObfsKind,
     max_connections: usize,
-    /// Keepalive knobs applied to every accepted socket (see
-    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
-    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
-    /// `listeners[].proxy`/`rule` — the named-listener route override
-    /// stamped onto every flow's `Metadata` (TCP and UDP).
     route_override: Option<meow_common::InboundRouteOverride>,
     client_acl: Option<Arc<meow_common::LanAcl>>,
-    /// `listeners[].routing-mark` — `SO_MARK` for the separately bound
-    /// UDP relay socket (the TCP listen socket is marked by the caller;
-    /// its mark cannot reach this one). Linux only.
+    /// `SO_MARK` for the separately bound UDP relay socket (Linux only).
     routing_mark: Option<u32>,
 }
 
@@ -200,9 +154,7 @@ fn build_server_config(
 ) -> ListenerBuildResult<(CipherKind, ServerConfig)> {
     let method = parse_listener_cipher(cipher)?;
     let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
-        // The upstream error's base64 byte/offset detail is key material —
-        // the sanitized rendering keeps the field and the publishable
-        // reason only (the same hygiene the outbound adapter applies).
+        // Sanitize error so base64 key material is never exposed.
         Box::new(meow_common::MeowError::Config(format!(
             "ss listener: invalid config: {}",
             meow_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
@@ -211,17 +163,12 @@ fn build_server_config(
     Ok((method, svr_cfg))
 }
 
-/// Validate the offline-checkable Shadowsocks listener construction
-/// preconditions with the exact cipher/key path [`ShadowsocksListener::new`]
-/// uses. No socket is bound and no network access occurs.
 pub fn validate_listener_material(cipher: &str, password: &str) -> ListenerBuildResult<()> {
     let probe_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     build_server_config(probe_addr, password, cipher).map(|_| ())
 }
 
 impl ShadowsocksListener {
-    /// Build a listener. `cipher` must be a string the `shadowsocks` crate
-    /// recognises (e.g. `aes-256-gcm`, `2022-blake3-aes-256-gcm`, `chacha20-ietf-poly1305`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tunnel: Tunnel,
@@ -234,8 +181,7 @@ impl ShadowsocksListener {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (method, svr_cfg) = build_server_config(listen_addr, password, cipher)?;
         let mut raw_ctx = Context::new(ServerType::Server);
-        // Reject replayed AEAD/AEAD-2022 salts in production (SIP022 §2.1/§4
-        // and AEAD-v1 active-probing defense).
+        // Reject replayed salts in production (SIP022 §2.1/§4 and AEAD-v1 probing defense).
         raw_ctx.set_replay_attack_policy(ReplayAttackPolicy::Reject);
         let ctx = shadowsocks::context::SharedContext::new(raw_ctx);
         Ok(Self {
@@ -256,24 +202,17 @@ impl ShadowsocksListener {
         })
     }
 
-    /// Override the concurrent-inbound cap (default
-    /// [`DEFAULT_MAX_CONNECTIONS`]). `0` disables the cap. The same value
-    /// caps the UDP relay's concurrent `(peer, target)` flows.
+    /// `0` disables the cap (shared by TCP connections and UDP flows).
     pub fn with_max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
         self
     }
 
-    /// Override the TCP keepalive posture applied to every accepted socket
-    /// (default [`TcpKeepaliveConfig::default`]). `enabled: false` performs
-    /// no keepalive `setsockopt` at all.
     pub fn with_tcp_keepalive(mut self, cfg: TcpKeepaliveConfig) -> Self {
         self.tcp_keepalive = cfg;
         self
     }
 
-    /// Install the named listener's `proxy:`/`rule:` route override —
-    /// stamped onto every flow's `Metadata` before routing.
     pub fn with_route_override(mut self, ov: Option<meow_common::InboundRouteOverride>) -> Self {
         self.route_override = ov;
         self
@@ -284,20 +223,12 @@ impl ShadowsocksListener {
         self
     }
 
-    /// `listeners[].routing-mark` for the UDP relay socket — the only
-    /// socket this listener binds itself (the caller marks the TCP
-    /// listen socket). Linux only; `None` writes no sockopt.
     pub fn with_routing_mark(mut self, mark: Option<u32>) -> Self {
         self.routing_mark = mark;
         self
     }
 
-    /// Bind the UDP relay socket on the resolved `bound` port — the fallible
-    /// half of startup split from [`Self::run_on`] (issue #641): a spawning
-    /// caller can bind eagerly so a UDP failure (`EADDRINUSE`, sandbox deny)
-    /// surfaces before the task is detached, instead of dropping the
-    /// already-bound TCP socket when the task exits. Returns `None` when
-    /// `udp: false` or obfs is set (simple-obfs is TCP-only, with a warn).
+    /// Split from [`Self::run_on`] so UDP bind failures surface before spawning; returns `None` when UDP is off or obfs is set.
     pub async fn bind_udp(
         &self,
         bound: SocketAddr,
@@ -349,10 +280,6 @@ impl ShadowsocksListener {
         Ok(Some(udp_sock))
     }
 
-    /// Serve on an already-bound TCP socket — binds the UDP relay socket
-    /// internally via [`Self::bind_udp`]. Callers that spawn this in a
-    /// detached task should instead bind eagerly and use
-    /// [`Self::run_on_udp`] so a UDP failure surfaces at spawn time.
     pub async fn run_on(
         &self,
         listener: TcpListener,
@@ -362,10 +289,7 @@ impl ShadowsocksListener {
         self.run_on_udp(listener, udp_sock).await
     }
 
-    /// Serve on an already-bound TCP socket with the UDP relay socket from
-    /// [`Self::bind_udp`]. `bind_udp` must have been given this socket's
-    /// `local_addr()` — binding UDP on a different port than the TCP
-    /// listener accepts on would split the listener across ports.
+    /// `udp_sock` must come from [`Self::bind_udp`] on `listener.local_addr()`.
     pub async fn run_on_udp(
         &self,
         listener: TcpListener,
@@ -384,16 +308,12 @@ impl ShadowsocksListener {
         let ss_listener =
             SsTcpListener::from_listener(listener, shadowsocks::net::AcceptOpts::default())?;
 
-        // Guard the background UDP relay task with `AbortOnDrop` so stopping
-        // or dropping the listener future tears down the UDP relay too.
         let _udp_relay_guard = udp_sock.map(|udp_sock| {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
             let in_port = bound.port();
             let max_flows = self.max_connections;
-            // SIP022 §3.2.2 requires the *server* to mint its own random
-            // session ID per relay session, so the relay draws from the
-            // cipher context's CSPRNG instead of a plain counter.
+            // SIP022 §3.2.2: server must mint a random CSPRNG session ID per relay session.
             let session_ids = ServerSessionIds::new(Arc::clone(&self.ctx), self.method);
             let route_override = self.route_override.clone();
             crate::udp_guard::AbortOnDrop(
@@ -416,12 +336,7 @@ impl ShadowsocksListener {
         let sem: Option<Arc<Semaphore>> =
             (self.max_connections > 0).then(|| Arc::new(Semaphore::new(self.max_connections)));
 
-        // simple-obfs wraps the *raw* TCP stream before SS decryption (it is
-        // the outer layer). `ProxyListener::accept_map` lets us hand the
-        // accepted TcpStream to a closure that applies the obfs codec first.
-        // The obfs mode is fixed per listener, so the accept loop is
-        // monomorphised per concrete stream type (no dyn dispatch on the relay
-        // hot path). UDP is TCP-only for obfs and was warned about above.
+        // simple-obfs wraps the raw TcpStream outside SS; accept_loop is monomorphised per stream type.
         let in_port = bound.port();
         match self.obfs {
             None => {
@@ -578,15 +493,12 @@ impl ShadowsocksListener {
     }
 }
 
-/// An accepted SS connection, still pre-handshake.
 enum AcceptedStream<S> {
     Upstream(ProxyServerStream<S>),
     FastV1(SsFastServerStream<S>),
 }
 
-/// Access the underlying raw `TcpStream` so a failed SS or simple-obfs
-/// handshake can drain peer bytes until EOF or the remaining handshake
-/// deadline, closing the classic byte-boundary active-probing oracle.
+/// Exposes raw `TcpStream` to drain failed handshakes and prevent active-probing byte-boundary oracles.
 trait RawDrainStream {
     fn raw_tcp_mut(&mut self) -> &mut TcpStream;
 }
@@ -609,8 +521,6 @@ impl RawDrainStream for TlsObfsServer<TcpStream> {
     }
 }
 
-/// `handshake()` shared by the upstream and fast server streams — both
-/// return the decrypted target `Address` once, before data I/O is legal.
 trait SsHandshake {
     fn handshake(
         &mut self,
@@ -647,9 +557,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + RawDrainStream> SsHandshake
     }
 }
 
-/// Discard unread bytes from a failed handshake connection until peer EOF or
-/// `deadline`, matching the lifetime of a silent peer so an active prober
-/// cannot distinguish `< salt+18` bytes from an AEAD tag mismatch.
+/// Drain peer bytes until EOF or deadline to match silent-peer lifetime against active probers.
 async fn drain_failed_handshake(raw: &mut TcpStream, deadline: tokio::time::Instant) {
     let mut discard = [0u8; 1024];
     let _ = tokio::time::timeout_at(deadline, async {
@@ -663,9 +571,6 @@ async fn drain_failed_handshake(raw: &mut TcpStream, deadline: tokio::time::Inst
     .await;
 }
 
-/// Run the SS handshake (decrypt + read target address) and build the
-/// tunnel `Metadata`, returning `None` on handshake failure/timeout or
-/// invalid target host.
 async fn handshake_and_build_metadata<S>(
     ss: &mut S,
     peer: SocketAddr,
@@ -677,7 +582,6 @@ where
     S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
-    // Bound the wait so a silent peer can't hold a concurrency slot forever.
     let target = match tokio::time::timeout_at(deadline, ss.handshake()).await {
         Ok(Ok(addr)) => addr,
         Ok(Err(e)) => {
@@ -693,8 +597,7 @@ where
         }
     };
 
-    // No reply channel exists before the relay, so a target name that is
-    // not a hostname just closes the connection, undialed (issue #734).
+    // Reject non-hostname targets undialed to prevent authority-confusion routing.
     if let Address::DomainNameAddress(d, _) = &target {
         if !meow_common::is_valid_host(d) {
             debug!("ss listener from {peer}: target {d:?} is not a hostname");
@@ -707,7 +610,6 @@ where
     Some(metadata)
 }
 
-/// Map an SS target `Address` + peer into a `Metadata` for the tunnel.
 fn build_metadata(
     peer: SocketAddr,
     target: &Address,
@@ -716,9 +618,6 @@ fn build_metadata(
     route_override: Option<&meow_common::InboundRouteOverride>,
 ) -> Metadata {
     let (host, dst_ip, dst_port) = match target {
-        // Lowercase only when needed — `SmolStr::from` on an
-        // already-lowercase name is inline (≤22 B) with no String
-        // round-trip.
         Address::DomainNameAddress(d, port) => (
             if d.bytes().any(|b| b.is_ascii_uppercase()) {
                 SmolStr::from(d.to_lowercase())
@@ -742,33 +641,11 @@ fn build_metadata(
         in_port,
         ..Default::default()
     };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // route scan (upstream Additions order).
     if let Some(ov) = route_override {
         ov.apply(&mut metadata);
     }
     metadata
 }
-
-// ──────────────────────────────── UDP relay ────────────────────────────────
-//
-// The SS UDP relay shares one `ProxySocket` (the decrypted inbound socket)
-// across all SS clients. Each decrypted datagram carries a `(peer, target)`
-// pair: `peer` is the SS client's source address, `target` is the SOCKS
-// destination encoded in the SS header. We maintain a flat
-// `HashMap<(peer, FlowKey), UdpFlow>` so datagrams from different clients (or to
-// different destinations from the same client) get distinct outbound conns —
-// mirroring the SOCKS5-UDP per-destination NAT, but keyed by both endpoints
-// since the socket is shared.
-//
-// Each flow is a bounded FIFO queue plus a task that performs resolve →
-// route → `dial_udp` → ordered writes and owns the reply pump — the recv
-// loop never awaits any of that (issue #625; the same restructure #619
-// gave the SOCKS5-UDP listener for issue #515).
-//
-// Idle eviction reuses `meow_tunnel::udp::DEFAULT_UDP_IDLE`; a flow on which
-// neither direction has touched `last_activity_ms` within the idle window is
-// dropped, aborting its task and freeing the outbound conn.
 
 use bytes::Bytes;
 use meow_common::atomic::{checked_increment, AtomicU, Uint};
@@ -794,12 +671,9 @@ use crate::udp_guard::{
 
 const UDP_NAT_SWEEP: Duration = Duration::from_secs(30);
 
-/// Per-flow queued byte cap so one slow-resolving or black-holed client
-/// cannot monopolize the shared listener-wide queue budget and starve all
-/// other clients on the same UDP socket.
+/// Per-flow byte cap so one stalled flow cannot starve the shared listener queue budget.
 const FLOW_QUEUE_BYTES: usize = 512 * 1024;
 
-/// Listener-wide queued byte budget scaled above a single flow's cap.
 fn listener_queue_budget(max_flows: usize) -> usize {
     let scaled = if max_flows == 0 {
         16 * 1024 * 1024
@@ -811,24 +685,10 @@ fn listener_queue_budget(max_flows: usize) -> usize {
     scaled.max(CONN_QUEUE_BYTES)
 }
 
-/// SIP022 §3.2.4: "Each relay session MUST be remembered for at least 60
-/// seconds." The floor is measured from the last datagram that carried the
-/// session's client ID — not from flow liveness — so a flow dying early
-/// (dead upstream conn) cannot take the replay window down inside the
-/// crate's 30-second header-timestamp tolerance: a captured-but-still-valid
-/// replay must keep hitting the old window instead of minting a fresh
-/// session that would re-forward it upstream.
+/// SIP022 §3.2.4: retain session replay window >=60s from last packet, independent of flow liveness.
 const SESSION_MIN_RETAIN: Duration = Duration::from_secs(60);
 
-/// Mints server-side UDP session IDs for the AEAD-2022 relay.
-///
-/// SIP022 §3.2.2: the server session ID "MUST be randomly generated" and must
-/// differ from the client's. The ID travels in cleartext in every reply, so it
-/// is a session discriminator rather than a secret — but strict clients key
-/// their reply-decryption state off it, and `0` is exactly the sentinel
-/// sing-box uses for "no reply session seen yet" (it then dereferences a nil
-/// cipher and panics). So: draw from the cipher context's CSPRNG (already a
-/// dependency), whose fill is already guaranteed non-zero.
+/// Mints non-zero random SIP022 server session IDs (0 triggers nil-cipher panics in strict clients).
 struct ServerSessionIds {
     ctx: SharedContext,
     method: CipherKind,
@@ -839,101 +699,48 @@ impl ServerSessionIds {
         Self { ctx, method }
     }
 
-    /// Random, non-zero server session ID for one relay session.
     fn next(&self) -> u64 {
         let mut buf = [0u8; 8];
-        // `unique: false` — this is not a cipher nonce, so it needs no replay
-        // bookkeeping, only unpredictability and non-zero-ness. The fill is
-        // `random_iv_or_salt`, which loops until the buffer is non-zero.
+        // `unique: false`: session IDs need CSPRNG non-zero bytes without nonce replay tracking.
         self.ctx.generate_nonce(self.method, &mut buf, false);
         u64::from_be_bytes(buf)
     }
 }
 
-/// The server side of one AEAD-2022 relay session (SIP022 §3.2.2/§3.2.4).
-///
-/// Sessions are scoped to a client session ID — *not* to a `(peer, target)`
-/// flow — so a client multiplexing several targets over one session sees a
-/// single server session ID and a single, session-wide reply packet-ID
-/// counter. `Arc`-shared between the relay loop (which owns it in
-/// [`UdpRelayState::sessions`]) and every reply task sending under it.
+/// Shared SIP022 server session state scoped to a client session ID across flows.
 struct ServerSession {
-    /// Our randomly generated session ID, echoed in every reply header.
     server_session_id: u64,
-    /// Reply packet-ID allocator for the whole session. Strict clients keep
-    /// a replay window per server session, so IDs must stay unique across
-    /// all of the session's flows — hence shared state rather than a
-    /// per-task counter.
+    /// Session-wide reply packet-ID counter (strict clients enforce replay windows per server session).
     next_packet_id: AtomicU,
-    /// Latest validated peer source address for this client session
-    /// (SIP022 §3.2.4 roaming: replies follow NAT rebinds / IP changes).
+    /// Latest replay-validated peer address for SIP022 §3.2.4 roaming.
     latest_peer: parking_lot::RwLock<SocketAddr>,
 }
 
-/// Flow owner key: SIP022 §3.2.4 routes AEAD-2022 UDP by client session ID
-/// (surviving peer NAT rebinds / roaming), while legacy ciphers without
-/// session IDs key by peer `SocketAddr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FlowOwner {
     Peer(SocketAddr),
     Session(u64),
 }
 
-/// The relay loop's view of a client session: the shared [`ServerSession`]
-/// plus the sliding-window filter over this session's client→server packet
-/// IDs (§3.2.4 mandates replay rejection per session).
 struct ClientSession {
     server: Arc<ServerSession>,
     window: ReplayWindow,
-    /// Stamp of the last datagram that carried this client session ID, in
-    /// the same `Uint`-domain `monotonic_ms` units the flow activity stamps
-    /// use. Drives the [`SESSION_MIN_RETAIN`] floor independently of flow
-    /// references.
     last_seen_ms: Uint,
 }
 
-/// Mutable state owned by [`run_udp_relay`]'s loop: the `(FlowOwner, FlowKey)`
-/// flow table plus the AEAD-2022 client-session table.
 #[derive(Default)]
 struct UdpRelayState {
     flows: HashMap<(FlowOwner, FlowKey), UdpFlow>,
-    /// Relay sessions keyed by client session ID — the spec's session
-    /// discriminator (§3.2.4: "Servers MUST route packets based on client
-    /// session ID, not packet source address"). Non-2022 ciphers carry no
-    /// session ID and never touch this map.
-    ///
-    /// The bare-ID key matches ssserver's `NatKey::SessionId`: this listener
-    /// terminates a single PSK (no EIH multi-user), so two datagrams sharing
-    /// a client session ID are indistinguishable from one client re-using
-    /// the ID — there is no second identity a malicious "other user" could
-    /// collide against.
-    ///
-    /// Bounded by the same `max_flows` value as the flow table: an uncapped
-    /// session map is the only unbounded state this relay adds — any key
-    /// holder could otherwise pin ~400 B per forged client session ID
-    /// between sweeps.
+    /// SIP022 sessions keyed by client session ID (single-PSK listener; capped by `max_flows`).
     sessions: HashMap<u64, ClientSession>,
-    /// Shared byte meter bounding total queued ingress payload across all
-    /// flows on this relay socket.
     queued_bytes: Arc<AtomicUsize>,
 }
 
-/// Build the server→client control template for a new flow (SIP022 §3.2.3):
-/// echo the client's session ID — `cloned()` also carries the EIH `user`
-/// key through, which `send_to_with_ctrl` uses to select the reply
-/// encryption key — and stamp our server session ID. The reply task
-/// allocates packet IDs per send from the session's shared counter.
-///
-/// Ciphers outside the AEAD-2022 category carry no client control (`server`
-/// is then `None`) and ignore the control when encrypting, so the all-zero
-/// default is harmless for them.
 fn build_reply_control(
     client: Option<&UdpSocketControlData>,
     server: Option<&ServerSession>,
 ) -> UdpSocketControlData {
-    // A client control without a session would stamp server_session_id = 0
-    // — exactly the value that panics sing-box's clientPacketConn. The
-    // caller guarantees the session entry exists for any AEAD-2022 datagram.
+    // Caller guarantees `server` is Some for AEAD-2022; server_session_id == 0 panics strict clients.
     debug_assert!(client.is_none() || server.is_some());
     let mut control = client.cloned().unwrap_or_default();
     control.server_session_id = server.map_or(0, |s| s.server_session_id);
@@ -941,61 +748,33 @@ fn build_reply_control(
     control
 }
 
-/// Per-destination flow key — the *unresolved* destination, because
-/// resolution itself moved off the recv loop (issue #625). Literal-IP
-/// targets key by socket address (no allocation on the per-datagram path);
-/// domain-form targets key by the already-lowercased `SmolStr` host. Two
-/// names resolving to one address now get separate flows — same routing
-/// semantics, slightly finer dedup granularity (the same trade-off
-/// socks5_udp took in #619).
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum FlowKey {
     Addr(SocketAddr),
     Host(SmolStr, u16),
     /// Fake-IP pool hit: restores `IpAddr` as the reply source address.
     FakeIpHost(SmolStr, u16, IpAddr),
-    /// Reverse-cache hit inside fake-IP range without pool ownership: isolates
-    /// `claimed` for `type: dns` leaves without rewriting replies to a fake IP.
+    /// Reverse-cache hit in fake-IP range without pool ownership: preserves `claimed` without fake-IP rewrite.
     CacheHitHost(SmolStr, u16, IpAddr),
 }
 
-/// Per-flow client→upstream queue bound. Datagrams arriving while the flow
-/// task is still establishing (resolve + route + `dial_udp`) queue here;
-/// overflow is dropped (UDP semantics — the client retries), mirroring
-/// socks5_udp's `SESSION_QUEUE`.
 const UDP_FLOW_QUEUE: usize = 64;
 
-/// Holds both the per-flow and listener-wide byte charges for one queued
-/// datagram; releasing either drops both atomically.
 struct FlowQueuedPacket {
     packet: QueuedPacket,
     _flow_charge: MeterCharge,
 }
 
-/// One `(owner, target)` outbound flow: a bounded FIFO queue feeding a task
-/// that performs resolve → route → `dial_udp` → ordered upstream writes and
-/// owns the reply pump. The recv loop only queues onto `tx` — it never
-/// awaits a dial or a write, so one slow destination can no longer
-/// head-of-line block every SS client on the shared socket (issue #625).
 struct UdpFlow {
     tx: mpsc::Sender<FlowQueuedPacket>,
     queued_bytes: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU>,
-    /// Set when the flow task exits for any reason (dial failure, upstream
-    /// write/read error, eviction) — the next datagram re-dials instead of
-    /// queueing into a dead channel (issue #514, same class as the
-    /// SOCKS5-UDP fix).
+    /// Set on task exit so the next datagram evicts and re-dials.
     dead: Arc<std::sync::atomic::AtomicBool>,
-    /// Filled by the flow task once `dial_udp` returns — lets tests observe
-    /// the established conn (previously reachable as `flow.conn`).
     #[cfg(test)]
     established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
-    /// The client session ID this flow echoes in replies (`0` for ciphers
-    /// outside AEAD-2022). A datagram carrying a *different* ID on the same
-    /// `(peer, target)` key is a new relay session per SIP022 §3.2.4 — the
-    /// flow must be torn down and re-dialed, not reused with a stale echo.
+    /// Echoed in replies (`0` outside AEAD-2022); rotation forces a new flow.
     client_session_id: u64,
-    /// Flow task (establish → writer loop + reply pump); aborted on evict.
     task: AbortHandle,
 }
 
@@ -1005,12 +784,6 @@ impl Drop for UdpFlow {
     }
 }
 
-/// The sweeper's session predicate: retain while a flow can still answer
-/// under the session (`strong_count` > 1 — the map holds one `Arc`, each
-/// live reply task another) OR while the session is inside the
-/// [`SESSION_MIN_RETAIN`] floor measured from `last_seen_ms`. Extracted for
-/// unit testing — the arithmetic is the same wrap-safe `Uint` subtraction
-/// the flow idle check uses.
 fn session_is_live(session: &ClientSession, now: Uint) -> bool {
     if Arc::strong_count(&session.server) > 1 {
         return true;
@@ -1023,45 +796,6 @@ fn session_is_live(session: &ClientSession, now: Uint) -> bool {
     elapsed < SESSION_MIN_RETAIN.as_millis() as u64
 }
 
-/// Run the SS UDP relay: decrypt inbound datagrams, route each through the
-/// tunnel (rule match → `dial_udp`), and relay replies back encrypted to the
-/// originating peer. Runs until the task is aborted (process lifetime) —
-/// socket-level recv errors retry with `ErrorBackoff` rather than terminate.
-///
-/// `max_flows` caps the concurrent `(peer, target)` flow table (`0` =
-/// uncapped), mirroring the TCP accept loop's `max_connections` — each flow
-/// holds a bounded 64-datagram queue, a 64 KiB reply buffer, two tasks
-/// (flow loop + reply pump), and an outbound socket, so an unbounded table
-/// is a memory/FD exhaustion vector on an internet-exposed listener. The same value bounds the AEAD-2022 session table: each entry
-/// is only ~400 B, but the map is otherwise the relay's only unbounded
-/// state — a key holder could grow it by one entry per forged client
-/// session ID between sweeps. Saturated new flows *and* unseen session IDs
-/// are dropped with a warn-once log (recovery logs at debug), exactly like
-/// the TCP saturation path; existing flows and sessions are never capped.
-///
-/// Generic over the inner socket type `S` so the concrete type returned by
-/// `ProxySocket::bind` (`ShadowUdpSocket`) flows in by inference — the relay
-/// logic is identical for any `DatagramSend + DatagramReceive` socket.
-///
-/// Replies go out through `send_to_with_ctrl` with a control built from the
-/// per-client-session [`ServerSession`]: `recv_from_with_ctrl` hands us the
-/// client's session ID, which selects (or creates) the session supplying the
-/// server session ID and reply packet-ID counter. The crate's 4-tuple
-/// `recv_from` / 3-arg `send_to` convenience forms silently substitute an
-/// all-zero control, which violates SIP022 §3.2.3 in two ways (the server
-/// session ID must be random, and the reply header must echo the client
-/// session ID) and makes strict clients — sing-box's `clientPacketConn` —
-/// drop or panic on every reply. Ciphers outside the 2022 category ignore
-/// the control field entirely, so they are unaffected either way.
-///
-/// `handle_ss_udp_datagram` runs synchronously on the loop — the AEAD-2022
-/// session bookkeeping, replay check, and flow-table check-then-insert all
-/// happen inline, so a retransmitted first datagram can never create a
-/// duplicate flow — then the payload is queued onto the flow's bounded
-/// channel. Resolution, routing, `dial_udp`, and the ordered upstream
-/// writes run inside the per-flow task, so one client's slow dial can no
-/// longer stall decrypt→dispatch for every SS client on the shared socket
-/// (issue #625; mirrors the SOCKS5-UDP restructure in #619).
 async fn run_udp_relay<S>(
     tunnel: Tunnel,
     sock: shadowsocks::ProxySocket<S>,
@@ -1076,24 +810,17 @@ async fn run_udp_relay<S>(
     let inner = tunnel.inner();
     let sock = Arc::new(sock);
     let mut state = UdpRelayState::default();
-    // The crate asks for ≥65536 bytes of intermediate storage — the full
-    // decrypted datagram plus the AEAD-2022 header it is parsed from.
+    // Crate requires >=65536 B buffer for decrypted datagram + AEAD-2022 header.
     let mut buf = vec![0u8; 65536];
     let mut sweeper = tokio::time::interval(UDP_NAT_SWEEP);
     sweeper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let idle_ms = DEFAULT_UDP_IDLE.as_millis() as u64;
     let mut warned_saturated = false;
-    // A persistent recv failure must not spin the select; the in-arm sleep
-    // stalls the sweeper arm at most ~1s while a persistently-erroring
-    // socket can do no useful work anyway. Per-packet errors (protocol
-    // decode failures, ICMP async delivery) skip the delay — each consumed
-    // a datagram, so the loop is still making progress.
+    // Sleep only on persistent socket I/O errors; per-packet decode/ICMP errors already consumed a datagram.
     let mut recv_backoff = meow_common::ErrorBackoff::new();
 
     loop {
-        // No `biased`: the recv arm is permanently ready under sustained
-        // inbound traffic, and a biased poll would starve the sweeper — the
-        // flow table would pin at `max_flows` with no idle eviction.
+        // No `biased`: sustained inbound UDP must not starve the idle sweeper.
         tokio::select! {
             r = sock.recv_from_with_ctrl(&mut buf) => {
                 let (n, peer, target, _recv_total, control) = match r {
@@ -1102,11 +829,6 @@ async fn run_udp_relay<S>(
                         v
                     }
                     Err(e) => {
-                        // `IoError` is the socket-level variant — warn! only
-                        // when the backoff actually slept (per-packet
-                        // async-ICMP errors ride the same variant, and each
-                        // protocol/decode failure already consumed a
-                        // datagram = progress): both stay at debug!.
                         let socket_failed = match &e {
                             ProxySocketError::IoError(io_err) => {
                                 recv_backoff.failed(io_err).await
@@ -1151,13 +873,9 @@ async fn run_udp_relay<S>(
             }
             _ = sweeper.tick() => {
                 state.flows.retain(|_, f| {
-                    // Dead reply task → the conn can never answer; evict so
-                    // the next datagram redials (issue #514).
                     if f.dead.load(std::sync::atomic::Ordering::Relaxed) {
                         return false;
                     }
-                    // Sample `last_activity_ms` BEFORE reading `monotonic_ms`
-                    // so a concurrent writer/reply update cannot underflow.
                     #[allow(
                         clippy::useless_conversion,
                         reason = "identity on 64-bit; u32→u64 widening on mips32"
@@ -1166,12 +884,6 @@ async fn run_udp_relay<S>(
                     elapsed < idle_ms
                 });
                 let now = monotonic_ms() as Uint;
-                // A session survives while a flow can still answer under it
-                // (`strong_count` > 1 — the last reply task's Arc) OR while
-                // it is inside the §3.2.4 60-second retention floor measured
-                // from `last_seen_ms`. A client resuming on a GC'd session
-                // ID simply gets a fresh server session — §3.2.4 requires
-                // clients to tolerate that.
                 state.sessions.retain(|_, s| session_is_live(s, now));
                 if warned_saturated
                     && state.flows.len() < max_flows
@@ -1185,27 +897,11 @@ async fn run_udp_relay<S>(
     }
 }
 
-/// Outcome of offering one datagram to the flow under a key.
 enum Deliver {
-    /// Queued, or deliberately dropped on a full queue (UDP semantics —
-    /// the client retries).
     Done,
-    /// No live flow under the key — plain absent, or evicted here
-    /// (dead / session-rotated / closed): the caller recreates one and
-    /// re-copies the datagram, a one-off cost only a recreate pays.
     Miss,
 }
 
-/// Offer `payload` to the live flow under `key`, evicting a dead or
-/// session-rotated one. Two reasons to evict and let the caller fall
-/// through to a fresh dial instead of reusing the entry:
-///   * a dead task means the conn can never answer (issue #514);
-///   * a changed client session ID on the same `(peer, target)` is a new
-///     relay session per SIP022 §3.2.4 — replies must echo the new ID,
-///     which only a freshly built flow can do.
-///
-/// Centralizes the hit-path so `handle_ss_udp_datagram` can run it for
-/// both the provisional and the post-pipeline key (issue #648).
 fn deliver_to_flow(
     flows: &mut HashMap<(FlowOwner, FlowKey), UdpFlow>,
     queued_bytes: &Arc<AtomicUsize>,
@@ -1234,10 +930,7 @@ fn deliver_to_flow(
         debug!("ss udp queued byte budget exhausted: dropping datagram");
         return Deliver::Done;
     };
-    // `try_send` alone discriminates all three outcomes — no
-    // capacity pre-check: a closed channel with a *full* queue
-    // would read capacity 0 and drop without evicting, widening
-    // the dead-flow race window (#625 review).
+    // Use try_send directly: a pre-check for capacity would misclassify a full+closed channel and skip eviction.
     match flow.tx.try_send(FlowQueuedPacket {
         packet: QueuedPacket {
             bytes: Bytes::copy_from_slice(payload),
@@ -1253,8 +946,6 @@ fn deliver_to_flow(
             debug!("ss udp flow queue full: dropping datagram");
             Deliver::Done
         }
-        // The task exited between the dead check and the send:
-        // evict so the caller recreates the flow with this datagram.
         Err(mpsc::error::TrySendError::Closed(_)) => {
             flows.remove(key);
             Deliver::Miss
@@ -1262,29 +953,6 @@ fn deliver_to_flow(
     }
 }
 
-/// Decrypt is already done by `ProxySocket`; here we run the AEAD-2022
-/// session bookkeeping + replay check, resolve the *flow* (not the target —
-/// that happens inside the flow task), and queue the payload onto the
-/// flow's bounded channel — creating the flow's task on first use. Runs
-/// synchronously on the shared recv loop and never awaits resolution,
-/// routing, `dial_udp`, or an upstream write (issue #625: a slow
-/// destination must not head-of-line block every SS client on the socket).
-/// Per-flow ordering is preserved because every payload for a destination
-/// travels the same FIFO queue.
-///
-/// `control` is the client's per-datagram control as decrypted by
-/// `recv_from_with_ctrl` (`None` for ciphers outside the AEAD-2022 category,
-/// which carry no session IDs). For AEAD-2022 the client session ID owns an
-/// entry in `state.sessions` — created on first sight — that supplies the
-/// server session ID + reply packet counter for every flow of the session
-/// and the replay window the datagram's packet ID is checked against.
-///
-/// Returns `Ok(true)` when the datagram was consumed — queued onto an
-/// existing or new flow, or dropped on a full queue (UDP semantics) —
-/// `Ok(false)` when it was dropped because the flow or session table is at
-/// `max_flows` (cap on *new* entries only — datagrams for existing flows
-/// and known session IDs always pass), and `Err` with a reason for
-/// per-datagram failures.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors socks5_udp::handle_client_datagram's parameter set plus the shared socket, the flow/session caps, and the AEAD-2022 reply-control inputs"
@@ -1306,19 +974,14 @@ fn handle_ss_udp_datagram<S>(
 where
     S: DatagramSend + DatagramReceive + Send + Sync + 'static,
 {
-    // SIP022 §3.2.4: the client session ID — not the source address — is the
-    // session discriminator, and every received packet's ID must pass the
-    // session's replay window *before* anything is forwarded upstream. The
-    // window consumes the ID even when the datagram is dropped later (rules,
-    // saturation, dial failure): a received-and-validated ID is spent.
+    // SIP022 §3.2.4: route by client session ID and consume replay window before any drop/forward.
     let client_session_id = control.map_or(0, |c| c.client_session_id);
     let owner = match control {
         Some(c) => FlowOwner::Session(c.client_session_id),
         None => FlowOwner::Peer(peer),
     };
     if let Some(c) = control {
-        // Reject invalid sentinel packet_id == u64::MAX before allocating or
-        // retaining a session entry (ReplayWindow always rejects u64::MAX).
+        // Reject sentinel u64::MAX before allocating or retaining a session slot.
         if c.packet_id == u64::MAX {
             return Err(format!(
                 "replayed/out-of-window packet_id {} for session {:#x}",
@@ -1326,9 +989,6 @@ where
             ));
         }
         let now = monotonic_ms() as Uint;
-        // The session table shares the listener's `max_flows` budget. At
-        // capacity, reclaim expired sessions first (matching flow admission),
-        // then drop unseen session IDs; known sessions always pass.
         if max_flows > 0
             && state.sessions.len() >= max_flows
             && !state.sessions.contains_key(&c.client_session_id)
@@ -1338,9 +998,7 @@ where
                 return Ok(false);
             }
         }
-        // ssserver refreshes the session's TTL on every datagram carrying
-        // the ID — including ones the window will reject — so retention
-        // tracks traffic, not flow references.
+        // Refresh TTL on every packet carrying this session ID (ssserver parity), even if replay check fails.
         let session = state
             .sessions
             .entry(c.client_session_id)
@@ -1360,16 +1018,14 @@ where
                 c.packet_id, c.client_session_id
             ));
         }
-        // SIP022 §3.2.4 roaming: only update the session's reply address after
-        // replay validation succeeds, so a replayed packet cannot hijack replies.
+        // SIP022 §3.2.4: update roaming peer only after replay validation so replays cannot hijack replies.
         let mut latest = session.server.latest_peer.write();
         if *latest != peer {
             *latest = peer;
         }
     }
 
-    // A target name the rules would match differently from how an outbound
-    // peer parses it is dropped before it can spawn a flow (issue #734).
+    // Drop non-hostname targets before spawning a flow to prevent authority-confusion routing.
     if let Address::DomainNameAddress(d, _) = target {
         if !meow_common::is_valid_host(d) {
             return Err(format!("target {d:?} is not a hostname"));
@@ -1377,10 +1033,6 @@ where
     }
 
     let (host, dst_ip, dst_port) = match target {
-        // Lowercase only when needed — `SmolStr::from` on an
-        // already-lowercase name is inline (≤22 B) with no String
-        // round-trip; longer names still heap-allocate once (the flow key
-        // then clones by refcount).
         Address::DomainNameAddress(d, port) => (
             if d.bytes().any(|b| b.is_ascii_uppercase()) {
                 SmolStr::from(d.to_lowercase())
@@ -1393,28 +1045,12 @@ where
         Address::SocketAddress(sa) => (SmolStr::default(), Some(sa.ip()), sa.port()),
     };
 
-    // The destination the client claimed, captured before
-    // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
-    // flow committed to a `type: dns` leaf echoes this address as the
-    // reply source, never a resolved replacement (issue #974).
+    // Capture claimed destination before fake-IP rewrite so `type: dns` leaves echo it as reply source.
     let claimed = dst_ip
         .or_else(|| metadata_ip_literal(&host))
         .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
 
-    // Provisional flow key — identical to the post-pipeline key for
-    // every input that survives `pre_handle_metadata` unchanged: a
-    // socket-address target canonicalizes, a domain-typed IP literal
-    // folds in (`metadata_ip_literal`, the same fold the pipeline runs),
-    // else the already-lowercased host keys directly. A fake-IP input
-    // necessarily misses: stored keys are built post-rewrite, where
-    // `dst_ip` is cleared to `None` — `Addr(fake-ip)` can never exist in
-    // the table. Only a miss pays the probe (issue #648).
-    //
-    // The equivalence holds within one resolver generation: a live
-    // `Addr(ip)` flow whose `ip` only enters the fake-IP range after a
-    // config reload that swaps the pool keeps delivering (it was
-    // legitimately established) — the shape tproxy's dispatch has
-    // always had.
+    // Provisional key matches non-fake-IP targets; fake-IP targets miss and retry after rewrite.
     let global_budget = listener_queue_budget(max_flows);
     let provisional = (
         owner,
@@ -1450,16 +1086,11 @@ where
         in_port,
         ..Default::default()
     };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // fake-IP guard and the route scan (upstream Additions order).
+    // Apply listener route override before fake-IP guard and route scan.
     if let Some(ov) = route_override {
         ov.apply(&mut metadata);
     }
 
-    // Drop an unmapped fake-IP destination before it spawns a flow — a
-    // stale-datagram flood would otherwise churn a spawn+evict per packet
-    // (issue #618, same guard as socks5_udp). Provenance distinguishes real
-    // FakeIP pool allocations from reverse-cache hits (issue #1074).
     let outcome = inner.pre_handle_metadata_with_provenance(&mut metadata);
     if matches!(outcome, meow_tunnel::PreHandleOutcome::Drop) {
         return Err("unmapped fake-ip destination".into());
@@ -1492,10 +1123,6 @@ where
         },
     );
 
-    // The post-pipeline key differs from the provisional one only when
-    // the probe rewrote a fake-IP destination — try the rewritten key
-    // once more before paying for a flow (a stale datagram to a still-
-    // allocated mapping rejoins the existing FakeIpHost flow).
     if key != provisional {
         match deliver_to_flow(
             &mut state.flows,
@@ -1510,13 +1137,8 @@ where
         }
     }
 
-    // Flow-table cap: a new flow costs a queue, a task, a 64 KiB reply
-    // buffer, and an outbound socket; without a cap any password holder
-    // could exhaust memory/FDs between idle sweeps. `0` disables the cap.
     if max_flows > 0 && state.flows.len() >= max_flows {
-        // Admission-time reclaim (socks5_udp's evict_for_admission): a
-        // flood of distinct fast-failing destinations could otherwise pin
-        // the table at cap for up to a sweep interval.
+        // Reclaim dead flows on admission so fast-failing floods cannot pin the table until sweep.
         state
             .flows
             .retain(|_, f| !f.dead.load(std::sync::atomic::Ordering::Relaxed));
@@ -1525,11 +1147,6 @@ where
         }
     }
 
-    // The session created (or found) above supplies the server session ID
-    // and the reply packet-ID allocator; `build_reply_control` echoes this
-    // datagram's client session ID and carries its EIH user key through.
-    // Both are computed here — the session table lives on the loop — and
-    // moved into the task.
     let server_session = control.and_then(|c| {
         state
             .sessions
@@ -1599,13 +1216,6 @@ where
     Ok(true)
 }
 
-/// One flow's outbound task: resolve → route → `dial_udp`, then write
-/// queued client datagrams in order while a reply pump ships
-/// server→client datagrams back. Exiting for any reason marks `dead` so
-/// the next datagram on the key re-establishes (issue #514); the reply
-/// pump's death also ends the session — a conn that cannot deliver replies
-/// must be re-dialed — and an abort drops the `AbortOnDrop` guard that
-/// kills the pump.
 #[allow(
     clippy::too_many_arguments,
     reason = "moved state: the reply-control template, server session, and observability handles are all computed on the loop where the session table lives"
@@ -1627,8 +1237,6 @@ async fn run_ss_udp_flow<S>(
 ) where
     S: DatagramSend + DatagramReceive + Send + Sync + 'static,
 {
-    // Whatever happens below, mark the flow dead on exit so the recv loop
-    // evicts it instead of queueing into a closed channel.
     struct DeadOnExit(Arc<std::sync::atomic::AtomicBool>);
     impl Drop for DeadOnExit {
         fn drop(&mut self) {
@@ -1637,31 +1245,22 @@ async fn run_ss_udp_flow<S>(
     }
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
 
-    // Re-run the fake-IP gate — idempotent, and it catches a fake-IP pool
-    // state change in the loop→task gap (socks5_udp parity, #625 review).
+    // Re-check fake-IP gate to catch pool state changes between enqueue and task start.
     if matches!(
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         return;
     }
-    // UDP keeps the eager pre_resolve (no lazy enrichment): transports
-    // dial `dst_ip` regardless of what the rules demand.
+    // Eager pre_resolve for UDP since transports dial dst_ip directly.
     inner.pre_resolve(&mut metadata).await;
     let probed = inner.resolve_udp_dst(&mut metadata).await;
 
-    // Taken before the dial so a flush landing mid-dial still ends the flow
-    // (issue #695): its socket may predate the new outbound binding.
+    // Subscribe to flush before dialing so a mid-dial flush still tears down this socket.
     let mut flush = inner.udp_flush_watch();
-    // Client UDP follows the configured routing policy, including port 53.
-    // `route` pins this generation's dialer registry across `dial_udp`
-    // (issue #533 review) — block-scoped so a long-lived flow doesn't
-    // retain a stale route table (or adapter/rule Arcs) for its whole
-    // idle window.
+    // Block-scoped so `_route` does not pin stale route/adapter Arcs across the flow's idle lifetime.
     let (conn, dst_addr): (Arc<dyn ProxyPacketConn>, SocketAddr) = {
-        // A `resolve_udp_dst` probe already produced the committed
-        // decision — use it so the direct-nameserver verdict and the
-        // route agree (issue #974).
+        // Reuse `probed` so direct-nameserver verdicts and routing agree.
         let resolved = match probed {
             Some(target) => Some(target),
             None => inner.resolve_proxy_flow(&mut metadata).await,
@@ -1679,11 +1278,7 @@ async fn run_ss_udp_flow<S>(
             );
             return;
         };
-        // A `type: dns` leaf never contacts the destination — its conn
-        // only echoes this addr back as the reply source, so mandatory
-        // pre-resolution must not gate it and the CLAIMED destination is
-        // what gets stamped (issue #974 review). Transports keep
-        // requiring `dst_ip` — they actually dial it.
+        // `type: dns` leaves only echo the claimed address and do not require resolved `dst_ip`.
         let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
             metadata.dns_udp_dst(claimed)
         } else {
@@ -1717,15 +1312,7 @@ async fn run_ss_udp_flow<S>(
         }
     };
 
-    // Close the conn on any exit path (normal return or task abort).
     let _conn_guard = ConnGuard(Arc::clone(&conn));
-    // Reply pump: server→client. Same logic as the pre-#625 per-flow reply
-    // task — wraps each datagram in the SS UDP reply header (echoing the
-    // client session ID + allocating a session-wide reply packet ID) and
-    // sends it back to the originating peer. The `select!` below treats its
-    // exit as flow death (a conn that cannot deliver replies must be
-    // re-dialed, issue #514); `AbortOnDrop` kills it if the flow task is
-    // aborted first.
     let mut reply_task = tokio::spawn({
         let sock = Arc::clone(&sock);
         let conn = Arc::clone(&conn);
@@ -1733,19 +1320,10 @@ async fn run_ss_udp_flow<S>(
         let mut control = reply_control;
         async move {
             let mut rbuf = vec![0u8; 65536];
-            // Warn-once: an exhausted counter (32-bit targets, after 2^32
-            // replies) makes every later reply hit this branch.
             let mut exhaustion_warned = false;
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
                 if let Some(s) = &server_session {
-                    // The reply packet-ID space belongs to the *session*, not
-                    // this flow — a client multiplexing targets still sees a
-                    // strictly increasing stream (SIP022 §3.2.3). The counter
-                    // is pre-incremented, matching ssserver: IDs start at 1.
-                    // On exhaustion the reply is skipped — reusing IDs would
-                    // only get them dropped by the client's replay window —
-                    // and the stalled session lets the client re-key, the
-                    // recovery ssserver relies on.
+                    // Pre-increment session-wide reply packet_id (starts at 1, ssserver parity); skip reply on exhaustion.
                     match checked_increment(&s.next_packet_id) {
                         Some(id) => control.packet_id = id,
                         None => {
@@ -1760,11 +1338,7 @@ async fn run_ss_udp_flow<S>(
                         }
                     }
                 }
-                // Restore the client's Fake-IP when the responder matches our
-                // resolved target (or is unspecified from a domain-delegating
-                // outbound), matching `socks5_udp.rs`. For ordinary domain
-                // flows with an unspecified responder, echo the domain name
-                // rather than `0.0.0.0`.
+                // Restore Fake-IP or domain host when responder matches target or is unspecified.
                 let src_ip = src.ip().to_canonical();
                 let dst_ip_canon = dst_addr.ip().to_canonical();
                 let reply_addr = match (fake_ip, &reply_host) {
@@ -1776,7 +1350,6 @@ async fn run_ss_udp_flow<S>(
                     }
                     _ => Address::SocketAddress(src),
                 };
-                // SIP022 §3.2.4 roaming: send to the session's latest peer.
                 let reply_peer = match &server_session {
                     Some(s) => *s.latest_peer.read(),
                     None => peer,
@@ -1803,21 +1376,13 @@ async fn run_ss_udp_flow<S>(
     });
     let _reply_guard = AbortOnDrop(reply_task.abort_handle());
 
-    // Expose the established conn for tests (previously `flow.conn`) —
-    // set once the reply pump is up so an observer also implies "replies
-    // are being pumped".
     #[cfg(test)]
     let _ = established.set(Arc::clone(&conn));
 
-    // Select on the whole writer future so a pending write_packet is
-    // cancelled when flush or reply-pump failure fires. Any payloads still
-    // queued in `rx` are discarded with the flow; SS UDP callers retry on
-    // the next datagram. Pattern mirrors the socks5_udp writer (PR #893).
     let writer = async {
         loop {
             match rx.recv().await {
                 None => {
-                    // All senders dropped — flow evicted from the NAT table.
                     debug!("ss udp flow to {dst_addr}: sender queue closed; flow evicted");
                     break;
                 }
@@ -1826,11 +1391,7 @@ async fn run_ss_udp_flow<S>(
                         touch_activity(&last_activity_ms);
                     }
                     Ok(n) => {
-                        // Short writes are not expected from any current
-                        // ProxyPacketConn implementation (datagram
-                        // semantics: the frame is either accepted whole or
-                        // rejected), but the trait contract allows it.
-                        // Retire the flow; the next datagram re-dials.
+                        // Retire flow on short datagram write so the next packet re-dials.
                         debug!(
                             "ss udp flow to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
                             queued.packet.bytes.len()
@@ -1845,9 +1406,7 @@ async fn run_ss_udp_flow<S>(
             }
         }
     };
-    // No `biased;`: flush and reply_task failures are equally urgent and
-    // neither should starve the other. The writer arm completes naturally
-    // once the queue drains or a write error/short-write retires it.
+    // No `biased;`: flush and reply_task exit must not starve each other.
     tokio::select! {
         () = conn.controller_closed() => {}
         () = flush.flushed() => {
@@ -1862,8 +1421,6 @@ async fn run_ss_udp_flow<S>(
         }
         () = writer => {}
     }
-    // `_reply_guard` aborts the reply pump and `_conn_guard` closes `conn`
-    // on both normal exit and task cancellation.
     drop(_reply_guard);
 }
 
@@ -1871,11 +1428,7 @@ async fn run_ss_udp_flow<S>(
 mod tests {
     use super::*;
 
-    /// Like [`crate::test_rule_tunnel`] but routing everything to DIRECT:
-    /// the outbound conn is a real UDP socket whose `read_packet` simply
-    /// blocks (nothing replies to the synthetic targets), so the flow's
-    /// `dead` flag stays false and session-rotation tests exercise the
-    /// session-ID branch rather than the dead-conn one.
+    /// Routes everything to DIRECT so `read_packet` blocks and `dead` stays false during session tests.
     fn direct_rule_tunnel() -> Tunnel {
         let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
             vec![],
@@ -1894,16 +1447,12 @@ mod tests {
         tunnel
     }
 
-    /// Shared harness: a bound server-side `ProxySocket` + its session-ID
-    /// minter for the given cipher.
     async fn server_sock_and_ids(
         method: &str,
     ) -> (
         Arc<shadowsocks::ProxySocket<shadowsocks::net::UdpSocket>>,
         ServerSessionIds,
     ) {
-        // AEAD-2022 keys must be base64 iPSKs; older ciphers take any
-        // password string.
         let key = if method.starts_with("2022-") {
             "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
         } else {
@@ -1933,8 +1482,6 @@ mod tests {
         c
     }
 
-    /// Wait for the flow task to dial and publish its conn (previously the
-    /// synchronous `flow.conn` — the dial moved off the recv loop, #625).
     async fn flow_conn(
         state: &UdpRelayState,
         key: &(FlowOwner, FlowKey),
@@ -1979,8 +1526,6 @@ mod tests {
         }
     }
 
-    /// Issue #734: a UDP target name that is not a hostname is dropped
-    /// before any flow is created; a real name still opens one.
     #[tokio::test]
     async fn udp_non_hostname_target_is_dropped_before_any_flow() {
         let tunnel = direct_rule_tunnel();
@@ -2024,13 +1569,6 @@ mod tests {
         assert_eq!(state.flows.len(), 1);
     }
 
-    /// Regression (SIP022 §3.2.2/§3.2.3): the control attached to a new flow's
-    /// replies must echo the client's session ID and carry the server session
-    /// ID minted for that client session. The crate's 3-arg `send_to`
-    /// substitutes an all-zero control, which makes sing-box's
-    /// `clientPacketConn` treat the reply as belonging to the "no session
-    /// seen yet" state it initialised with, select a nil cipher, and panic
-    /// on every reply.
     #[test]
     fn ss_udp_reply_control_echoes_client_and_mints_server_session_id() {
         let client_session_id = 0x0123_4567_89ab_cdef_u64;
@@ -2059,15 +1597,11 @@ mod tests {
             "reply packet IDs are allocated per send, not at flow creation"
         );
 
-        // Ciphers outside the 2022 category carry no client control: the
-        // template stays all-zero (those ciphers ignore it when encrypting).
         let no_control = build_reply_control(None, None);
         assert_eq!(no_control.client_session_id, 0);
         assert_eq!(no_control.server_session_id, 0);
     }
 
-    /// The server session ID is per client session, must be random, and must
-    /// never be `0`.
     #[test]
     fn server_session_ids_are_random_and_non_zero() {
         let context =
@@ -2081,10 +1615,6 @@ mod tests {
         assert_ne!(first, second, "each client session needs its own ID");
     }
 
-    /// SIP022 §3.2.4: one client session spanning several `(peer, target)`
-    /// flows shares a single server session (one ID, one reply packet
-    /// counter) — the spec's session discriminator is the client session ID,
-    /// not the NAT tuple.
     #[tokio::test]
     async fn flows_of_one_client_session_share_the_server_session() {
         let tunnel = direct_rule_tunnel();
@@ -2111,8 +1641,6 @@ mod tests {
                 None,
             )
             .unwrap());
-            // Wait for the flow's reply pump to come up — it is what holds
-            // the extra `Arc<ServerSession>` reference below.
             flow_conn(&state, &(FlowOwner::Session(csid), FlowKey::Addr(dst))).await;
         }
 
@@ -2130,9 +1658,6 @@ mod tests {
         );
     }
 
-    /// The session table shares the `max_flows` bound: at capacity a
-    /// datagram carrying an *unseen* client session ID is dropped, while a
-    /// known session ID still passes.
     #[tokio::test]
     async fn session_table_cap_drops_unseen_ids_only() {
         let tunnel = direct_rule_tunnel();
@@ -2141,9 +1666,7 @@ mod tests {
         let peer = "127.0.0.1:12345".parse().unwrap();
         let target = Address::SocketAddress(SocketAddr::from(([127, 0, 0, 1], 443)));
 
-        // Fill the session table to the cap of 1 *without* a flow — sessions
-        // outlive flows by design, so the cap must hold with an empty flow
-        // table (isolating the session bound from the flow bound).
+        // Pre-populate session without a flow to isolate the session cap from the flow cap.
         state.sessions.insert(
             0xaaaa_1111,
             ClientSession {
@@ -2157,8 +1680,6 @@ mod tests {
             },
         );
 
-        // An unseen session ID is rejected at the cap — `Ok(false)`, the
-        // same saturation signal the flow cap returns.
         let control = client_control(0xbbbb_2222, 0);
         let verdict = handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2181,8 +1702,6 @@ mod tests {
         assert_eq!(state.sessions.len(), 1, "no new entry was created");
         assert!(state.flows.is_empty(), "the drop preceded flow creation");
 
-        // The known session ID is not subject to the cap: it passes the
-        // (fresh) window and gets its flow.
         let control = client_control(0xaaaa_1111, 0);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2202,11 +1721,6 @@ mod tests {
         assert_eq!(state.flows.len(), 1);
     }
 
-    /// §3.2.4's 60-second retention floor, decoupled from flow references:
-    /// a session stays while a reply task can still answer under it OR
-    /// while inside the floor measured from `last_seen_ms` — a flow dying
-    /// early can no longer take the replay window down inside the header
-    /// timestamp tolerance.
     #[test]
     fn session_retention_floor_outlives_flow_references() {
         let retain_ms = SESSION_MIN_RETAIN.as_millis() as Uint;
@@ -2221,31 +1735,21 @@ mod tests {
         };
         let now: Uint = retain_ms * 10;
 
-        // Unreferenced (the map holds the only Arc) but inside the floor:
-        // retained — this is the case an early-dead flow used to lose.
         let fresh = mk(now - retain_ms + 1);
         assert!(session_is_live(&fresh, now));
 
-        // Unreferenced and exactly at the floor boundary: evicted.
         let stale = mk(now - retain_ms);
         assert!(!session_is_live(&stale, now));
 
-        // Far past the floor but still referenced by a live reply task:
-        // retained — replies may legitimately still go out under it.
         let ancient = mk(0);
         let _reply_task_handle = Arc::clone(&ancient.server);
         assert!(session_is_live(&ancient, now));
 
-        // The Uint-domain subtraction is wrap-safe across the 32-bit
-        // ~49.7-day monotonic boundary.
         let across_wrap = mk(Uint::MAX - 10);
         let now_after_wrap: Uint = 10;
         assert!(session_is_live(&across_wrap, now_after_wrap));
     }
 
-    /// SIP022 §3.2.4: a changed client session ID on an existing `(peer,
-    /// target)` key is a new relay session — the old flow must be replaced,
-    /// not reused to echo the stale ID.
     #[tokio::test]
     async fn rotated_client_session_id_forces_a_new_flow() {
         let tunnel = direct_rule_tunnel();
@@ -2275,8 +1779,6 @@ mod tests {
         let old_conn = flow_conn(&state, &old_key).await;
         let old_server = Arc::clone(&state.sessions[&old_csid].server);
 
-        // Same (peer, target), new client session ID: gets its own flow
-        // echoing the new ID.
         let new_csid = 0xbbbb_0002_u64;
         let new_key = (FlowOwner::Session(new_csid), FlowKey::Addr(dst));
         let control = client_control(new_csid, 0);
@@ -2317,9 +1819,6 @@ mod tests {
             "each client session owns a distinct server session ID"
         );
 
-        // Rotating back to A while A's session is still mapped: A's retained
-        // replay window is reused — its already-seen packet ID 0 stays
-        // dropped — and valid packet ID 1 reuses A's session.
         let control = client_control(old_csid, 0);
         let err = handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2361,8 +1860,6 @@ mod tests {
         );
     }
 
-    /// SIP022 §3.2.4: a re-sent datagram with an already-seen packet ID is
-    /// replay — dropped before any forwarding work.
     #[tokio::test]
     async fn replayed_client_packet_id_is_dropped() {
         let tunnel = direct_rule_tunnel();
@@ -2388,7 +1885,6 @@ mod tests {
         )
         .unwrap());
 
-        // Same session + same packet ID → replay.
         let err = handle_ss_udp_datagram(
             tunnel.inner(),
             &sock,
@@ -2406,8 +1902,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("replay"), "unexpected drop reason: {err}");
 
-        // Same session + an *older* but still in-window packet ID →
-        // accepted (real UDP reorders; the window is not strict-FIFO).
         let control = client_control(0xcccc_0003, 41);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2425,7 +1919,6 @@ mod tests {
         )
         .unwrap());
 
-        // Same session + a fresh packet ID on the same flow → accepted.
         let control = client_control(0xcccc_0003, 43);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2445,14 +1938,8 @@ mod tests {
         assert_eq!(state.flows.len(), 1, "the replay never touched the table");
     }
 
-    /// Issue #514 regression: when a flow's reply task dies (upstream conn
-    /// gone), the flow is dead weight — the next datagram on the same
-    /// `(peer, target)` must evict and re-dial, not write into a conn that
-    /// can never answer.
     #[tokio::test]
     async fn dead_reply_task_evicts_flow_for_redial() {
-        // REJECT conns' `read_packet` errors immediately, so the spawned
-        // reply task sets `dead` as soon as it is polled.
         let tunnel = crate::test_rule_tunnel();
         let (sock, session_ids) = server_sock_and_ids("aes-256-gcm").await;
         let mut state = UdpRelayState::default();
@@ -2480,7 +1967,6 @@ mod tests {
         .unwrap());
         let dead_flow_conn = flow_conn(&state, &key).await;
 
-        // Let the reply task run to its read error and mark the flow dead.
         for _ in 0..10 {
             tokio::task::yield_now().await;
             if state.flows[&key]
@@ -2519,14 +2005,6 @@ mod tests {
         );
     }
 
-    /// Issue #625 regression: the recv loop must never await a flow's
-    /// resolve/route/dial — payloads queue onto a bounded per-flow channel
-    /// and dispatch moves on. Under the old inline-await shape, a slow
-    /// `dial_udp` stalled decrypt→dispatch for every client on the shared
-    /// socket; here the proof is that with zero yields (the flow task has
-    /// never been polled — no conn exists yet) datagrams still queue for
-    /// the pending flow, a *different* destination gets its own flow
-    /// immediately, and queue overflow drops without erroring.
     #[tokio::test]
     async fn datagrams_queue_off_loop_while_flow_establishes() {
         let tunnel = direct_rule_tunnel();
@@ -2537,8 +2015,6 @@ mod tests {
         let target = Address::SocketAddress(dst);
         let key = (FlowOwner::Peer(peer), FlowKey::Addr(dst));
 
-        // Fill the queue past its bound while the task has never run —
-        // every datagram is still "handled" (surplus drops silently).
         for _ in 0..UDP_FLOW_QUEUE + 10 {
             assert!(handle_ss_udp_datagram(
                 tunnel.inner(),
@@ -2562,8 +2038,6 @@ mod tests {
             "dispatch must not have waited on the flow's establish"
         );
 
-        // A different destination on the same peer gets its own queued
-        // flow without waiting for the first task either.
         let dst2 = SocketAddr::from(([127, 0, 0, 1], 853));
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2586,14 +2060,10 @@ mod tests {
             .get()
             .is_none());
 
-        // Once scheduled, each task dials and drains its queue in order.
         flow_conn(&state, &key).await;
         flow_conn(&state, &(FlowOwner::Peer(peer), FlowKey::Addr(dst2))).await;
     }
 
-    /// SIP022 §3.2.4 roaming: an AEAD-2022 client changing its source address
-    /// while keeping the same `client_session_id` must keep reusing the same
-    /// outbound flow and redirect replies to the new peer address.
     #[tokio::test]
     async fn aead_2022_udp_roaming_reuses_flow_and_updates_peer() {
         let tunnel = direct_rule_tunnel();
@@ -2625,7 +2095,6 @@ mod tests {
         let conn1 = flow_conn(&state, &key).await;
         assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer1);
 
-        // Replayed packet from peer2 must NOT hijack latest_peer.
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
             &sock,
@@ -2643,7 +2112,6 @@ mod tests {
         .is_err());
         assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer1);
 
-        // Fresh packet from peer2 reuses the exact same flow and updates latest_peer.
         let c1 = client_control(csid, 1);
         assert!(handle_ss_udp_datagram(
             tunnel.inner(),
@@ -2666,9 +2134,6 @@ mod tests {
         assert_eq!(*state.sessions[&csid].server.latest_peer.read(), peer2);
     }
 
-    /// Rejecting `packet_id == u64::MAX` before inserting prevents pinning
-    /// 60-second session slots with forged invalid packets, and expired
-    /// sessions are reclaimed immediately at admission capacity.
     #[tokio::test]
     async fn session_table_rejects_u64_max_without_pinning_and_reclaims_expired() {
         let tunnel = direct_rule_tunnel();
@@ -2698,7 +2163,6 @@ mod tests {
             "u64::MAX packet_id must not pin a session slot"
         );
 
-        // Insert an already-expired session and verify admission reclaims it.
         let expired_ms =
             (monotonic_ms() as Uint).wrapping_sub(SESSION_MIN_RETAIN.as_millis() as Uint + 1000);
         state.sessions.insert(
