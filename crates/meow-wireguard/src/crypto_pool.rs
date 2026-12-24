@@ -229,12 +229,17 @@ impl TxCryptoJob {
         self.result = Some(if self.inner.len() + DATA_OVERHEAD_SZ > self.wire.len() {
             Err(WireGuardError::InvalidPacket)
         } else {
-            let n = self
+            match self
                 .crypto
-                .seal_at(&self.inner, &mut self.wire, self.counter);
-            debug_assert_eq!(n, self.inner.len() + DATA_OVERHEAD_SZ);
-            self.wire.truncate(n);
-            Ok(n)
+                .seal_at(&self.inner, &mut self.wire, self.counter)
+            {
+                Ok(n) => {
+                    debug_assert_eq!(n, self.inner.len() + DATA_OVERHEAD_SZ);
+                    self.wire.truncate(n);
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
         });
     }
 }
@@ -278,33 +283,48 @@ impl CryptoPool {
         let mut senders = Vec::new();
         let mut receivers = Vec::new();
         if workers > 1 {
-            for _ in 0..workers {
+            for i in 0..workers {
                 let (job_tx, job_rx) = mpsc::channel::<JobChunk>();
                 let (done_tx, done_rx) = mpsc::channel::<JobChunk>();
-                std::thread::Builder::new()
-                    .name("wg-crypto".into())
-                    .spawn(move || {
-                        while let Ok(mut chunk) = job_rx.recv() {
-                            match &mut chunk {
-                                JobChunk::Rx(jobs) => {
-                                    for job in jobs {
-                                        job.decrypt();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("wg-crypto".into())
+                        .spawn(move || {
+                            while let Ok(mut chunk) = job_rx.recv() {
+                                match &mut chunk {
+                                    JobChunk::Rx(jobs) => {
+                                        for job in jobs {
+                                            job.decrypt();
+                                        }
+                                    }
+                                    JobChunk::Tx(jobs) => {
+                                        for job in jobs {
+                                            job.seal();
+                                        }
                                     }
                                 }
-                                JobChunk::Tx(jobs) => {
-                                    for job in jobs {
-                                        job.seal();
-                                    }
+                                if done_tx.send(chunk).is_err() {
+                                    return;
                                 }
                             }
-                            if done_tx.send(chunk).is_err() {
-                                return;
-                            }
-                        }
-                    })
-                    .expect("wg-crypto worker spawn");
-                senders.push(job_tx);
-                receivers.push(done_rx);
+                        });
+                match spawned {
+                    Ok(_) => {
+                        senders.push(job_tx);
+                        receivers.push(done_rx);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "wg-crypto worker {i} spawn failed ({e}); keeping {} workers",
+                            senders.len()
+                        );
+                        break;
+                    }
+                }
+            }
+            if senders.len() <= 1 {
+                senders.clear();
+                receivers.clear();
             }
         }
         Self {
@@ -440,11 +460,12 @@ impl CryptoPool {
 
         let rxs = self.inner.lock();
 
-        // Split into `workers` contiguous chunks of ceil(n/workers).
+        // Split into `workers` contiguous chunks of ceil(n/workers) while
+        // keeping `jobs`'s backing capacity intact (drain instead of mem::take).
         let per = n.div_ceil(workers);
         let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
         {
-            let mut iter = std::mem::take(jobs).into_iter();
+            let mut iter = jobs.drain(..);
             let mut left = n;
             while left > 0 {
                 let take = left.min(per);
@@ -453,14 +474,32 @@ impl CryptoPool {
             }
         }
 
+        // Guard against panics between `send` and `recv`: `parking_lot::Mutex`
+        // does not poison, so an unwound pass must drain any in-flight worker
+        // replies before releasing `rxs` to prevent cross-caller desync.
+        struct DrainGuard<'a> {
+            rxs: &'a [mpsc::Receiver<JobChunk>],
+            waiting: Vec<usize>,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                for i in self.waiting.drain(..) {
+                    let _ = self.rxs[i].recv();
+                }
+            }
+        }
+
         // Per-chunk slots keep the merge positional even when a dead
         // worker's chunk lands inline.
         let mut done: Vec<Option<Vec<T>>> = Vec::new();
         done.resize_with(chunks.len(), || None);
-        let mut waiting = Vec::with_capacity(chunks.len());
+        let mut guard = DrainGuard {
+            rxs: &rxs,
+            waiting: Vec::with_capacity(chunks.len()),
+        };
         for (i, chunk) in chunks.into_iter().enumerate() {
             match self.senders[i].send(wrap(chunk)) {
-                Ok(()) => waiting.push(i),
+                Ok(()) => guard.waiting.push(i),
                 Err(mpsc::SendError(msg)) => {
                     // Dead worker — run the chunk here rather than lose
                     // its datagrams. Cold path: a resident worker only
@@ -479,7 +518,7 @@ impl CryptoPool {
                 }
             }
         }
-        for i in waiting {
+        for i in guard.waiting.drain(..) {
             match rxs[i].recv() {
                 Ok(msg) => match unwrap(msg) {
                     Some(chunk) => done[i] = Some(chunk),
@@ -504,6 +543,7 @@ impl CryptoPool {
                 }
             }
         }
+        drop(guard);
         for chunk in done.into_iter().flatten() {
             jobs.extend(chunk);
         }
@@ -717,7 +757,7 @@ mod tests {
 
         let pool = CryptoPool::new(4);
         for n in [0usize, 1, 2] {
-            let base = handle.reserve_tx_counters(n);
+            let base = handle.reserve_tx_counters(n).expect("below limit");
             let mut jobs = tx_jobs(&handle, base, n);
             pool.run_tx(&mut jobs);
             assert_eq!(jobs.len(), n);
@@ -735,7 +775,7 @@ mod tests {
         // earlier test in this binary may legitimately have resolved
         // the pool): a 2-job pass must not flip it.
         let resolved = CryptoPool::shared_resolved();
-        let base = handle.reserve_tx_counters(2);
+        let base = handle.reserve_tx_counters(2).expect("below limit");
         let mut jobs = tx_jobs(&handle, base, 2);
         CryptoPool::run_tx_shared(&mut jobs);
         for job in &jobs {
@@ -749,7 +789,7 @@ mod tests {
 
         // new(1) spawns nothing; run_tx still resolves every job.
         let pool = CryptoPool::new(1);
-        let base = handle.reserve_tx_counters(8);
+        let base = handle.reserve_tx_counters(8).expect("below limit");
         let mut jobs = tx_jobs(&handle, base, 8);
         pool.run_tx(&mut jobs);
         assert_eq!(jobs.len(), 8);
@@ -767,7 +807,7 @@ mod tests {
     fn parallel_tx_order_preserved() {
         let (a, mut b) = session_pair();
         let handle = a.current_session_handle().expect("session is up");
-        let base = handle.reserve_tx_counters(64);
+        let base = handle.reserve_tx_counters(64).expect("below limit");
         let mut jobs = tx_jobs(&handle, base, 64);
 
         let pool = CryptoPool::new(4);
@@ -831,7 +871,7 @@ mod tests {
         // The stale handle still seals — the datagram is well-formed
         // under the session it captured (its peer-side slot may be
         // evicted; sealing itself is what the pin covers).
-        let counter = stale.reserve_tx_counters(1);
+        let counter = stale.reserve_tx_counters(1).expect("below limit");
         let mut job = TxCryptoJob::new(inner_packet(1), vec![0u8; 2048], counter, stale, 0);
         job.seal();
         assert!(matches!(job.result, Some(Ok(_))));
@@ -845,7 +885,7 @@ mod tests {
         // The fresh handle seals under the *new* session — a different
         // sending index — and the peer (post-rotation) opens it.
         let fresh = a.current_session_handle().expect("session is up");
-        let counter = fresh.reserve_tx_counters(1);
+        let counter = fresh.reserve_tx_counters(1).expect("below limit");
         let mut job = TxCryptoJob::new(inner_packet(2), vec![0u8; 2048], counter, fresh, 0);
         job.seal();
         let Some(Ok(wire_len)) = job.result else {

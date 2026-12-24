@@ -58,16 +58,21 @@ impl PeerState {
         } else {
             cfg.name.clone()
         };
+        let mut tunn = Tunn::new(
+            static_private.clone(),
+            x25519::PublicKey::from(cfg.public_key),
+            cfg.preshared_key,
+            None,
+            index,
+            Some(limiter),
+        );
+        // Responder-only: never initiates handshakes on timer expiry or
+        // outbound packets when no session is established (prevents
+        // spontaneous `InitSent` → 90s `REKEY_ATTEMPT_TIME` `clear_all()`).
+        tunn.set_responder_only(true);
         Self {
             label,
-            tunn: Tunn::new(
-                static_private.clone(),
-                x25519::PublicKey::from(cfg.public_key),
-                cfg.preshared_key,
-                None,
-                index,
-                Some(limiter),
-            ),
+            tunn,
             endpoint: None,
             allowed_ips: cfg.allowed_ips.clone().into(),
             reserved: cfg.reserved,

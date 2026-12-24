@@ -228,6 +228,20 @@ async fn wg_listener_absent_listen_defaults_wildcard() {
 }
 
 #[tokio::test]
+async fn wg_listener_rejects_all_zero_peer_public_key() {
+    let zero_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let yaml = wg_yaml(
+        "",
+        &format!("      - public-key: \"{zero_b64}\"\n        allowed-ips: [10.0.0.2/32]\n"),
+    );
+    let err = err_of(&yaml).await;
+    assert!(
+        err.contains("all-zero"),
+        "all-zero peer public-key must be rejected: {err}"
+    );
+}
+
+#[tokio::test]
 async fn wg_listener_mtu_bounds() {
     for (mtu, ok) in [
         (639u16, false),

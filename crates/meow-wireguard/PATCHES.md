@@ -567,6 +567,35 @@ PATCH(22) — In-flight handshake and unanswered retry queries on `Tunn`
     `is_in_progress()`; `pub fn handshake_in_progress(&self) -> bool` and
     `pub fn unanswered_handshake_retries(&self) -> u8`.
   * noise/timers.rs: `clear_all` resets `self.handshake_retries = 0`.
+
+PATCH(23) — WireGuard protocol hardening (replay/DH/timers/responder/pool)
+  * noise/session.rs: enforce WireGuard §6.2 REKEY_AFTER_MESSAGES (2^60)
+    and REJECT_AFTER_MESSAGES (2^64 - 2^4 - 1) on RX and TX; rewrite
+    ReceivingKeyCounterValidator bounds without `u64` addition overflow;
+    return `Err(DestinationBufferTooSmall)` / `Err(InvalidCounter)` from
+    `format_packet_data*` and `receive_packet_data` instead of panicking;
+    store `seq` and `is_initiator` on `Session`.
+  * noise/handshake.rs: enforce `SharedSecret::was_contributory()` on
+    every X25519 DH; clear BOTH `state` and `previous` when a delayed
+    `HandshakeResponse` succeeds; validate `dst.len() >= HANDSHAKE_RESP_SZ`
+    before mutating timestamp/state; precompute cookie key and decrypt in
+    place without heap alloc, clearing `last_mac1` on accept; zeroize
+    secret buffers and redact `preshared_key`/`chaining_key` in `Debug`;
+    make `TimeStamper` panic-free pre-1970 and strictly monotonic.
+  * noise/rate_limiter.rs: domain-separate IPv4 vs IPv6 in
+    `current_cookie`, cache `XChaCha20Poly1305`, zeroize secret keys.
+  * noise/timers.rs + noise/mod.rs: add monotonic `event_seq` to `Timers`
+    so same-tick events keep exact ordering for keepalive/dead-peer/rekey;
+    use `saturating_sub` across all `Duration` subtractions; enforce
+    strict `session_seq` ordering and `local_index` match in
+    `set_current_session`; stop `handle_cookie_reply` from ticking
+    `TimeLastPacketReceived`; add `Tunn::set_responder_only(bool)` and
+    `Tunn::finish_decrypted_job`; reject IPv4 `total_len < ihl`; reset
+    handshake/queue in `set_static_private`; delete unused
+    `serialization.rs` (and unused `base64` dep).
+  * crypto_pool.rs: degrade gracefully to serial if worker thread spawn
+    fails; add unwind `DrainGuard` in `dispatch` so channels cannot
+    desync on panic; preserve `jobs` Vec capacity via `drain(..)`.
 ```
 
 Notes on what did NOT need patching

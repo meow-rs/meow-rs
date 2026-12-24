@@ -15,6 +15,7 @@ use aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305};
 use parking_lot::Mutex;
 use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 const COOKIE_REFRESH: u64 = 128; // Use 128 and not 120 so the compiler can optimize out the division
 const COOKIE_SIZE: usize = 16;
@@ -36,14 +37,14 @@ type Cookie = [u8; COOKIE_SIZE];
 /// some counters.
 pub struct RateLimiter {
     /// The key we use to derive the nonce
-    nonce_key: [u8; 32],
+    nonce_key: Zeroizing<[u8; 32]>,
     /// The key we use to derive the cookie
-    secret_key: [u8; 16],
+    secret_key: Zeroizing<[u8; 16]>,
     start_time: Instant,
     /// A single 64 bit counter (should suffice for many years)
     nonce_ctr: AtomicU64,
     mac1_key: [u8; 32],
-    cookie_key: Key,
+    cookie_cipher: XChaCha20Poly1305,
     limit: u64,
     /// The counter since last reset
     count: AtomicU64,
@@ -53,15 +54,16 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(public_key: &crate::x25519::PublicKey, limit: u64) -> Self {
-        let mut secret_key = [0u8; 16];
-        OsRng.fill_bytes(&mut secret_key);
+        let mut secret_key = Zeroizing::new([0u8; 16]);
+        OsRng.fill_bytes(&mut *secret_key);
+        let cookie_key: Key = b2s_hash(LABEL_COOKIE, public_key.as_bytes()).into();
         RateLimiter {
-            nonce_key: Self::rand_bytes(),
+            nonce_key: Zeroizing::new(Self::rand_bytes()),
             secret_key,
             start_time: Instant::now(),
             nonce_ctr: AtomicU64::new(0),
             mac1_key: b2s_hash(LABEL_MAC1, public_key.as_bytes()),
-            cookie_key: b2s_hash(LABEL_COOKIE, public_key.as_bytes()).into(),
+            cookie_cipher: XChaCha20Poly1305::new(&cookie_key),
             limit,
             count: AtomicU64::new(0),
             last_reset: Mutex::new(Instant::now()),
@@ -87,11 +89,19 @@ impl RateLimiter {
 
     /// Compute the correct cookie value based on the current secret value and the source IP
     fn current_cookie(&self, addr: IpAddr) -> Cookie {
-        let mut addr_bytes = [0u8; 16];
+        // Prefix an explicit address-family tag (4 vs 6) so IPv4 `a.b.c.d`
+        // cannot collide with IPv6 `aabb:ccdd::` under zero-padding.
+        let mut addr_bytes = [0u8; 17];
 
         match addr {
-            IpAddr::V4(a) => addr_bytes[..4].copy_from_slice(&a.octets()[..]),
-            IpAddr::V6(a) => addr_bytes[..].copy_from_slice(&a.octets()[..]),
+            IpAddr::V4(a) => {
+                addr_bytes[0] = 4;
+                addr_bytes[1..5].copy_from_slice(&a.octets()[..]);
+            }
+            IpAddr::V6(a) => {
+                addr_bytes[0] = 6;
+                addr_bytes[1..].copy_from_slice(&a.octets()[..]);
+            }
         }
 
         // The current cookie for a given IP is the MAC(responder.changing_secret_every_two_minutes, initiator.ip_address)
@@ -99,13 +109,13 @@ impl RateLimiter {
         let cur_counter = Instant::now().duration_since(self.start_time).as_secs() / COOKIE_REFRESH;
 
         // Next we derive the cookie
-        b2s_keyed_mac_16_2(&self.secret_key, &cur_counter.to_le_bytes(), &addr_bytes)
+        b2s_keyed_mac_16_2(&*self.secret_key, &cur_counter.to_le_bytes(), &addr_bytes)
     }
 
     fn nonce(&self) -> [u8; COOKIE_NONCE_SIZE] {
         let ctr = self.nonce_ctr.fetch_add(1, Ordering::Relaxed);
 
-        b2s_mac_24(&self.nonce_key, &ctr.to_le_bytes())
+        b2s_mac_24(&*self.nonce_key, &ctr.to_le_bytes())
     }
 
     fn is_under_load(&self) -> bool {
@@ -135,12 +145,11 @@ impl RateLimiter {
         receiver_index.copy_from_slice(&idx.to_le_bytes());
         nonce.copy_from_slice(&self.nonce()[..]);
 
-        let cipher = XChaCha20Poly1305::new(&self.cookie_key);
-
         let iv = GenericArray::from_slice(nonce);
 
         encrypted_cookie[..16].copy_from_slice(&cookie);
-        let tag = cipher
+        let tag = self
+            .cookie_cipher
             .encrypt_in_place_detached(iv, mac1, &mut encrypted_cookie[..16])
             .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
 
@@ -191,5 +200,23 @@ impl RateLimiter {
         }
 
         Ok(packet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn cookie_domain_separates_ipv4_and_ipv6() {
+        let sk = crate::x25519::StaticSecret::from([0x11; 32]);
+        let pk = crate::x25519::PublicKey::from(&sk);
+        let limiter = RateLimiter::new(&pk, 10);
+        // IPv4 1.2.3.4 previously zero-padded to [1,2,3,4,0,..] == IPv6 0102:0304::
+        let c4 = limiter.current_cookie(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
+        let c6 =
+            limiter.current_cookie(IpAddr::V6(Ipv6Addr::new(0x0102, 0x0304, 0, 0, 0, 0, 0, 0)));
+        assert_ne!(c4, c6, "IPv4 and IPv6 cookies must not collide");
     }
 }

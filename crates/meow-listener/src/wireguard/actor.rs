@@ -157,6 +157,24 @@ const OUTBOX_DATA_CAP: usize = OUTBOX_CAP - INJECT_QUEUE;
 /// happened to them pre-pool.
 const SCRATCH_POOL_CAP: usize = 128;
 
+/// Cap on `ChannelDevice::rx_hold` packets and bytes so a peer flooding small
+/// packets cannot grow `rx_hold` without bound.
+const RX_HOLD_CAP_PACKETS: usize = 8192;
+const RX_HOLD_CAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum entries in `pending_syn` so a peer spraying distinct SYNs while
+/// `rx_hold` is non-empty cannot grow `pending_syn` unboundedly.
+const PENDING_SYN_CAP: usize = 4096;
+
+/// Maximum time an accepted `SynReceived` socket may wait for the client's
+/// final `ACK` before being aborted and reclaimed.
+const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Idle TTL for unused `State::Listen` placeholders in `listen_pool`, so a
+/// peer spraying malformed or unanswered SYNs cannot pin `tcp_buf_budget`
+/// permanently.
+const LISTEN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
 /// Original-direction inner TCP tuple — `(client_ip, client_port,
 /// target_ip, target_port)` as the peer wrote it. Reply packets reverse
 /// it back to this key, so one map serves both directions.
@@ -195,6 +213,10 @@ struct TcpFlow {
     eof_sent: bool,
     graceful_close: bool,
     spawned: bool,
+    /// When this accepted `SynReceived` flow was registered — bounds how long
+    /// an incomplete 3-way handshake may occupy `max_connections` and buffer
+    /// budget (`TCP_HANDSHAKE_TIMEOUT`).
+    created: Instant,
     /// Armed when both conn channel halves report the route task gone;
     /// the [`TCP_ORPHAN_GRACE`] deadline after which the socket is
     /// aborted regardless of `graceful_close` — the bound that keeps a
@@ -215,6 +237,7 @@ struct TcpView {
     dport: u16,
     syn: bool,
     ack: bool,
+    rst: bool,
 }
 
 pub(super) struct WgActor {
@@ -249,6 +272,10 @@ pub(super) struct WgActor {
     /// `try_recv_from(&mut [u8])`, which needs the whole slice.
     rx_slots: Vec<Vec<u8>>,
     outbox: VecDeque<(SocketAddr, Vec<u8>)>,
+    /// Reusable batch staging queue for `flush_outbox` (eliminates per-pass alloc).
+    staged: VecDeque<(SocketAddr, Vec<u8>)>,
+    /// Reusable handle iteration scratch for `service_tcp`.
+    tcp_order: Vec<smoltcp::iface::SocketHandle>,
 
     tcp: HashMap<smoltcp::iface::SocketHandle, TcpFlow>,
     tcp_buf_budget: TcpBufBudget,
@@ -374,12 +401,16 @@ impl WgActor {
         // (9 KiB on macOS) drops the tail of every burst on ENOBUFS.
         enlarge_send_buffer(&endpoint);
         let bound_port = endpoint.local_addr()?.port();
-        let endpoint = BridgedEndpoint::unconnected(endpoint);
+        // Ensure `scratch_len` and `BridgedEndpoint` RX slots cover both
+        // `inner_mtu` and jumbo `mtu` (up to 9000 + headroom).
+        let scratch_len = inner_mtu.max(mtu) + 256;
+        let endpoint = BridgedEndpoint::unconnected_with_slot(endpoint, scratch_len);
 
         // AnyIP needs a route resolving to an interface-owned address —
         // both the v4 and v6 defaults point at the interface's own IPs,
         // which is what makes "gateway owned by the interface" hold.
-        let mut device = ChannelDevice::new(inner_mtu);
+        let mut device =
+            ChannelDevice::new_capped(inner_mtu, RX_HOLD_CAP_PACKETS, RX_HOLD_CAP_BYTES);
         let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
         iface_cfg.random_seed = rand::random();
         let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::now());
@@ -409,12 +440,14 @@ impl WgActor {
             iface,
             sockets: SocketSet::new(vec![]),
             scratch_pool: VecDeque::new(),
-            scratch_len: mtu + 256,
-            recv_buf: vec![0u8; mtu + 256],
+            scratch_len,
+            recv_buf: vec![0u8; scratch_len],
             rx_slots: (0..WIRE_DRAIN_BUDGET)
-                .map(|_| vec![0u8; mtu + 256])
+                .map(|_| vec![0u8; scratch_len])
                 .collect(),
             outbox: VecDeque::new(),
+            staged: VecDeque::new(),
+            tcp_order: Vec::new(),
             tcp: HashMap::new(),
             tcp_buf_budget: TcpBufBudget::new(TCP_SOCKET_BUF),
             tcp_bufs: HashMap::new(),
@@ -551,29 +584,21 @@ impl WgActor {
     /// timers → flush.
     fn service(&mut self) {
         self.dump_stats();
-        // RX flood loop: a wire datagram lost to a full kernel buffer is
-        // an unrecoverable inner-TCP hole (≥1 s RTO each), while every TX
-        // backlog form — `tx_queue`, `outbox`, the sockets' own send
-        // buffers — waits losslessly. Drain until the endpoint goes
-        // quiet; `RX_PASS_CAP` only bounds the pass against livelock —
-        // the next pass re-enters immediately and the select's recv arm
-        // keeps the loop turning under a permanent flood.
+        // Reclaim dead UDP flows BEFORE wire drain so expired flows never
+        // falsely trip `at_capacity()` on incoming SYNs or new UDP flows.
+        self.sweep_udp_flows();
         self.drain_wire_flood();
         self.drain_inject();
         self.service_tcp();
-        self.sweep_udp_flows();
-        // Mid-pass RX drain (D2): everything below is the pass's longest
-        // RX-silent stretch — under duplex it would leave the bridge
-        // channel unserviced for the full pass and let a peer burst
-        // overflow `SO_RCVBUF`. Draining here halves the window, and the
-        // just-admitted data still reaches `poll_stack` this pass — the
-        // FIFO channel and the crypto pool's in-order merge keep the
-        // work identical to a second pass, only sooner.
         self.drain_wire_flood();
         self.poll_stack();
+        // Post-poll `service_tcp` delivers freshly accepted/received data
+        // immediately instead of waiting up to `IDLE_SLEEP` (50 ms).
+        self.service_tcp();
         self.drain_device_tx();
         if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
             self.last_timer = Instant::now();
+            self.sweep_idle_listen_pool();
             // Errata E1: reset_count is called every tick; the
             // limiter's own ~1s debounce decides whether the window
             // actually rolled.
@@ -643,7 +668,10 @@ impl WgActor {
                         break;
                     }
                 }
-                smoltcp::iface::PollResult::None if self.device.rx_hold.is_empty() => {
+                smoltcp::iface::PollResult::None
+                    if self.device.rx_hold.is_empty()
+                        || self.device.rx_queue.len() >= meow_wgstack::RX_INGRESS_CAP =>
+                {
                     break;
                 }
                 smoltcp::iface::PollResult::None => {}
@@ -696,12 +724,19 @@ impl WgActor {
         // `WouldBlock`-deferred outbox tail has no new work to do, and
         // spinning on it would busy-loop exactly like the pre-budget
         // flush did.
-        if !self.device.tx_queue.is_empty() || !self.device.rx_hold.is_empty() {
-            // `rx_hold` always wants an immediate repoll; `tx_queue`
-            // only while the outbox can absorb it — gated on a full
-            // outbox the residue waits on kernel send space, and a
-            // zero-delay repoll would busy-loop on `WouldBlock`.
-            if !self.device.rx_hold.is_empty() || self.outbox.len() < OUTBOX_DATA_CAP {
+        // Wake immediately if `rx_queue` (populated by `flush_outbox`'s
+        // trailing `rx_heartbeat`), `rx_hold`, `dead_dying`, or drainable
+        // `tx_queue` still has work pending — otherwise they wait up to 50 ms.
+        if !self.device.rx_queue.is_empty()
+            || !self.device.rx_hold.is_empty()
+            || !self.dead_dying.is_empty()
+            || !self.device.tx_queue.is_empty()
+        {
+            if !self.device.rx_queue.is_empty()
+                || !self.device.rx_hold.is_empty()
+                || !self.dead_dying.is_empty()
+                || self.outbox.len() < OUTBOX_DATA_CAP
+            {
                 return Duration::ZERO;
             }
             return Duration::from_millis(1);
@@ -918,58 +953,39 @@ impl WgActor {
         // Phase C — serial post-pass in wire order. The demux's serial
         // contract drops DATA decrypt/auth errors silently; the fused
         // path's `handle_result` `_` arm did the same, so no log.
-        for job in jobs {
+        for mut job in jobs {
             let (i, src, peer_slot) = ctxs[job.tag];
-            // The replay mark lives here, not in the worker's open —
-            // this loop is the wire-order sequence the window must
-            // advance in. `mark_received` only runs on a successful
-            // open, exactly where the serial path marks. A mark
-            // failure is the serial path's decapsulate error — the
-            // demux contract drops it silently like the other arms.
-            let mark = match &job.result {
-                Some(Ok(_)) => Some(job.mark_received()),
+            let produced = match self.table.peers_mut()[peer_slot]
+                .tunn
+                .finish_decrypted_job(&mut job)
+            {
+                TunnResult::WriteToTunnelV4(b, ip) => Some((b.len(), IpAddr::V4(ip))),
+                TunnResult::WriteToTunnelV6(b, ip) => Some((b.len(), IpAddr::V6(ip))),
+                // Keepalive (Done) / auth/replay error / malformed-inner — all silent.
                 _ => None,
             };
             let mut pkt = job.buf;
-            slots[i] = match job.result {
-                Some(Ok(pt_len)) => {
-                    let produced = match mark.unwrap() {
-                        Err(_) => None,
-                        Ok(()) => match self.table.peers_mut()[peer_slot]
-                            .tunn
-                            .handle_decrypted_data(
-                                job.receiver_idx,
-                                pt_len,
-                                &mut pkt[..job.wire_len],
-                            ) {
-                            TunnResult::WriteToTunnelV4(b, ip) => Some((b.len(), IpAddr::V4(ip))),
-                            TunnResult::WriteToTunnelV6(b, ip) => Some((b.len(), IpAddr::V6(ip))),
-                            // Keepalive (Done) / malformed-inner / the
-                            // session bookkeeping paths — all silent.
-                            _ => None,
-                        },
-                    };
-                    match produced {
-                        Some((len, src_ip)) => {
-                            // The pump's `Bytes` hand-off: bound the Vec
-                            // to the datagram, take over the allocation,
-                            // publish only the plaintext view.
-                            pkt.truncate(job.wire_len);
-                            let bytes =
-                                Bytes::from(pkt).slice(DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + len);
-                            if let Some(action) =
-                                self.table.admit_data(peer_slot, src, src_ip, bytes)
-                            {
-                                self.apply_action(action);
-                            }
-                            // Consumed slot — back-fill a fresh
-                            // full-size buffer for the next drain.
-                            vec![0u8; self.scratch_len]
+            slots[i] = match produced {
+                Some((len, src_ip)) => {
+                    // Check ACL BEFORE consuming the slot Vec into `Bytes`
+                    // so rejected-source floods never churn heap allocations.
+                    if self.table.peers()[peer_slot].allows_src(src_ip) {
+                        pkt.truncate(job.wire_len);
+                        let bytes =
+                            Bytes::from(pkt).slice(DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + len);
+                        if let Some(action) = self.table.admit_data(peer_slot, src, src_ip, bytes) {
+                            self.apply_action(action);
                         }
-                        None => pkt,
+                        vec![0u8; self.scratch_len]
+                    } else {
+                        trace!(
+                            "wireguard: peer '{}' inner src {src_ip} outside allowed_ips",
+                            self.table.peers()[peer_slot].label
+                        );
+                        pkt
                     }
                 }
-                Some(Err(_)) | None => pkt,
+                None => pkt,
             };
         }
         // A worker-lost chunk leaves its slots `mem::take`n — capacity-0
@@ -1080,39 +1096,25 @@ impl WgActor {
             }
         }
         let claimed = self.tcp_by_tuple.contains_key(&key);
-        if tcpv.syn && !tcpv.ack && !claimed {
-            // Record the owner unconditionally — BEFORE the capacity
-            // decision, not inside it: the SYN is fed to smoltcp
-            // regardless (the cap only gates *new listener demand*),
-            // so a placeholder that already exists may still accept it
-            // and `post_poll` needs this entry both to attribute the
-            // flow and to refuse it at the second cap gate. A SYN
-            // accepted by *any* placeholder (including a stale one
-            // another peer created) must resolve to the peer that
-            // actually sent it. First-fed wins: smoltcp accepts queued
-            // SYNs in receive order, so the earliest recorded SYN is
-            // the one a listener took.
-            self.pending_syn.entry(key).or_insert(slot);
-            // Gate `in_flight_syns` on capacity so over-cap SYNs that receive
-            // no listener cannot inflate `in_flight_syns` (blocking UDP or
-            // subsequent passes while `rx_hold` is non-empty). Retransmits of
-            // an already-admitted in-flight tuple stay idempotent.
+        if tcpv.syn && !tcpv.ack && !tcpv.rst && !claimed {
+            // Bound `pending_syn` so a peer spraying distinct SYNs while
+            // `rx_hold` is non-empty cannot grow the table without limit.
+            if self.pending_syn.len() < PENDING_SYN_CAP || self.pending_syn.contains_key(&key) {
+                self.pending_syn.entry(key).or_insert(slot);
+            }
             if self.in_flight_syns.contains(&key) || !self.at_capacity() {
-                self.in_flight_syns.insert(key);
-                // One `Listen` placeholder per in-flight same-dport
-                // SYN owned by this peer — a smoltcp listener has no
-                // accept queue, so N same-batch SYNs to one port need
-                // N sockets or the tail draws RSTs. `pending_syn`
-                // carries each tuple's owning slot, so a different
-                // peer's same-dport burst counts toward its own key.
+                let already = self.in_flight_syns.contains(&key);
                 let needed = self
                     .in_flight_syns
                     .iter()
                     .filter(|t| {
                         t.3 == tcpv.dport && self.pending_syn.get(t).is_some_and(|&s| s == slot)
                     })
-                    .count();
-                self.ensure_listener_n(slot, tcpv.dport, needed);
+                    .count()
+                    + usize::from(!already);
+                if self.ensure_listener_n(slot, tcpv.dport, needed) {
+                    self.in_flight_syns.insert(key);
+                }
             }
         }
         if !claimed {
@@ -1211,6 +1213,16 @@ impl WgActor {
         let mut handles: HashMap<usize, Option<SessionHandle>> = HashMap::new();
         while let Ok((slot, pkt)) = self.inject_rx.try_recv() {
             self.rx_heartbeat();
+            // Gate UDP replies on `OUTBOX_DATA_CAP` (drop-on-full) so a UDP
+            // burst cannot push `outbox` past `OUTBOX_CAP` and evict another
+            // peer's TCP or handshake datagrams.
+            if self.outbox.len() + jobs.len() >= OUTBOX_DATA_CAP {
+                trace!(
+                    "wireguard {}: outbox at data cap — dropping UDP reply for peer slot {slot}",
+                    self.name
+                );
+                continue;
+            }
             let crypto = handles
                 .entry(slot)
                 .or_insert_with(|| {
@@ -1220,38 +1232,36 @@ impl WgActor {
                         .and_then(|p| p.tunn.current_session_handle())
                 })
                 .clone();
-            match crypto {
-                Some(handle) => {
-                    if pkt.len() + DATA_OVERHEAD_SZ > self.scratch_len {
-                        // `build_reply` caps the inner packet at
-                        // inner_mtu = mtu - 64 — a breach is a flow-task
-                        // bug; the debug_assert pins the contract while
-                        // the drop keeps release-mode posture.
-                        debug_assert!(
-                            pkt.len() + DATA_OVERHEAD_SZ <= self.scratch_len,
-                            "inject packet {}B + {DATA_OVERHEAD_SZ}B overhead exceeds \
-                             MTU-sized scratch buffer {}B",
-                            pkt.len(),
-                            self.scratch_len
-                        );
-                        debug!(
-                            "wireguard {}: dropping {}B inject packet (scratch {}B)",
-                            self.name,
-                            pkt.len(),
-                            self.scratch_len
-                        );
-                        continue;
-                    }
-                    jobs.push(TxCryptoJob::new(
-                        pkt.to_vec(),
-                        self.take_scratch(),
-                        handle.reserve_tx_counters(1),
-                        handle,
-                        ctxs.len(),
-                    ));
-                    ctxs.push(slot);
+            // Responder-only: drop replies for peers without an active
+            // session instead of queueing packets or initiating a handshake.
+            if let Some(handle) = crypto {
+                if pkt.len() + DATA_OVERHEAD_SZ > self.scratch_len {
+                    debug_assert!(
+                        pkt.len() + DATA_OVERHEAD_SZ <= self.scratch_len,
+                        "inject packet {}B + {DATA_OVERHEAD_SZ}B overhead exceeds \
+                         MTU-sized scratch buffer {}B",
+                        pkt.len(),
+                        self.scratch_len
+                    );
+                    debug!(
+                        "wireguard {}: dropping {}B inject packet (scratch {}B)",
+                        self.name,
+                        pkt.len(),
+                        self.scratch_len
+                    );
+                    continue;
                 }
-                None => self.handle_inject(slot, &pkt),
+                let Some(counter) = handle.reserve_tx_counters(1) else {
+                    continue;
+                };
+                jobs.push(TxCryptoJob::new(
+                    pkt.to_vec(),
+                    self.take_scratch(),
+                    counter,
+                    handle,
+                    ctxs.len(),
+                ));
+                ctxs.push(slot);
             }
         }
 
@@ -1263,21 +1273,29 @@ impl WgActor {
     }
 
     /// A flow task's finished inner packet — encrypt under the owning
-    /// peer's session and send to its endpoint. The serial arm of
-    /// [`drain_inject`](Self::drain_inject): peers with no established
-    /// session take this path so `encapsulate`'s `queue_packet` +
-    /// handshake-initiation chain still runs.
+    /// peer's session and send to its endpoint. Responder-only: peers with
+    /// no active session drop the packet rather than queueing/initiating,
+    /// and replies drop when `outbox` is at `OUTBOX_DATA_CAP`.
     fn handle_inject(&mut self, slot: usize, pkt: &[u8]) {
+        if self.outbox.len() >= OUTBOX_DATA_CAP {
+            trace!(
+                "wireguard {}: outbox at data cap — dropping UDP reply for peer slot {slot}",
+                self.name
+            );
+            return;
+        }
         let mut dst = self.take_scratch();
         if pkt.len() + DATA_OVERHEAD_SZ <= dst.len() {
             if let Some(peer) = self.table.peers_mut().get_mut(slot) {
-                if let TunnResult::WriteToNetwork(b) = peer.tunn.encapsulate(pkt, &mut dst) {
-                    if let Some(addr) = peer.endpoint {
-                        let len = b.len();
-                        dst.truncate(len);
-                        peer.stamp_reserved(&mut dst);
-                        self.enqueue_outbox(addr, dst);
-                        return;
+                if peer.tunn.current_session_handle().is_some() {
+                    if let TunnResult::WriteToNetwork(b) = peer.tunn.encapsulate(pkt, &mut dst) {
+                        if let Some(addr) = peer.endpoint {
+                            let len = b.len();
+                            dst.truncate(len);
+                            peer.stamp_reserved(&mut dst);
+                            self.enqueue_outbox(addr, dst);
+                            return;
+                        }
                     }
                 }
             }
@@ -1432,12 +1450,10 @@ impl WgActor {
         true
     }
 
-    /// Evict the oldest pool entry still holding a `State::Listen`
-    /// socket — the whole key goes, every placeholder it parked.
-    /// `protect` exempts one key from candidacy: `ensure_listener_n`
-    /// passes the key it is filling, whose placeholders must survive
-    /// the very eviction that makes their room. Returns false when no
-    /// other occupant qualifies — the E5 "no evictable" case.
+    /// Evict ONE oldest `State::Listen` placeholder handle (instead of
+    /// wiping an entire `(slot, dport)` key). `protect` exempts the key
+    /// currently being filled. Returns `false` when no other occupant
+    /// holds a `State::Listen` socket (E5 pool-exhausted case).
     fn evict_oldest_listener(&mut self, protect: (usize, u16)) -> bool {
         let oldest = self
             .listen_pool
@@ -1453,16 +1469,59 @@ impl WgActor {
         let Some(key) = oldest else {
             return false;
         };
-        let entry = self.listen_pool.remove(&key).expect("entry checked above");
-        for h in entry.handles {
-            // Only a socket still in `Listen` is ours to close — one
-            // that already transitioned is a flow owned elsewhere.
-            if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen {
-                self.remove_tcp_socket(h);
+        let mut evicted_handle = None;
+        let mut remove_key = false;
+        if let Some(entry) = self.listen_pool.get_mut(&key) {
+            if let Some(pos) = entry
+                .handles
+                .iter()
+                .position(|&h| self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen)
+            {
+                evicted_handle = Some(entry.handles.swap_remove(pos));
             }
+            remove_key = entry.handles.is_empty();
+        }
+        if remove_key {
+            self.listen_pool.remove(&key);
+        }
+        if let Some(h) = evicted_handle {
+            self.remove_tcp_socket(h);
+            self.listen_pool_handles.remove(&h);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reclaim `State::Listen` placeholders idle past `LISTEN_POOL_IDLE_TTL`
+    /// so unused placeholders never permanently pin `tcp_buf_budget`.
+    fn sweep_idle_listen_pool(&mut self) {
+        let mut expired_handles = Vec::new();
+        let mut empty_keys = Vec::new();
+        for (key, entry) in &mut self.listen_pool {
+            if entry.created.elapsed() < LISTEN_POOL_IDLE_TTL {
+                continue;
+            }
+            entry.handles.retain(|&h| {
+                let is_listen = self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen;
+                if is_listen {
+                    expired_handles.push(h);
+                    false
+                } else {
+                    true
+                }
+            });
+            if entry.handles.is_empty() {
+                empty_keys.push(*key);
+            }
+        }
+        for h in expired_handles {
+            self.remove_tcp_socket(h);
             self.listen_pool_handles.remove(&h);
         }
-        true
+        for key in empty_keys {
+            self.listen_pool.remove(&key);
+        }
     }
 
     /// After `iface.poll`: listeners that accepted a SYN left the pool
@@ -1669,6 +1728,7 @@ impl WgActor {
                 eof_sent: false,
                 graceful_close: false,
                 spawned: false,
+                created: Instant::now(),
                 dead_since: None,
             },
         );
@@ -1683,38 +1743,54 @@ impl WgActor {
         // below is live.
         let mut to_spawn: Vec<(WgStream, IpEndpoint, IpEndpoint)> = Vec::new();
         let wake = Arc::clone(&self.wake);
-        // Collected-handle iteration (D3): `rx_heartbeat` needs `&mut
-        // self` between sockets, which a live `&mut self.tcp` borrow
-        // forbids. Every socket is still serviced each pass — the
-        // heartbeat only interleaves wire-RX drains, never skips work.
-        let order: Vec<smoltcp::iface::SocketHandle> = self.tcp.keys().copied().collect();
-        for handle in order {
+        // Reuse `self.tcp_order` to avoid per-pass Vec allocations.
+        let mut order = std::mem::take(&mut self.tcp_order);
+        order.clear();
+        order.extend(self.tcp.keys().copied());
+        for &handle in &order {
             self.rx_heartbeat();
             let Some(st) = self.tcp.get_mut(&handle) else {
                 continue;
             };
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
 
-            // Established → hand the conn to a route task, once.
-            if !st.spawned && socket.state() == tcp::State::Established {
+            // Abort incomplete `SynReceived` handshakes past
+            // `TCP_HANDSHAKE_TIMEOUT` so a peer sending bare SYNs cannot
+            // permanently exhaust `max_connections` or `tcp_buf_budget`.
+            if !st.spawned
+                && socket.state() == tcp::State::SynReceived
+                && st.created.elapsed() >= TCP_HANDSHAKE_TIMEOUT
+            {
+                debug!(
+                    "wireguard {}: TCP {handle:?} SynReceived handshake timed out → abort",
+                    self.name
+                );
+                socket.abort();
+                dead.push(handle);
+                continue;
+            }
+
+            // Established OR CloseWait → hand the conn to a route task, once.
+            // A short-lived client sending ACK+PSH+FIN in one batch transitions
+            // SynReceived → Established → CloseWait inside a single poll.
+            if !st.spawned
+                && matches!(
+                    socket.state(),
+                    tcp::State::Established | tcp::State::CloseWait
+                )
+            {
                 st.spawned = true;
                 let (Some(read_rx), Some(write_tx)) = (st.read_rx.take(), st.write_tx.take())
                 else {
                     dead.push(handle);
                     continue;
                 };
-                let stream = WgStream {
-                    remote: format!("{:?}", socket.remote_endpoint()),
-                    rx: read_rx,
-                    tx: write_tx,
-                    wake: Arc::clone(&wake),
-                    pending_read: None,
-                    pending_write: None,
-                    write_reserve: None,
-                    write_permit: None,
-                    read_eof: false,
-                    write_done: false,
-                };
+                let stream = WgStream::new(
+                    format!("{:?}", socket.remote_endpoint()),
+                    read_rx,
+                    write_tx,
+                    Arc::clone(&wake),
+                );
                 let (Some(local), Some(remote)) =
                     (socket.local_endpoint(), socket.remote_endpoint())
                 else {
@@ -1724,24 +1800,12 @@ impl WgActor {
                 to_spawn.push((stream, local, remote));
             }
 
-            // conn→actor drain, gated on `out` headroom: once the
-            // backlog reaches TCP_WRITE_QUEUE the channel itself must
-            // be the stall point — draining it regardless moved the
-            // bound into an unbounded VecDeque, letting a stalled
-            // socket (`can_send()` = false on a full tx window) grow
-            // `out` forever while the writer never saw `Full`.
             while st.out.len() < TCP_WRITE_QUEUE {
                 match st.write_rx.try_recv() {
                     Ok(io) => st.out.push_back(io),
                     Err(_) => break,
                 }
             }
-            // `is_closed` + `is_empty`, not the drain's `Disconnected`:
-            // a conn that dropped while `out` sat at the cap never
-            // surfaces `Disconnected` to a capped drain — and the
-            // emptiness check keeps `Close` ordered behind whatever
-            // the channel already held. The back-of-queue dedup stops
-            // a still-closed channel pushing one `Close` per pass.
             let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
             if conn_gone
                 && !st.graceful_close
@@ -1754,6 +1818,14 @@ impl WgActor {
             while let Some(front) = st.out.front_mut() {
                 match front {
                     TcpIo::Data(b) => {
+                        if b.is_empty() {
+                            st.out.pop_front();
+                            continue;
+                        }
+                        if st.spawned && !socket.may_send() {
+                            st.out.pop_front();
+                            continue;
+                        }
                         if !socket.can_send() {
                             break;
                         }
@@ -1797,6 +1869,9 @@ impl WgActor {
                     }
                 }
             }
+            if st.read_tx.is_closed() {
+                discard_socket_rx(st, socket);
+            }
             while socket.can_recv() && st.pending_read.is_empty() {
                 let chunk = socket.recv(|data| {
                     let n = data.len().min(TCP_READ_CHUNK);
@@ -1818,22 +1893,19 @@ impl WgActor {
                 }
             }
 
-            // EOF + teardown.
-            if !st.eof_sent && st.spawned && !socket.can_recv() && !socket.may_recv() {
+            // EOF + teardown: gate on `st.pending_read.is_empty()` so
+            // `StreamEvent::Closed` can never overtake buffered tail data.
+            if !st.eof_sent
+                && st.spawned
+                && st.pending_read.is_empty()
+                && !socket.can_recv()
+                && !socket.may_recv()
+            {
                 match st.read_tx.try_send(StreamEvent::Closed) {
                     Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => st.eof_sent = true,
                     Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
             }
-            // Orphan bound: both channel halves closed means the route
-            // task released the stream entirely — the socket's output
-            // has no consumer and its input is discard-drained. Unlike
-            // `conn_gone` the arm needs no `write_rx.is_empty()`: a
-            // jammed closed channel is equally dead, and the grace
-            // abort covers it. Give a graceful close the grace to
-            // finish, then abort whatever is still open: without it a
-            // FinWait socket under a peer that keeps streaming lives
-            // until session teardown.
             if st.write_rx.is_closed() && st.read_tx.is_closed() {
                 match st.dead_since {
                     None => st.dead_since = Some(Instant::now()),
@@ -1848,10 +1920,20 @@ impl WgActor {
                     _ => {}
                 }
             }
+            // Do not drop undelivered `pending_read` on `TimeWait` while the
+            // reader is still alive (bounded by `TCP_ORPHAN_GRACE`).
             if !socket.is_open() {
-                dead.push(handle);
+                let keep_draining = !st.pending_read.is_empty()
+                    && !st.read_tx.is_closed()
+                    && st.dead_since.is_none_or(|t| t.elapsed() < TCP_ORPHAN_GRACE);
+                if keep_draining {
+                    st.dead_since.get_or_insert_with(Instant::now);
+                } else {
+                    dead.push(handle);
+                }
             }
         }
+        self.tcp_order = order;
         for handle in dead {
             self.remove_tcp_flow(handle);
         }
@@ -1985,7 +2067,6 @@ impl WgActor {
     /// endpoint check dropped the produced datagram — and its sealed
     /// `wire` buf returns to `scratch_pool` rather than the outbox.
     fn drain_device_tx(&mut self) {
-        let mut dst = self.take_scratch();
         let mut jobs: Vec<TxCryptoJob> = Vec::new();
         let mut ctxs: Vec<usize> = Vec::new();
         let mut handles: HashMap<usize, Option<SessionHandle>> = HashMap::new();
@@ -2034,22 +2115,26 @@ impl WgActor {
                         self.device.return_tx_buf(pkt);
                         continue;
                     }
+                    let Some(counter) = handle.reserve_tx_counters(1) else {
+                        self.device.return_tx_buf(pkt);
+                        continue;
+                    };
                     jobs.push(TxCryptoJob::new(
                         pkt,
                         self.take_scratch(),
-                        handle.reserve_tx_counters(1),
+                        counter,
                         handle,
                         ctxs.len(),
                     ));
                     ctxs.push(slot);
                 }
+                // Responder-only: drop packets for peers with no active session
+                // rather than calling `encapsulate` (which would queue/initiate).
                 None => {
-                    self.encapsulate_tx_packet(slot, &pkt, &mut dst);
                     self.device.return_tx_buf(pkt);
                 }
             }
         }
-        self.return_scratch(dst);
 
         // Phase B — the batch's AEAD seals inside the job `wire` bufs.
         CryptoPool::run_tx_shared(&mut jobs);
@@ -2066,37 +2151,6 @@ impl WgActor {
             && self.device.tx_queue.is_empty()
         {
             self.rst_hint.clear();
-        }
-    }
-
-    /// The serial half of `drain_device_tx`: one inner packet through
-    /// `encapsulate` — the no-session arm (where `queue_packet` + the
-    /// handshake-initiation chain live) and `encapsulate`'s own
-    /// non-DATA output. `dst` is the caller-owned scratch: a produced
-    /// datagram consumes it and the caller refills on the next call.
-    /// The inner packet's `tx_pool` return stays with the caller —
-    /// every path returns it exactly once.
-    fn encapsulate_tx_packet(&mut self, slot: usize, pkt: &[u8], dst: &mut Vec<u8>) {
-        if pkt.len() + DATA_OVERHEAD_SZ > dst.len() {
-            warn!(
-                "wireguard {}: dropping {}B inner tx packet (scratch {}B)",
-                self.name,
-                pkt.len(),
-                dst.len()
-            );
-            return;
-        }
-        let Some(peer) = self.table.peers_mut().get_mut(slot) else {
-            return;
-        };
-        if let TunnResult::WriteToNetwork(b) = peer.tunn.encapsulate(pkt, dst) {
-            if let Some(addr) = peer.endpoint {
-                let len = b.len();
-                dst.truncate(len);
-                peer.stamp_reserved(dst);
-                let out = std::mem::replace(dst, self.take_scratch());
-                self.enqueue_outbox(addr, out);
-            }
         }
     }
 
@@ -2151,10 +2205,13 @@ impl WgActor {
         }
     }
 
-    /// Map an emitted inner packet back to its peer slot.
+    /// Map an emitted inner TCP packet back to its peer slot.
     fn route_tx_packet(&self, pkt: &[u8]) -> Option<usize> {
         let v6 = pkt.first().is_some_and(|b| b >> 4 == 6);
         let view = parse_inner(pkt, v6)?;
+        if view.proto != 6 {
+            return None;
+        }
         let t = parse_tcp(view.l4)?;
         // The reply's (src:port → dst:port) reverses the flow key.
         let key = (view.dst, t.dport, view.src, t.sport);
@@ -2199,19 +2256,29 @@ impl WgActor {
     /// semantics as the per-packet loop. Sent and failed buffers both
     /// go back to the scratch pool.
     fn flush_outbox(&mut self) {
-        let mut staged: VecDeque<(SocketAddr, Vec<u8>)> =
-            VecDeque::with_capacity(WIRE_DRAIN_BUDGET);
-        while !self.outbox.is_empty() {
+        if self.outbox.is_empty() {
+            return;
+        }
+        let mut staged = std::mem::take(&mut self.staged);
+        staged.clear();
+        'drain: while !self.outbox.is_empty() {
             self.rx_heartbeat();
             for _ in 0..self.outbox.len().min(WIRE_DRAIN_BUDGET) {
                 staged.push_back(self.outbox.pop_front().expect("bounded by len"));
             }
             loop {
-                // `refs` borrows `staged` — scoped inside the loop so
-                // the shared borrow ends before `staged` shrinks.
-                let refs: Vec<(SocketAddr, &[u8])> =
-                    staged.iter().map(|(a, p)| (*a, p.as_slice())).collect();
-                let sent = self.endpoint.send_batch_to(&refs);
+                let sent = {
+                    let count = staged.len().min(WIRE_DRAIN_BUDGET);
+                    let mut refs: [(SocketAddr, &[u8]); WIRE_DRAIN_BUDGET] = [(
+                        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+                        &[],
+                    );
+                        WIRE_DRAIN_BUDGET];
+                    for (slot, (a, p)) in refs[..count].iter_mut().zip(staged.iter()) {
+                        *slot = (*a, p.as_slice());
+                    }
+                    self.endpoint.send_batch_to(&refs[..count])
+                };
                 for (_, pkt) in staged.drain(..sent) {
                     self.return_scratch(pkt);
                 }
@@ -2222,25 +2289,17 @@ impl WgActor {
                 match self.endpoint.try_send_to(&pkt, addr) {
                     Ok(_) => self.return_scratch(pkt),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        // Requeue the rest of the batch ahead of
-                        // whatever the outbox already held, then the
-                        // boundary datagram itself — it must stay
-                        // ahead of its successors.
                         while let Some(tail) = staged.pop_back() {
                             self.outbox.push_front(tail);
                         }
                         self.outbox.push_front((addr, pkt));
-                        return;
+                        break 'drain;
                     }
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                        // A closed TX bridge channel — the socket task
-                        // is dead and the `recv_from` arm is on its way
-                        // to the same verdict and the actor's exit.
-                        // Clear the queue in one return: per-datagram
-                        // logging would only storm on a dead wire.
                         self.return_scratch(pkt);
                         self.outbox.clear();
-                        return;
+                        staged.clear();
+                        break 'drain;
                     }
                     Err(e) => {
                         debug!(
@@ -2252,6 +2311,7 @@ impl WgActor {
                 }
             }
         }
+        self.staged = staged;
     }
 
     // ── UDP flow liveness ────────────────────────────────────────────
@@ -2348,10 +2408,10 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
         // checksum/demux (the WG decapsulator already clips, but this
         // parser must not rely on that upstream contract).
         let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
-        let end = total_len.min(pkt.len());
-        if ihl >= end {
+        if total_len > pkt.len() || ihl >= total_len {
             return None;
         }
+        let end = total_len;
         let src = IpAddr::from(<[u8; 4]>::try_from(&pkt[12..16]).ok()?);
         let dst = IpAddr::from(<[u8; 4]>::try_from(&pkt[16..20]).ok()?);
         Some(InnerView {
@@ -2363,18 +2423,24 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
     }
 }
 
-/// The TCP fields the demux needs — ports and the SYN/ACK bits at the
-/// fixed flag offset.
+/// The TCP fields the demux needs — ports, validated data offset, and SYN/ACK/RST flags.
 fn parse_tcp(l4: &[u8]) -> Option<TcpView> {
     if l4.len() < 20 {
         return None;
     }
+    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+    let data_off = usize::from(l4[12] >> 4) * 4;
+    if sport == 0 || dport == 0 || data_off < 20 || data_off > l4.len() {
+        return None;
+    }
     let flags = l4[13];
     Some(TcpView {
-        sport: u16::from_be_bytes([l4[0], l4[1]]),
-        dport: u16::from_be_bytes([l4[2], l4[3]]),
+        sport,
+        dport,
         syn: flags & 0x02 != 0,
         ack: flags & 0x10 != 0,
+        rst: flags & 0x04 != 0,
     })
 }
 
@@ -2430,6 +2496,66 @@ mod tests {
             udp_timeout: Duration::from_secs(60),
         };
         actor_with_spec(spec)
+    }
+
+    /// An actor with `endpoints.len()` real-key peers; each peer given
+    /// `Some(ep)` completes a full WireGuard handshake from `ep` so its
+    /// responder session is active and ready to seal egress packets.
+    fn test_actor_established_peers(endpoints: &[Option<SocketAddr>]) -> WgActor {
+        use meow_wireguard::x25519;
+        let server_secret = x25519::StaticSecret::from([0x5E; 32]);
+        let server_public = x25519::PublicKey::from(&server_secret);
+        let client_secrets: Vec<x25519::StaticSecret> = (0..endpoints.len())
+            .map(|i| x25519::StaticSecret::from([0xA0 + i as u8; 32]))
+            .collect();
+        let spec = WgListenerSpec {
+            private_key: server_secret.to_bytes(),
+            peers: client_secrets
+                .iter()
+                .map(|s| WgPeerSpec {
+                    public_key: x25519::PublicKey::from(s).to_bytes(),
+                    preshared_key: None,
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    name: SmolStr::new(""),
+                    reserved: None,
+                })
+                .collect(),
+            mtu: 1420,
+            udp: true,
+            udp_timeout: Duration::from_secs(60),
+        };
+        let mut actor = actor_with_spec(spec);
+        let mut work = vec![0u8; 4096];
+        for (slot, (secret, ep_opt)) in client_secrets
+            .into_iter()
+            .zip(endpoints.iter().copied())
+            .enumerate()
+        {
+            let Some(ep) = ep_opt else {
+                continue;
+            };
+            let mut client = meow_wireguard::Tunn::new(secret, server_public, None, None, 0, None);
+            let TunnResult::WriteToNetwork(init) =
+                client.format_handshake_initiation(&mut work, false)
+            else {
+                panic!("init formats");
+            };
+            let n = init.len();
+            actor.recv_buf[..n].copy_from_slice(init);
+            actor.demux_one(ep, n);
+            let (_, resp) = actor.outbox.pop_front().expect("handshake response");
+            let TunnResult::WriteToNetwork(ka) =
+                client.decapsulate(Some(ep.ip()), &resp, &mut work)
+            else {
+                panic!("keepalive formats");
+            };
+            let n = ka.len();
+            actor.recv_buf[..n].copy_from_slice(ka);
+            actor.demux_one(ep, n);
+            actor.outbox.clear();
+            actor.table.peers_mut()[slot].endpoint = Some(ep);
+        }
+        actor
     }
 
     /// An actor built on a caller-supplied spec — needed when a test
@@ -2796,18 +2922,9 @@ mod tests {
         let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
 
         for round in 0..4u16 {
-            // A placeholder that never accepts: the fed SYN's IPv4
-            // `total_len` claims more than the datagram carries, so
-            // smoltcp drops it at IP parse and the socket stays
-            // `Listen` while the cap fills elsewhere. (A broken
-            // checksum used to be the trigger; `ChannelDevice` now
-            // skips RX verification — the AEAD open already proved
-            // integrity — so the malformed-length path is the drop
-            // that still exists.)
-            let mut bad = syn_v4(client, target, 41000 + round, 443);
-            bad[2..4].copy_from_slice(&200u16.to_be_bytes());
-            feed_tcp(&mut actor, 0, &bad);
-            poll_once(&mut actor);
+            // Pre-allocate a `Listen` placeholder on port 443 that stays
+            // unclaimed while a legit connection fills the cap elsewhere.
+            assert!(actor.ensure_listener(0, 443));
 
             // A legit conn on another dport takes one cap slot.
             let good = syn_v4(client, target, 42000 + round, 80);
@@ -3544,11 +3661,10 @@ mod tests {
     /// misroute observable via the outbox destination.
     #[tokio::test]
     async fn rst_hint_routes_stray_rst_to_feeding_peer() {
-        let mut actor = test_actor_peers(2);
         let ep_b: SocketAddr = "192.0.2.1:51002".parse().unwrap();
-        // Peer 1 is the only one with a learned endpoint — a reply
-        // routed to it proves the hint, not the tuple, picked slot 1.
-        actor.table.peers_mut()[1].endpoint = Some(ep_b);
+        // Peer 1 is the only one with an established session & endpoint —
+        // a reply routed to it proves the hint, not the tuple, picked slot 1.
+        let mut actor = test_actor_established_peers(&[None, Some(ep_b)]);
         // An ACK to a tuple nothing claims — smoltcp answers RST.
         let seg = seg_v4(
             "10.0.0.3".parse().unwrap(),
@@ -3572,6 +3688,10 @@ mod tests {
         assert_eq!(
             actor.outbox[0].0, ep_b,
             "the RST must encrypt under peer 1's session toward its endpoint"
+        );
+        assert_eq!(
+            actor.outbox[0].1[0], 4,
+            "the outbox packet must be an encrypted WG data packet, not a handshake init"
         );
     }
 
@@ -4365,9 +4485,8 @@ mod tests {
 
     #[tokio::test]
     async fn rst_hint_survives_cross_pass_rx_hold_and_tx_queue_residue() {
-        let mut actor = test_actor_peers(2);
         let ep_b: SocketAddr = "192.0.2.1:51002".parse().unwrap();
-        actor.table.peers_mut()[1].endpoint = Some(ep_b);
+        let mut actor = test_actor_established_peers(&[None, Some(ep_b)]);
         actor.max_connections = 1;
 
         let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
@@ -4440,5 +4559,63 @@ mod tests {
             feed_tcp(&mut actor, 0, &syn_v4(client, target, sport, dport));
         }
         assert_eq!(actor.rst_hint.len(), RST_HINT_CAP);
+    }
+
+    #[tokio::test]
+    async fn syn_received_handshake_times_out_and_reclaims_slot() {
+        let mut actor = test_actor();
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 46000, 443));
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 1);
+        let handle = *actor.tcp.keys().next().unwrap();
+        assert!(!actor.tcp[&handle].spawned);
+
+        // Age the uncompleted SynReceived flow past TCP_HANDSHAKE_TIMEOUT.
+        actor.tcp.get_mut(&handle).unwrap().created =
+            Instant::now() - TCP_HANDSHAKE_TIMEOUT - Duration::from_secs(1);
+        actor.service_tcp();
+        assert!(
+            actor.tcp.is_empty(),
+            "stuck SynReceived flow must be aborted and reclaimed past TCP_HANDSHAKE_TIMEOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_syn_rst_and_bad_doff_do_not_poison_pending_syn() {
+        let mut actor = test_actor();
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // SYN|RST packet must not enter pending_syn or allocate a listener.
+        let mut syn_rst = syn_v4(client, target, 47000, 443);
+        syn_rst[20 + 13] |= 0x04; // set RST flag
+        feed_tcp(&mut actor, 0, &syn_rst);
+        assert!(actor.pending_syn.is_empty());
+        assert!(actor.listen_pool.is_empty());
+
+        // SYN with invalid TCP data offset (< 5) must be rejected by parse_tcp.
+        let mut bad_doff = syn_v4(client, target, 47001, 443);
+        bad_doff[20 + 12] = 0x00;
+        feed_tcp(&mut actor, 0, &bad_doff);
+        assert!(actor.pending_syn.is_empty());
+        assert!(actor.listen_pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn next_delay_is_zero_when_rx_queue_is_non_empty() {
+        let mut actor = test_actor();
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        actor
+            .device
+            .rx_queue
+            .push_back(Bytes::from(syn_v4(client, target, 48000, 443)));
+        assert_eq!(
+            actor.next_delay(),
+            Duration::ZERO,
+            "queued rx packets must wake immediately instead of sleeping IDLE_SLEEP"
+        );
     }
 }

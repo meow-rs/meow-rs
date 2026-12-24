@@ -130,9 +130,12 @@ pub struct UdpState {
     /// The `rx_sockbuf_dropped` subset confirmed for this socket.
     pub rx_sockbuf_dropped: u64,
     /// Shared with the conn's close bit only for transports that opt
-    /// into actor-visible close (MASQUE). WireGuard keeps its original
-    /// queued-marker/drop lifecycle and therefore carries no actor bit.
+    /// into actor-visible close (MASQUE/WireGuard).
     pub closed: Option<Arc<AtomicBool>>,
+    /// Set once `UdpIo::Close` / channel disconnect / `closed` bit was observed;
+    /// keeps the socket alive across one `poll_stack()` if `socket.send_queue() > 0`
+    /// so final datagrams flush onto the wire before removal.
+    closing: bool,
 }
 
 /// Construction contract for one transport's outbound stack. Buffer
@@ -187,13 +190,15 @@ pub struct OutboundStack {
     pub src_v4: Option<IpAddress>,
     pub src_v6: Option<IpAddress>,
     wake: Arc<tokio::sync::Notify>,
-    pub udp_scratch: Vec<u8>,
     pub stats: DropStats,
     /// `rx_queue` head entries already attributed by
     /// [`scan_udp_offered`](Self::scan_udp_offered) — poll may stop
     /// mid-queue on the egress budget, and a re-scan must not
     /// double-offer the carry-over prefix.
     pub rx_scan_pending: usize,
+    /// Reusable per-pass handle iteration scratch (avoids per-pass Vec allocs).
+    tcp_order: Vec<SocketHandle>,
+    udp_order: Vec<SocketHandle>,
     /// When the last [`STATS_SNAPSHOT_INTERVAL`] snapshot ran.
     pub last_stats: StdInstant,
     label: &'static str,
@@ -226,9 +231,10 @@ impl OutboundStack {
             src_v4: config.src_v4,
             src_v6: config.src_v6,
             wake: Arc::new(tokio::sync::Notify::new()),
-            udp_scratch: vec![0u8; config.inner_mtu],
             stats: DropStats::default(),
             rx_scan_pending: 0,
+            tcp_order: Vec::new(),
+            udp_order: Vec::new(),
             last_stats: StdInstant::now(),
             label: config.label,
             name: config.name,
@@ -444,6 +450,7 @@ impl OutboundStack {
         let handle = self.sockets.add(socket);
         let local = SocketAddr::new(
             self.src_v4
+                .or(self.src_v6)
                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
             port,
         );
@@ -464,6 +471,7 @@ impl OutboundStack {
                 rx_dequeued: 0,
                 rx_sockbuf_dropped: 0,
                 closed: state_closed,
+                closing: false,
             },
         );
         let conn = UdpPacketConn {
@@ -534,10 +542,11 @@ impl OutboundStack {
 
         // Collected-handle iteration (D3): `heartbeat` needs `&mut`
         // access between sockets, which a live `&mut self.tcp` borrow
-        // forbids. Every socket is still serviced each pass — the
-        // heartbeat only interleaves wire-RX drains, never skips work.
-        let tcp_order: Vec<SocketHandle> = self.tcp.keys().copied().collect();
-        for handle in tcp_order {
+        // forbids. Reuse `self.tcp_order` to avoid per-pass heap churn.
+        let mut tcp_order = std::mem::take(&mut self.tcp_order);
+        tcp_order.clear();
+        tcp_order.extend(self.tcp.keys().copied());
+        for &handle in &tcp_order {
             heartbeat(device);
             let Some(st) = self.tcp.get_mut(&handle) else {
                 continue;
@@ -553,7 +562,12 @@ impl OutboundStack {
                 socket,
                 connect_limit,
             ) {
-                dead_tcp.push(handle);
+                // Only reap immediately once `local_endpoint()` is cleared;
+                // a freshly `abort()`ed socket keeps its tuple for one poll
+                // so smoltcp can emit its RST first.
+                if socket.local_endpoint().is_none() {
+                    dead_tcp.push(handle);
+                }
                 continue;
             }
             Self::pump_tcp_tx(
@@ -566,16 +580,34 @@ impl OutboundStack {
                 service_bytes,
             );
             Self::pump_tcp_rx(self.label, &self.name, handle, st, socket, service_bytes);
-            if !socket.is_open() {
+            // Reap `Closed` only after `local_endpoint()` clears (so locally
+            // aborted sockets emit their RST on the next poll), and reap
+            // `TimeWait` immediately once `pending_read` is drained (never
+            // pinning ports/slots/buffers for smoltcp's 60s TimeWait window).
+            let state = socket.state();
+            let ready_to_reap = match state {
+                tcp::State::Closed => socket.local_endpoint().is_none(),
+                tcp::State::TimeWait => {
+                    st.pending_read.is_empty()
+                        || st.read_tx.is_closed()
+                        || st
+                            .dead_since
+                            .is_some_and(|t| t.elapsed() >= TCP_ORPHAN_GRACE)
+                }
+                _ => !socket.is_open(),
+            };
+            if state == tcp::State::TimeWait && !ready_to_reap {
+                st.dead_since.get_or_insert_with(StdInstant::now);
+            }
+            if ready_to_reap {
                 debug!(
                     "{} {}: TCP {handle:?} dead (state {:?})",
-                    self.label,
-                    self.name,
-                    socket.state()
+                    self.label, self.name, state
                 );
                 dead_tcp.push(handle);
             }
         }
+        self.tcp_order = tcp_order;
 
         for handle in dead_tcp {
             if let Some(mut st) = self.tcp.remove(&handle) {
@@ -619,9 +651,18 @@ impl OutboundStack {
         let Some(p) = st.pending.as_ref() else {
             return true;
         };
+        // Cancelled dialer (timeout, Happy Eyeballs loser, dropped future):
+        // release port/slot/buffer budget immediately instead of waiting out
+        // `connect_limit`.
+        if p.reply.is_closed() {
+            let _ = st.pending.take();
+            socket.abort();
+            return false;
+        }
         let state = socket.state();
+        let established = matches!(state, tcp::State::Established | tcp::State::CloseWait);
         let failed = match state {
-            tcp::State::Established => false,
+            tcp::State::Established | tcp::State::CloseWait => false,
             tcp::State::Closed => true,
             _ => p.created.elapsed() >= connect_limit,
         };
@@ -638,21 +679,10 @@ impl OutboundStack {
             socket.abort();
             return false;
         }
-        if state == tcp::State::Established {
-            debug!("{label} {name}: TCP {handle:?} established");
+        if established {
+            debug!("{label} {name}: TCP {handle:?} established ({state:?})");
             let p = st.pending.take().expect("pending checked is_some above");
-            let stream = WgStream {
-                remote: p.display,
-                rx: p.read_rx,
-                tx: p.write_tx,
-                wake: Arc::clone(wake),
-                pending_read: None,
-                pending_write: None,
-                write_reserve: None,
-                write_permit: None,
-                read_eof: false,
-                write_done: false,
-            };
+            let stream = WgStream::new(p.display, p.read_rx, p.write_tx, Arc::clone(wake));
             let _ = p.reply.send(Ok(Box::new(stream) as Box<dyn ProxyConn>));
         }
         true
@@ -687,6 +717,19 @@ impl OutboundStack {
         while let Some(front) = st.out.front_mut() {
             match front {
                 TcpIo::Data(b) => {
+                    // Never feed an empty slice to `send_slice`: smoltcp
+                    // returns `Ok(0)` and would wedge the queue forever.
+                    if b.is_empty() {
+                        st.out.pop_front();
+                        continue;
+                    }
+                    // If the socket can no longer send (e.g. FinWait1/Closing/
+                    // TimeWait) after establishment, drop unreachable queued
+                    // Data so a trailing Close/Shutdown can execute promptly.
+                    if st.pending.is_none() && !socket.may_send() {
+                        st.out.pop_front();
+                        continue;
+                    }
                     if !socket.can_send() {
                         note_count(
                             &mut stats.tcp_tx_stall,
@@ -756,6 +799,9 @@ impl OutboundStack {
                 }
             }
         }
+        if st.read_tx.is_closed() {
+            Self::discard_socket_rx(st, socket);
+        }
         while socket.can_recv() && st.pending_read.is_empty() {
             let chunk = socket.recv(|data| {
                 let n = data.len().min(TCP_READ_CHUNK);
@@ -784,7 +830,15 @@ impl OutboundStack {
             }
         }
 
-        if !st.eof_sent && st.pending.is_none() && !socket.can_recv() && !socket.may_recv() {
+        // Only emit `StreamEvent::Closed` once `st.pending_read` is completely
+        // drained — otherwise a concurrent reader popping one slot on multi-
+        // thread Tokio would receive `Closed` ahead of buffered tail data.
+        if !st.eof_sent
+            && st.pending.is_none()
+            && st.pending_read.is_empty()
+            && !socket.can_recv()
+            && !socket.may_recv()
+        {
             debug!(
                 "{label} {name}: TCP {handle:?} eof (state {:?})",
                 socket.state()
@@ -819,8 +873,10 @@ impl OutboundStack {
         let src_v6 = self.src_v6;
         let mut dead_udp: Vec<SocketHandle> = Vec::new();
 
-        let udp_order: Vec<SocketHandle> = self.udp.keys().copied().collect();
-        for handle in udp_order {
+        let mut udp_order = std::mem::take(&mut self.udp_order);
+        udp_order.clear();
+        udp_order.extend(self.udp.keys().copied());
+        for &handle in &udp_order {
             heartbeat(device);
             let Some(st) = self.udp.get_mut(&handle) else {
                 continue;
@@ -841,7 +897,6 @@ impl OutboundStack {
                 self.label,
                 &self.name,
                 &mut self.stats,
-                &mut self.udp_scratch,
                 handle,
                 st,
                 socket,
@@ -852,10 +907,21 @@ impl OutboundStack {
                 .closed
                 .as_ref()
                 .is_some_and(|bit| bit.load(Ordering::Relaxed));
-            if conn_gone {
-                dead_udp.push(handle);
+            if conn_gone || st.closing {
+                let already_closing = st.closing;
+                st.closing = true;
+                st.write_rx.close();
+                // Keep the socket alive across at most one `poll_stack()` if
+                // final datagrams are still queued in smoltcp's TX buffer so
+                // `write_packet` + immediate `close()`/`Drop` never drops
+                // the trailing datagram (e.g. QUIC CONNECTION_CLOSE), while
+                // unroutable datagrams cannot pin the socket forever.
+                if already_closing || socket.send_queue() == 0 {
+                    dead_udp.push(handle);
+                }
             }
         }
+        self.udp_order = udp_order;
 
         for handle in dead_udp {
             if let Some(st) = self.udp.remove(&handle) {
@@ -880,12 +946,15 @@ impl OutboundStack {
         socket: &mut udp::Socket<'_>,
         service_bytes: &mut usize,
     ) -> bool {
-        let mut conn_gone = false;
+        let mut conn_gone = st.closing;
         if st
             .closed
             .as_ref()
             .is_some_and(|bit| bit.load(Ordering::Relaxed))
         {
+            // Explicit `close()` on a `udp_close_reaps` transport is an
+            // immediate abort/reclaim: close `write_rx` ahead of draining so
+            // parked writers fail immediately instead of enqueueing more data.
             st.write_rx.close();
             conn_gone = true;
         }
@@ -955,15 +1024,10 @@ impl OutboundStack {
         conn_gone
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "disjoint field borrows of OutboundStack alongside smoltcp socket"
-    )]
     fn pump_udp_rx(
         label: &str,
         name: &str,
         stats: &mut DropStats,
-        udp_scratch: &mut [u8],
         handle: SocketHandle,
         st: &mut UdpState,
         socket: &mut udp::Socket<'_>,
@@ -983,14 +1047,18 @@ impl OutboundStack {
             );
         }
         while socket.can_recv() {
-            match socket.recv_slice(udp_scratch) {
-                Ok((n, meta)) => {
+            // Zero-copy `socket.recv()` avoids both an intermediate
+            // `udp_scratch` copy and silent `RecvError::Truncated` drops
+            // when a peer sends an inner UDP payload larger than `inner_mtu`.
+            match socket.recv() {
+                Ok((payload, meta)) => {
+                    let n = payload.len();
                     st.rx_dequeued += 1;
                     *service_bytes += n;
                     let src = SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port);
-                    // STRUCTURAL COPY (perf-7 memcpy #6): `recv_slice` fills
-                    // `udp_scratch` and the conn channel needs an owned payload.
-                    let data = Bytes::copy_from_slice(&udp_scratch[..n]);
+                    // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv()`
+                    // yields a borrowed slice into the socket ring buffer.
+                    let data = Bytes::copy_from_slice(payload);
                     match st.read_tx.try_send((data, src)) {
                         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1019,7 +1087,8 @@ impl OutboundStack {
     /// caller's heartbeat keeps the wire serviced while a deep burst
     /// runs. An ingress-only poll reports `PollResult::None`, so the
     /// quiet exit must also check `rx_hold` — leftover holds resume
-    /// next iteration instead of waiting a pass.
+    /// next iteration instead of waiting a pass (unless `rx_queue` is
+    /// already full because `paired_tx_cap` stalled ingress).
     pub fn poll_stack(
         &mut self,
         device: &mut ChannelDevice,
@@ -1040,7 +1109,10 @@ impl OutboundStack {
                         break;
                     }
                 }
-                smoltcp::iface::PollResult::None if device.rx_hold.is_empty() => {
+                smoltcp::iface::PollResult::None
+                    if device.rx_hold.is_empty()
+                        || device.rx_queue.len() >= crate::RX_INGRESS_CAP =>
+                {
                     break;
                 }
                 smoltcp::iface::PollResult::None => {}
@@ -1110,12 +1182,12 @@ impl OutboundStack {
                 .count() as u64;
             let socket = self.sockets.get::<udp::Socket>(*handle);
             // An upper bound on datagrams alive inside the rx buffer:
-            // slot count, or payload bytes (each datagram ≥ 1 B).
-            // Only the excess over both queues is a confirmed drop —
-            // the bound never over-counts, so the gate under-reports
-            // rather than invents loss.
+            // slot count (at least 1 when `can_recv()`, even for 0-byte
+            // UDP datagrams whose `recv_queue()` payload byte count is 0).
             let in_socket = if socket.can_recv() {
-                socket.packet_recv_capacity().min(socket.recv_queue()) as u64
+                socket
+                    .packet_recv_capacity()
+                    .min(socket.recv_queue().max(1)) as u64
             } else {
                 0
             };
@@ -1295,7 +1367,8 @@ impl ProxyPacketConn for UdpPacketConn {
                 self.label
             )));
         }
-        let ip = addr.ip();
+        let ip = addr.ip().to_canonical();
+        let canonical_addr = SocketAddr::new(ip, addr.port());
         let family_ok = match ip {
             IpAddr::V4(_) => self.has_v4,
             IpAddr::V6(_) => self.has_v6,
@@ -1330,7 +1403,7 @@ impl ProxyPacketConn for UdpPacketConn {
         self.tx
             .send(UdpIo::SendTo {
                 data: Bytes::copy_from_slice(buf),
-                addr: *addr,
+                addr: canonical_addr,
             })
             .await
             .map_err(|_| MeowError::Proxy(format!("{} udp: session closed", self.label)))?;
@@ -1363,10 +1436,11 @@ impl ProxyPacketConn for UdpPacketConn {
 
 impl Drop for UdpPacketConn {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::Relaxed) {
-            let _ = self.tx.try_send(UdpIo::Close);
-            self.wake.notify_one();
-        }
+        // Do NOT set `self.closed` here: dropping `self.tx` signals orderly
+        // `Disconnected` AFTER already-queued `SendTo` datagrams drain and
+        // flush through `poll_stack()`. Only explicit `close()` sets
+        // `self.closed` for immediate full-queue abort/reclaim.
+        self.wake.notify_one();
     }
 }
 
@@ -1709,7 +1783,8 @@ mod tests {
             "16 concurrent dials should taper below naive 128 MiB, got {peak}"
         );
         assert!(peak > 0);
-        // Abort every socket and let service_tcp_sockets reap them.
+        // Abort every socket, run poll_stack so smoltcp transmits RSTs and
+        // clears tuples, then let service_tcp_sockets reap them.
         for &h in &stack.tcp.keys().copied().collect::<Vec<_>>() {
             stack.sockets.get_mut::<tcp::Socket>(h).abort();
         }
@@ -1720,10 +1795,249 @@ mod tests {
             &mut service_bytes,
             &mut |_| {},
         );
+        // Aborted sockets stay alive for one poll so smoltcp can emit RSTs.
+        stack.poll_stack(&mut device, SmolInstant::ZERO, &mut |_| {});
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
         assert!(stack.tcp.is_empty());
         assert_eq!(stack.tcp_buf_budget.live_bytes(), 0);
         assert!(stack.tcp_bufs.is_empty());
         drop(replies);
+    }
+
+    #[test]
+    fn udp_bind_uses_ipv6_local_addr_on_v6_only_tunnel() {
+        let mut device = ChannelDevice::new(1280);
+        let v6 = smoltcp::wire::IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(v6, 128)).unwrap();
+        });
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "v6".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                inner_mtu: 1280,
+                src_v4: None,
+                src_v6: Some(v6),
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+        let (tx, rx) = oneshot::channel();
+        stack.udp_bind(Arc::new(vec!["::/0".parse().unwrap()]), false, true, tx);
+        let conn = rx.blocking_recv().unwrap().unwrap();
+        assert!(conn.local_addr().unwrap().is_ipv6());
+    }
+
+    #[test]
+    fn udp_close_flushes_queued_datagram_before_reap() {
+        let mut device = ChannelDevice::new(1420);
+        let v4 = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(v4, 32)).unwrap();
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 2))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "udp-flush".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                inner_mtu: 1356,
+                src_v4: Some(v4),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+        let (tx, rx) = oneshot::channel();
+        stack.udp_bind(
+            Arc::new(vec!["0.0.0.0/0".parse().unwrap()]),
+            true,
+            false,
+            tx,
+        );
+        let conn = rx.blocking_recv().unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            conn.write_packet(b"final-dgram", &"1.1.1.1:53".parse().unwrap())
+                .await
+                .unwrap();
+        });
+        drop(conn);
+
+        let mut service_bytes = 0usize;
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
+        // Socket stays alive one poll so `final-dgram` is actually emitted.
+        assert_eq!(stack.udp.len(), 1);
+        stack.poll_stack(&mut device, SmolInstant::ZERO, &mut |_| {});
+        assert!(
+            !device.tx_queue.is_empty(),
+            "final datagram must reach device.tx_queue before socket reap"
+        );
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
+        assert!(
+            stack.udp.is_empty(),
+            "socket must reap once send_queue drains"
+        );
+    }
+
+    #[tokio::test]
+    async fn time_wait_reaps_immediately_after_pending_read_drains() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut c_dev = ChannelDevice::new(1420);
+        let c_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let s_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 1);
+        let mut c_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        c_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "tw".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let pump_pair = |stack: &mut OutboundStack,
+                         c_dev: &mut ChannelDevice,
+                         s_iface: &mut Interface,
+                         s_dev: &mut ChannelDevice,
+                         s_sockets: &mut SocketSet<'_>| {
+            let mut sb = 0usize;
+            for _ in 0..8 {
+                stack.service_sockets(c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+                stack.poll_stack(c_dev, SmolInstant::ZERO, &mut |_| {});
+                while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                    s_dev.push_rx(Bytes::from(pkt));
+                }
+                s_dev.fill_rx_queue();
+                s_iface.poll(SmolInstant::ZERO, s_dev, s_sockets);
+                while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                    c_dev.push_rx(Bytes::from(pkt));
+                }
+            }
+        };
+
+        let (tx, rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        let mut conn = rx.await.unwrap().unwrap();
+        let h = *stack.tcp.keys().next().expect("active flow");
+
+        // Active close from client, then server sends tail bytes + FIN so
+        // client enters TimeWait with a live `local_endpoint()`.
+        conn.shutdown().await.unwrap();
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        {
+            let s = s_sockets.get_mut::<tcp::Socket>(s_h);
+            s.send_slice(b"tail-bytes").unwrap();
+            s.close();
+        }
+        // Saturate `pending_read` by parking an item in it and verifying
+        // TimeWait stays alive until drained, then reaps immediately.
+        stack
+            .tcp
+            .get_mut(&h)
+            .unwrap()
+            .pending_read
+            .push_back(StreamEvent::Data(Bytes::from_static(b"buffered-")));
+        pump_pair(
+            &mut stack,
+            &mut c_dev,
+            &mut s_iface,
+            &mut s_dev,
+            &mut s_sockets,
+        );
+        assert!(
+            stack.tcp.is_empty(),
+            "once pending_read drains into the channel, TimeWait must reap immediately instead of waiting 60s"
+        );
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"buffered-tail-bytes");
     }
 
     /// silence unused-import warnings for helpers used across tests

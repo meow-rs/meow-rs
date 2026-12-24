@@ -4,8 +4,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// WireGuard framing + transport overhead subtracted from the configured
 /// (outer) MTU to get the IP MTU the smoltcp stack advertises:
-/// 20 (outer IPv4) + 8 (UDP) + 4 (type) + 4 (receiver idx) + 4 (sender idx)
-/// + 8 (counter) + 16 (Poly1305 tag).
+/// DATA framing is 32 B (4 type+reserved + 4 receiver_idx + 8 counter + 16 tag),
+/// plus 20 B IPv4 + 8 B UDP = 60 B (rounded up to 64 B for alignment/headroom;
+/// IPv6 outer adds 20 B more).
 pub(crate) const WG_OVERHEAD: usize = 64;
 
 /// One `type: wireguard` proxy block, validated at parse time.
