@@ -187,7 +187,6 @@ fn is_non_ech_proxy_type(kind: &str) -> bool {
     matches!(
         kind.to_ascii_lowercase().as_str(),
         "dns"
-            | "direct"
             | "reject"
             | "reject-drop"
             | "pass"
@@ -224,7 +223,10 @@ fn inspect_proxy_ech(proxy: &HashMap<String, Value>) -> EchLookupPlan {
             return EchLookupPlan::None;
         }
         if k.eq_ignore_ascii_case("ss") {
-            return inspect_ss_plugin_ech(proxy);
+            match inspect_ss_plugin_ech(proxy) {
+                EchLookupPlan::None => {}
+                plan => return plan,
+            }
         }
     }
     let Some(ech_map) = proxy.get("ech-opts").and_then(Value::as_object) else {

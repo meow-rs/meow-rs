@@ -128,6 +128,7 @@ impl Default for WsConfig {
 /// that frames bytes as WebSocket binary messages.
 pub struct WsLayer {
     config: WsConfig,
+    half_close_on_shutdown: bool,
 }
 
 #[inline(never)]
@@ -219,7 +220,17 @@ impl WsLayer {
                  host_header wins (extra Host entry dropped)"
             );
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            half_close_on_shutdown: false,
+        })
+    }
+
+    /// Keep the read half alive across `poll_shutdown` by flushing without emitting an RFC 6455
+    /// Close frame (for byte-stream tunnels like raw Shadowsocks-over-WS that rely on half-close).
+    pub fn with_half_close_on_shutdown(mut self, enabled: bool) -> Self {
+        self.half_close_on_shutdown = enabled;
+        self
     }
 }
 
@@ -279,7 +290,10 @@ impl Transport for WsLayer {
                 tokio_tungstenite::tungstenite::Error::Io(io) => TransportError::Io(io),
                 e => TransportError::WebSocket(e.to_string()),
             })?;
-            Ok(Box::new(WsStream::connected(ws)))
+            Ok(Box::new(WsStream::connected(
+                ws,
+                self.half_close_on_shutdown,
+            )))
         } else {
             // Deferred path — accumulate early data on first writes.
             Ok(Box::new(WsStream::pending(
@@ -289,6 +303,7 @@ impl Transport for WsLayer {
                 extra,
                 max_early_data,
                 early_header,
+                self.half_close_on_shutdown,
             )))
         }
     }
@@ -483,10 +498,11 @@ enum WsInner {
 
 struct WsStream {
     inner: WsInner,
+    half_close_on_shutdown: bool,
 }
 
 impl WsStream {
-    fn connected(ws: WebSocketStream<BoxStream>) -> Self {
+    fn connected(ws: WebSocketStream<BoxStream>, half_close_on_shutdown: bool) -> Self {
         Self {
             inner: WsInner::Connected(Box::new(ConnectedState {
                 ws,
@@ -497,6 +513,7 @@ impl WsStream {
                 pending_read_flush_error: None,
                 write_closed: false,
             })),
+            half_close_on_shutdown,
         }
     }
 
@@ -507,6 +524,7 @@ impl WsStream {
         extra_headers: Vec<(String, String)>,
         max_early_data: usize,
         early_header_name: String,
+        half_close_on_shutdown: bool,
     ) -> Self {
         Self {
             inner: WsInner::Pending(Box::new(PendingState {
@@ -518,6 +536,7 @@ impl WsStream {
                 max_early_data,
                 early_header_name,
             })),
+            half_close_on_shutdown,
         }
     }
 }
@@ -985,6 +1004,7 @@ impl AsyncWrite for WsStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let half_close = self.half_close_on_shutdown;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
@@ -996,17 +1016,35 @@ impl AsyncWrite for WsStream {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {}
                 },
-                WsInner::Connected(state) => match poll_write_side_flush(state, cx) {
-                    Poll::Ready(Ok(())) => {
-                        state.write_closed = true;
-                        return Poll::Ready(Ok(()));
+                WsInner::Connected(state) => {
+                    if half_close {
+                        match poll_write_side_flush(state, cx) {
+                            Poll::Ready(Ok(())) => {
+                                state.write_closed = true;
+                                return Poll::Ready(Ok(()));
+                            }
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => {
+                                park_write_waker(state, cx);
+                                return Poll::Pending;
+                            }
+                        }
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        park_write_waker(state, cx);
-                        return Poll::Pending;
+                    match Pin::new(&mut state.ws).poll_close(cx) {
+                        Poll::Ready(Ok(())) => {
+                            state.flush_pending = false;
+                            state.write_closed = true;
+                            wake_parked_write_waker_write_side(state, cx);
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                        Poll::Pending => {
+                            state.flush_pending = true;
+                            park_write_waker(state, cx);
+                            return Poll::Pending;
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -1220,7 +1258,7 @@ mod tests {
             Some(ws_config()),
         )
         .await;
-        (WsStream::connected(ws), state)
+        (WsStream::connected(ws, false), state)
     }
 
     /// A write error observed while part of an accepted inbound frame is still
@@ -1603,7 +1641,7 @@ mod tests {
             Some(ws_config()),
         )
         .await;
-        (WsStream::connected(ws), state)
+        (WsStream::connected(ws, false), state)
     }
 
     /// Split-task fan-out: a read-driven flush must not actively wake the
@@ -1845,6 +1883,7 @@ mod tests {
             Vec::new(),
             2048,
             "Sec-WebSocket-Protocol".into(),
+            false,
         );
 
         let (count_w, waker_w) = counting_cx();
@@ -2130,7 +2169,8 @@ mod io_preserve_tests {
             host_header: Some("example.com".into()),
             ..WsConfig::default()
         })
-        .unwrap();
+        .unwrap()
+        .with_half_close_on_shutdown(true);
         let mut stream = layer.connect(Box::new(tcp)).await.unwrap();
         stream.write_all(b"req").await.unwrap();
         stream.shutdown().await.unwrap();
