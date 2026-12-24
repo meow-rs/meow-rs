@@ -1,27 +1,103 @@
-//! TLS-record I/O machinery shared by the record-framed SIP003
-//! transports (`shadow_tls`, `restls`, `jls`) — incremental record assembly,
-//! outbox draining, and VecDeque→ReadBuf serving. One copy keeps the
-//! framing rules (header-then-payload reads, reads capped at the record
-//! boundary, EOF-at-boundary vs mid-record, write-zero) identical across
-//! transports.
-
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// TLS record header size.
 pub(crate) const RECORD_HDR: usize = 5;
 
-/// Incremental TLS-record assembler.
+struct FanoutWake(Waker, Waker);
+
+impl Wake for FanoutWake {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+}
+
+/// Preserves a parked write-half waker when `poll_read` opportunistically drains `outbox`.
+#[derive(Default)]
+pub(crate) struct OutboxWaker {
+    parked_write: Option<Waker>,
+}
+
+impl OutboxWaker {
+    pub(crate) fn park_write(&mut self, cx: &Context<'_>) {
+        match &mut self.parked_write {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+    }
+
+    pub(crate) fn wake_write(&mut self) {
+        if let Some(w) = self.parked_write.take() {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn on_write_ready(&mut self, cx: &Context<'_>) {
+        if let Some(w) = self.parked_write.take() {
+            if !w.will_wake(cx.waker()) {
+                w.wake();
+            }
+        }
+    }
+
+    pub(crate) fn poll_drain_from_write<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        outbox: &mut VecDeque<u8>,
+        cx: &mut Context<'_>,
+        label: &'static str,
+    ) -> Poll<io::Result<()>> {
+        match poll_drain_outbox(inner, outbox, cx, label) {
+            Poll::Ready(res) => {
+                self.on_write_ready(cx);
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                self.park_write(cx);
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Drains `outbox` from `poll_read` without clobbering a distinct parked write waker on `inner`.
+    pub(crate) fn poll_drain_from_read<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        outbox: &mut VecDeque<u8>,
+        cx: &mut Context<'_>,
+        label: &'static str,
+    ) -> Poll<io::Result<()>> {
+        if outbox.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let res = match &self.parked_write {
+            Some(w) if !w.will_wake(cx.waker()) => {
+                let fanout = Waker::from(Arc::new(FanoutWake(cx.waker().clone(), w.clone())));
+                let mut fanout_cx = Context::from_waker(&fanout);
+                poll_drain_outbox(inner, outbox, &mut fanout_cx, label)
+            }
+            _ => poll_drain_outbox(inner, outbox, cx, label),
+        };
+        if matches!(res, Poll::Ready(_)) {
+            self.wake_write();
+        }
+        res
+    }
+}
+
 pub(crate) struct RecordAssembler {
-    /// Bytes accumulated so far for the record under construction.
     pub(crate) rec: Vec<u8>,
-    /// Byte count that completes the record: `RECORD_HDR` until the
-    /// 5-byte header lands, then `RECORD_HDR + declared_len`. 0 = ready
-    /// for a new record.
+    /// Target byte count (`RECORD_HDR`, then `RECORD_HDR + len`); `0` when idle.
     want: usize,
 }
 
@@ -33,16 +109,7 @@ impl RecordAssembler {
         }
     }
 
-    /// Read one complete record into `rec`.
-    ///
-    /// `inbox` bytes (handshake read-ahead) are consumed before touching
-    /// `inner`.  `header_gate` runs once per record as soon as the header
-    /// completes — *before* the payload is read — so a caller can reject
-    /// a bad record type early, exactly like upstream.
-    ///
-    /// Returns `Some(())` with the record buffered in `rec`, `None` on
-    /// clean EOF at a record boundary (only when `boundary_eof_ok`),
-    /// otherwise `UnexpectedEof`.  `label` prefixes error text.
+    /// Reads one record into `rec` (draining `inbox` first); `header_gate` runs before payload so bad headers fail early. Returns `None` on boundary EOF if `boundary_eof_ok`.
     pub(crate) fn poll_fill<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         inner: &mut R,
@@ -57,7 +124,6 @@ impl RecordAssembler {
                 self.want = RECORD_HDR;
                 self.rec.clear();
             }
-            let mut tmp = [0u8; 8192];
             while self.rec.len() < self.want {
                 if let Some(inbox) = inbox.as_deref_mut() {
                     if !inbox.is_empty() {
@@ -72,18 +138,19 @@ impl RecordAssembler {
                         continue;
                     }
                 }
-                // Cap the read at the record boundary — a bigger slice
-                // would glue head bytes of the *next* record onto this
-                // one and corrupt both parsing and the record MAC.
+                // Cap reads at `self.want` so bytes from the next record never bleed into this one.
                 let need = (self.want - self.rec.len()).min(8192);
-                let mut rb = ReadBuf::new(&mut tmp[..need]);
+                self.rec.reserve(need);
+                let cur = self.rec.len();
+                let spare = self.rec.spare_capacity_mut();
+                let mut rb = ReadBuf::uninit(&mut spare[..need]);
                 match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {
-                        let filled = rb.filled();
-                        if filled.is_empty() {
-                            if boundary_eof_ok && self.rec.is_empty() && self.want == RECORD_HDR {
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            if boundary_eof_ok && cur == 0 && self.want == RECORD_HDR {
                                 return Poll::Ready(Ok(None));
                             }
                             return Poll::Ready(Err(io::Error::new(
@@ -91,7 +158,10 @@ impl RecordAssembler {
                                 format!("{label}: EOF mid-record"),
                             )));
                         }
-                        self.rec.extend_from_slice(filled);
+                        // SAFETY: `ReadBuf::filled()` guarantees `poll_read` initialized the first `n` bytes of `spare[..need]`.
+                        unsafe {
+                            self.rec.set_len(cur + n);
+                        }
                     }
                 }
             }
@@ -104,26 +174,19 @@ impl RecordAssembler {
                 if self.rec.len() < self.want {
                     continue;
                 }
-                // len == 0 — the header was gated above; the record is
-                // already complete.
             }
             self.want = 0;
             return Poll::Ready(Ok(Some(())));
         }
     }
 
-    /// Serve the assembled record's payload (from `*rec_serve`) into
-    /// `buf`; clears `rec` once fully consumed.  Returns false when no
-    /// payload remains — the caller should assemble the next record.
     #[cfg(feature = "shadow-tls")]
     pub(crate) fn serve(&mut self, rec_serve: &mut usize, buf: &mut ReadBuf<'_>) -> bool {
         if *rec_serve == 0 {
             return false;
         }
         if *rec_serve >= self.rec.len() {
-            // A zero-payload record left the cursor armed with nothing
-            // to serve — disarm it, or bytes of the *next* record would
-            // be served as payload as it assembles.
+            // Disarm cursor on zero-payload records so the next record's bytes aren't served as payload.
             *rec_serve = 0;
             return false;
         }
@@ -138,9 +201,6 @@ impl RecordAssembler {
     }
 }
 
-/// Drain `outbox` into `inner` — partial writes, `WriteZero` and
-/// `Pending` handled identically for every transport.  `label`
-/// prefixes error text.
 pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     inner: &mut W,
     outbox: &mut VecDeque<u8>,
@@ -148,7 +208,7 @@ pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     label: &'static str,
 ) -> Poll<io::Result<()>> {
     while !outbox.is_empty() {
-        let slice = outbox.make_contiguous();
+        let slice = outbox.as_slices().0;
         match Pin::new(&mut *inner).poll_write(cx, slice) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -164,7 +224,6 @@ pub(crate) fn poll_drain_outbox<W: AsyncWrite + Unpin + ?Sized>(
     Poll::Ready(Ok(()))
 }
 
-/// Move up to `buf.remaining()` bytes off `pending` into the read buffer.
 pub(crate) fn serve_pending(pending: &mut VecDeque<u8>, buf: &mut ReadBuf<'_>) {
     let n = pending.len().min(buf.remaining());
     let (a, b) = pending.as_slices();
