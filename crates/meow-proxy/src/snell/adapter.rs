@@ -175,14 +175,14 @@ impl SnellAdapter {
 
     /// Open a fresh underlying byte stream (TCP, optionally wrapped in obfs)
     /// and Snell-wrap it. No CONNECT header is sent yet.
-    async fn dial_fresh(&self) -> Result<PoolStream> {
+    ///
+    /// `internal` is `false` for pooled TCP connections (the establishing dial
+    /// is the only signal a lazy front hop sees across reused streams), and
+    /// propagates `metadata.is_internal()` for non-pooled TCP and UDP dials.
+    async fn dial_fresh(&self, internal: bool) -> Result<PoolStream> {
         let tcp = self
             .dialer
-            // Deliberately `false` (same shape as mux/kcptun sessions): a
-            // pooled conn serves a later stream with no fresh dial, so the
-            // establishing dial is the only signal a lazy front hop ever
-            // sees — marking it internal would hide real reuse traffic.
-            .dial(&self.server, self.port, false)
+            .dial(&self.server, self.port, internal)
             .await
             .map_err(MeowError::Io)?;
         let inner: Box<dyn TransportStream> = Box::new(tcp);
@@ -214,7 +214,12 @@ impl SnellAdapter {
     /// every connection reusable) is deferred into the session's first
     /// record, so a pooled conn is vetted with a liveness probe instead of
     /// a header write.
-    async fn dial_tcp_v6(&self, host: &str, port: u16) -> Result<Box<dyn ProxyConn>> {
+    async fn dial_tcp_v6(
+        &self,
+        host: &str,
+        port: u16,
+        internal: bool,
+    ) -> Result<Box<dyn ProxyConn>> {
         let request = connect_request(host, port, true).map_err(MeowError::Io)?;
         // Captured before the take / dial: see `Pool::generation`.
         let pool_ticket = self.pool_ticket();
@@ -229,7 +234,7 @@ impl SnellAdapter {
                 return Ok(Box::new(PooledConn::new(snell, pool_ticket)));
             }
         }
-        let mut snell = self.dial_fresh().await?;
+        let mut snell = self.dial_fresh(self.pool.is_none() && internal).await?;
         snell.defer_request(request).map_err(MeowError::Io)?;
         Ok(Box::new(PooledConn::new(snell, pool_ticket)))
     }
@@ -289,7 +294,7 @@ impl ProxyAdapter for SnellAdapter {
             self.pool.is_some()
         );
         if self.v6.is_some() {
-            return self.dial_tcp_v6(&host, port).await;
+            return self.dial_tcp_v6(&host, port, metadata.is_internal()).await;
         }
 
         // Captured before the take / dial: see `Pool::generation`.
@@ -314,7 +319,9 @@ impl ProxyAdapter for SnellAdapter {
             }
         }
 
-        let mut snell = self.dial_fresh().await?;
+        let mut snell = self
+            .dial_fresh(self.pool.is_none() && metadata.is_internal())
+            .await?;
         let reuse = self.pool.is_some();
         write_header(&mut snell, &host, port, reuse)
             .await
@@ -365,7 +372,7 @@ impl ProxyAdapter for SnellAdapter {
             }
             None => None,
         };
-        let mut snell = self.dial_fresh().await?;
+        let mut snell = self.dial_fresh(metadata.is_internal()).await?;
         if self.v6.is_some() {
             // Datagrams are one record each, so the request goes alone.
             snell
@@ -786,5 +793,71 @@ mod tests {
         let mut reply = Vec::new();
         within(conn.read_to_end(&mut reply)).await.unwrap();
         assert_eq!(reply, b"late", "{version:?}");
+    }
+
+    /// Regression: `SnellAdapter::dial_fresh` must propagate `metadata.is_internal()`
+    /// when pooling is disabled (`reuse: false`) and on `dial_udp` (which never
+    /// pools), so internal health probes / housekeeping traffic do not wake a
+    /// `lazy: true` front-hop group.
+    #[tokio::test]
+    async fn snell_non_pooled_and_udp_propagate_internal_flag() {
+        use std::sync::Mutex;
+
+        struct RecordingDialer(Mutex<Vec<bool>>);
+        #[async_trait]
+        impl crate::dialer::TcpDialer for RecordingDialer {
+            async fn dial(
+                &self,
+                _host: &str,
+                _port: u16,
+                internal: bool,
+            ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+                self.0.lock().unwrap().push(internal);
+                Err(std::io::Error::other("stop after recording"))
+            }
+        }
+
+        let dialer = Arc::new(RecordingDialer(Mutex::new(Vec::new())));
+        let non_pooled = SnellAdapter::new(
+            "snell-no-reuse",
+            "192.0.2.1",
+            8443,
+            "psk",
+            SnellObfs::None,
+            SnellVersion::V3,
+            true,
+            false,
+            Arc::clone(&dialer) as _,
+        )
+        .unwrap();
+        let internal_meta = Metadata {
+            host: "example.com".into(),
+            dst_port: 443,
+            internal: true,
+            ..Metadata::default()
+        };
+        let _ = non_pooled.dial_tcp(&internal_meta).await;
+        let _ = non_pooled.dial_udp(&internal_meta).await;
+        assert_eq!(*dialer.0.lock().unwrap(), vec![true, true]);
+
+        // With `reuse: true`, TCP pooling keeps `internal = false` (establishing
+        // dial is the only signal a lazy front sees across reused streams), while
+        // `dial_udp` is never pooled and still propagates `internal = true`.
+        let dialer2 = Arc::new(RecordingDialer(Mutex::new(Vec::new())));
+        let pooled = SnellAdapter::new(
+            "snell-reuse",
+            "192.0.2.1",
+            8443,
+            "psk",
+            SnellObfs::None,
+            SnellVersion::V4,
+            true,
+            true,
+            Arc::clone(&dialer2) as _,
+        )
+        .unwrap();
+        let _ = pooled.dial_tcp(&internal_meta).await;
+        let _ = pooled.dial_udp(&internal_meta).await;
+        assert_eq!(*dialer2.0.lock().unwrap(), vec![false, true]);
     }
 }
