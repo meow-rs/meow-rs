@@ -1,20 +1,3 @@
-//! SIP004 simple-obfs — HTTP / TLS traffic obfuscation for shadowsocks.
-//!
-//! A stream-wrapper codec that frames an inner byte stream as fake HTTP/1.1 or
-//! fake TLS so a passive observer sees plain web traffic instead of raw
-//! shadowsocks. Port of mihomo's `transport/simple-obfs` Go package.
-//!
-//! # Layout
-//!
-//! * `client` — outbound (proxy-client) wrappers. Used by the SS and Snell
-//!   adapters in `meow-proxy` when the YAML config sets `plugin: obfs`.
-//! * `server` — inbound (proxy-server) wrappers, the counterpart that strips
-//!   the fake HTTP request / fake TLS ClientHello. Used by the shadowsocks
-//!   *listener*.
-//!
-//! Both halves share the same fake-TLS record, HTTP header stripping, and
-//! synchronous-write-buffer machinery so client and peer framing cannot drift.
-
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,14 +8,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub mod client;
 pub mod server;
 
-pub(super) const TLS_CHUNK_SIZE: usize = 1 << 14; // 16 KiB
+pub(super) const TLS_CHUNK_SIZE: usize = 1 << 14;
 pub(super) const TLS_FIRST_RESPONSE_DISCARD: usize = 105;
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const EMPTY_TLS_FRAME_BUDGET: usize = 64;
 
-/// Fan-out waker combining a reader waker and a parked writer waker so a
-/// read-driven write drain never clobbers the inner single-waker write slot
-/// under split-task concurrent I/O.
+/// Wakes both reader and parked writer so read-driven drains do not clobber a split writer's waker.
 struct ObfsFanoutWake {
     read: Waker,
     write: Waker,
@@ -57,16 +38,8 @@ impl Wake for ObfsFanoutWake {
     }
 }
 
-/// Reusable synchronous-acceptance outbound staging buffer shared by all four
-/// simple-obfs codecs.
-///
-/// Write contract: callers drain any prior buffered bytes *before* staging new
-/// input (so `Poll::Pending` consumes zero caller bytes and cancel-and-retry
-/// with a different buffer or intervening `poll_flush` is always safe). Once
-/// framed bytes are staged, `poll_write` drains opportunistically and returns
-/// `Poll::Ready(Ok(taken))`; `poll_read` also drives any remaining staged tail
-/// with a fan-out waker so write-then-read callers without explicit `flush()`
-/// never stall and split writers are never stranded.
+/// Outbound staging buffer: drains prior bytes before staging so `Pending` consumes zero input.
+/// `poll_read` also drains pending tail via a fan-out waker so write-then-read without `flush` cannot stall.
 pub(super) struct ObfsWriteBuf {
     pub(super) buf: Vec<u8>,
     off: usize,
@@ -88,7 +61,6 @@ impl ObfsWriteBuf {
         self.off < self.buf.len()
     }
 
-    /// Clear contents while retaining heap capacity for steady-state reuse.
     pub(super) fn clear_for_stage(&mut self) {
         self.buf.clear();
         self.off = 0;
@@ -114,8 +86,6 @@ impl ObfsWriteBuf {
         Poll::Ready(Ok(()))
     }
 
-    /// Drain staged bytes from a write-side poll (`poll_write`, `poll_flush`,
-    /// `poll_shutdown`), parking `cx`'s waker on `Pending`.
     pub(super) fn poll_drain_write_side<S: AsyncWrite + Unpin>(
         &mut self,
         inner: &mut S,
@@ -137,9 +107,7 @@ impl ObfsWriteBuf {
         }
     }
 
-    /// Opportunistically drain staged bytes from `poll_read` without losing a
-    /// distinct parked writer's waker. Errors are left for the write side to
-    /// surface (the remaining tail stays queued).
+    /// Opportunistically drains from `poll_read`; leaves I/O errors for the write side to surface.
     pub(super) fn drive_drain_from_read<S: AsyncWrite + Unpin>(
         &mut self,
         inner: &mut S,
@@ -172,9 +140,6 @@ impl ObfsWriteBuf {
     }
 }
 
-/// Incremental HTTP header stripper (`...\r\n\r\n`) with O(N) scanning,
-/// exact `MAX_HTTP_HEADER` enforcement, leftover body delivery, and
-/// header-only-packet continuation (never returning a false EOF).
 pub(super) struct HeaderStripper {
     active: bool,
     scratch: Vec<u8>,
@@ -239,8 +204,7 @@ impl HeaderStripper {
                     self.active = false;
                     let body = &self.scratch[idx + 4..];
                     if body.is_empty() {
-                        // Header-only TCP segment: continue reading instead of
-                        // returning 0 bytes (which AsyncRead treats as EOF).
+                        // Header-only segment: continue reading instead of returning 0 bytes (false EOF).
                         self.scratch.clear();
                         self.scratch.shrink_to_fit();
                         return Pin::new(&mut *inner).poll_read(cx, buf);
@@ -272,10 +236,7 @@ pub(super) fn find_double_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Shared TLS simple-obfs application-data record reader (`0x17 0x03 0x03
-/// <len:u16> <payload>`), reading each 5-byte record header in a single
-/// `poll_read`, bounding empty-frame loops per poll, and surfacing mid-frame
-/// truncation as `UnexpectedEof`.
+/// Reads TLS simple-obfs app-data records (`0x17 0x03 0x03 <len:u16> <payload>`).
 pub(super) struct TlsAppDataReader {
     phase: TlsAppReadPhase,
     hdr_buf: [u8; 5],
@@ -285,13 +246,9 @@ pub(super) struct TlsAppDataReader {
 
 #[derive(Debug, Clone, Copy)]
 enum TlsAppReadPhase {
-    /// Client-side opening prefix discard (105 bytes).
     DiscardPrefix(usize),
-    /// Client-side opening 2-byte length immediately after the 105-byte prefix.
     FirstLength,
-    /// Subsequent 5-byte TLS application-data record header.
     RecordHeader,
-    /// Reading `n` payload bytes directly into the caller's `ReadBuf`.
     Payload(usize),
 }
 
@@ -379,7 +336,6 @@ impl TlsAppDataReader {
                         let n = rb.filled().len();
                         if n == 0 {
                             if self.hdr_pos == 0 {
-                                // Clean EOF at a record boundary.
                                 return Poll::Ready(Ok(()));
                             }
                             return Poll::Ready(Err(io::Error::new(

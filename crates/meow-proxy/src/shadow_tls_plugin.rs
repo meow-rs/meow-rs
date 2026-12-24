@@ -1,32 +1,3 @@
-//! In-process `shadow-tls` SIP003 plugin for Shadowsocks (mihomo
-//! `transport/sing-shadowtls` parity — the record layer lives in
-//! [`meow_transport::shadow_tls`]).
-//!
-//! `plugin: shadow-tls` with `plugin-opts` keys:
-//!
-//! | opt | meaning | default |
-//! |-----|---------|---------|
-//! | `host` | cover server name — TLS SNI of the relayed handshake | *(required)* |
-//! | `password` | per-user PSK (v2 handshake HMAC / v3 session-id tag) | `""` |
-//! | `version` | protocol version 1, 2 or 3 | *(required)* |
-//! | `alpn` | comma-separated ALPN list for the cover handshake | `h2,http/1.1` |
-//! | `skip-cert-verify` | disable cover cert verification | `false` |
-//! | `name-cert-verify` | cert-verify hostname when it differs from SNI — meow extension, upstream ignores this key | `host` |
-//! | `fingerprint` | SHA-256 **certificate pin** (upstream
-//!   `FingerprintVerifier`), *not* a uTLS profile | — |
-//! | `certificate` / `private-key` | mTLS pair — inline PEM or file path | — |
-//! | `strict-mode` | v3 only: refuse a cover that negotiates below TLS 1.3 (upstream `ClientConfig.StrictMode`) | `false` |
-//!
-//! The node-level `client-fingerprint` option shapes the cover
-//! ClientHello (uTLS profile → `TlsConfig::fingerprint`), matching
-//! upstream's `ShadowTLSOption.ClientFingerprint`.
-//!
-//! Version bounds on the cover handshake mirror upstream
-//! (`MinVersion = TLS 1.2`, `v1` caps at TLS 1.2).  v3 keeps the 1.2
-//! floor: the ClientHello still offers TLS 1.3 (so the compat session id
-//! the HMAC patch needs is emitted), and a TLS 1.2 cover authorizes at
-//! its ServerHello exactly as upstream (`authorized = !isTLS13`).
-
 use meow_common::error::{MeowError, Result};
 use meow_transport::{
     shadow_tls,
@@ -40,32 +11,21 @@ use crate::transport_to_proxy_err;
 
 const PLUGIN: &str = "shadow-tls";
 
-/// Parsed `shadow-tls` client options.
 #[derive(Clone)]
 pub struct ShadowTlsConfig {
-    /// Cover server name — the TLS handshake's SNI; the shadow-tls server
-    /// relays the handshake to this host.
+    /// Cover server name (TLS SNI).
     pub host: String,
-    /// Per-user PSK (ignored by v1, matching upstream).
+    /// Per-user PSK (ignored by v1).
     pub password: String,
-    /// Protocol version 1, 2 or 3 — required; upstream `obfs:"version"`
-    /// has no default (absent → 0 → `NewClient` errors).
     pub version: u8,
-    /// ALPN for the cover handshake (upstream default `h2,http/1.1`).
     pub alpn: Vec<String>,
     pub skip_cert_verify: bool,
-    /// Cert-verify hostname when it differs from `host`/SNI
-    /// (`name-cert-verify` — a meow extension; mihomo's
-    /// `shadowTLSOption` has no such field and warn-ignores it).
+    /// Cert-verify hostname override (`name-cert-verify`, meow extension).
     pub verify_name: Option<String>,
-    /// SHA-256 certificate pin (`fingerprint` — SSL pinning per upstream
-    /// `ca.NewFingerprintVerifier`, *not* a uTLS ClientHello profile).
+    /// SHA-256 cert pin (`fingerprint`, not a uTLS profile).
     pub cert_pin: Option<[u8; 32]>,
-    /// mTLS client certificate (`certificate` + `private-key`, PEM or path).
     pub client_cert: Option<ClientCert>,
-    /// `strict-mode` — v3 only: refuse a cover that negotiates below
-    /// TLS 1.3 (upstream `ClientConfig.StrictMode`; v1/v2 ignore it,
-    /// matching upstream where the check lives in the v3 arm).
+    /// v3 only: reject covers negotiating below TLS 1.3.
     pub strict_mode: bool,
 }
 
@@ -85,12 +45,6 @@ impl std::fmt::Debug for ShadowTlsConfig {
     }
 }
 
-/// Parse a flattened SIP003 opts string for `shadow-tls`
-/// (`host=cover.example.com;password=…;version=3;alpn=h2,http/1.1`).
-///
-/// - `host` is required (upstream `obfs:"host"` has no `omitempty`).
-/// - `version` accepts `1`/`2`/`3`; anything else is a config error.
-/// - Unknown keys are logged at `warn` level and ignored.
 pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
     let mut cfg = ShadowTlsConfig {
         host: String::new(),
@@ -160,23 +114,19 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
             "{PLUGIN}: missing required 'host' opt (cover server name)"
         )));
     }
-    // Upstream has no version default — absent maps to 0 and NewClient
-    // rejects it.  Fail loud the same way rather than silently picking
-    // a wire protocol the operator did not ask for.
+    // Require explicit version (do not guess a wire protocol).
     if !version_seen {
         return Err(MeowError::Config(format!(
             "{PLUGIN}: missing required 'version' opt (1, 2 or 3)"
         )));
     }
-    // Absent `alpn` → upstream DefaultALPN; `alpn=` (explicit empty) is
-    // honored as no-ALPN, matching upstream's `opt.ALPN != nil` check.
+    // Explicit empty `alpn=` means no ALPN; only absent `alpn` defaults.
     if !alpn_seen {
         cfg.alpn = shadow_tls::DEFAULT_ALPN
             .iter()
             .map(ToString::to_string)
             .collect();
     }
-    // mTLS: both halves or none — a lone cert or key is a config error.
     match (cert_pem, key_pem) {
         (Some(cert_pem), Some(key_pem)) => {
             cfg.client_cert = Some(ClientCert { cert_pem, key_pem });
@@ -197,16 +147,6 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
     Ok(cfg)
 }
 
-/// Build the cover-handshake `TlsLayer`.  `client_fingerprint` is the
-/// node-level `client-fingerprint` option (uTLS profile shaping).
-///
-/// Version bounds mirror upstream: TLS 1.2 floor for every version, TLS
-/// 1.2 cap for v1.  v3 needs no 1.3 floor — the compat session id is
-/// emitted whenever 1.3 is *offered* (the floor does not remove it), and
-/// a TLS 1.2 cover still authorizes the session at its ServerHello.
-/// Upstream also drops `client-fingerprint` when the cap is 1.2
-/// (`uTLSHandshakeFunc` forces `""`) — a 1.2-only ClientHello should not
-/// carry a 1.3-shaped profile.
 pub fn build_tls_layer(
     cfg: &ShadowTlsConfig,
     client_fingerprint: Option<&str>,
@@ -225,10 +165,8 @@ pub fn build_tls_layer(
     TlsLayer::new(&tls_config).map_err(transport_to_proxy_err)
 }
 
-/// Build the [`TlsConfig`] for the cover handshake. Split out from
-/// [`build_tls_layer`] so tests can pin the per-version shaping matrix
-/// (v1 fingerprint drop, v1 max-version cap, v2 ML-KEM strip).
 fn tls_config_for(cfg: &ShadowTlsConfig, client_fingerprint: Option<&str>) -> TlsConfig {
+    // Drop 1.3-shaped uTLS profiles when v1 caps TLS at 1.2.
     let fingerprint = client_fingerprint
         .filter(|_| cfg.version != 1)
         .map(str::to_string);
@@ -238,30 +176,19 @@ fn tls_config_for(cfg: &ShadowTlsConfig, client_fingerprint: Option<&str>) -> Tl
         verify_name: cfg.verify_name.clone(),
         cert_pin: cfg.cert_pin,
         client_cert: cfg.client_cert.clone(),
-        // Upstream removes X25519MLKEM768 from the v2 ClientHello after
-        // uTLS shaping (`BuildRemovedX25519MLKEM768HandshakeState`). A
-        // hybrid key share breaks v2 servers. The strip runs inside the
-        // TLS backend after the profile is chosen, so Firefox keeps
-        // P-521, Android keeps P-256 first, and `random` is stripped
-        // whichever parrot it drew. No resolved profile means BoringSSL's
-        // default hello, which offers the hybrid group; the flag pins a
-        // classical list in that case. A whole-list `curves` override
-        // would clobber those differences, so v2 leaves `curves` unset.
+        // v2 servers break on X25519MLKEM768; strip after profile shaping to keep per-profile classical curves.
         curves: None,
         strip_hybrid_pq: cfg.version == 2,
         fingerprint,
+        // v3 keeps the TLS 1.2 floor (1.3 is still offered for compat session ID; 1.2 covers auth at ServerHello).
         min_version: Some(TlsVersion::Tls12),
         max_version: (cfg.version == 1).then_some(TlsVersion::Tls12),
-        // Never offer or cache session tickets on shadow-tls cover handshakes:
-        // PSK binders break under ClientHello session-id patching and resumed
-        // handshakes can omit a 32-byte legacy_session_id.
+        // Session tickets break ClientHello session-id patching and can omit the 32-byte legacy_session_id.
         disable_session_cache: true,
         ..TlsConfig::new(&cfg.host)
     }
 }
 
-/// Dial a TCP + shadow-tls connection to `server_host:server_port` and
-/// return the framed stream ready to be wrapped by the SS layer.
 pub async fn dial(
     cfg: &ShadowTlsConfig,
     tls: &TlsLayer,
@@ -281,8 +208,6 @@ pub async fn dial(
     handshake_over(cfg, tls, Box::new(tcp)).await
 }
 
-/// Run the shadow-tls cover handshake over an already-established stream
-/// (used by both [`dial`] and Relay `connect_over` chains).
 pub async fn handshake_over(
     cfg: &ShadowTlsConfig,
     tls: &TlsLayer,
@@ -306,15 +231,13 @@ mod tests {
     #[test]
     fn parse_opts_cases() {
         let cases: &[(&str, bool)] = &[
-            ("host=cover.example.com", false), // version required (upstream parity)
-            ("host=cover.example.com;password=psk", false), // ditto
-            // every version accepted
+            ("host=cover.example.com", false),
+            ("host=cover.example.com;password=psk", false),
             ("host=h;version=1;password=p", true),
             ("host=h;version=2;password=p", true),
             ("host=h;version=3;password=p", true),
-            // upstream option surface
             ("host=h;version=2;password=p;alpn=h2,http/1.1", true),
-            ("host=h;version=2;alpn=", true), // explicit empty = no ALPN
+            ("host=h;version=2;alpn=", true),
             ("host=h;version=2;skip-cert-verify=true", true),
             ("host=h;version=2;name-cert-verify=real.example.com", true),
             (
@@ -325,20 +248,17 @@ mod tests {
             ("host=h;version=0", false),
             ("host=h;version=4", false),
             ("host=h;version=three", false),
-            ("version=2;password=psk", false), // host required
-            ("", false),                       // empty → no host
-            ("host=h;version=2;fingerprint=chrome", false), // uTLS name rejected
-            ("host=h;version=2;fingerprint=zz", false), // bad hex
-            // Security-relevant booleans parse strictly — a typo is a
-            // config error, not a silent downgrade.
+            ("version=2;password=psk", false),
+            ("", false),
+            ("host=h;version=2;fingerprint=chrome", false),
+            ("host=h;version=2;fingerprint=zz", false),
             ("host=h;version=2;skip-cert-verify=bogus", false),
             ("host=h;version=3;strict-mode=bogus", false),
             ("host=h;version=3;strict-mode=true", true),
-            // Explicit-empty value clears the opt — same as absent.
             ("host=h;version=2;fingerprint=", true),
             ("host=h;version=2;name-cert-verify=", true),
-            ("host=h;version=2;certificate=nonexistent.pem", false), // path missing
-            ("host=h;version=2;certificate=-----BEGIN X-----\nPEM", false), // key missing
+            ("host=h;version=2;certificate=nonexistent.pem", false),
+            ("host=h;version=2;certificate=-----BEGIN X-----\nPEM", false),
         ];
         for (opts, ok) in cases {
             assert_eq!(
@@ -349,10 +269,6 @@ mod tests {
         }
     }
 
-    /// v2 asks the TLS backend to drop hybrid groups after shaping.
-    /// `curves` stays unset so the strip can keep each profile's own
-    /// classical tail (Firefox's P-521, Android's order) instead of
-    /// replacing the list.
     #[test]
     fn tls_config_for_strips_v2_hybrid_groups() {
         for (version, strip) in [(1u8, false), (2, true), (3, false)] {
@@ -381,8 +297,6 @@ mod tests {
         assert!(cfg.verify_name.is_none());
         assert!(cfg.cert_pin.is_none());
 
-        // `alpn=` explicit-empty suppresses the extension entirely —
-        // upstream `opt.ALPN != nil` distinguishes it from "absent".
         let cfg = parse_opts("host=cover.example.com;version=2;alpn=").unwrap();
         assert!(cfg.alpn.is_empty(), "explicit alpn= must not re-default");
     }
@@ -404,24 +318,16 @@ mod tests {
 
     #[test]
     fn build_tls_layer_bounds() {
-        // Construction succeeds for every version with a valid host —
-        // bounds (v1 → max 1.2, all → min 1.2) are enforced inside
-        // TlsConfig; invalid combos would error here.
         for v in 1..=3u8 {
             let cfg = parse_opts(&format!("host=cover.example.com;version={v}")).unwrap();
             build_tls_layer(&cfg, None).unwrap_or_else(|e| panic!("v{v}: {e}"));
         }
-        // client-fingerprint is forwarded into the cover handshake —
-        // except under v1, whose TLS 1.2 cap drops it (upstream parity).
         let cfg = parse_opts("host=cover.example.com;version=3").unwrap();
         build_tls_layer(&cfg, Some("chrome")).unwrap();
         let cfg = parse_opts("host=cover.example.com;version=1").unwrap();
         build_tls_layer(&cfg, Some("chrome")).unwrap();
     }
 
-    /// The version-dependent TlsConfig shaping, asserted field by field:
-    /// a dropped `max_version` would send a TLS 1.3 ClientHello for v1;
-    /// a dropped `curves` pin reintroduces X25519MLKEM768 into v2.
     #[test]
     fn tls_config_for_shapes_per_version() {
         use meow_transport::tls::TlsVersion;
@@ -445,7 +351,6 @@ mod tests {
                 "v{v} must opt out of BoringSSL's shared session cache"
             );
         }
-        // Explicit empty name-cert-verify / fingerprint clears earlier values.
         let cleared = parse_opts(
             "host=cover.example.com;version=2;\
              name-cert-verify=real.example.com;name-cert-verify=;\
@@ -455,9 +360,6 @@ mod tests {
         .unwrap();
         assert!(cleared.verify_name.is_none());
         assert!(cleared.cert_pin.is_none());
-        // A resolved v2 fingerprint keeps its name so the backend can
-        // strip that profile's list. v1 drops the fingerprint entirely
-        // (upstream parity).
         let cfg = parse_opts("host=cover.example.com;version=2").unwrap();
         let c = tls_config_for(&cfg, Some("chrome"));
         assert!(c.strip_hybrid_pq && c.curves.is_none() && c.fingerprint.is_some());
@@ -469,9 +371,6 @@ mod tests {
         );
     }
 
-    /// `strict-mode` is parsed strictly and threaded to the transport
-    /// dial (the wire-level gate itself is e2e'd in meow-transport's
-    /// `v3_strict_mode_rejects_tls12_cover`).
     #[test]
     fn strict_mode_parses() {
         let cfg = parse_opts("host=h;password=supersecret;version=3;strict-mode=true").unwrap();
