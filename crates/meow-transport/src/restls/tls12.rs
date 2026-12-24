@@ -18,7 +18,9 @@ use crate::{Result, Stream, TransportError};
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 
-use super::tls13::{self, CertPolicy, HashAlg};
+use super::tls13::{
+    self, put_u16, put_u24, read_u24, take, take_u16, take_u24, take_u8, CertPolicy, HashAlg,
+};
 
 const HS_SERVER_HELLO: u8 = 2;
 const HS_CERTIFICATE: u8 = 11;
@@ -90,6 +92,10 @@ impl Cipher12 {
             Self::RsaAes128 | Self::EcdsaAes128 => 16,
             Self::RsaAes256 | Self::EcdsaAes256 => 32,
         }
+    }
+
+    fn expects_rsa(self) -> bool {
+        matches!(self, Self::RsaAes128 | Self::RsaAes256)
     }
 }
 
@@ -242,15 +248,15 @@ impl CoverCipher for GcmAead {
         self.open(record).ok().map(|body| (typ, body))
     }
 
-    fn seal(&mut self, body: &[u8]) -> Vec<u8> {
+    fn seal(&mut self, body: &[u8]) -> std::io::Result<Vec<u8>> {
         let mut out = Vec::new();
         for chunk in body.chunks(wire::MAX_PLAINTEXT) {
-            match self.seal(wire::TLS_RECORD_APPLICATION_DATA, chunk) {
-                Ok(rec) => out.extend_from_slice(&rec),
-                Err(_) => break,
-            }
+            let rec = self
+                .seal(wire::TLS_RECORD_APPLICATION_DATA, chunk)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            out.extend_from_slice(&rec);
         }
-        out
+        Ok(out)
     }
 
     fn seal_close_notify(&mut self) -> Vec<u8> {
@@ -324,6 +330,11 @@ fn build_client_hello(
     tls13::push_ext(&mut exts, 18, &[]); // SCT
     tls13::push_ext(&mut exts, 35, &[]); // session_ticket capability
     tls13::push_ext(&mut exts, 23, &[]); // extended_master_secret
+    if exts.len() > usize::from(u16::MAX) {
+        return Err(TransportError::Tls(
+            "restls12: ClientHello extensions too large".into(),
+        ));
+    }
     put_u16(exts.len() as u16, &mut body);
     body.extend_from_slice(&exts);
 
@@ -370,11 +381,23 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello12> {
     if pos < body.len() {
         let ext_len = take_u16(body, &mut pos)? as usize;
         let exts = take(body, &mut pos, ext_len)?;
+        if pos != body.len() {
+            return Err(TransportError::Tls(
+                "restls12: trailing bytes after ServerHello extensions".into(),
+            ));
+        }
+        let mut seen = Vec::new();
         let mut ep = 0;
         while ep < exts.len() {
             let typ = take_u16(exts, &mut ep)?;
             let len = take_u16(exts, &mut ep)? as usize;
             take(exts, &mut ep, len)?;
+            if seen.contains(&typ) {
+                return Err(TransportError::Tls(format!(
+                    "restls12: duplicate ServerHello extension {typ}"
+                )));
+            }
+            seen.push(typ);
             if typ == 23 {
                 ems = true;
             }
@@ -417,6 +440,11 @@ fn parse_server_key_exchange(
     let scheme = take_u16(body, &mut pos)?;
     let sig_len = take_u16(body, &mut pos)? as usize;
     let signature = take(body, &mut pos, sig_len)?.to_vec();
+    if pos != body.len() {
+        return Err(TransportError::Tls(
+            "restls12: trailing bytes in ServerKeyExchange".into(),
+        ));
+    }
     let mut signed_params = Vec::with_capacity(64 + signed_end);
     signed_params.extend_from_slice(client_random);
     signed_params.extend_from_slice(server_random);
@@ -436,6 +464,11 @@ fn parse_certificate_list12(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut pos = 0;
     let list_len = take_u24(body, &mut pos)?;
     let list = take(body, &mut pos, list_len)?;
+    if pos != body.len() {
+        return Err(TransportError::Tls(
+            "restls12: trailing bytes in Certificate".into(),
+        ));
+    }
     let mut certs = Vec::new();
     let mut lp = 0;
     while lp < list.len() {
@@ -448,10 +481,6 @@ fn parse_certificate_list12(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         ));
     }
     Ok(certs)
-}
-
-fn take_u24(input: &[u8], pos: &mut usize) -> Result<usize> {
-    Ok(read_u24(take(input, pos, 3)?))
 }
 
 /// Run the restls TLS 1.2 handshake. Returns the post-handshake state.
@@ -565,23 +594,17 @@ where
                     cert_request = true;
                 }
                 HS_SERVER_HELLO_DONE => {
-                    if server_hello.is_none() || ske.is_none() || certs.is_empty() {
+                    if got_done || server_hello.is_none() || ske.is_none() || certs.is_empty() {
                         return Err(TransportError::Tls(
-                            "restls12: early ServerHelloDone".into(),
+                            "restls12: unexpected ServerHelloDone".into(),
+                        ));
+                    }
+                    if !msg.body.is_empty() {
+                        return Err(TransportError::Tls(
+                            "restls12: non-empty ServerHelloDone".into(),
                         ));
                     }
                     got_done = true;
-                }
-                // A ticket-issuing cover may coalesce NST into the same
-                // record as ServerHelloDone (RFC 5077 order: NST follows
-                // SHD and precedes CCS). It counts toward the
-                // server-Finished transcript — but only after SHD.
-                HS_NEW_SESSION_TICKET => {
-                    if !got_done {
-                        return Err(TransportError::Tls(
-                            "restls12: NST before ServerHelloDone".into(),
-                        ));
-                    }
                 }
                 _ => {
                     return Err(TransportError::Tls(format!(
@@ -590,9 +613,8 @@ where
                     )))
                 }
             }
-            // NST spam keeps `hs_buf` small (each message pops complete)
-            // while the transcript would grow without bound — cap it at
-            // the same bar tls13 applies (`MAX_PRE_AUTH_TRANSCRIPT_LEN`).
+            // Cap the accumulated server-flight transcript at the same bar
+            // tls13 applies (`MAX_PRE_AUTH_TRANSCRIPT_LEN`).
             if transcript.len() + msg.raw.len() > MAX_SERVER_FLIGHT {
                 return Err(TransportError::Tls(
                     "restls12: oversized server transcript".into(),
@@ -600,6 +622,11 @@ where
             }
             transcript.extend_from_slice(&msg.raw);
         }
+    }
+    if !hs_buf.is_empty() {
+        return Err(TransportError::Tls(
+            "restls12: trailing handshake bytes after ServerHelloDone".into(),
+        ));
     }
 
     let sh = server_hello.expect("flight checked");
@@ -610,6 +637,26 @@ where
     // Certificate verification — same policy as TLS 1.3.
     let name = cfg.cert.verify_name.as_deref().unwrap_or(&cfg.server_name);
     tls13::verify_certificate_chain(&cfg.cert, name, &certs)?;
+
+    // Verify leaf public-key type matches the negotiated ECDHE_RSA vs
+    // ECDHE_ECDSA cipher suite (RFC 5246 §7.4.2 / RFC 4492 §5.4).
+    {
+        let leaf = boring::x509::X509::from_der(&certs[0])
+            .map_err(|e| TransportError::Tls(format!("restls12: bad leaf cert: {e}")))?;
+        let pkey = leaf
+            .public_key()
+            .map_err(|e| TransportError::Tls(format!("restls12: leaf pubkey: {e}")))?;
+        let want_id = if cipher.expects_rsa() {
+            boring::pkey::Id::RSA
+        } else {
+            boring::pkey::Id::EC
+        };
+        if pkey.id() != want_id {
+            return Err(TransportError::Tls(
+                "restls12: leaf certificate key type does not match negotiated cipher suite".into(),
+            ));
+        }
+    }
 
     // ServerKeyExchange signature over client_random || server_random || params.
     // Only schemes we offered in `signature_algorithms` are acceptable —
@@ -732,6 +779,14 @@ where
             if saw_ccs {
                 return Err(TransportError::Tls("restls12: duplicate CCS".into()));
             }
+            if !msgs.is_empty() {
+                return Err(TransportError::Tls(
+                    "restls12: incomplete handshake message before CCS".into(),
+                ));
+            }
+            if record.payload.as_slice() != [0x01] {
+                return Err(TransportError::Tls("restls12: malformed CCS".into()));
+            }
             saw_ccs = true;
             continue;
         }
@@ -768,6 +823,12 @@ where
             return Err(TransportError::Tls(
                 "restls12: alert in server finish".into(),
             ));
+        }
+        if record.typ != wire::TLS_RECORD_HANDSHAKE {
+            return Err(TransportError::Tls(format!(
+                "restls12: expected handshake record after CCS, got {}",
+                record.typ
+            )));
         }
         // TLS 1.2 keeps real content types under encryption — Finished/NST
         // arrive as `handshake` (22) records, not opaque `application_data`.
@@ -869,36 +930,4 @@ fn wrap_record_with_version(typ: u8, payload: &[u8], version: [u8; 2]) -> Result
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(payload);
     Ok(out)
-}
-
-fn take<'a>(input: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = pos
-        .checked_add(len)
-        .ok_or_else(|| TransportError::Tls("restls12: parser overflow".into()))?;
-    let out = input
-        .get(*pos..end)
-        .ok_or_else(|| TransportError::Tls("restls12: truncated".into()))?;
-    *pos = end;
-    Ok(out)
-}
-
-fn take_u8(input: &[u8], pos: &mut usize) -> Result<u8> {
-    Ok(take(input, pos, 1)?[0])
-}
-
-fn take_u16(input: &[u8], pos: &mut usize) -> Result<u16> {
-    let b = take(input, pos, 2)?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-fn read_u24(b: &[u8]) -> usize {
-    ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize
-}
-
-fn put_u16(value: u16, out: &mut Vec<u8>) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u24(value: usize, out: &mut Vec<u8>) {
-    out.extend_from_slice(&[(value >> 16) as u8, (value >> 8) as u8, value as u8]);
 }

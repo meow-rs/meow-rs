@@ -305,7 +305,7 @@ pub(crate) fn build_client_hello(
     offer_session_ticket: bool,
     shares: &[KeyShare],
 ) -> Result<SentClientHello> {
-    if server_name.len() > usize::from(u16::MAX) - 3 {
+    if server_name.len() > usize::from(u16::MAX) - 5 {
         return Err(TransportError::Config("tls13: SNI too long".into()));
     }
     let mut alpn_list_len = 0usize;
@@ -316,7 +316,7 @@ pub(crate) fn build_client_hello(
         }
         alpn_list_len += 1 + len;
     }
-    if alpn_list_len > usize::from(u16::MAX) {
+    if alpn_list_len > usize::from(u16::MAX) - 2 {
         return Err(TransportError::Config("tls13: ALPN list too long".into()));
     }
     let shares_entries_len: usize = shares.iter().map(|s| 4 + s.public.len()).sum();
@@ -468,7 +468,7 @@ pub(crate) const SIG_ALGS: [u16; 8] = [
 ];
 
 pub(crate) fn server_name_ext(server_name: &str) -> Result<Vec<u8>> {
-    if server_name.len() > usize::from(u16::MAX) - 3 {
+    if server_name.len() > usize::from(u16::MAX) - 5 {
         return Err(TransportError::Config("tls13: SNI too long".into()));
     }
     let mut out = Vec::with_capacity(5 + server_name.len());
@@ -487,7 +487,7 @@ pub(crate) fn alpn_ext(alpn: &[&str]) -> Result<Vec<u8>> {
         }
         list_len += 1 + proto.len();
     }
-    if list_len > usize::from(u16::MAX) {
+    if list_len > usize::from(u16::MAX) - 2 {
         return Err(TransportError::Config("tls13: ALPN list too long".into()));
     }
     let mut out = Vec::with_capacity(2 + list_len);
@@ -665,14 +665,26 @@ pub(crate) fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
     }
     let ext_len = take_u16(body, &mut pos)? as usize;
     let exts = take(body, &mut pos, ext_len)?;
+    if pos != body.len() {
+        return Err(TransportError::Tls(
+            "tls13: trailing bytes after ServerHello extensions".into(),
+        ));
+    }
     let mut key_share = None;
     let mut key_share_group = 0;
     let mut tls13 = false;
+    let mut seen_exts = Vec::new();
     let mut epos = 0;
     while epos < exts.len() {
         let typ = take_u16(exts, &mut epos)?;
         let len = take_u16(exts, &mut epos)? as usize;
         let data = take(exts, &mut epos, len)?;
+        if seen_exts.contains(&typ) {
+            return Err(TransportError::Tls(format!(
+                "tls13: duplicate ServerHello extension {typ}"
+            )));
+        }
+        seen_exts.push(typ);
         match typ {
             43 => tls13 = data == [0x03, 0x04],
             51 => {
@@ -680,6 +692,11 @@ pub(crate) fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
                 let group = take_u16(data, &mut p)?;
                 let klen = take_u16(data, &mut p)? as usize;
                 let bytes = take(data, &mut p, klen)?;
+                if p != data.len() {
+                    return Err(TransportError::Tls(
+                        "tls13: trailing bytes in ServerHello key_share".into(),
+                    ));
+                }
                 key_share_group = group;
                 key_share = Some(bytes.to_vec());
             }
@@ -796,6 +813,11 @@ impl ServerFlightGuard {
                 self.cv_scheme = take_u16(&msg.body, &mut p)?;
                 let sig_len = take_u16(&msg.body, &mut p)? as usize;
                 self.cv_signature = take(&msg.body, &mut p, sig_len)?.to_vec();
+                if p != msg.body.len() {
+                    return Err(TransportError::Tls(
+                        "tls13: trailing bytes in CertificateVerify".into(),
+                    ));
+                }
             }
             HS_CERTIFICATE_REQUEST => {
                 // Server flight order is EE → [CR] → Cert → CV → Fin —
@@ -835,6 +857,11 @@ pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     take(body, &mut pos, ctx_len)?; // request_context
     let list_len = take_u24(body, &mut pos)?;
     let list = take(body, &mut pos, list_len)?;
+    if pos != body.len() {
+        return Err(TransportError::Tls(
+            "tls13: trailing bytes in Certificate".into(),
+        ));
+    }
     let mut certs = Vec::new();
     let mut lp = 0;
     while lp < list.len() {
@@ -892,7 +919,55 @@ pub(crate) fn verify_signature(
         .public_key()
         .map_err(|e| TransportError::Tls(format!("tls13: leaf pubkey: {e}")))?;
 
+    use boring::nid::Nid;
+    use boring::pkey::Id;
     use boring::sign::Verifier;
+
+    // Bind SignatureScheme strictly to the leaf certificate's public-key type
+    // (and EC curve NID for ECDSA) so an RSA key cannot be verified under an
+    // ECDSA scheme (which would bypass RFC 8446 §4.4.3's PKCS#1 v1.5 ban).
+    let expected_curve = match scheme {
+        0x0804 | 0x0805 | 0x0806 | 0x0401 | 0x0501 | 0x0601 => {
+            if pkey.id() != Id::RSA {
+                return Err(TransportError::Tls(format!(
+                    "tls13: scheme 0x{scheme:04x} requires an RSA key"
+                )));
+            }
+            None
+        }
+        0x0403 => Some(Nid::X9_62_PRIME256V1),
+        0x0503 => Some(Nid::SECP384R1),
+        0x0603 => Some(Nid::SECP521R1),
+        0x0807 => {
+            if pkey.id() != Id::ED25519 {
+                return Err(TransportError::Tls(
+                    "tls13: scheme 0x0807 requires an Ed25519 key".into(),
+                ));
+            }
+            None
+        }
+        other => {
+            return Err(TransportError::Tls(format!(
+                "tls13: unsupported CV scheme 0x{other:04x}"
+            )))
+        }
+    };
+    if let Some(want_nid) = expected_curve {
+        if pkey.id() != Id::EC {
+            return Err(TransportError::Tls(format!(
+                "tls13: scheme 0x{scheme:04x} requires an EC key"
+            )));
+        }
+        let ec = pkey
+            .ec_key()
+            .map_err(|e| TransportError::Tls(format!("tls13: leaf EC key: {e}")))?;
+        if ec.group().curve_name() != Some(want_nid) {
+            return Err(TransportError::Tls(format!(
+                "tls13: EC curve does not match scheme 0x{scheme:04x}"
+            )));
+        }
+    }
+
     let (md, pss) = match scheme {
         // RSA-PSS with digest-length salt.
         0x0804 => (Some(boring::hash::MessageDigest::sha256()), true),
@@ -904,11 +979,7 @@ pub(crate) fn verify_signature(
         0x0601 | 0x0603 => (Some(boring::hash::MessageDigest::sha512()), false),
         // Ed25519 — no digest.
         0x0807 => (None, false),
-        other => {
-            return Err(TransportError::Tls(format!(
-                "tls13: unsupported CV scheme 0x{other:04x}"
-            )))
-        }
+        _ => unreachable!("checked above"),
     };
     let mut verifier = match md {
         Some(md) => Verifier::new(md, &pkey),
@@ -974,7 +1045,14 @@ pub(crate) fn verify_certificate_chain(
                 if i == 0 {
                     return Ok(());
                 }
-                // CA pin: verify leaf against a store holding the pinned cert.
+                if name.trim().is_empty() {
+                    return Err(TransportError::Tls(
+                        "tls13: missing server name for certificate verification".into(),
+                    ));
+                }
+                // CA pin: verify leaf against a store holding the pinned cert
+                // using the shared SSL-server X.509 verifier (PARTIAL_CHAIN,
+                // X509_PURPOSE_SSL_SERVER, NO_PARTIAL_WILDCARDS, IP SAN).
                 let pinned = boring::x509::X509::from_der(der)
                     .map_err(|e| TransportError::Tls(format!("tls13: pinned cert DER: {e}")))?;
                 let mut builder = boring::x509::store::X509StoreBuilder::new()
@@ -982,15 +1060,16 @@ pub(crate) fn verify_certificate_chain(
                 builder
                     .add_cert(pinned)
                     .map_err(|e| TransportError::Tls(format!("tls13: pin store: {e}")))?;
-                builder
-                    .verify_param_mut()
-                    .set_host(name)
-                    .map_err(|e| TransportError::Tls(format!("tls13: pin host: {e}")))?;
                 let store = builder.build();
                 let mut ctx = X509StoreContext::new()
                     .map_err(|e| TransportError::Tls(format!("tls13: ctx: {e}")))?;
                 let (verified, err) = ctx
                     .init(&store, &leaf, &chain, |c| {
+                        crate::tls::boring_backend::configure_ssl_server_verify_param(
+                            c.verify_param_mut(),
+                            name,
+                            true,
+                        )?;
                         c.verify_cert().map(|ok| (ok, c.verify_result().err()))
                     })
                     .map_err(|e| TransportError::Tls(format!("tls13: pin verify: {e}")))?;
@@ -1013,18 +1092,22 @@ pub(crate) fn verify_certificate_chain(
         return Ok(());
     }
 
-    let mut builder = crate::tls::boring_backend::build_root_store(&policy.additional_roots)?;
-    if !name.is_empty() {
-        builder
-            .verify_param_mut()
-            .set_host(name)
-            .map_err(|e| TransportError::Tls(format!("tls13: verify host: {e}")))?;
+    if name.trim().is_empty() {
+        return Err(TransportError::Tls(
+            "tls13: missing server name for certificate verification".into(),
+        ));
     }
-    let store = builder.build();
+
+    let store = crate::tls::boring_backend::build_root_store(&policy.additional_roots)?.build();
     let mut ctx =
         X509StoreContext::new().map_err(|e| TransportError::Tls(format!("tls13: ctx: {e}")))?;
     let (verified, err) = ctx
         .init(&store, &leaf, &chain, |c| {
+            crate::tls::boring_backend::configure_ssl_server_verify_param(
+                c.verify_param_mut(),
+                name,
+                false,
+            )?;
             c.verify_cert().map(|ok| {
                 if ok
                     && c.chain()
@@ -1166,29 +1249,54 @@ impl CipherSuite {
     }
 }
 
+enum CachedAead {
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+    ChaCha20(Box<chacha20poly1305::ChaCha20Poly1305>),
+}
+
+impl CachedAead {
+    fn new(cipher: CipherSuite, key: &[u8]) -> Self {
+        match cipher {
+            CipherSuite::Aes128GcmSha256 => Self::Aes128(Box::new(
+                Aes128Gcm::new_from_slice(key).expect("aes128 key"),
+            )),
+            CipherSuite::Aes256GcmSha384 => Self::Aes256(Box::new(
+                Aes256Gcm::new_from_slice(key).expect("aes256 key"),
+            )),
+            CipherSuite::ChaCha20Poly1305Sha256 => Self::ChaCha20(Box::new(
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).expect("chacha20 key"),
+            )),
+        }
+    }
+}
+
 /// AEAD record key — TLS 1.3 traffic keys with implicit sequence numbers.
-/// The traffic secret is retained so a post-handshake KeyUpdate can
-/// derive the next generation (`application_traffic_secret_N+1`).
+/// The traffic secret is retained (zeroized on drop) so a post-handshake
+/// KeyUpdate can derive the next generation (`application_traffic_secret_N+1`).
 pub(crate) struct RecordKey {
     cipher: CipherSuite,
-    secret: Vec<u8>,
-    key: Vec<u8>,
-    iv: [u8; 12],
+    secret: Zeroizing<Vec<u8>>,
+    aead: CachedAead,
+    iv: Zeroizing<[u8; 12]>,
     seq: u64,
 }
 
 impl RecordKey {
     pub(crate) fn new(cipher: CipherSuite, secret: &[u8]) -> Self {
-        let key = cipher
-            .hash()
-            .expand_label(secret, b"key", &[], cipher.key_len());
-        let iv_vec = cipher.hash().expand_label(secret, b"iv", &[], 12);
-        let mut iv = [0u8; 12];
+        let key = Zeroizing::new(
+            cipher
+                .hash()
+                .expand_label(secret, b"key", &[], cipher.key_len()),
+        );
+        let iv_vec = Zeroizing::new(cipher.hash().expand_label(secret, b"iv", &[], 12));
+        let mut iv = Zeroizing::new([0u8; 12]);
         iv.copy_from_slice(&iv_vec);
+        let aead = CachedAead::new(cipher, &key);
         Self {
             cipher,
-            secret: secret.to_vec(),
-            key,
+            secret: Zeroizing::new(secret.to_vec()),
+            aead,
             iv,
             seq: 0,
         }
@@ -1197,21 +1305,25 @@ impl RecordKey {
     /// `HKDF-Expand-Label(secret, "traffic upd", "", Hash.length)` — RFC
     /// 8446 §7.2 key update; resets the record sequence.
     pub(crate) fn rekey(&mut self) {
-        self.secret = self.cipher.hash().expand_label(
+        self.secret = Zeroizing::new(self.cipher.hash().expand_label(
             &self.secret,
             b"traffic upd",
             &[],
             self.cipher.hash().len(),
-        );
-        self.key =
+        ));
+        let key = Zeroizing::new(self.cipher.hash().expand_label(
+            &self.secret,
+            b"key",
+            &[],
+            self.cipher.key_len(),
+        ));
+        let iv_vec = Zeroizing::new(
             self.cipher
                 .hash()
-                .expand_label(&self.secret, b"key", &[], self.cipher.key_len());
-        let iv_vec = self
-            .cipher
-            .hash()
-            .expand_label(&self.secret, b"iv", &[], 12);
+                .expand_label(&self.secret, b"iv", &[], 12),
+        );
         self.iv.copy_from_slice(&iv_vec);
+        self.aead = CachedAead::new(self.cipher, &key);
         self.seq = 0;
     }
 
@@ -1227,7 +1339,7 @@ impl RecordKey {
     }
 
     fn next_nonce(&mut self) -> [u8; 12] {
-        let mut nonce = self.iv;
+        let mut nonce = *self.iv;
         let seq = self.seq.to_be_bytes();
         for (dst, src) in nonce[4..].iter_mut().zip(seq) {
             *dst ^= src;
@@ -1239,7 +1351,7 @@ impl RecordKey {
     /// Current nonce without consuming the sequence (the restls server-auth
     /// probe opens the first record twice — once masked, once raw).
     fn peek_nonce(&self) -> [u8; 12] {
-        let mut nonce = self.iv;
+        let mut nonce = *self.iv;
         let seq = self.seq.to_be_bytes();
         for (dst, src) in nonce[4..].iter_mut().zip(seq) {
             *dst ^= src;
@@ -1249,22 +1361,21 @@ impl RecordKey {
 
     /// Seal `body` as one TLS 1.3 record (inner content type appended).
     pub(crate) fn seal(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut body = Vec::with_capacity(plaintext.len() + 1 + 16);
-        body.extend_from_slice(plaintext);
-        body.push(inner_type);
-        let record_len = body.len() + 16;
+        let record_len = plaintext.len() + 1 + 16;
         if record_len > u16::MAX as usize {
             return Err(TransportError::Tls("tls13: record too large".into()));
         }
-        let mut header = Vec::with_capacity(5);
-        header.push(wire::TLS_RECORD_APPLICATION_DATA);
-        header.extend_from_slice(&[0x03, 0x03]);
-        put_u16(record_len as u16, &mut header);
+        let mut out = Vec::with_capacity(5 + record_len);
+        out.push(wire::TLS_RECORD_APPLICATION_DATA);
+        out.extend_from_slice(&[0x03, 0x03]);
+        put_u16(record_len as u16, &mut out);
+        out.extend_from_slice(plaintext);
+        out.push(inner_type);
         let nonce = self.next_nonce();
-        let tag = self.encrypt_detached(&nonce, &header, &mut body)?;
-        header.extend_from_slice(&body);
-        header.extend_from_slice(&tag);
-        Ok(header)
+        let (aad, body) = out.split_at_mut(5);
+        let tag = self.encrypt_detached(&nonce, aad, body)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
     }
 
     /// Open one TLS 1.3 record; returns `(inner_type, plaintext)`.
@@ -1274,9 +1385,9 @@ impl RecordKey {
         }
         let split = ciphertext.len() - 16;
         let mut body = ciphertext[..split].to_vec();
-        let tag = ciphertext[split..].to_vec();
+        let tag = &ciphertext[split..];
         let nonce = self.peek_nonce();
-        self.decrypt_detached(&nonce, header, &mut body, &tag)?;
+        self.decrypt_detached(&nonce, header, &mut body, tag)?;
         self.seq += 1;
         let Some(pos) = body.iter().rposition(|b| *b != 0) else {
             return Err(TransportError::Tls("tls13: missing inner type".into()));
@@ -1286,29 +1397,20 @@ impl RecordKey {
         Ok((inner_type, body))
     }
 
-    fn encrypt_detached(&self, nonce: &[u8; 12], aad: &[u8], body: &mut [u8]) -> Result<Vec<u8>> {
-        match self.cipher {
-            CipherSuite::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&self.key)
-                .expect("aes128 key")
+    fn encrypt_detached(&self, nonce: &[u8; 12], aad: &[u8], body: &mut [u8]) -> Result<[u8; 16]> {
+        match &self.aead {
+            CachedAead::Aes128(c) => c
                 .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
-                .map(|t| t.to_vec())
+                .map(Into::into)
                 .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
-            CipherSuite::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&self.key)
-                .expect("aes256 key")
+            CachedAead::Aes256(c) => c
                 .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
-                .map(|t| t.to_vec())
+                .map(Into::into)
                 .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
-            CipherSuite::ChaCha20Poly1305Sha256 => {
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&self.key)
-                    .expect("chacha20 key")
-                    .encrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(nonce),
-                        aad,
-                        body,
-                    )
-                    .map(|t| t.to_vec())
-                    .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}")))
-            }
+            CachedAead::ChaCha20(c) => c
+                .encrypt_in_place_detached(chacha20poly1305::Nonce::from_slice(nonce), aad, body)
+                .map(Into::into)
+                .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
         }
     }
 
@@ -1320,26 +1422,21 @@ impl RecordKey {
         tag: &[u8],
     ) -> Result<()> {
         let tag = Tag::from_slice(tag);
-        match self.cipher {
-            CipherSuite::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&self.key)
-                .expect("aes128 key")
+        match &self.aead {
+            CachedAead::Aes128(c) => c
                 .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
                 .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
-            CipherSuite::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&self.key)
-                .expect("aes256 key")
+            CachedAead::Aes256(c) => c
                 .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
                 .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
-            CipherSuite::ChaCha20Poly1305Sha256 => {
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&self.key)
-                    .expect("chacha20 key")
-                    .decrypt_in_place_detached(
-                        chacha20poly1305::Nonce::from_slice(nonce),
-                        aad,
-                        body,
-                        chacha20poly1305::Tag::from_slice(tag),
-                    )
-                    .map_err(|e| TransportError::Tls(format!("tls13: open: {e}")))
-            }
+            CachedAead::ChaCha20(c) => c
+                .decrypt_in_place_detached(
+                    chacha20poly1305::Nonce::from_slice(nonce),
+                    aad,
+                    body,
+                    chacha20poly1305::Tag::from_slice(tag),
+                )
+                .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
         }
     }
 }
@@ -1361,17 +1458,17 @@ impl CoverCipher for RecordKey {
         self.seal_key_update_response()
     }
 
-    fn seal(&mut self, body: &[u8]) -> Vec<u8> {
+    fn seal(&mut self, body: &[u8]) -> std::io::Result<Vec<u8>> {
         // Fragment at the TLS plaintext limit — a >64KiB write would
         // otherwise overflow the record length field.
         let mut out = Vec::new();
         for chunk in body.chunks(wire::MAX_PLAINTEXT) {
-            match self.seal(wire::TLS_RECORD_APPLICATION_DATA, chunk) {
-                Ok(rec) => out.extend_from_slice(&rec),
-                Err(_) => break,
-            }
+            let rec = self
+                .seal(wire::TLS_RECORD_APPLICATION_DATA, chunk)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            out.extend_from_slice(&rec);
         }
-        out
+        Ok(out)
     }
 
     fn seal_close_notify(&mut self) -> Vec<u8> {
@@ -1872,6 +1969,45 @@ mod tests {
             assert_eq!(sent.hello.len(), sent.hello.capacity());
             assert!(sent.hello.len() > 1500);
         }
-        assert!(server_name_ext(&"a".repeat(usize::from(u16::MAX) - 2)).is_err());
+        assert!(server_name_ext(&"a".repeat(usize::from(u16::MAX) - 4)).is_err());
+        let proto = "a".repeat(255);
+        let protos = vec![proto.as_str(); 260];
+        assert!(alpn_ext(&protos).is_err());
+    }
+
+    #[test]
+    fn verify_signature_binds_scheme_to_key_type_and_empty_name_rejected() {
+        // Generate an RSA leaf cert and verify that claiming an ECDSA scheme
+        // (0x0403) fails closed before BoringSSL runs PKCS#1 v1.5 verification.
+        let rsa = boring::rsa::Rsa::generate(2048).unwrap();
+        let pkey = boring::pkey::PKey::from_rsa(rsa).unwrap();
+        let mut x509 = boring::x509::X509Builder::new().unwrap();
+        x509.set_version(2).unwrap();
+        let serial = boring::bn::BigNum::from_u32(1)
+            .unwrap()
+            .to_asn1_integer()
+            .unwrap();
+        x509.set_serial_number(&serial).unwrap();
+        x509.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509.set_not_before(&nb).unwrap();
+        x509.set_not_after(&na).unwrap();
+        x509.sign(&pkey, boring::hash::MessageDigest::sha256())
+            .unwrap();
+        let der = x509.build().to_der().unwrap();
+
+        let err = verify_signature(0x0403, &[0u8; 256], b"transcript", &der).unwrap_err();
+        assert!(
+            err.to_string().contains("requires an EC key"),
+            "unexpected error: {err}"
+        );
+
+        // Empty server name must fail closed when certificate verification is enabled.
+        let err = verify_certificate_chain(&CertPolicy::default(), "", &[der]).unwrap_err();
+        assert!(
+            err.to_string().contains("missing server name"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -98,23 +98,31 @@ pub fn parse_opts(s: &str) -> Result<RestlsPluginConfig> {
             "host" => cfg.host = value,
             "password" => cfg.password = value,
             "version-hint" => cfg.version_hint = value.to_ascii_lowercase(),
-            "restls-script" if !value.is_empty() => {
-                // Fail at parse time, not per-dial — `dial` parses the
-                // script on every connection otherwise.
-                meow_transport::restls::check_record_script(&value)
-                    .map_err(transport_to_proxy_err)?;
-                cfg.restls_script = Some(value);
+            "restls-script" => {
+                if value.is_empty() {
+                    cfg.restls_script = None;
+                } else {
+                    // Fail at parse time, not per-dial — `dial` parses the
+                    // script on every connection otherwise.
+                    meow_transport::restls::check_record_script(&value)
+                        .map_err(transport_to_proxy_err)?;
+                    cfg.restls_script = Some(value);
+                }
             }
             "skip-cert-verify" => {
                 cfg.skip_cert_verify = parse_bool_strict(&value, PLUGIN, "skip-cert-verify")?;
             }
             "force-tls12" => force_tls12 = parse_bool_strict(&value, PLUGIN, "force-tls12")?,
-            "name-cert-verify" if !value.is_empty() => cfg.verify_name = Some(value),
-            "fingerprint" if !value.is_empty() => {
-                cfg.cert_pin = Some(parse_cert_pin(&value, PLUGIN)?);
+            "name-cert-verify" => {
+                cfg.verify_name = (!value.is_empty()).then_some(value);
             }
-            // Explicit-empty value clears the opt — same as absent.
-            "restls-script" | "name-cert-verify" | "fingerprint" => {}
+            "fingerprint" => {
+                cfg.cert_pin = if value.is_empty() {
+                    None
+                } else {
+                    Some(parse_cert_pin(&value, PLUGIN)?)
+                };
+            }
             other => warn!("{PLUGIN}: ignoring unknown opt '{other}'"),
         }
     }

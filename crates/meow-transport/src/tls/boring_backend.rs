@@ -1348,6 +1348,52 @@ fn pinned_chain_decision(
     Err(boring::error::ErrorStack::get())
 }
 
+/// Configure an `X509_VERIFY_PARAM` for TLS server-certificate verification
+/// (`X509_PURPOSE_SSL_SERVER`, `X509_TRUST_SSL_SERVER`, `NO_PARTIAL_WILDCARDS`,
+/// `TRUSTED_FIRST`, optional `PARTIAL_CHAIN` for CA pins, and `set_ip` vs
+/// `set_host`). Shared by BoringSSL pin checks and record-level TLS (`restls`/`jls`).
+pub(crate) fn configure_ssl_server_verify_param(
+    param: &mut boring::x509::verify::X509VerifyParamRef,
+    check_name: &str,
+    partial_chain: bool,
+) -> std::result::Result<(), boring::error::ErrorStack> {
+    use boring::x509::verify::{X509CheckFlags, X509VerifyFlags};
+    use foreign_types::ForeignTypeRef;
+
+    let name = unbracket_ip_literal(check_name.trim());
+    if name.is_empty() {
+        return Err(boring::error::ErrorStack::get());
+    }
+    let flags = if partial_chain {
+        X509VerifyFlags::PARTIAL_CHAIN | X509VerifyFlags::TRUSTED_FIRST
+    } else {
+        X509VerifyFlags::TRUSTED_FIRST
+    };
+    param.set_flags(flags);
+    // SAFETY: `param` is a live `X509_VERIFY_PARAM`; these calls write scalar fields.
+    if unsafe {
+        boring_sys::X509_VERIFY_PARAM_set_purpose(
+            param.as_ptr(),
+            boring_sys::X509_PURPOSE_SSL_SERVER,
+        )
+    } != 1
+    {
+        return Err(boring::error::ErrorStack::get());
+    }
+    if unsafe {
+        boring_sys::X509_VERIFY_PARAM_set_trust(param.as_ptr(), boring_sys::X509_TRUST_SSL_SERVER)
+    } != 1
+    {
+        return Err(boring::error::ErrorStack::get());
+    }
+    param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+    match name.parse::<std::net::IpAddr>() {
+        Ok(ip) => param.set_ip(ip)?,
+        Err(_) => param.set_host(name)?,
+    }
+    Ok(())
+}
+
 /// `FingerprintVerifier`'s non-leaf arm: `certs[i]` is treated as the
 /// only trusted root, `certs[1..=i]` as intermediates (the pinned cert
 /// itself included — harmless, mirrors upstream's `certs[1 : i+1]`
@@ -1359,13 +1405,8 @@ fn verify_leaf_under_pinned_cert(
 ) -> std::result::Result<(), boring::error::ErrorStack> {
     use boring::{
         stack::Stack,
-        x509::{
-            store::X509StoreBuilder,
-            verify::{X509CheckFlags, X509VerifyFlags},
-            X509StoreContext,
-        },
+        x509::{store::X509StoreBuilder, X509StoreContext},
     };
-    use foreign_types::ForeignTypeRef;
     let mut store_b = X509StoreBuilder::new()?;
     store_b.add_cert(&chain[pin_idx])?;
     let store = store_b.build();
@@ -1375,53 +1416,7 @@ fn verify_leaf_under_pinned_cert(
     }
     let mut ctx = X509StoreContext::new()?;
     let ok = ctx.init(&store, &chain[0], &untrusted, |ctx| {
-        let param = ctx.verify_param_mut();
-        // A pinned intermediate that is not itself self-signed must still
-        // terminate the chain — Go's `Roots:` semantics. Without
-        // PARTIAL_CHAIN the lookup keeps walking to a root that was never
-        // sent and fails with "unable to get issuer certificate".
-        // TRUSTED_FIRST is already the client default, but the partial-chain
-        // check relies on it (the store copy of the pinned cert must be
-        // preferred over the presented one), so set it explicitly.
-        param.set_flags(X509VerifyFlags::PARTIAL_CHAIN | X509VerifyFlags::TRUSTED_FIRST);
-        // A client `SSL_CTX` verifies with purpose `sslserver` by default;
-        // this hand-built context must match that so a cert minted by the
-        // pinned CA but unusable for server auth (e.g. a clientAuth-only
-        // EKU) is rejected. boring's safe bindings omit `set_purpose`, so
-        // call it through boring-sys — the same vendored BoringSSL boring
-        // itself links.
-        // SAFETY: `param` is the live `X509_VERIFY_PARAM` owned by this
-        // context; the call only writes a scalar field on it.
-        if unsafe {
-            boring_sys::X509_VERIFY_PARAM_set_purpose(
-                param.as_ptr(),
-                boring_sys::X509_PURPOSE_SSL_SERVER,
-            )
-        } != 1
-        {
-            return Err(boring::error::ErrorStack::get());
-        }
-        // Exact parity with `X509_STORE_CTX_set_default("ssl_server")`,
-        // which sets purpose AND trust; trust only matters for certs
-        // carrying aux-trust entries (never on the wire), but set it
-        // anyway so the param is identical to the normal client path.
-        // SAFETY: same live `X509_VERIFY_PARAM`, scalar field write.
-        if unsafe {
-            boring_sys::X509_VERIFY_PARAM_set_trust(
-                param.as_ptr(),
-                boring_sys::X509_TRUST_SSL_SERVER,
-            )
-        } != 1
-        {
-            return Err(boring::error::ErrorStack::get());
-        }
-        param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
-        // IP literals must go through `set_ip`: `set_host` compares them
-        // as DNS names and never matches an iPAddress SAN.
-        match check_name.parse::<std::net::IpAddr>() {
-            Ok(ip) => param.set_ip(ip)?,
-            Err(_) => param.set_host(check_name)?,
-        }
+        configure_ssl_server_verify_param(ctx.verify_param_mut(), check_name, true)?;
         ctx.verify_cert()
     })?;
     if ok {

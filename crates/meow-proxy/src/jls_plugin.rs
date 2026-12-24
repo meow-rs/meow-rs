@@ -144,7 +144,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         }
         alpn_wire += 1 + proto.len();
     }
-    if alpn_wire > u16::MAX as usize {
+    if alpn_wire > u16::MAX as usize - 2 {
         return Err(MeowError::Config(format!(
             "{PLUGIN}: ALPN list too long ({alpn_wire} bytes)"
         )));

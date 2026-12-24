@@ -26,8 +26,9 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::record_io::{poll_drain_outbox, serve_pending, RecordAssembler};
+use crate::record_io::{serve_pending, OutboxWaker, RecordAssembler};
 use crate::restls::script::{act_according_to_script, Command, Line};
+use crate::restls::tls13::{pop_handshake_message, HS_KEY_UPDATE};
 use crate::restls::wire::{
     self, AUTH_HEADER_LEN, GCM_NONCE_LEN, RECORD_HDR, TLS_RECORD_ALERT,
     TLS_RECORD_APPLICATION_DATA, TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE,
@@ -63,7 +64,7 @@ pub(crate) trait CoverCipher: Send + Sync {
     fn open(&mut self, record: &mut [u8]) -> Option<(u8, Vec<u8>)>;
     /// Seal `body` as `application_data` record(s), fragmented at the TLS
     /// plaintext limit (`wire::MAX_PLAINTEXT`).
-    fn seal(&mut self, body: &[u8]) -> Vec<u8>;
+    fn seal(&mut self, body: &[u8]) -> io::Result<Vec<u8>>;
     /// Seal a close_notify alert record — upstream `Close` sends a real
     /// TLS alert through the cover cipher.
     fn seal_close_notify(&mut self) -> Vec<u8>;
@@ -148,6 +149,8 @@ pub(crate) struct RestlsStream<S> {
     send_buf: VecDeque<u8>,
     /// Encoded records awaiting the socket (fake responses ride here too).
     outbox: VecDeque<u8>,
+    /// Preserves parked write wakers across read-driven outbox drains.
+    outbox_waker: OutboxWaker,
     /// `restlsWritePending` — a script `<` interrupt holds writes until the
     /// next inbound tagged record.
     write_pending: bool,
@@ -165,7 +168,7 @@ pub(crate) struct RestlsStream<S> {
     useless_records: u8,
     /// Partial post-handshake cover message carried across records —
     /// upstream buffers these in `c.hand` the same way.
-    cover_hs_buf: Vec<u8>,
+    cover_hs_buf: VecDeque<u8>,
     eof: bool,
 }
 
@@ -196,12 +199,13 @@ impl<S> RestlsStream<S> {
             sent_close_notify: false,
             send_buf: VecDeque::new(),
             outbox: VecDeque::new(),
+            outbox_waker: OutboxWaker::default(),
             write_pending: false,
             asm: RecordAssembler::new(),
             inbox: VecDeque::new(),
             blocked_write_waker: None,
             useless_records: 0,
-            cover_hs_buf: up.cover_hs_pending,
+            cover_hs_buf: VecDeque::from(up.cover_hs_pending),
             eof: false,
         };
         // Handshake plaintext coalesced past the server Finished is
@@ -275,12 +279,32 @@ impl<S> RestlsStream<S> {
         (data_len, command)
     }
 
-    /// Drain `outbox` into the socket.
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    /// Drain `outbox` from write-side polls (`poll_write`/`poll_flush`/`poll_shutdown`).
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin,
     {
-        poll_drain_outbox(&mut self.inner, &mut self.outbox, cx, "restls")
+        self.outbox_waker
+            .poll_drain_from_write(&mut self.inner, &mut self.outbox, cx, "restls")
+    }
+
+    /// Opportunistically drain `outbox` from `poll_read` without clobbering a
+    /// parked write waker.
+    fn poll_drain_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        self.outbox_waker
+            .poll_drain_from_read(&mut self.inner, &mut self.outbox, cx, "restls")
+    }
+
+    /// Mark peer EOF and release any writer parked behind `<` interrupt hold.
+    fn mark_eof(&mut self) {
+        self.eof = true;
+        self.write_pending = false;
+        if let Some(w) = self.blocked_write_waker.take() {
+            w.wake();
+        }
     }
 
     /// Encode every `send_buf` byte into records (script-shaped).
@@ -393,7 +417,7 @@ impl<S> RestlsStream<S> {
                     // close_notify ([level, 0]) is a clean EOF — upstream
                     // maps it to `io.EOF` regardless of the streak.
                     if plain.len() == 2 && plain[1] == 0 {
-                        self.eof = true;
+                        self.mark_eof();
                         return Ok(CoverOutcome::Eof);
                     }
                     // TLS 1.2 permits warning alerts ([warning, desc]) —
@@ -408,11 +432,19 @@ impl<S> RestlsStream<S> {
                     ));
                 }
                 if typ == wire::TLS_RECORD_HANDSHAKE {
+                    // RFC 8446 §5.1 forbids zero-length handshake records.
+                    if plain.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "restls: empty cover handshake record",
+                        ));
+                    }
                     // Post-handshake cover messages: session tickets are
                     // dropped (no resumption), but a KeyUpdate must rekey
-                    // or every later cover record desyncs.
+                    // or every later cover record desyncs. Count at least 1
+                    // tick even if the record only carried a fragment.
                     let n = self.handle_cover_handshake(&plain)?;
-                    return Ok(CoverOutcome::Consumed(n.min(u8::MAX as usize) as u8));
+                    return Ok(CoverOutcome::Consumed(n.max(1).min(u8::MAX as usize) as u8));
                 }
                 // Other decrypted records (empty appdata, stray cover
                 // data) advance nothing — one tick.
@@ -431,40 +463,40 @@ impl<S> RestlsStream<S> {
     /// by `MAX_COVER_HS_BUF`) exactly like upstream's `c.hand` buffer.
     /// Returns the number of complete messages consumed.
     fn handle_cover_handshake(&mut self, hs: &[u8]) -> io::Result<usize> {
-        const HS_KEY_UPDATE: u8 = 24;
-        self.cover_hs_buf.extend_from_slice(hs);
+        self.cover_hs_buf.extend(hs.iter().copied());
         if self.cover_hs_buf.len() > MAX_COVER_HS_BUF {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "restls: oversized cover handshake message",
             ));
         }
-        let mut buf = std::mem::take(&mut self.cover_hs_buf);
-        let mut off = 0;
         let mut consumed = 0usize;
-        while buf.len() - off >= 4 {
-            let len = (u32::from(buf[off + 1]) << 16
-                | u32::from(buf[off + 2]) << 8
-                | u32::from(buf[off + 3])) as usize;
-            if buf.len() - off < 4 + len {
-                break;
-            }
-            let msg = &buf[off..off + 4 + len];
+        while let Some(msg) = pop_handshake_message(&mut self.cover_hs_buf) {
             // A post-handshake HelloRequest (TLS 1.2 renegotiation)
             // can't be answered — upstream alerts `no_renegotiation`
             // and the server aborts; erroring is the same outcome
             // without pretending the stall is progress.
-            if msg[0] == 0 {
+            if msg.typ == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "restls: cover renegotiation unsupported",
                 ));
             }
-            if msg[0] == HS_KEY_UPDATE && len >= 1 {
+            if msg.typ == HS_KEY_UPDATE {
+                if msg.body.len() != 1 || msg.body[0] > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "restls: malformed cover KeyUpdate",
+                    ));
+                }
                 if let Some(read) = &mut self.cover_read {
                     read.rekey();
                 }
-                if msg[4] == 1 {
+                // Only answer KeyUpdate(1) in transparent mode before
+                // close_notify: in authed restls mode the client→server wire
+                // carries restls-tagged records (not cover TLS), and after
+                // close_notify no further TLS records may be written.
+                if msg.body[0] == 1 && !self.authed && !self.sent_close_notify {
                     if let Some(write) = &mut self.cover_write {
                         if let Some(record) = write.seal_key_update_response() {
                             self.outbox.extend(&record);
@@ -473,15 +505,17 @@ impl<S> RestlsStream<S> {
                 }
             }
             consumed += 1;
-            off += 4 + len;
         }
-        self.cover_hs_buf = buf.split_off(off);
         Ok(consumed)
     }
 
     /// Process one complete inbound record (tagged or cover). Fills `inbox`.
     fn process_record(&mut self, mut record: Vec<u8>) -> io::Result<()> {
-        if record.first() == Some(&TLS_RECORD_ALERT) {
+        // On TLS 1.3 an outer `TLS_RECORD_ALERT` is always unencrypted and
+        // fatal; on TLS 1.2 encrypted `close_notify` / warning alerts carry
+        // outer type `TLS_RECORD_ALERT` and must fall through to
+        // `accept_cover_record`.
+        if !self.tls12_gcm && record.first() == Some(&TLS_RECORD_ALERT) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "restls: alert record",
@@ -573,8 +607,8 @@ where
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         // Keep staged output moving so `<`-paced scripts and fake responses
-        // don't stall behind an idle writer.
-        if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+        // don't stall behind an idle writer, without clobbering a parked writer.
+        if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
             return Poll::Ready(Err(e));
         }
         if !this.inbox.is_empty() {
@@ -609,7 +643,7 @@ where
             );
             match ready {
                 Poll::Ready(Ok(None)) => {
-                    this.eof = true;
+                    this.mark_eof();
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -617,7 +651,7 @@ where
                     // Records processed so far may have staged
                     // `Respond` fakes or released `<`-held writes —
                     // push them out before parking.
-                    if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+                    if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
                         return Poll::Ready(Err(e));
                     }
                     return Poll::Pending;
@@ -659,20 +693,29 @@ where
                     // must still honor KeyUpdate or the next cover record
                     // desyncs; NSTs are dropped (no resumption).
                     Some((typ, plain)) if typ == TLS_RECORD_HANDSHAKE => {
+                        if plain.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "restls: empty cover handshake record",
+                            )));
+                        }
                         let n = match this.handle_cover_handshake(&plain) {
-                            Ok(n) => n.min(u8::MAX as usize) as u8,
+                            Ok(n) => n.max(1).min(u8::MAX as usize) as u8,
                             Err(e) => return Poll::Ready(Err(e)),
                         };
                         // Post-handshake handshake records do NOT reset
                         // the streak — upstream ticks `retryCount` once
-                        // per consumed message, so a one-message-per-
-                        // record feed still dies at the cap.
+                        // per consumed message (at least 1 per record), so
+                        // a fragment or one-message feed still dies at the cap.
                         this.useless_records = this.useless_records.saturating_add(n);
                         if this.useless_records > MAX_USELESS_RECORDS {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "restls: too many useless records",
                             )));
+                        }
+                        if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
+                            return Poll::Ready(Err(e));
                         }
                         continue;
                     }
@@ -682,7 +725,7 @@ where
                     // are always fatal.
                     Some((typ, plain)) if typ == TLS_RECORD_ALERT => {
                         if plain.len() == 2 && plain[1] == 0 {
-                            this.eof = true;
+                            this.mark_eof();
                             return Poll::Ready(Ok(()));
                         }
                         if this.tls12_gcm && plain.len() == 2 && plain[0] == 1 {
@@ -716,9 +759,8 @@ where
             }
             // Upstream emits `Respond` fakes and released `<`-held writes
             // synchronously during the read — drain them now rather than
-            // stalling them behind the next poll. A Pending drain still
-            // returns staged data; the socket's writability wakes us.
-            if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+            // stalling them behind the next poll.
+            if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
                 return Poll::Ready(Err(e));
             }
             if !this.inbox.is_empty() {
@@ -744,10 +786,20 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.sent_close_notify {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "restls: write after close_notify",
+            )));
+        }
         if !self.authed {
             // Transparent cover-TLS passthrough.
-            if self.outbox.len() > OUTBOX_CAP && matches!(self.poll_drain(cx), Poll::Pending) {
-                return Poll::Pending;
+            if self.outbox.len() > OUTBOX_CAP {
+                match self.poll_drain_write(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
             }
             let Some(cover) = &mut self.cover_write else {
                 return Poll::Ready(Err(io::Error::new(
@@ -755,41 +807,43 @@ where
                     "restls: no cover cipher",
                 )));
             };
-            let record = cover.seal(buf);
-            if record.is_empty() && !buf.is_empty() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "restls: cover seal failed",
-                )));
-            }
+            let record = match cover.seal(buf) {
+                Ok(r) => r,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
             self.outbox.extend(&record);
             // Once sealed the bytes are consumed — reporting `Pending` here
             // would make a retry seal the same `buf` again (duplicate data
             // under bumped record sequence numbers).
-            if let Poll::Ready(Err(e)) = self.poll_drain(cx) {
+            if let Poll::Ready(Err(e)) = self.poll_drain_write(cx) {
                 return Poll::Ready(Err(e));
             }
             return Poll::Ready(Ok(buf.len()));
         }
-        // Held behind a `<` interrupt: buffer (bounded), matching upstream's
-        // sendBuf accept-and-wait.  Register the waker — a split
-        // read-half task is what clears `write_pending`.
+        // Held behind a `<` interrupt: accept up to remaining `SEND_BUF_CAP`
+        // capacity (partial writes prevent deadlocking on writes > SEND_BUF_CAP).
+        // Register the waker — a split read-half task clears `write_pending`.
         if self.write_pending {
-            if !buf.is_empty() && self.send_buf.len() + buf.len() > SEND_BUF_CAP {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let avail = SEND_BUF_CAP.saturating_sub(self.send_buf.len());
+            if avail == 0 {
                 self.blocked_write_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            self.send_buf.extend(buf);
-            return Poll::Ready(Ok(buf.len()));
+            let take = buf.len().min(avail);
+            self.send_buf.extend(&buf[..take]);
+            return Poll::Ready(Ok(take));
         }
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
         self.send_buf.extend(buf);
         self.flush_send_buf();
-        if let Poll::Ready(Err(e)) = self.poll_drain(cx) {
+        if let Poll::Ready(Err(e)) = self.poll_drain_write(cx) {
             return Poll::Ready(Err(e));
         }
         // Staged records beyond OUTBOX_CAP stay queued — the caller got a
@@ -798,7 +852,7 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.poll_drain(cx) {
+        match self.poll_drain_write(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -807,6 +861,15 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        // Flush any `<`-held application data in `send_buf` before sealing
+        // close_notify and closing the TCP write half — loop until `send_buf`
+        // is completely empty even when the script has multiple `<` interrupts.
+        if this.authed {
+            while !this.send_buf.is_empty() {
+                this.write_pending = false;
+                this.flush_send_buf();
+            }
+        }
         // Upstream `Close` emits a real close_notify through the cover
         // cipher — a clean TLS shutdown, not an abrupt TCP close.
         if !this.sent_close_notify {
@@ -816,7 +879,7 @@ where
                 this.outbox.extend(&rec);
             }
         }
-        match this.poll_drain(cx) {
+        match this.poll_drain_write(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -856,8 +919,8 @@ mod tests {
         fn open(&mut self, _record: &mut [u8]) -> Option<(u8, Vec<u8>)> {
             self.opens.pop_front()
         }
-        fn seal(&mut self, _body: &[u8]) -> Vec<u8> {
-            Vec::new()
+        fn seal(&mut self, _body: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
         }
         fn seal_close_notify(&mut self) -> Vec<u8> {
             Vec::new()
@@ -1080,7 +1143,9 @@ mod tests {
     }
 
     /// KeyUpdate(request_update) stages our `key_update_not_requested`
-    /// response in the outbox and rekeys BOTH directions.
+    /// response in transparent cover mode (`authed: false`), while in authed
+    /// restls mode it rotates `cover_read` without injecting an untagged cover
+    /// record into the restls outbound stream.
     #[test]
     fn keyupdate_request_stages_response() {
         let (read, read_rekeys) = MockCover::new([(
@@ -1088,12 +1153,26 @@ mod tests {
             vec![24u8, 0, 0, 1, 1], // request_update
         )]);
         let (write, write_rekeys) = MockCover::new([]);
-        let mut s = stream_full(true, Some(read), Some(write));
+        let mut s = stream_full(false, Some(read), Some(write));
         s.accept_cover_record(&mut [0x17, 0x03, 0x03, 0, 5])
             .unwrap();
         assert_eq!(read_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(write_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(!s.outbox.is_empty(), "KU response not staged");
+        assert!(
+            !s.outbox.is_empty(),
+            "KU response not staged in transparent mode"
+        );
+
+        // Authed mode: rotates cover_read only; must not pollute restls outbox.
+        let (read2, read_rekeys2) =
+            MockCover::new([(TLS_RECORD_HANDSHAKE, vec![24u8, 0, 0, 1, 1])]);
+        let (write2, write_rekeys2) = MockCover::new([]);
+        let mut s2 = stream_full(true, Some(read2), Some(write2));
+        s2.accept_cover_record(&mut [0x17, 0x03, 0x03, 0, 5])
+            .unwrap();
+        assert_eq!(read_rekeys2.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(write_rekeys2.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(s2.outbox.is_empty(), "authed mode must not stage cover KU");
     }
 
     /// A post-handshake message advertising a giant length wedges the
@@ -1101,13 +1180,19 @@ mod tests {
     #[test]
     fn cover_hs_buf_bounded() {
         let mut s = stream(true, None);
-        // Handshake header claiming a 64 KiB body — never completed, so
-        // each appended chunk stays buffered until the cap trips.
-        let giant = [24u8, 0x01, 0x00, 0x00];
+        // Handshake header (NewSessionTicket, type 4) claiming a 64 KiB body
+        // — never completed until the cap trips.
+        let giant = [4u8, 0x01, 0x00, 0x00];
         s.handle_cover_handshake(&giant).unwrap();
         let chunk = vec![0u8; 32 * 1024];
         // 4-byte header + 64 KiB body is the upstream `maxHandshake`
         // bound — the buffer cap is the header plus that body.
+        s.handle_cover_handshake(&chunk).unwrap();
+        // Now send a second giant NST header without completing it to verify
+        // exceeding MAX_COVER_HS_BUF fails closed.
+        let giant2 = [4u8, 0x02, 0x00, 0x00];
+        s.handle_cover_handshake(&chunk).unwrap();
+        s.handle_cover_handshake(&giant2).unwrap();
         s.handle_cover_handshake(&chunk).unwrap();
         s.handle_cover_handshake(&chunk).unwrap();
         assert!(s.handle_cover_handshake(&chunk).is_err());
@@ -1267,7 +1352,7 @@ mod tests {
         ];
         s.handle_cover_handshake(&buf).unwrap();
         assert_eq!(rekeys.load(std::sync::atomic::Ordering::Relaxed), 2);
-        assert_eq!(s.cover_hs_buf, vec![24, 0]);
+        assert_eq!(s.cover_hs_buf, VecDeque::from(vec![24, 0]));
         // Completing the partial triggers the third rekey.
         s.handle_cover_handshake(&[0, 1, 0]).unwrap();
         assert_eq!(rekeys.load(std::sync::atomic::Ordering::Relaxed), 3);
@@ -1288,7 +1373,7 @@ mod tests {
                 inner,
                 server_random: [7u8; 32],
                 client_finished: None,
-                authed: true,
+                authed: false,
                 cover_read: Some(Box::new(read)),
                 cover_write: Some(Box::new(write)),
                 tls12_gcm: false,
@@ -1303,5 +1388,91 @@ mod tests {
         assert_eq!(read_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(write_rekeys.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(!s.outbox.is_empty(), "KU response must be staged");
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_send_buf_and_rejects_post_shutdown_writes() {
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let secret = wire::derive_secret(b"pw");
+        let mut s = RestlsStream::new(
+            RestlsUpgraded {
+                inner,
+                server_random: [7u8; 32],
+                client_finished: None,
+                authed: true,
+                cover_read: None,
+                cover_write: None,
+                tls12_gcm: false,
+                gcm_ctr_disabled: false,
+                gcm_next_seq: 0,
+                cover_hs_pending: Vec::new(),
+            },
+            secret,
+            Vec::new(),
+        )
+        .unwrap();
+        s.write_pending = true;
+        // Partial write > SEND_BUF_CAP must make forward progress instead of deadlocking.
+        let big = vec![0x42u8; SEND_BUF_CAP + 1024];
+        let mut wcx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut s).poll_write(&mut wcx, &big) {
+            Poll::Ready(Ok(n)) => assert_eq!(n, SEND_BUF_CAP),
+            other => panic!("expected partial write of SEND_BUF_CAP, got {other:?}"),
+        }
+        // Reset send_buf with a multi-interrupt script and call shutdown:
+        // every byte in send_buf must flush across multiple `<` lines rather
+        // than stopping after the first interrupt.
+        s.script = crate::restls::script::parse_record_script("20<1,20<1").unwrap();
+        s.send_buf.clear();
+        s.send_buf.extend(b"last-words-all-flushed");
+        s.shutdown().await.unwrap();
+        assert!(
+            s.send_buf.is_empty(),
+            "shutdown must drain send_buf across multiple script interrupts"
+        );
+        let mut wire_bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut wire_bytes)
+            .await
+            .unwrap();
+        assert!(
+            !wire_bytes.is_empty(),
+            "shutdown must flush queued send_buf"
+        );
+
+        // Post-shutdown write returns BrokenPipe.
+        let err = s.write(b"after").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn tls12_encrypted_close_notify_surfaces_clean_eof_and_malformed_ku_errors() {
+        let (cover, _) = MockCover::new([(TLS_RECORD_ALERT, vec![1, 0])]);
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut s = RestlsStream::new(
+            RestlsUpgraded {
+                inner,
+                server_random: [7u8; 32],
+                client_finished: None,
+                authed: true,
+                cover_read: Some(Box::new(cover)),
+                cover_write: None,
+                tls12_gcm: true,
+                gcm_ctr_disabled: true,
+                gcm_next_seq: 0,
+                cover_hs_pending: Vec::new(),
+            },
+            wire::derive_secret(b"pw"),
+            Vec::new(),
+        )
+        .unwrap();
+        // Outer type 21 (encrypted alert in TLS 1.2) must fall through to
+        // cover decryption and surface clean EOF instead of aborting early.
+        s.process_record(vec![TLS_RECORD_ALERT, 0x03, 0x03, 0, 0])
+            .unwrap();
+        assert!(s.eof);
+
+        // Malformed KeyUpdate (value 2) must be rejected.
+        assert!(s.handle_cover_handshake(&[24, 0, 0, 1, 2]).is_err());
+        assert!(s.handle_cover_handshake(&[24, 0, 0, 0]).is_err());
     }
 }

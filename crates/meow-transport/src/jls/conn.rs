@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::record_io::{poll_drain_outbox, serve_pending, RecordAssembler, RECORD_HDR};
+use crate::record_io::{serve_pending, OutboxWaker, RecordAssembler, RECORD_HDR};
 use crate::restls::tls13::{pop_handshake_message, CipherSuite, RecordKey, HS_KEY_UPDATE};
 use crate::restls::wire::{
     TLS_RECORD_ALERT, TLS_RECORD_APPLICATION_DATA, TLS_RECORD_CHANGE_CIPHER_SPEC,
@@ -54,6 +54,8 @@ pub(crate) struct JlsStream<S> {
     inbox: VecDeque<u8>,
     /// Sealed records waiting for socket capacity.
     outbox: VecDeque<u8>,
+    /// Preserves parked write wakers across read-driven outbox drains.
+    outbox_waker: OutboxWaker,
     /// Peer sent close_notify (or an equivalent clean end).
     eof: bool,
     sent_close_notify: bool,
@@ -77,6 +79,7 @@ impl<S> JlsStream<S> {
             asm: RecordAssembler::new(),
             inbox: VecDeque::new(),
             outbox: VecDeque::new(),
+            outbox_waker: OutboxWaker::default(),
             eof: false,
             sent_close_notify: false,
             useless_records: 0,
@@ -84,8 +87,26 @@ impl<S> JlsStream<S> {
         // Post-Finished messages coalesced into the Finished record (or a
         // partial tail of one) continue the post-handshake stream — a
         // dropped KeyUpdate would desync the epoch.
-        s.handle_inner(TLS_RECORD_HANDSHAKE, leftover_handshake)?;
+        if !leftover_handshake.is_empty() {
+            s.handle_inner(TLS_RECORD_HANDSHAKE, leftover_handshake)?;
+        }
         Ok(s)
+    }
+
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: Stream,
+    {
+        self.outbox_waker
+            .poll_drain_from_write(&mut self.inner, &mut self.outbox, cx, "jls")
+    }
+
+    fn poll_drain_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: Stream,
+    {
+        self.outbox_waker
+            .poll_drain_from_read(&mut self.inner, &mut self.outbox, cx, "jls")
     }
 
     /// Seal `plaintext` into `outbox` as ≤16 KiB application-data records.
@@ -121,6 +142,11 @@ impl<S> JlsStream<S> {
     fn handle_inner(&mut self, typ: u8, body: &[u8]) -> Result<usize> {
         match typ {
             TLS_RECORD_HANDSHAKE => {
+                if body.is_empty() {
+                    return Err(TransportError::Tls(
+                        "jls: empty post-handshake record".into(),
+                    ));
+                }
                 self.hs_buf.extend(body);
                 if self.hs_buf.len() > MAX_POST_HANDSHAKE_BUF {
                     return Err(TransportError::Tls(
@@ -140,13 +166,16 @@ impl<S> JlsStream<S> {
                     match msg.body.as_slice() {
                         // update_not_requested — rotate the read epoch.
                         [0] => self.read_key.rekey(),
-                        // update_requested — rotate the read epoch, answer
-                        // KeyUpdate(0) under the *current* write key, then
-                        // rotate the write epoch (RFC 8446 §4.6.3).
+                        // update_requested — rotate the read epoch; answer
+                        // KeyUpdate(0) under the *current* write key and
+                        // rotate the write epoch only if our write half has
+                        // not already sent close_notify.
                         [1] => {
                             self.read_key.rekey();
-                            if let Some(sealed) = self.write_key.seal_key_update_response() {
-                                self.outbox.extend(sealed);
+                            if !self.sent_close_notify {
+                                if let Some(sealed) = self.write_key.seal_key_update_response() {
+                                    self.outbox.extend(sealed);
+                                }
                             }
                         }
                         _ => {
@@ -183,9 +212,8 @@ where
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        // Keep staged KeyUpdate responses moving.
-        if let Poll::Ready(Err(e)) = poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls")
-        {
+        // Keep staged KeyUpdate responses moving without clobbering a parked writer.
+        if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
             return Poll::Ready(Err(e));
         }
         loop {
@@ -215,9 +243,9 @@ where
             ) {
                 Poll::Pending => {
                     // A KeyUpdate may have staged a response mid-fill —
-                    // push it out (arming the write waker) before parking
-                    // on the read side, or an idle peer deadlocks us.
-                    match poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls") {
+                    // push it out (preserving parked write wakers) before
+                    // parking on the read side.
+                    match this.poll_drain_read(cx) {
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         _ => return Poll::Pending,
                     }
@@ -272,12 +300,10 @@ where
                     return Poll::Ready(Err(io::Error::new(kind, e.to_string())));
                 }
             };
-            if consumed > 0 {
-                // Post-handshake handshake messages do NOT reset the
-                // streak — upstream `handlePostHandshakeMessage` ticks
-                // `retryCount` once per consumed message, so a peer
-                // streaming one-message records still dies at the cap.
-                let n = consumed.min(u8::MAX as usize) as u8;
+            if typ == TLS_RECORD_HANDSHAKE {
+                // Post-handshake handshake records do NOT reset the streak;
+                // count at least 1 even if the record only carried a fragment.
+                let n = consumed.max(1).min(u8::MAX as usize) as u8;
                 this.useless_records = this.useless_records.saturating_add(n);
                 if this.useless_records > MAX_USELESS_RECORDS {
                     return Poll::Ready(Err(io::Error::new(
@@ -287,11 +313,8 @@ where
                 }
             }
             // KeyUpdate responses stage into `outbox` during processing —
-            // push them now (a Pending drain still parks the read on the
-            // write waker below instead of spinning on the socket).
-            if let Poll::Ready(Err(e)) =
-                poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls")
-            {
+            // push them now while preserving any parked writer's waker.
+            if let Poll::Ready(Err(e)) = this.poll_drain_read(cx) {
                 return Poll::Ready(Err(e));
             }
         }
@@ -317,7 +340,7 @@ where
             )));
         }
         if this.outbox.len() > OUTBOX_CAP {
-            match poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls") {
+            match this.poll_drain_write(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
@@ -328,8 +351,7 @@ where
         }
         // Once sealed the bytes are consumed — reporting `Pending` would
         // re-seal them under bumped record sequence numbers.
-        if let Poll::Ready(Err(e)) = poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls")
-        {
+        if let Poll::Ready(Err(e)) = this.poll_drain_write(cx) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(buf.len()))
@@ -337,7 +359,7 @@ where
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls") {
+        match this.poll_drain_write(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -354,10 +376,42 @@ where
                 this.outbox.extend(sealed);
             }
         }
-        match poll_drain_outbox(&mut this.inner, &mut this.outbox, cx, "jls") {
+        match this.poll_drain_write(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyupdate_after_close_notify_rekeys_read_without_writing_and_empty_hs_rejected() {
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut s = JlsStream::new(
+            inner,
+            CipherSuite::Aes128GcmSha256,
+            &[1u8; 32],
+            &[2u8; 32],
+            &[],
+        )
+        .unwrap();
+        // Empty handshake record is forbidden (RFC 8446 §5.1).
+        assert!(s.handle_inner(TLS_RECORD_HANDSHAKE, &[]).is_err());
+        // After close_notify, receiving KeyUpdate(1) rotates read_key without
+        // queuing a KeyUpdate(0) write record.
+        s.sent_close_notify = true;
+        s.outbox.clear();
+        let consumed = s
+            .handle_inner(TLS_RECORD_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 1])
+            .unwrap();
+        assert_eq!(consumed, 1);
+        assert!(
+            s.outbox.is_empty(),
+            "must not emit KeyUpdate(0) after close_notify"
+        );
     }
 }
