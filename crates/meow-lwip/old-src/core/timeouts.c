@@ -240,6 +240,18 @@ lwip_cyclic_timer(void *arg)
 #endif
   cyclic->handler();
 
+  /* meow: preserve lwIP's phase correction while there is state to age. */
+  {
+    extern int meow_ip_reass_pending(void);
+    extern int meow_ip6_reass_pending(void);
+    extern int meow_nd6_pending(void);
+    if ((cyclic->handler == ip_reass_tmr && !meow_ip_reass_pending()) ||
+        (cyclic->handler == ip6_reass_tmr && !meow_ip6_reass_pending()) ||
+        (cyclic->handler == nd6_tmr && !meow_nd6_pending())) {
+      return;
+    }
+  }
+
   now = sys_now();
   next_timeout_time = (u32_t)(current_timeout_due_time + cyclic->interval_ms);  /* overflow handled by TIME_LESS_THAN macro */ 
   if (TIME_LESS_THAN(next_timeout_time, now)) {
@@ -260,12 +272,40 @@ lwip_cyclic_timer(void *arg)
   }
 }
 
+/* meow: repeated arrivals must never postpone an existing timeout.
+ * Only called on empty-to-nonempty transitions or ND control packets. */
+void meow_timer_needed(lwip_cyclic_timer_handler handler)
+{
+  size_t i;
+  for (i = 0; i < LWIP_ARRAYSIZE(lwip_cyclic_timers); i++) {
+    if (lwip_cyclic_timers[i].handler == handler) {
+      struct sys_timeo *t;
+      void *arg = LWIP_CONST_CAST(void *, &lwip_cyclic_timers[i]);
+      for (t = next_timeout; t != NULL; t = t->next) {
+        if (t->h == lwip_cyclic_timer && t->arg == arg) return;
+      }
+      sys_timeout(lwip_cyclic_timers[i].interval_ms, lwip_cyclic_timer, arg);
+      return;
+    }
+  }
+}
+
+/* meow: stable key for the Rust sleep, in lwIP's wrapping clock domain. */
+u32_t meow_timeout_deadline(void)
+{
+  return next_timeout ? next_timeout->time : 0;
+}
+
 /** Initialize this module */
 void sys_timeouts_init(void)
 {
   size_t i;
   /* tcp_tmr() at index 0 is started on demand */
   for (i = (LWIP_TCP ? 1 : 0); i < LWIP_ARRAYSIZE(lwip_cyclic_timers); i++) {
+    lwip_cyclic_timer_handler h = lwip_cyclic_timers[i].handler;
+    if (h == ip_reass_tmr || h == ip6_reass_tmr || h == nd6_tmr) {
+      continue; /* meow: armed by the producer */
+    }
     /* we have to cast via size_t to get rid of const warning
       (this is OK as cyclic_timer() casts back to const* */
     sys_timeout(lwip_cyclic_timers[i].interval_ms, lwip_cyclic_timer, LWIP_CONST_CAST(void *, &lwip_cyclic_timers[i]));

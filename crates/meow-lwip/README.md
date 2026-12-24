@@ -7,9 +7,14 @@
 > removed entirely), with fixes for a data race / use-after-free in
 > `Stream::poll_next`, a `poll_flush` Pending-without-waker deadlock, a
 > FIN_WAIT_2 pcb leak, a timer-task livelock and a use-after-free on
-> TIME_WAIT pcbs that lwIP recycles without an error callback. The C lwIP
-> sources under `old-src/` are unmodified upstream lwIP (BSD-3-Clause, see
-> `COPYING`).
+> TIME_WAIT pcbs that lwIP recycles without an error callback. The driver
+> sleeps until the first lwIP deadline. Keep the local timer changes in
+> `old-src/` (BSD-3-Clause, see `COPYING`) when refreshing the vendor tree.
+> Reassembly starts aging on the first queued fragment. ND6 starts on
+> incoming control traffic and stays active while its tables have entries.
+> This assumes the static loopif with direct IP output, no automatic address
+> configuration and no router solicitation. Revisit timer activation before
+> adding Ethernet resolution, tentative addresses or dynamic lifetimes.
 >
 > Dependents use it as `lwip = { package = "meow-lwip", … }`, so `use lwip::…`
 > paths are unchanged.
