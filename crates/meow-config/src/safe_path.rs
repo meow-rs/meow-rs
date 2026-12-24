@@ -247,6 +247,12 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
+#[inline(never)]
+fn symlink_err(op: &str, path: &Path, err: &dyn std::fmt::Display) -> String {
+    format!("cannot {op} '{}': {err}", path.display())
+}
+
+#[inline(never)]
 fn resolve_canonical_prefix(path: &Path) -> Result<PathBuf, String> {
     let mut current = normalize_absolute(path)?;
     for _ in 0..=MAX_SYMLINK_HOPS {
@@ -262,9 +268,8 @@ fn resolve_canonical_prefix(path: &Path) -> Result<PathBuf, String> {
                 }
                 Err(canon_err) => match std::fs::symlink_metadata(existing) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        let target = std::fs::read_link(existing).map_err(|e| {
-                            format!("cannot read symlink '{}': {e}", existing.display())
-                        })?;
+                        let target = std::fs::read_link(existing)
+                            .map_err(|e| symlink_err("read symlink", existing, &e))?;
                         let mut resolved = if target.is_absolute() {
                             target
                         } else {
@@ -278,12 +283,7 @@ fn resolve_canonical_prefix(path: &Path) -> Result<PathBuf, String> {
                         }
                         break normalize_absolute(&resolved)?;
                     }
-                    Ok(_) => {
-                        return Err(format!(
-                            "cannot canonicalize '{}': {canon_err}",
-                            existing.display()
-                        ));
-                    }
+                    Ok(_) => return Err(symlink_err("canonicalize", existing, &canon_err)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => match existing.parent() {
                         Some(parent) => {
                             if let Some(name) = existing.file_name() {
@@ -293,18 +293,13 @@ fn resolve_canonical_prefix(path: &Path) -> Result<PathBuf, String> {
                         }
                         None => return Ok(current),
                     },
-                    Err(e) => {
-                        return Err(format!("cannot inspect path '{}': {e}", existing.display()));
-                    }
+                    Err(e) => return Err(symlink_err("inspect symlink path", existing, &e)),
                 },
             }
         };
         current = next;
     }
-    Err(format!(
-        "path '{}' exceeded symlink resolution limit ({MAX_SYMLINK_HOPS})",
-        path.display()
-    ))
+    Err(symlink_err("resolve symlink loop", path, &MAX_SYMLINK_HOPS))
 }
 
 pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {

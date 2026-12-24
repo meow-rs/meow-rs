@@ -1279,6 +1279,18 @@ async fn run(
     // Bind eagerly so port: 0 resolves before GET /listeners snapshots named_listeners.
     use meow_config::ListenerSpec;
 
+    #[cfg(not(all(
+        feature = "listener-tun",
+        feature = "listener-mixed",
+        feature = "listener-tproxy",
+        feature = "listener-shadowsocks",
+        feature = "listener-wireguard"
+    )))]
+    #[inline(never)]
+    fn warn_listener_feature(name: &str, kind: &str, feature: &str) {
+        tracing::warn!("listener '{name}': {kind} requires feature '{feature}'");
+    }
+
     let mut named_listeners = Vec::with_capacity(config.listeners.named.len());
     for nl in config.listeners.named.clone() {
         #[allow(unused_mut)]
@@ -1307,10 +1319,7 @@ async fn run(
             #[cfg(not(feature = "listener-tun"))]
             {
                 let _ = cfg;
-                tracing::warn!(
-                    "listener '{}': type tun requires feature 'listener-tun'",
-                    nl.name
-                );
+                warn_listener_feature(&nl.name, "type tun", "listener-tun");
                 continue;
             }
             #[cfg(feature = "listener-tun")]
@@ -1356,11 +1365,7 @@ async fn run(
                 }
                 #[cfg(not(feature = "listener-mixed"))]
                 {
-                    tracing::warn!(
-                        "listener '{}': type {:?} requires feature 'listener-mixed'",
-                        nl.name,
-                        nl.spec
-                    );
+                    warn_listener_feature(&nl.name, "mixed/http/socks", "listener-mixed");
                     continue;
                 }
             }
@@ -1418,10 +1423,7 @@ async fn run(
                 #[cfg(not(feature = "listener-tproxy"))]
                 {
                     let _ = (sni, firewall, udp, udp_timeout, transparent);
-                    tracing::warn!(
-                        "listener '{}': TProxy requires feature 'listener-tproxy'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "TProxy", "listener-tproxy");
                     continue;
                 }
             }
@@ -1484,10 +1486,7 @@ async fn run(
                 #[cfg(not(feature = "listener-shadowsocks"))]
                 {
                     let _ = cfg;
-                    tracing::warn!(
-                        "listener '{}': shadowsocks requires feature 'listener-shadowsocks'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "shadowsocks", "listener-shadowsocks");
                     continue;
                 }
             }
@@ -1543,10 +1542,7 @@ async fn run(
                 #[cfg(not(feature = "listener-wireguard"))]
                 {
                     let _ = cfg;
-                    tracing::warn!(
-                        "listener '{}': wireguard requires feature 'listener-wireguard'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "wireguard", "listener-wireguard");
                     continue;
                 }
             }

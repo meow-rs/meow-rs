@@ -1694,13 +1694,35 @@ mod dialer_proxy_tests {
         );
     }
 
-    #[cfg(feature = "ss")]
     #[test]
     fn fallback_wraps_when_injection_is_rejected() {
-        // An adapter type that rejects dialer injection (an `ss` node with an
-        // external SIP003 plugin) falls back to the relay-based
-        // `DialerProxyAdapter` wrapper over a direct parse — which disables
-        // UDP because the inner is non-transparent.
+        // An adapter type that rejects dialer injection (`type: direct`) falls
+        // back to the relay-based `DialerProxyAdapter` wrapper over a direct
+        // parse.
+        let mut proxies = registry(&["front"]);
+        let raw_direct: HashMap<String, serde_json::Value> = serde_saphyr::from_str(
+            "name: A\n\
+             type: direct\n\
+             dialer-proxy: front\n",
+        )
+        .unwrap();
+
+        apply_chains(&mut proxies, &[raw_direct])
+            .expect("uninjectable adapter applies via the DialerProxyAdapter fallback");
+
+        let rebuilt = proxies.get("A").expect("present after");
+        assert!(
+            rebuilt
+                .as_any()
+                .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
+            "A should be wrapped in DialerProxyAdapter via fallback"
+        );
+        assert!(rebuilt.has_configured_dialer());
+    }
+
+    #[cfg(feature = "ss")]
+    #[test]
+    fn external_ss_plugin_does_not_fall_back_to_dialer_proxy_adapter() {
         let _dry_run = proxy_parser::plugin_spawn_dry_run();
         let mut proxies = registry(&["front"]);
         let raw_ss: HashMap<String, serde_json::Value> = serde_saphyr::from_str(
@@ -1716,21 +1738,16 @@ mod dialer_proxy_tests {
         )
         .unwrap();
 
-        apply_chains(&mut proxies, &[raw_ss])
-            .expect("uninjectable adapter applies via the DialerProxyAdapter fallback");
+        apply_chains(&mut proxies, &[raw_ss]).expect("lenient chain binds unavailable placeholder");
 
-        let rebuilt = proxies.get("A").expect("present after");
+        let rebuilt = proxies.get("A").expect("placeholder bound");
         assert!(
-            rebuilt
+            !rebuilt
                 .as_any()
                 .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
-            "A should be wrapped in DialerProxyAdapter via fallback"
+            "external SIP003 plugin must never fall back to DialerProxyAdapter"
         );
-        assert!(rebuilt.has_configured_dialer());
-        assert!(
-            !rebuilt.support_udp(),
-            "DialerProxyAdapter fallback should disable UDP on a non-transparent inner"
-        );
+        assert!(rebuilt.addr().is_empty(), "must be unavailable placeholder");
     }
 
     /// End-to-end proof that the injected dialer is actually used: stand up two
