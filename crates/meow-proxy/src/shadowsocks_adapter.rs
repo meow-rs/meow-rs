@@ -50,71 +50,37 @@ use tracing::debug;
 #[cfg(any(feature = "restls", feature = "jls", feature = "ech-tls-tunnel"))]
 use tracing::warn;
 
-/// Built-in (native, no external process) simple-obfs configuration.
 #[cfg(feature = "ss-obfs")]
 #[derive(Debug, Clone)]
 pub enum BuiltinObfs {
-    /// HTTP simple-obfs with the configured fake `Host` header.
     Http { host: String },
-    /// TLS simple-obfs with the configured fake SNI server name.
     Tls { server: String },
 }
 
-/// Which plugin (if any) the adapter uses when dialing outbound.
-///
-/// Layered on top of the SS cipher stream:
-/// * `None` — direct TCP to `server:port`.
-/// * `External` — SIP003 subprocess (e.g. `obfs-local` via shadowsocks-rust's
-///   `Plugin::start`); `server_config` is rewritten to point at the local
-///   listener the subprocess exposes.
-/// * `Obfs` — native simple-obfs codec wraps the TCP stream before SS encryption.
-/// * `V2ray` — native v2ray-plugin websocket (+ optional TLS) transport wraps
-///   the TCP stream before SS encryption.
-/// * `Gost` — native gost-plugin websocket (+ optional TLS and single-stream
-///   smux) transport wraps the TCP stream before SS encryption.
-/// * `ShadowTls` — native shadow-tls v1/v2/v3 (cover-TLS record transport).
-/// * `EchTlsTunnel` — `ech-tls-tunnel` plugin (TLS-in-TLS with ECH).
-/// * `Restls` — native restls (record-level TLS handshake + tagged records).
-/// * `Jls` — native jls (record-level TLS 1.3 with random-field auth).
-/// * `Kcptun` — native kcptun (KCP-over-UDP + smux pool; UDP via UoT).
 #[allow(
     clippy::large_enum_variant,
     reason = "external-plugin boxing would add an indirection to the overwhelmingly-common no-plugin arm; the variant spread is bounded by in-tree plugins"
 )]
 enum PluginKind {
     None,
-    /// External SIP003 plugin subprocess. The `Plugin` handle keeps the
-    /// subprocess alive for the adapter's lifetime.
+    /// Keeps the subprocess alive for the adapter's lifetime.
     External(#[allow(dead_code)] Plugin),
     #[cfg(feature = "ss-obfs")]
     Obfs(BuiltinObfs),
     #[cfg(feature = "ss-v2ray-plugin")]
     V2ray(V2rayPluginConfig, Option<TlsLayer>),
-    /// Native gost-plugin websocket (+ optional TLS and smux) transport.
-    /// `WsLayer` is built at construction so a malformed headers/path
-    /// config fails once at startup, not per dial. The TLS layer is a
-    /// `ReloadableTlsLayer` — file-sourced mTLS cert/key PEMs are re-stat
-    /// per dial and hot-reloaded on change (issue #621).
     #[cfg(feature = "gost-plugin")]
     Gost(
         gost_plugin::GostPluginConfig,
         Option<gost_plugin::ReloadableTlsLayer>,
         meow_transport::ws::WsLayer,
     ),
-    /// Native shadow-tls transport (v1/v2/v3). `TlsLayer` is built at
-    /// construction so a malformed TLS config fails once at startup.
     #[cfg(feature = "shadow-tls")]
     ShadowTls(shadow_tls_plugin::ShadowTlsConfig, TlsLayer),
-    /// Native restls transport — the record-level TLS client needs no
-    /// `TlsLayer`; `RestlsPluginConfig` is validated at construction.
     #[cfg(feature = "restls")]
     Restls(restls_plugin::RestlsPluginConfig),
-    /// Native jls transport — record-level TLS 1.3 with hello-random
-    /// authentication; `JlsConfig` is validated at construction.
     #[cfg(feature = "jls")]
     Jls(jls_plugin::JlsPluginConfig),
-    /// Native kcptun transport — KCP-over-UDP + smux session pool.
-    /// `Arc` because the pooled client outlives a single dial.
     #[cfg(feature = "kcptun")]
     Kcptun(Arc<kcptun_plugin::KcptunClient>),
     #[cfg(feature = "ech-tls-tunnel")]
@@ -122,8 +88,6 @@ enum PluginKind {
 }
 
 impl PluginKind {
-    /// Why this plugin refuses UDP relay, if it does — one place so the
-    /// `dial_udp` gate can't drift as variants accrete.
     fn udp_block_reason(&self) -> Option<&'static str> {
         match self {
             #[cfg(feature = "ss-v2ray-plugin")]
@@ -143,12 +107,8 @@ impl PluginKind {
     }
 }
 
-/// Dial-relevant SS state, shared (Arc) between the adapter and any mux
-/// session so the SIP003 plugin handle stays alive for both.
+/// Shared with mux sessions so the SIP003 plugin handle outlives the adapter if needed.
 struct SsCore {
-    /// Read only by the feature-gated plugin transports (obfs TLS wrap,
-    /// v2ray/gost/shadow-tls/… WS dial); `None`/`External` go through
-    /// `server_config`, so an `ss`-only build leaves both unreferenced.
     #[allow(dead_code, reason = "read only by feature-gated plugin arms")]
     server: SmolStr,
     #[allow(dead_code, reason = "read only by feature-gated plugin arms")]
@@ -165,7 +125,6 @@ pub struct ShadowsocksAdapter {
     addr_str: SmolStr,
     support_udp: bool,
     health: ProxyHealth,
-    /// sing-mux compatible connection multiplexing (optional).
     #[cfg(feature = "mux")]
     mux: Option<Arc<crate::mux::MuxClient>>,
 }
@@ -184,8 +143,6 @@ impl ShadowsocksAdapter {
         udp: bool,
         plugin_name: Option<&str>,
         plugin_opts: Option<&str>,
-        // Node-level `client-fingerprint` (uTLS profile) — consumed by the
-        // `shadow-tls` plugin's cover handshake; ignored by other plugins.
         client_fingerprint: Option<&str>,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
@@ -219,9 +176,6 @@ impl ShadowsocksAdapter {
         client_fingerprint: Option<&str>,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
-        // Consumed only by the feature-gated plugin arms below (shadow-tls's
-        // cover handshake; restls/jls warn-and-ignore) — under an `ss`-only
-        // build every consumer is cfg'd out, so pin the binding.
         let _ = client_fingerprint;
         let cipher_kind = cipher
             .parse::<CipherKind>()
@@ -286,8 +240,7 @@ impl ShadowsocksAdapter {
                     "SS '{}' using built-in restls: host={} version-hint={}",
                     name, cfg.host, cfg.version_hint
                 );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
+                // Record-level client uses a fixed ClientHello shape.
                 if client_fingerprint.is_some() {
                     warn!("SS '{name}': client-fingerprint has no effect on restls");
                 }
@@ -301,8 +254,7 @@ impl ShadowsocksAdapter {
                     "SS '{}' using built-in jls: host={} username={}",
                     name, cfg.host, cfg.username
                 );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
+                // Record-level client uses a fixed ClientHello shape.
                 if client_fingerprint.is_some() {
                     warn!("SS '{name}': client-fingerprint has no effect on jls");
                 }
@@ -334,8 +286,6 @@ impl ShadowsocksAdapter {
                     cfg.path,
                     cfg.ech_config.len()
                 );
-                // `client-fingerprint` selects a uTLS profile upstream; our
-                // record-level client crafts a fixed-shape ClientHello.
                 if client_fingerprint.is_some() {
                     warn!("SS '{name}': client-fingerprint has no effect on ech-tls-tunnel");
                 }
@@ -349,12 +299,7 @@ impl ShadowsocksAdapter {
                         "plugin '{pname}' is not compiled into this build; rebuild with `--features {feature}`"
                     )));
                 }
-                // SIP003u: a `mode=tcp_and_udp` / `udp_only` token in plugin-opts
-                // selects whether UDP relay is tunneled through the plugin. The
-                // token is consumed here (not forwarded to the plugin process)
-                // and translated to the shadowsocks plugin transport mode.
-                // Default stays TcpOnly, so UDP keeps going direct to the server
-                // for plugins that don't speak SIP003u (unchanged behaviour).
+                // Strip SIP003u transport `mode=` so it selects PluginMode without leaking to the plugin process.
                 let (plugin_mode, filtered_opts) = extract_sip003_plugin_mode(plugin_opts);
                 let plugin_config = PluginConfig {
                     plugin: pname.to_string(),
@@ -395,10 +340,7 @@ impl ShadowsocksAdapter {
         })
     }
 
-    /// Enable sing-mux compatible connection multiplexing.  The session's
-    /// SS stream targets the reserved mux destination; the server must be a
-    /// sing-box / mihomo SS inbound with multiplex enabled (a plain
-    /// ss-server does not speak sing-mux).  Xray Mux.Cool is VLESS-only.
+    /// Requires a sing-box / mihomo SS inbound with multiplex enabled (Xray Mux.Cool is VLESS-only).
     #[cfg(feature = "mux")]
     pub fn with_mux(mut self, options: crate::mux::MuxOptions) -> Self {
         use crate::mux::{MuxClient, MUX_DESTINATION_FQDN, MUX_DESTINATION_PORT};
@@ -419,12 +361,7 @@ impl ShadowsocksAdapter {
         self
     }
 
-    /// Whether an external SIP003 plugin owns the UDP leg: `udp_external_addr`
-    /// is then the plugin's local listener, whose outbound belongs to the
-    /// subprocess — chaining it through `dialer-proxy` would make the *front*
-    /// dial `127.0.0.1:<plugin-port>` on its own loopback while our plugin
-    /// still listens locally. Same contract as the TCP path, which dials the
-    /// plugin listener directly under `dialer-proxy`.
+    /// True when an external SIP003 plugin handles UDP via its local listener (must not be chain-routed).
     fn plugin_owns_udp(&self) -> bool {
         matches!(self.core.plugin, PluginKind::External(_))
             && self
@@ -434,24 +371,10 @@ impl ShadowsocksAdapter {
                 .is_some_and(|p| p.plugin_mode.enable_udp())
     }
 
-    /// Whether the plain SS UDP association must ride the `dialer-proxy`
-    /// chain — false on a direct dialer, and false when an external plugin
-    /// owns the UDP leg (its endpoint is the local plugin listener, which
-    /// is never chain-routed).
     fn udp_via_chain(&self) -> bool {
         self.core.dialer.is_proxy() && !self.plugin_owns_udp()
     }
 
-    /// Dial the SS server's UDP endpoint through the `dialer-proxy` front.
-    ///
-    /// A [`UdpTarget::Name`] asks the front to resolve the name itself —
-    /// matching the view it used for the TCP leg (issue #657). A front
-    /// that cannot carry a domain target answers `ErrorKind::Unsupported`
-    /// and we fall back to a locally-resolved literal per candidate — the
-    /// pre-#657 behavior, still fail-closed through the same chain.
-    ///
-    /// Returns the conn plus the *effective* target (the literal a
-    /// fallback dial bound to), which the conn uses for its source filter.
     async fn dial_udp_via_front(
         &self,
         target: UdpTarget,
@@ -500,10 +423,6 @@ impl ShadowsocksAdapter {
 }
 
 impl SsCore {
-    /// Layer the SS crypto codec for `addr` over `transport`, an established
-    /// (possibly plugin-wrapped) stream to this server. Every TCP dial goes
-    /// through here, so every SS connection gets [`SsConn`]'s handling of
-    /// the deferred request header.
     fn ss_conn_with_write_bytes<T>(
         &self,
         transport: T,
@@ -514,13 +433,9 @@ impl SsCore {
         T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
         let method = self.server_config.method();
-        // AEAD v1 gets the in-tree zero-copy codec; AEAD-2022, `none`, and
-        // stream ciphers stay on the crate's `ProxyClientStream`.
         if crate::shadowsocks_fast::is_aead_v1(method) {
             let mut salt = vec![0u8; method.salt_len()];
-            // `unique: true` registers the salt in the replay filter and
-            // re-rolls on collision — what upstream
-            // `CryptoStream::from_stream` passes for the AEAD category.
+            // `unique: true` registers the salt in the replay filter, matching `CryptoStream::from_stream`.
             self.context.generate_nonce(method, &mut salt, true);
             let fast = crate::shadowsocks_fast::SsFastStream::new_with_write_bytes(
                 transport,
@@ -551,18 +466,10 @@ impl SsCore {
         self.ss_conn_with_write_bytes(transport, addr, None)
     }
 
-    /// Dial a raw (or plugin-transported) TCP stream to the SS server and
-    /// wrap it in the SS crypto codec for the given target address.
-    ///
-    /// `internal` is the caller's [`Metadata::is_internal`] marker — mux
-    /// session dials pass `false` because a shared mux conn exists to serve
-    /// user streams regardless of which dial triggered its establishment.
     async fn dial_tcp_stream(&self, addr: Address, internal: bool) -> Result<Box<dyn ProxyConn>> {
         match &self.plugin {
             #[cfg(feature = "ss-obfs")]
             PluginKind::Obfs(obfs) => {
-                // Open a raw TCP connection to the SS server, wrap it in the
-                // simple-obfs codec, then layer the SS crypto stream on top.
                 let tcp = self
                     .dialer
                     .dial(&self.server, self.port, internal)
@@ -575,13 +482,7 @@ impl SsCore {
                             .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
                         let mut stream = self.ss_conn(wrapped, addr);
                         use tokio::io::AsyncWriteExt;
-                        // Like mihomo, send the SS salt + target address as
-                        // the fake request's whole body at dial time rather
-                        // than coalescing it with the client's first bytes:
-                        // the client's first flight (e.g. a TLS ClientHello)
-                        // then follows as passthrough, which is what
-                        // `FirstFlight` records and can replay on a redial.
-                        // An empty write is `SsConn`'s "header now" request.
+                        // Flush the SS header as the fake HTTP body at dial time so `FirstFlight` records only the client's payload for redial.
                         let _ = stream.write(&[]).await?;
                         stream.flush().await?;
                         Ok(stream)
@@ -648,8 +549,6 @@ impl SsCore {
             }
             #[cfg(feature = "kcptun")]
             PluginKind::Kcptun(client) => {
-                // A pooled smux stream over the KCP/UDP transport — the SS
-                // crypto layer sits on top exactly like a TCP dial.
                 let transport = client.open_stream().await?;
                 Ok(self.ss_conn(transport, addr))
             }
@@ -667,11 +566,6 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             PluginKind::None => {
-                // Dial the remote SS server through the pluggable dialer
-                // (direct or via ``dialer-proxy``).  ``connect_tcp_host`` is
-                // resolver-aware and SocketProtector-aware (Android
-                // ``VpnService.protect(fd)``), and ``DirectDialer`` preserves
-                // both of those properties.
                 let tcp = match self.server_config.tcp_external_addr() {
                     ServerAddr::SocketAddr(sa) => self.dialer.dial_addr(*sa, internal).await,
                     ServerAddr::DomainName(host, port) => {
@@ -688,10 +582,7 @@ impl SsCore {
                 ))
             }
             PluginKind::External(_) => {
-                // SIP003 plugin subprocess: ``tcp_external_addr`` returns the
-                // plugin's local listener (typically 127.0.0.1:<port>).
-                // Always dial directly — the plugin is a local process and
-                // must NOT be tunnelled through ``dialer-proxy``.
+                // External SIP003 plugin runs locally; dial directly without `dialer-proxy`.
                 let tcp = match self.server_config.tcp_external_addr() {
                     ServerAddr::SocketAddr(sa) => meow_common::connect_tcp(*sa).await,
                     ServerAddr::DomainName(host, port) => {
@@ -705,9 +596,6 @@ impl SsCore {
         }
     }
 
-    /// Run the SS crypto handshake over `stream`, which must already
-    /// terminate at this SS server — relay groups pass a chained stream in
-    /// through `connect_over` instead of a fresh `dialer.dial`.
     async fn tcp_stream_over(
         &self,
         stream: Box<dyn meow_transport::Stream>,
@@ -754,87 +642,45 @@ impl SsCore {
                 Ok(self.ss_conn(transport, addr))
             }
             #[cfg(feature = "gost-plugin")]
-            PluginKind::Gost(..) => {
-                // gost (ws+tls+smux) could terminate on a relay-supplied
-                // stream once it grows a `handshake_over` split — its `dial`
-                // currently owns the TCP dial itself. Until then, fail
-                // loudly rather than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: gost-plugin transport does not yet support \
+            PluginKind::Gost(..) => Err(MeowError::NotSupported(
+                "ss: gost-plugin transport does not yet support \
                      terminating on a relay-supplied stream"
-                        .into(),
-                ))
-            }
+                    .into(),
+            )),
             #[cfg(feature = "shadow-tls")]
-            PluginKind::ShadowTls(..) => {
-                // shadow-tls could terminate on a relay-supplied stream once
-                // it grows a `handshake_over` split — its `dial` currently
-                // owns the TCP dial itself. Until then, fail loudly rather
-                // than send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: shadow-tls transport does not yet support \
+            PluginKind::ShadowTls(..) => Err(MeowError::NotSupported(
+                "ss: shadow-tls transport does not yet support \
                      terminating on a relay-supplied stream"
-                        .into(),
-                ))
-            }
+                    .into(),
+            )),
             #[cfg(feature = "restls")]
-            PluginKind::Restls(..) => {
-                // restls could terminate on a relay-supplied stream once it
-                // grows a `handshake_over` split — its `dial` currently owns
-                // the TCP dial itself. Until then, fail loudly rather than
-                // send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: restls transport does not yet support terminating \
+            PluginKind::Restls(..) => Err(MeowError::NotSupported(
+                "ss: restls transport does not yet support terminating \
                      on a relay-supplied stream"
-                        .into(),
-                ))
-            }
+                    .into(),
+            )),
             #[cfg(feature = "jls")]
-            PluginKind::Jls(..) => {
-                // jls could terminate on a relay-supplied stream once it
-                // grows a `handshake_over` split — its `dial` currently owns
-                // the TCP dial itself. Until then, fail loudly rather than
-                // send unwrapped traffic.
-                Err(MeowError::NotSupported(
-                    "ss: jls transport does not yet support terminating on \
+            PluginKind::Jls(..) => Err(MeowError::NotSupported(
+                "ss: jls transport does not yet support terminating on \
                      a relay-supplied stream"
-                        .into(),
-                ))
-            }
+                    .into(),
+            )),
             #[cfg(feature = "kcptun")]
-            PluginKind::Kcptun(_) => {
-                // KCP is UDP-only — it can never ride a relay TCP stream.
-                Err(MeowError::NotSupported(
-                    "ss: kcptun is a UDP transport; it cannot terminate on \
+            PluginKind::Kcptun(_) => Err(MeowError::NotSupported(
+                "ss: kcptun is a UDP transport; it cannot terminate on \
                      a relay-supplied stream"
-                        .into(),
-                ))
-            }
-            PluginKind::External(_) => {
-                // A SIP003 subprocess owns its outbound leg (it dials the
-                // real server itself and we only reach its local listener).
-                // The relay-supplied stream already terminates at the real
-                // SS server, so plugin obfuscation cannot be applied to it —
-                // fail loudly rather than send un-obfuscated traffic.
-                Err(MeowError::NotSupported(
-                    "ss: external SIP003 plugin owns its outbound leg; \
+                    .into(),
+            )),
+            PluginKind::External(_) => Err(MeowError::NotSupported(
+                "ss: external SIP003 plugin owns its outbound leg; \
                      it cannot terminate on a relay-supplied stream"
-                        .into(),
-                ))
-            }
+                    .into(),
+            )),
         }
     }
 }
 
-/// SIP003u: extract the plugin transport mode from SIP003 `plugin-opts`.
-///
-/// A `mode=tcp_and_udp` / `mode=udp_only` / `mode=tcp_only` token selects
-/// whether UDP relay is tunneled through the SIP003 plugin. Any *other* `mode=`
-/// value (e.g. simple-obfs `mode=tls`, v2ray-plugin `mode=quic`) is a
-/// plugin-specific option and is left in place. Returns the resolved
-/// [`Mode`] (default [`Mode::TcpOnly`], preserving the pre-SIP003u behaviour
-/// where UDP bypasses the plugin) and the opts string with a recognised
-/// transport-mode token removed so it is not forwarded to the plugin process.
+/// Extracts SIP003u transport `mode=` while leaving plugin-specific `mode=` values intact.
 fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
     let Some(opts) = opts else {
         return (Mode::TcpOnly, None);
@@ -860,7 +706,6 @@ fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
                         mode = Mode::TcpOnly;
                         continue;
                     }
-                    // Plugin-specific mode (obfs tls/http, v2ray quic/ws) — keep.
                     _ => {}
                 }
             }
@@ -875,27 +720,11 @@ fn extract_sip003_plugin_mode(opts: Option<&str>) -> (Mode, Option<String>) {
     (mode, filtered)
 }
 
-/// Returns true if the given plugin name selects the built-in simple-obfs.
-/// Accepts both `obfs` (Go mihomo's short name) and `simple-obfs` (the
-/// original SIP003 binary name some users still write).
 pub fn is_builtin_obfs_plugin(name: &str) -> bool {
     matches!(name, "obfs" | "simple-obfs")
 }
 
-/// Whether `name` resolves to an in-process plugin — anything else is
-/// spawned as an external SIP003 subprocess.  All built-in names stay
-/// listed unconditionally, even when their feature is compiled out: they
-/// remain *reserved* names that must never reach the external
-/// `Plugin::start` path — `ShadowsocksAdapter::new` reports
-/// "not compiled into this build" for them instead.
-/// `obfs-local` is deliberately *not* listed: it is the SIP003 binary
-/// name, which keeps its external-subprocess spawn wherever `ss-obfs`
-/// is compiled in and hard-errors naming the feature when it is not
-/// (see `FEATURE_GATED_PLUGINS`).
-/// Must stay in sync with the dispatch match in `ShadowsocksAdapter::new`
-/// (single source of truth for `meow-config`'s dialer-injection and
-/// external-plugin gates, which cannot see the feature-gated arms
-/// directly).
+/// Reserved in-process plugin names (excluding `obfs-local`); must stay in sync with `ShadowsocksAdapter::build`.
 pub fn is_builtin_sip003_plugin(name: &str) -> bool {
     is_builtin_obfs_plugin(name)
         || matches!(
@@ -910,17 +739,7 @@ pub fn is_builtin_sip003_plugin(name: &str) -> bool {
         )
 }
 
-/// Every reserved SIP003 name whose transport sits behind an opt-in cargo
-/// feature, paired with the feature that re-enables it and a compile-time
-/// flag recording whether this build carries it.
-/// Single source for the "not compiled" fallback in `ShadowsocksAdapter::new`:
-/// a name listed here must never reach the external `Plugin::start` arm
-/// while its feature is compiled out — the constructor reports its identity
-/// separately. `obfs-local` is the one entry that is *not* a built-in
-/// spelling: compiled in, it keeps spawning the real SIP003 binary like
-/// any other external name; compiled out, it hard-errors alongside the
-/// built-in `obfs` spellings rather than silently running a subprocess for
-/// a transport the build deliberately dropped.
+/// Maps feature-gated plugin names (plus `obfs-local`) to their Cargo feature so compiled-out plugins never fall back to external spawn.
 const FEATURE_GATED_PLUGINS: &[(&str, &str, bool)] = &[
     ("obfs", "ss-obfs", cfg!(feature = "ss-obfs")),
     ("simple-obfs", "ss-obfs", cfg!(feature = "ss-obfs")),
@@ -942,13 +761,7 @@ const FEATURE_GATED_PLUGINS: &[(&str, &str, bool)] = &[
     ),
 ];
 
-/// Render a [`shadowsocks::config::ServerConfigError`] without any
-/// key-material detail. The upstream variants carry `base64::DecodeError`
-/// verbatim, whose message renders the offending byte in decimal plus its
-/// offset ("Invalid symbol 33, offset 22.") — a single byte of the key or
-/// iPSK per failure, republished on every dial error and in `-t` output.
-/// The cipher's expected key length is a property of the cipher, not the
-/// secret, so length verdicts keep their (content-free) numbers.
+/// Strips `base64::DecodeError` byte/offset details from `ServerConfigError` to avoid leaking key/iPSK bytes in logs or `-t`.
 pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError) -> String {
     use shadowsocks::config::ServerConfigError as E;
     match err {
@@ -971,14 +784,6 @@ pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError
     }
 }
 
-/// The cargo feature a reserved built-in plugin name needs, when this build
-/// lacks it — `None` for unreserved names and for plugins that are compiled
-/// in. Drives `FEATURE_GATED_PLUGINS`, so a new reserved name needs only a
-/// table row. Config parsing uses this to keep a node whose plugin cannot be
-/// constructed bound to a dead placeholder (same contract as the
-/// compiled-out `trusttunnel` type) instead of dropping it and letting a
-/// `select` group or explicit reference slide that traffic to a sibling or
-/// DIRECT; liveness-checked groups still skip the dead entry.
 pub fn missing_plugin_feature(name: &str) -> Option<&'static str> {
     FEATURE_GATED_PLUGINS
         .iter()
@@ -986,18 +791,6 @@ pub fn missing_plugin_feature(name: &str) -> Option<&'static str> {
         .map(|(_, feature, _)| *feature)
 }
 
-/// Parses `plugin-opts` (already serialized to SIP003 `key=value;...` form) for
-/// the built-in simple-obfs plugin.
-///
-/// Accepted keys (alias-tolerant — both YAML-style `mode`/`host` and SIP003
-/// native `obfs`/`obfs-host` work):
-///
-/// * `mode` / `obfs` → `http` or `tls` (case-insensitive). REQUIRED.
-/// * `host` / `obfs-host` → fake `Host:` (HTTP) or fake SNI (TLS).
-///   Falls back to the SS server name if absent or empty.
-///
-/// Unknown keys are silently ignored to stay forward-compatible with the
-/// upstream Go reference.
 #[cfg(feature = "ss-obfs")]
 pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result<BuiltinObfs> {
     let opts = plugin_opts.unwrap_or("").trim();
@@ -1013,13 +806,10 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
     let mode = mode.ok_or_else(|| {
         MeowError::Config("simple-obfs plugin-opts must specify mode=http or mode=tls".to_string())
     })?;
-    // An empty `host=` is treated as "not set" — fall back to the server.
     let host = host
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| server.to_string());
-    // `host` lands verbatim in the emitted `Host:` header (http mode) or
-    // SNI (tls mode) — reject bytes that could inject into either. The
-    // opt arrives verbatim from provider payloads too (issue #648).
+    // Validate against header/SNI injection since `host` is emitted verbatim.
     if !meow_transport::simple_obfs::client::is_valid_obfs_host(&host) {
         return Err(MeowError::Config(
             "simple-obfs plugin-opts host is empty, over 253 bytes, or contains whitespace/control bytes".to_string(),
@@ -1034,95 +824,34 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
     }
 }
 
-/// How long [`SsConn`] waits for the caller's first payload before it sends
-/// the Shadowsocks request header on its own.
-///
-/// `ProxyClientStream` defers the request header (salt/IV + target address)
-/// to the first `poll_write` and coalesces it with that payload, so a
-/// client-first connection opens with one chunk carrying both. A
-/// server-first protocol (SMTP, FTP, POP3, IMAP, MySQL, VNC) writes nothing
-/// until the server's banner arrives, and meow's relay never issues an empty
-/// write — without a deadline the SS server waits for the address while the
-/// client waits for the banner, forever.
-///
-/// 200 ms is mihomo's pre-dial client peek: `handleTCPConn` gives the client
-/// 200 ms to send its first bytes, then writes whatever it got — possibly
-/// nothing — to a conn that `N.NeedHandshake`, and an empty write sends the
-/// SS header alone (`tunnel/tunnel.go:543-551,582-604` @ MetaCubeX/mihomo
-/// 88dcbf7f). shadowsocks-rust's `sslocal` does the same with a 500 ms wait
-/// and `write(&[])` (`crates/shadowsocks-service/src/local/utils.rs:40-67`
-/// @ f23366dc). mihomo's window overlaps the dial; this one starts at the
-/// relay's first read, after it. Only server-first connections pay it: a
-/// client that writes inside the window keeps the coalesced header.
+/// Wait before sending the SS header alone (matching mihomo's 200 ms peek) so server-first protocols don't deadlock.
 const SS_HEADER_WINDOW: Duration = Duration::from_millis(200);
 
-/// Most of the caller's first payload that [`SsConn`] hands the crate to
-/// coalesce with the request header.
-///
-/// shadowsocks 1.24 writes `header ‖ payload` with one encrypted-write
-/// call, which seals at most one chunk (0x3FFF bytes for AEAD, 0xFFFF for
-/// AEAD-2022), and then reports the whole payload written
-/// (`relay/tcprelay/proxy_stream/client.rs:308-324`): release builds drop
-/// the tail of a longer first write without an error. Under this cap the
-/// coalesced chunk always fits, and the caller's next write carries the
-/// rest. The relay's first write (4 KiB) and the TUN sniff prefix (at most
-/// 8 KiB) fit under it, so they still leave in one chunk.
+/// Caps the first coalesced write for `ProxyClientStream` (shadowsocks 1.24 seals at most one 0x3FFF chunk
+/// on `header || payload` and silently drops any tail while reporting the full buffer written).
 const FIRST_PAYLOAD_MAX: usize = 8 * 1024;
-// The longest request header is a 255-byte domain: ATYP + length + name +
-// port. Its padding exists only on AEAD-2022, whose chunk is 0xFFFF.
+// Max header is 1 + 1 + 255 + 2 (ATYP + len + domain + port); AEAD-2022 chunks are 0xFFFF.
 const _: () = assert!(FIRST_PAYLOAD_MAX + 1 + 1 + 255 + 2 <= 0x3FFF);
 
-/// Progress of the request header that `ProxyClientStream` defers to the
-/// first `poll_write`.
 enum HeaderState {
-    /// Nothing written yet; the header waits for the caller's first payload.
-    /// The window timer is armed by the first `poll_read` and boxed so
-    /// [`SsConn`] stays `Unpin`; a connection that writes first never
-    /// allocates it.
+    /// Waiting for first payload; timer is armed lazily on first `poll_read` and boxed to keep `SsConn: Unpin`.
     Deferred(Option<Pin<Box<Sleep>>>),
-    /// The header and the first `len` payload bytes went to the crate in
-    /// one write that returned `Pending`. The crate keeps them in its own
-    /// buffer, finishes that buffer on the next call whatever it is handed,
-    /// and reports the length of what it is handed, so the retry must hand
-    /// it the same `len` bytes.
+    /// First `len` payload bytes are buffered in the crate after `Pending`; retry must re-pass the same `len` bytes.
     Coalescing(usize),
-    /// Header-only write (`poll_write(&[])`) in flight. Under backpressure
-    /// the crate keeps the encrypted header in its own `Connecting` buffer
-    /// and the next call resumes it.
+    /// Header-only `poll_write(&[])` in flight inside the crate's `Connecting` buffer.
     Writing,
-    /// Header written; flushing it through plugin transports that buffer
-    /// (TLS, WebSocket, shadow-tls, ...).
     Flushing,
-    /// Nothing left to do: the header went out, alone or coalesced with the
-    /// first payload, or the write half shut down before it was needed.
     Done,
 }
 
-/// [`ProxyConn`] over a Shadowsocks client stream that also sends the
-/// deferred request header for server-first protocols: when the remote side
-/// has been read for [`SS_HEADER_WINDOW`] and the caller has written
-/// nothing, it writes the header alone. Like the VLESS
-/// (`vless/conn.rs` `poll_flush_deferred_header`) and Snell v6
-/// (`snell/v6.rs` `poll_send_request`) adapters, the deferred header is
-/// flushed from `poll_read`, which the relay polls from the start.
 struct SsConn<S> {
     inner: S,
     header: HeaderState,
-    /// Whether the first payload rides in the header's write. Not with the
-    /// `none` cipher: the crate hands `header ‖ payload` to the transport
-    /// in a single `poll_write` and reports it all written however little
-    /// the transport took, and a framing transport (v2ray-plugin's 8 KiB
-    /// Mux.Cool frames) takes less than a large first payload. The header
-    /// alone is short enough for any transport to take whole.
+    /// Disabled for `none` cipher because the crate reports the entire `header || payload` written even on short transport writes.
     coalesce: bool,
-    /// Cap on the first coalesced write: `FIRST_PAYLOAD_MAX` for upstream
-    /// `ProxyClientStream` (working around shadowsocks 1.24's silent tail
-    /// drop), or uncapped for `SsFastStream` which seals multi-record batches.
     first_payload_max: usize,
     preferred_bulk_write: Option<usize>,
-    /// Waker of a write-side poll parked inside `poll_send_header`.
-    /// Read-driven header flushes fan out to both wakers so they never
-    /// clobber the inner socket's single writable registration under split I/O.
+    /// Write waker parked in `poll_send_header`; read-side flushes fan out to avoid clobbering inner writable registration.
     parked_write_waker: Option<std::task::Waker>,
 }
 
@@ -1143,19 +872,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + SsConnInnerSplit> SsConn<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
-    /// Drive a started header-only write through write and flush. Returns
-    /// `Ready(Ok(()))` straight away unless the state is `Writing` or
-    /// `Flushing`.
     fn poll_send_header(&mut self, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
         loop {
             match self.header {
                 HeaderState::Writing => {
-                    // An empty first write makes the crate send the salt +
-                    // address (+ AEAD-2022 padding) as a chunk of its own —
-                    // its documented hook for protocols that wait for a
-                    // server hello (shadowsocks-rust#232). While this is
-                    // pending the crate ignores the buffer argument and
-                    // resumes its own.
+                    // Empty first write triggers header-only emission (shadowsocks-rust#232).
                     ready!(Pin::new(&mut self.inner).poll_write(cx, &[]))?;
                     self.header = HeaderState::Flushing;
                 }
@@ -1248,9 +969,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
                 }
             }
         }
-        // Read even while the header is pending: a server close or reset
-        // still surfaces, and the read waker is registered next to the
-        // timer's or the header write's.
+        // Still poll inner read while header is pending so server close/reset surfaces.
         Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
@@ -1264,31 +983,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
         let this = &mut *self;
         if let HeaderState::Deferred(_) = this.header {
             this.header = if buf.is_empty() || !this.coalesce {
-                // An explicit empty write asks for the header now, and
-                // without coalescing the payload follows the header.
                 HeaderState::Writing
             } else {
-                // First payload: the crate coalesces the header with it.
-                // Leave `Deferred` before the call, because the crate commits
-                // the header to this write even when it returns `Pending`.
-                // A timer-driven empty write after that would complete the
-                // crate's buffered `header ‖ buf` and report 0, and the
-                // caller's retry would send `buf` a second time.
+                // Transition before calling inner: `ProxyClientStream` commits the header even on `Pending`,
+                // so a timer-driven empty write must not race it and cause duplicate payload.
                 HeaderState::Coalescing(buf.len().min(this.first_payload_max))
             };
         }
         if let HeaderState::Coalescing(len) = this.header {
-            // A retry after `Pending` repeats the same bytes, maybe more.
             let res = ready!(Pin::new(&mut this.inner).poll_write(cx, &buf[..len.min(buf.len())]));
             this.header = HeaderState::Done;
             return Poll::Ready(res);
         }
-        // Finish a header-only write first: until it completes the crate
-        // ignores `buf` and would report it written.
+        // Flush in-flight header-only write first; otherwise the crate ignores `buf` and reports it written.
         ready!(this.poll_send_header_write_side(cx))?;
         if buf.is_empty() {
-            // The header is out. Forwarding would make the crate emit an
-            // empty AEAD chunk.
+            // Avoid emitting an empty AEAD chunk after the header is already sent.
             return Poll::Ready(Ok(0));
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -1309,9 +1019,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
         if let HeaderState::Deferred(_) = this.header {
-            // The caller closed without sending anything: no header, as
-            // before (sslocal also gives up on EOF). Dropping the timer
-            // keeps a later read from writing after the shutdown.
+            // Drop pending timer on EOF without writes so later reads don't send a header post-shutdown.
             this.header = HeaderState::Done;
         }
         ready!(this.poll_send_header_write_side(cx))?;
@@ -1371,51 +1079,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + SsConnInnerSplit + 'stati
     }
 }
 
-/// Per-association SIP022 client session for AEAD-2022 UDP (§3.2.2).
-///
-/// The socket's `send`/`recv` shortcuts substitute an all-zero control —
-/// `client_session_id = 0` and `packet_id = 0` on every datagram — which a
-/// spec-conforming 2022 server drops from the second packet on (its
-/// per-session replay window is mandatory, §3.2.4). That made SS-2022 UDP
-/// outbound unusable against real servers. A working association mints one
-/// random session ID, counts packets up, and validates the reply direction
-/// the same way the server validates us.
-///
-/// Ciphers outside the AEAD-2022 category carry no session fields: the
-/// control is ignored on encrypt and `recv` yields `None`, so this state is
-/// simply unused there.
+/// Per-association SIP022 session for AEAD-2022 UDP (§3.2.2): `ProxySocket::send`/`recv` use all-zero
+/// session/packet IDs, which spec-conforming servers drop after the first datagram.
 struct SsUdpSession {
-    /// Random non-zero session ID the server keys its relay session on.
     client_session_id: u64,
-    /// Client→server packet counter for this session.
     next_packet_id: AtomicU,
-    /// Server→client replay tracker: a sliding window over each server
-    /// session's packet IDs (§3.2.4 applies to clients too). `Mutex`
-    /// because `read_packet` takes `&self`.
     server: std::sync::Mutex<ServerReplyTracker>,
 }
 
-/// Interleaved replies under several live server sessions (e.g. a UDP load
-/// balancer fanning one VIP out to several ssserver backends, each minting
-/// its own ID for our client session, or a server-side association expiry
-/// re-keying mid-association) must each keep their window — resetting one
-/// shared window on every flap would re-accept replayed packet IDs. §3.2.4
-/// has clients remember at least the current and previous server sessions.
+/// Tracks per-server-session replay windows (§3.2.4) across LB backends and server re-keys.
 #[derive(Default)]
 struct ServerReplyTracker {
-    /// server_session_id → its reply packet-ID window. Bounded by
-    /// [`MAX_TRACKED_SERVER_SESSIONS`]: past it the *least recently used*
-    /// window is evicted — never the whole table. A full `clear()` would let
-    /// an on-path attacker replay N distinct recently-captured server
-    /// session IDs to wipe every window at once, re-opening all of them to
-    /// replays; per-entry eviction bounds that blast radius to a single
-    /// session per injected datagram.
+    /// Bounded by `MAX_TRACKED_SERVER_SESSIONS` with LRU eviction (never `clear()`, which lets an attacker wipe all windows).
     windows: std::collections::HashMap<u64, TrackedWindow>,
-    /// Monotonic access stamp feeding LRU eviction.
     tick: u64,
 }
 
-/// A replay window plus the last time it filtered a reply.
 struct TrackedWindow {
     window: meow_common::ReplayWindow,
     last_used: u64,
@@ -1424,15 +1103,12 @@ struct TrackedWindow {
 const MAX_TRACKED_SERVER_SESSIONS: usize = 4;
 
 impl SsUdpSession {
-    /// Mint a session only for AEAD-2022 ciphers; non-2022 ciphers carry no
-    /// session fields, avoiding per-association CSPRNG and per-packet atomics.
     fn maybe_new(ctx: &SharedContext, method: CipherKind) -> Option<Self> {
         (method.category() == shadowsocks::crypto::CipherCategory::Aead2022)
             .then(|| Self::new(ctx, method))
     }
 
-    /// Mint a fresh session. `generate_nonce` fills via `random_iv_or_salt`,
-    /// which already guarantees a non-zero buffer.
+    /// `generate_nonce` guarantees a non-zero buffer.
     fn new(ctx: &SharedContext, method: CipherKind) -> Self {
         let mut buf = [0u8; 8];
         ctx.generate_nonce(method, &mut buf, false);
@@ -1443,14 +1119,7 @@ impl SsUdpSession {
         }
     }
 
-    /// The control for the next client→server datagram, or `None` once the
-    /// packet-ID space is exhausted. IDs are pre-incremented (sslocal
-    /// parity: the first datagram carries 1). On 32-bit targets `AtomicU`
-    /// is u32 and the space runs out after 2^32 datagrams; `checked_add`
-    /// refuses the wrap rather than reusing IDs the server's replay window
-    /// would drop. The caller errors the association so the next datagram
-    /// re-dials under a freshly minted session — the same recovery shape
-    /// as sslocal's socket reset + session renewal.
+    /// Pre-increments packet ID (first datagram = 1); returns `None` on exhaustion so caller re-dials rather than wrapping.
     fn send_control(&self) -> Option<UdpSocketControlData> {
         let mut control = UdpSocketControlData::default();
         control.client_session_id = self.client_session_id;
@@ -1458,14 +1127,7 @@ impl SsUdpSession {
         Some(control)
     }
 
-    /// Validate a server→client control (§3.2.3/§3.2.4): the echoed client
-    /// session ID must be ours and the server session ID non-zero (`0` is
-    /// the "no session" sentinel every implementation reserves — ssserver
-    /// generates IDs in a non-zero loop, sing-box uses it as the empty
-    /// marker); each server session ID keeps its own replay window (server
-    /// restarts legitimately re-key sessions, and interleaved sessions must
-    /// not reset each other's window); the packet ID must not be a replay
-    /// or older than its session's window.
+    /// Validates echoed `client_session_id`, non-zero `server_session_id` (§3.2.3/§3.2.4), and per-session replay window.
     fn accept_reply(&self, control: &UdpSocketControlData) -> bool {
         if control.client_session_id != self.client_session_id || control.server_session_id == 0 {
             return false;
@@ -1508,25 +1170,9 @@ impl SsUdpSession {
     }
 }
 
-// Wrapper for SS UDP packet transport. The crypto layer is identical on
-// both arms — only how ciphertext datagrams reach the SS server's UDP
-// endpoint differs.
 enum SsUdpIo {
-    /// Raw connected UDP socket to the server (no `dialer-proxy`).
     Raw(ProxySocket<TokioUdpDatagram>),
-    /// Front-proxied UDP association — mihomo's `proxyDialer.ListenPacket`
-    /// shape: `dialer-proxy` turns the SS server's UDP endpoint into the
-    /// front's association destination, and the SS crypto layer runs
-    /// directly over the returned `ProxyPacketConn` (no `ProxySocket`/poll
-    /// bridge — `ProxySocket`'s client path only ever uses connected
-    /// send/recv, which `ProxyPacketConn` already is).
-    ///
-    /// `remote` is the SS server's UDP endpoint: bound-at-dial conns
-    /// (VLESS, mux, name-bound fronts) ignore the per-packet addr;
-    /// per-packet conns (SOCKS5) encode it — either way it must be the
-    /// server endpoint, not the inner SS target (that travels encrypted
-    /// inside the payload). A [`UdpTarget::Name`] keeps the server domain
-    /// so the front resolves it with the same view as the TCP leg.
+    /// Front-proxied UDP association; `remote` is the SS server's UDP endpoint (inner targets stay encrypted in payload).
     Chained {
         conn: Arc<dyn ProxyPacketConn>,
         remote: UdpTarget,
@@ -1540,9 +1186,7 @@ enum SsUdpIo {
 struct SsPacketConn {
     io: SsUdpIo,
     session: Option<SsUdpSession>,
-    /// This adapter as a *front* for a domain-carrying association request
-    /// (issue #657): the SS payload's target stamps the name so the server
-    /// resolves it — the caller's per-packet `SocketAddr` arg is advisory.
+    /// Overrides per-packet dst when acting as a front for a domain-target UDP association.
     write_target: Option<Address>,
 }
 
@@ -1596,8 +1240,6 @@ impl SsPacketConn {
     }
 
     async fn write_packet_inner(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        // A front-side domain association stamps its bound name as the
-        // decrypted target; otherwise the caller's per-packet addr rules.
         let arg_target;
         let target = match &self.write_target {
             Some(t) => t,
@@ -1606,15 +1248,10 @@ impl SsPacketConn {
                 &arg_target
             }
         };
-        // An exhausted packet-ID space kills the association: the tunnel
-        // drops the session on this error and the next datagram re-dials
-        // under a fresh `SsUdpSession` — sslocal's recovery on counter
-        // overflow (socket reset + session renewal).
         let control = self.next_send_control()?;
         match &self.io {
             SsUdpIo::Raw(socket) => {
-                // ProxySocket::send_with_ctrl returns the encrypted packet size
-                // (with protocol overhead), but callers expect the payload size.
+                // `send_with_ctrl` returns encrypted wire size, whereas callers expect plaintext payload length.
                 socket
                     .send_with_ctrl(target, &control, buf)
                     .await
@@ -1628,10 +1265,6 @@ impl SsPacketConn {
                 key,
                 identity_keys,
             } => {
-                // Same bytes `ProxySocket::send_with_ctrl` emits — the SS
-                // header + target are inside the ciphertext; the wire
-                // datagram always goes to `remote` (the SS server's UDP
-                // endpoint bound by the front's association).
                 let mut send_buf = bytes::BytesMut::with_capacity(buf.len() + 256);
                 encrypt_client_payload(
                     context,
@@ -1643,23 +1276,13 @@ impl SsPacketConn {
                     buf,
                     &mut send_buf,
                 );
-                // AEAD-2022 overhead (header + EIH + up to 900 B padding +
-                // addr + tag) can push ciphertext past u16::MAX for a legal
-                // max-size UDP payload. Every stream-framed front encodes
-                // datagrams with a u16 length — a wrap would desync the
-                // front's stream permanently, so error the association like
-                // EMSGSIZE does on the raw socket.
+                // Stream-framed fronts use u16 length prefixes; reject oversized ciphertext to prevent frame desync.
                 if send_buf.len() > u16::MAX as usize {
                     return Err(MeowError::Proxy(format!(
                         "ss udp: chained datagram {}B exceeds u16 frame limit",
                         send_buf.len()
                     )));
                 }
-                // A datagram conn must be atomic — a short write means the
-                // front truncated ciphertext, which no retry can repair.
-                // `write_dst` is the literal for `Addr` targets and an
-                // advisory placeholder for a name-bound front conn (it
-                // stamps its own resolved target).
                 let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
                 if sent != send_buf.len() {
                     return Err(MeowError::Proxy(format!(
@@ -1686,12 +1309,7 @@ impl ProxyPacketConn for SsPacketConn {
                 loop {
                     let (n, addr, _raw_len, control) = match socket.recv_with_ctrl(buf).await {
                         Ok(v) => v,
-                        // A single undecryptable / malformed datagram must not kill
-                        // the association: the reply task exits on Err, forcing a
-                        // redial per stray packet (an on-path attacker replaying
-                        // captured ciphertexts could churn sessions). Protocol-level
-                        // rejects are per-datagram — drop and keep reading, matching
-                        // how sslocal survives recv errors.
+                        // Drop per-datagram decrypt/protocol errors instead of killing the association.
                         Err(
                             e @ (ProxySocketError::ProtocolError(_)
                             | ProxySocketError::ProtocolErrorWithPeer(..)),
@@ -1701,9 +1319,6 @@ impl ProxyPacketConn for SsPacketConn {
                         }
                         Err(e) => return Err(map_ss_udp_err("ss udp recv", e)),
                     };
-                    // §3.2.4: a reply stamped for another session, or a replayed /
-                    // out-of-window server packet ID, is dropped — keep reading for
-                    // a valid datagram instead of surfacing the junk one.
                     if let Some(c) = &control {
                         if !self.accept_reply(c) {
                             continue;
@@ -1711,10 +1326,6 @@ impl ProxyPacketConn for SsPacketConn {
                     }
                     let sock_addr = match addr {
                         Address::SocketAddress(sa) => sa,
-                        // A conforming server always replies with the responder's
-                        // SocketAddress; a domain-typed reply (non-compliant peer)
-                        // can never parse as SocketAddr — drop it rather than kill
-                        // the reply task.
                         Address::DomainNameAddress(..) => continue,
                     };
                     return Ok((n, sock_addr));
@@ -1728,11 +1339,7 @@ impl ProxyPacketConn for SsPacketConn {
                 key,
                 ..
             } => {
-                // Wire ciphertext carries AEAD-v1/AEAD-2022 header + tag +
-                // address + up to 900 B random padding on top of the plaintext
-                // payload. Receive into a buffer with wire-overhead headroom so
-                // plaintext-sized caller slices (e.g. 512 B NTP, 4096 B DNS) do
-                // not truncate the AEAD tag before decryption.
+                // Reserve headroom for AEAD header/tag/address + up to 900 B AEAD-2022 padding on small caller buffers.
                 const SS_UDP_OVERHEAD_HEADROOM: usize = 1024;
                 let mut wire = vec![
                     0u8;
@@ -1741,21 +1348,8 @@ impl ProxyPacketConn for SsPacketConn {
                         .min(65536)
                 ];
                 loop {
-                    // Transport errors propagate (the association is dead);
-                    // decrypt failures are per-datagram — same drop-and-continue
-                    // as the Raw arm's ProtocolError handling above.
                     let (rn, outer_src) = conn.read_packet(&mut wire).await?;
-                    // Per-packet fronts (SOCKS5 UDP) report the real wire source
-                    // and can deliver datagrams from arbitrary remotes — restore
-                    // the connected-socket filter the Raw arm had. Bound conns
-                    // report `remote` or an unspecified addr (no source info);
-                    // unspecified skips the check rather than breaking them.
-                    // `src_matches` compares canonically for literal targets and
-                    // by port only for a `Name` — a name-bound front resolved it
-                    // itself, so the wire source legitimately differs from any
-                    // local resolution (issue #657). The unspecified exemption is
-                    // canonical too: `::ffff:0.0.0.0` must not sneak past as a
-                    // "real" remote.
+                    // Filter wire source on per-packet fronts (e.g. SOCKS5); canonical unspecified (incl. ::ffff:0.0.0.0) skips for bound fronts.
                     if !remote.src_matches(outer_src)
                         && !outer_src.ip().to_canonical().is_unspecified()
                     {
@@ -1793,8 +1387,6 @@ impl ProxyPacketConn for SsPacketConn {
     fn local_addr(&self) -> Result<SocketAddr> {
         match &self.io {
             SsUdpIo::Raw(socket) => socket.local_addr().map_err(MeowError::Io),
-            // Stream-framed front conns (VLESS/Trojan) have no bound UDP
-            // socket — they report unspecified, which callers only log.
             SsUdpIo::Chained { conn, .. } => conn.local_addr(),
         }
     }
@@ -1806,11 +1398,7 @@ impl ProxyPacketConn for SsPacketConn {
         }
     }
 
-    /// Only the raw-UDP arm is poll-capable: `ProxySocket`'s
-    /// encrypt+`poll_send` and `poll_recv`+decrypt each complete inside
-    /// one nonblocking call when the kernel socket is ready. The chained
-    /// arm's front conn is async-only — its `PacketConnSocket` bridge
-    /// stays.
+    /// Only raw `ProxySocket` is poll-capable; chained fronts are async-only.
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
         if matches!(&self.io, SsUdpIo::Raw(_)) {
             Some(self)
@@ -1821,11 +1409,6 @@ impl ProxyPacketConn for SsPacketConn {
 }
 
 impl PollPacketConn for SsPacketConn {
-    /// The poll counterpart of `read_packet`'s Raw arm — identical
-    /// drop-and-continue rules (per-datagram decrypt failures, §3.2.4
-    /// foreign-session or replayed replies via `accept_reply`, and
-    /// domain-typed sources are skipped, never surfaced); the loop just
-    /// runs inline instead of in an async block.
     fn poll_read_packet(
         &self,
         cx: &mut std::task::Context<'_>,
@@ -1865,10 +1448,7 @@ impl PollPacketConn for SsPacketConn {
         }
     }
 
-    /// The poll counterpart of `write_packet`'s Raw arm: the bound
-    /// `write_target` override and the per-packet `send_control` mint are
-    /// the same bookkeeping — a `Pending` burns one packet ID, which the
-    /// server's replay window tolerates as a gap.
+    /// Note: a `Pending` return burns one packet ID, which the replay window tolerates as a gap.
     fn poll_write_packet(
         &self,
         cx: &mut std::task::Context<'_>,
@@ -1893,19 +1473,13 @@ impl PollPacketConn for SsPacketConn {
             Err(e) => return Poll::Ready(Err(e)),
         };
         match socket.poll_send_with_ctrl(target, &control, buf, cx) {
-            // `poll_send_with_ctrl` yields `payload.len()` on a full
-            // send, `WriteZero` on a short one — propagate it verbatim.
             Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ss_udp_err("ss udp send", e))),
             Poll::Pending => Poll::Pending,
         }
     }
 }
 
-/// The shadowsocks crate asserts `domain.len() <= u8::MAX` when serializing
-/// a `DomainNameAddress`, so an oversized provider/config hostname panics
-/// instead of erroring — refuse first. `NotSupported` also lets a chained
-/// `dial_udp_conn` caller fall back to a locally-resolved `UdpTarget::Addr`
-/// (issue #657).
+/// Refuses >255-byte domains with `NotSupported` because the crate asserts `domain.len() <= u8::MAX`.
 fn parse_address(metadata: &Metadata) -> Result<Address> {
     if !metadata.host.is_empty() || metadata.dst_ip.is_none() {
         if metadata.host.len() > u8::MAX as usize {
@@ -1939,23 +1513,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
         &self.addr_str
     }
 
+    /// Point-in-time capability hint for routing probes/`LoadBalance`; `dial_udp` enforces fail-closed at dial time.
     fn support_udp(&self) -> bool {
-        // The plain SS UDP association rides the front proxy's own
-        // `dial_udp` under `dialer-proxy` (mihomo `proxyDialer.ListenPacket`),
-        // so a proxy dialer is fine *when the front advertises UDP* — a
-        // point-in-time snapshot for group fronts; `dial_udp` re-checks at
-        // dial and fails closed on a front that cannot carry UDP. An
-        // external SIP003 plugin's UDP leg (its local listener) bypasses
-        // the chain by design, same as TCP — capability is unconditional
-        // there.
-        //
-        // Two consumers read this advertisement: the rule probe treats a
-        // UDP flow matched to a `!support_udp` target as ineligible and
-        // skips to the next rule (tunnel.rs `RouteTargetProbe`), and
-        // LoadBalance filters members by it.  It is NOT the enforcement
-        // point — `dial_udp` re-checks the chain and refuses on its own,
-        // so a stale optimistic snapshot cannot open a raw socket.  Keep
-        // the two in sync.
         #[cfg(feature = "kcptun")]
         let is_kcptun = matches!(self.core.plugin, PluginKind::Kcptun(_));
         #[cfg(not(feature = "kcptun"))]
@@ -1964,10 +1523,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             && !is_kcptun
             && self.core.plugin.udp_block_reason().is_none()
             && (!self.udp_via_chain() || self.core.dialer.supports_udp());
-        // kcptun's UDP path is UDP-over-TCP over a pooled smux stream — its
-        // datagrams go through `dial_udp_endpoint`, which tunnels them under
-        // `dialer-proxy` — so the chain is *safe*, but it still needs the
-        // front to carry UDP at all: advertise only when it reports so.
+        // kcptun uses UoT over KCP/UDP datagrams, so it still requires the front to carry UDP.
         #[cfg(feature = "kcptun")]
         let kcptun_udp_ok = self.support_udp
             && matches!(self.core.plugin, PluginKind::Kcptun(_))
@@ -1986,9 +1542,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         }
     }
 
-    /// kcptun's KCP datagrams carry every flow, TCP included; a mux session
-    /// carries UDP over its TCP stream; otherwise UDP goes as the plain SS
-    /// association, the way `dial_udp` reaches the server.
+    /// kcptun carries all flows over UDP; mux carries UDP over TCP.
     fn dialer_hop_network(&self, flow: Network) -> Network {
         #[cfg(feature = "kcptun")]
         if matches!(self.core.plugin, PluginKind::Kcptun(_)) {
@@ -2016,11 +1570,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         #[cfg(feature = "ss-obfs")]
         if matches!(self.core.plugin, PluginKind::Obfs(BuiltinObfs::Http { .. })) {
             let core = Arc::clone(&self.core);
-            // The redial fires later, from `FirstFlight`'s poll_read /
-            // poll_write on the relay copy task — long after this dial's
-            // `dialer_opts_scope` unwound. Capture the resolved opts now
-            // so the deferred re-dial keeps this node's
-            // routing-mark/interface-name/tfo/mptcp (issue #974).
+            // Capture `dialer_opts` now because `FirstFlight`'s redial runs on the relay task after scope unwind.
             let dialer_opts = meow_common::dialer_opts();
             let redial: crate::first_flight::Redial = Arc::new(move || {
                 let core = Arc::clone(&core);
@@ -2042,13 +1592,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
         Ok(conn)
     }
 
-    /// Run the SS handshake over an existing stream (relay chain).
-    ///
-    /// The stream already terminates at this SS server, so the configured
-    /// obfs/v2ray-plugin/ech transport still applies on top of it — only
-    /// the raw dial is skipped.  Mux pooling is bypassed (single-use
-    /// stream), and external SIP003 plugins fail loudly because they own
-    /// their outbound leg.
     async fn connect_over(
         &self,
         stream: Box<dyn ProxyConn>,
@@ -2085,19 +1628,9 @@ impl ProxyAdapter for ShadowsocksAdapter {
             return Err(MeowError::UdpNotSupported);
         }
 
-        // kcptun has no UDP relay on the wire — upstream forces
-        // `UDPOverTCP`: one pooled smux stream carries an SS request to the
-        // magic UoT target, then legacy `addr ‖ len ‖ payload` framing.
-        // Safe before the `is_proxy` refusal below: the underlying KCP
-        // datagrams went through `dial_udp_endpoint`, which tunnels them
-        // through the front proxy's UDP relay rather than binding a raw
-        // socket.
+        // kcptun tunnels UDP via UoT over a pooled smux stream to the magic UoT target.
         #[cfg(feature = "kcptun")]
         if let PluginKind::Kcptun(client) = &self.core.plugin {
-            // The UoT per-packet address is `SocketAddr`-keyed — a domain
-            // association target cannot ride it. Refuse so the dialer layer
-            // falls back to a locally-resolved `UdpTarget::Addr`, which the
-            // kcptun path stamps per packet as before.
             if let Some((host, _)) = metadata.domain_udp_target() {
                 return Err(MeowError::NotSupported(format!(
                     "ss kcptun: cannot carry domain UDP target {host}"
@@ -2119,22 +1652,10 @@ impl ProxyAdapter for ShadowsocksAdapter {
             ))));
         }
 
-        // TCP-transport plugins (v2ray/gost/shadow-tls/…) refuse UDP
-        // regardless of chaining — checked before the `is_proxy` branch so
-        // the refusal names the plugin, not the chain.
         if let Some(reason) = self.core.plugin.udp_block_reason() {
             return Err(MeowError::NotSupported(reason.into()));
         }
 
-        // This adapter as a *front*: a host-only UDP destination — the
-        // dialer layer's encoding of a chained `UdpTarget::Name`
-        // (issue #657) — binds the association to the name: the SS
-        // payload's target stamps the domain and the server resolves it
-        // with its own view. The mux arm above carries it natively on
-        // bound flows; the kcptun arm cannot and refuses below. The same
-        // `DomainNameAddress` length contract as `parse_address` applies —
-        // refuse an oversized name so the caller falls back to a literal
-        // `UdpTarget::Addr` instead of tripping the crate's assert.
         let write_target = match metadata.domain_udp_target() {
             Some((host, port)) if host.len() <= u8::MAX as usize => {
                 Some(Address::DomainNameAddress(host.to_string(), port))
@@ -2148,13 +1669,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             None => None,
         };
 
-        // Snapshot pre-flight BEFORE resolving: a front that advertises no
-        // UDP is a capability refusal (`NotSupported` is exempt from
-        // dead-marking — the node itself isn't broken), and skipping the
-        // resolve keeps a refused dial from emitting a pointless local DNS
-        // lookup whose failure would masquerade as `Proxy` (dead-markable).
-        // The authoritative check stays the real dial below: groups may
-        // rotate members between this query and it.
+        // Pre-flight capability refusal (`NotSupported`) before DNS lookup avoids dead-marking the node on DNS failure.
         if self.udp_via_chain() && !self.core.dialer.supports_udp() {
             return Err(MeowError::NotSupported(
                 "ss: `dialer-proxy` front reports no UDP support; \
@@ -2163,22 +1678,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             ));
         }
 
-        // mihomo `proxyDialer.ListenPacket`: under `dialer-proxy` the SS UDP
-        // association rides the front proxy's own `dial_udp` — the
-        // association's wire destination is the SS server's UDP endpoint and
-        // the SS crypto layer wraps the per-packet targets inside. Reached
-        // after the mux branch above (which tunnels UDP over `dialer.dial()`)
-        // and skipped for external plugins (their UDP endpoint is the local
-        // plugin listener — never chained).
-        //
-        // A domain-form server address dials as `UdpTarget::Name` — the
-        // front resolves it with the same view as the control/TCP leg
-        // (issue #657); a front that cannot carry a domain refuses and
-        // `dial_udp_via_front` falls back to a local resolution.
-        //
-        // Fail-closed (Class A, ADR-0002): a front that cannot carry UDP
-        // surfaces its error and the raw-socket path below stays unreachable
-        // on this branch — no silent real-source egress.
+        // Chained UDP rides the front's `dial_udp` (fail-closed; never falls through to raw socket below).
         if self.udp_via_chain() {
             let target = match self.core.server_config.udp_external_addr() {
                 ServerAddr::SocketAddr(sa) => UdpTarget::Addr(*sa),
@@ -2199,10 +1699,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
             )));
         }
 
-        // The SS server's UDP endpoint for the raw path. `udp_external_addr`
-        // returns a literal `SocketAddr` for the standard path and the SIP003
-        // plugin's local listener for external plugins (where the connect is
-        // loopback — protect is harmless).
         let candidates = match self.core.server_config.udp_external_addr() {
             ServerAddr::SocketAddr(sa) => vec![*sa],
             ServerAddr::DomainName(host, port) => meow_common::resolve_host_all(host, *port)
@@ -2210,19 +1706,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 .map_err(|e| MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e))?,
         };
 
-        // Hand-roll the UDP bind+connect so the installed
-        // `meow_common::SocketProtector` sees the fd before bind — otherwise
-        // the upstream `shadowsocks::ProxySocket::connect` path binds via
-        // plain tokio and the Android `VpnService.protect(fd)` hook never
-        // fires, looping outbound UDP back into our own VPN tunnel.
-        //
-        // Try candidates in resolver order rather than committing to the
-        // first one: on a single-stack network the resolver can still order
-        // the unreachable family first (AAAA on an IPv4-only path), and a
-        // UDP connect() to an unreachable family fails immediately with
-        // ENETUNREACH — so falling through to the next candidate is cheap
-        // and keeps UDP relay alive where TcpStream::connect's built-in
-        // multi-address loop already keeps TCP alive.
+        // Bind manually via `bind_udp_for_peer` so `SocketProtector` sees the fd before connect,
+        // and try all resolved candidates since UDP `connect` fails immediately on unreachable address families.
         let mut connected = None;
         let mut last_err: Option<MeowError> = None;
         for remote in candidates {
@@ -2254,11 +1739,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             return Err(last_err
                 .unwrap_or_else(|| MeowError::Proxy("ss udp connect: no candidates".into())));
         };
-        // This association can end up carrying a chained QUIC transport
-        // (hy2/trusttunnel-h3 `dialer-proxy` dials a front's `dial_udp`):
-        // give its kernel receive queue the same headroom the QUIC raw
-        // path gets — a full 208 KiB default drops datagrams the
-        // transport then sees as loss.
+        // Enlarge kernel recv buffer in case a chained QUIC transport rides this association.
         meow_common::enlarge_udp_recv_buffer(&udp);
         let socket = ProxySocket::<TokioUdpDatagram>::from_socket(
             UdpSocketType::Client,
@@ -2266,8 +1747,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
             &self.core.server_config,
             TokioUdpDatagram(udp),
         );
-        // One SIP022 client session per association: a fresh random session
-        // ID + packet counter, minted from the shared context's CSPRNG.
         let session = SsUdpSession::maybe_new(&self.core.context, self.core.server_config.method());
         debug!("SS UDP connected via {}", remote);
         Ok(Box::new(SsPacketConn {
@@ -2277,10 +1756,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
         }))
     }
 
-    /// Issue #695: close every pooled mux session and every pooled kcptun
-    /// KCP/smux session so the next dial opens fresh sockets. An external
-    /// SIP003 plugin's own upstream sockets live in a subprocess meow does
-    /// not control and are not reset.
     fn reset_sessions(&self) {
         #[cfg(feature = "mux")]
         if let Some(mux) = &self.mux {
@@ -2296,9 +1771,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
         &self.health
     }
 
-    /// Only shadow-tls's cover handshake consumes the node's
-    /// `client-fingerprint` (issue #974); the other plugins shape or skip
-    /// the ClientHello their own way.
     fn client_fingerprint(&self) -> Option<&str> {
         match &self.core.plugin {
             #[cfg(feature = "shadow-tls")]
@@ -2308,19 +1780,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
     }
 }
 
-// ─── Tokio UDP datagram adapter ─────────────────────────────────────────────
-//
-// `ProxySocket::<S>::from_socket` accepts any `S` that implements
-// `DatagramSocket + DatagramSend + DatagramReceive`. The upstream
-// `shadowsocks` crate ships these impls only for its own
-// `shadowsocks::net::UdpSocket`, whose constructors all bind the underlying
-// `tokio::net::UdpSocket` internally — bypassing our protect hook.
-//
-// `TokioUdpDatagram` is a thin newtype over `tokio::net::UdpSocket` that
-// implements the three traits as straight delegates, so the SS UDP adapter
-// can bind the fd through `meow_common::bind_udp` (firing the
-// `SocketProtector`) and then hand the connected socket to the SS codec.
-
+/// Bridges `tokio::net::UdpSocket` to `ProxySocket::from_socket` so `bind_udp_for_peer`'s protect hook runs.
 struct TokioUdpDatagram(tokio::net::UdpSocket);
 
 impl DatagramSocket for TokioUdpDatagram {
@@ -2384,10 +1844,6 @@ mod tests {
 
     #[test]
     fn builtin_plugin_names_never_reach_the_external_spawn_path() {
-        // Every name `is_builtin_sip003_plugin` lists must be either
-        // constructible in-process or rejected with the "not compiled"
-        // Config error — never handed to the external `Plugin::start`
-        // spawn path, whatever the feature set.
         for (name, opts) in [
             ("obfs", "mode=http"),
             ("simple-obfs", "mode=http"),
@@ -2405,9 +1861,7 @@ mod tests {
             ("kcptun", "key=k"),
             (
                 "ech-tls-tunnel",
-                // A draft-13 list this client can offer. A placeholder such
-                // as `AAAA` is refused at construction, which is a config
-                // error rather than proof the built-in path was taken.
+                // Valid draft-13 ECHConfigList; a placeholder like `AAAA` fails parsing before dispatch.
                 "mode=client;sni=cover.example.com;path=/ws;ech_config=AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==",
             ),
         ] {
@@ -2433,9 +1887,6 @@ mod tests {
                     "disabled {name} unexpectedly constructed"
                 ),
                 Err(MeowError::Config(message)) if disabled_feature.is_some() => {
-                    // The plugin name and the feature re-enabling it differ
-                    // for the split-out pair (`obfs` → `ss-obfs`, …), so
-                    // assert on the table's verdict rather than the name.
                     assert_eq!(
                         message,
                         format!(
@@ -2449,21 +1900,11 @@ mod tests {
         }
     }
 
-    /// `obfs-local` is the SIP003 binary name, not a built-in spelling —
-    /// with `ss-obfs` compiled out it must hard-error naming the feature
-    /// (like the built-in spellings) rather than spawn a subprocess for a
-    /// transport the build deliberately dropped; compiled in, it keeps its
-    /// external-spawn semantics and never reports the missing-feature
-    /// error.
     #[cfg(feature = "ss-obfs")]
     #[tokio::test]
     async fn obfs_local_keeps_external_spawn_when_obfs_compiled_in() {
         assert_eq!(missing_plugin_feature("obfs-local"), None);
-        // `obfs-local` stays off the built-in list, so the provider gate
-        // and the dry-run spawn suppressor keep treating it as external.
         assert!(!is_builtin_sip003_plugin("obfs-local"));
-        // Adapter construction reaches the spawn path (the binary need not
-        // exist): the error is the spawn failure, never "not compiled".
         match ShadowsocksAdapter::new(
             "s",
             "127.0.0.1",
@@ -2486,11 +1927,6 @@ mod tests {
         }
     }
 
-    /// A build without `ss-obfs`/`ss-v2ray-plugin` answers every obfs
-    /// spelling — `obfs`, `simple-obfs`, and the SIP003 `obfs-local`
-    /// binary name — plus `v2ray-plugin` with the feature-named "not
-    /// compiled" Config error, never a silent plain-SS dial, an
-    /// "unknown plugin" spawn, or a dead bound node.
     #[cfg(all(not(feature = "ss-obfs"), not(feature = "ss-v2ray-plugin")))]
     #[test]
     fn disabled_obfs_and_v2ray_plugin_error_naming_the_feature() {
@@ -2524,7 +1960,6 @@ mod tests {
                 Err(other) => panic!("{name}: wrong error class: {other}"),
             }
         }
-        // A plugin-less node still builds normally.
         ShadowsocksAdapter::new(
             "s",
             "127.0.0.1",
@@ -2542,20 +1977,16 @@ mod tests {
 
     #[test]
     fn sip003u_mode_extraction() {
-        // Mode has no PartialEq; compare via its tcp/udp semantics.
         let sem = |m: Mode| (m.enable_tcp(), m.enable_udp());
 
-        // Default: no opts → TcpOnly, nothing forwarded.
         let (m, o) = extract_sip003_plugin_mode(None);
         assert_eq!(sem(m), (true, false));
         assert_eq!(o, None);
 
-        // No mode token → TcpOnly, opts preserved verbatim.
         let (m, o) = extract_sip003_plugin_mode(Some("host=a.com;path=/x"));
         assert_eq!(sem(m), (true, false));
         assert_eq!(o.as_deref(), Some("host=a.com;path=/x"));
 
-        // SIP003u transport mode is consumed and translated; other opts kept.
         let (m, o) = extract_sip003_plugin_mode(Some("mode=tcp_and_udp;host=a.com"));
         assert_eq!(sem(m), (true, true));
         assert_eq!(o.as_deref(), Some("host=a.com"));
@@ -2564,7 +1995,6 @@ mod tests {
         assert_eq!(sem(m), (false, true));
         assert_eq!(o, None, "a lone transport-mode token leaves empty opts");
 
-        // A plugin-specific `mode` value (v2ray quic, obfs tls) is NOT consumed.
         let (m, o) = extract_sip003_plugin_mode(Some("mode=quic;host=a.com"));
         assert_eq!(
             sem(m),
@@ -2574,8 +2004,6 @@ mod tests {
         assert_eq!(o.as_deref(), Some("mode=quic;host=a.com"));
     }
 
-    /// A dialer that reports itself as proxied but cannot carry UDP —
-    /// stands in for a `ProxyDialer` whose front hop lacks UDP support.
     struct FakeProxyDialer;
 
     #[async_trait]
@@ -2594,25 +2022,14 @@ mod tests {
         }
     }
 
-    /// Loopback `ProxyPacketConn` playing the *server* side of the SS UDP
-    /// protocol: `write_packet` decrypts the client datagram (real
-    /// `crypto_io`, real key) and queues a server-side encrypted echo
-    /// addressed from the client's target. Drives the whole `Chained` codec
-    /// — encryption, session control, bound-remote contract — without a
-    /// socket.
     struct FakeSsUdpServer {
         bound: SocketAddr,
         context: SharedContext,
         method: CipherKind,
         key: Vec<u8>,
-        /// Server-side association ID (SIP0222 §3.2.3) — nonzero, or the
-        /// client's `accept_reply` filter would drop the echo.
         server_session_id: u64,
         reply_packet_id: Mutex<u64>,
-        /// Outer addrs `write_packet` was handed — must always be the SS
-        /// server endpoint the association is bound to.
         outer: Mutex<Vec<SocketAddr>>,
-        /// Decrypted inner targets + payloads the "server" received.
         inner: Mutex<Vec<(Address, Vec<u8>)>>,
         reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         reply_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
@@ -2626,7 +2043,7 @@ mod tests {
                 context: Arc::clone(&core.context),
                 method: core.server_config.method(),
                 key: core.server_config.key().to_vec(),
-                server_session_id: 0x5345_5256_4552_5349, // "SERVERSE"-ish
+                server_session_id: 0x5345_5256_4552_5349,
                 reply_packet_id: Mutex::new(0),
                 outer: Mutex::new(Vec::new()),
                 inner: Mutex::new(Vec::new()),
@@ -2664,10 +2081,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((target.clone(), pkt[..n].to_vec()));
-            // Reply like ssserver: payload echoed, addressed from the
-            // target. AEAD-2022 replies carry the echoed client session ID
-            // (kept by `unwrap_or_default`) plus the server's own session
-            // ID + a fresh packet ID; non-2022 methods ignore `control`.
             let mut ctrl = control.unwrap_or_default();
             ctrl.server_session_id = self.server_session_id;
             ctrl.packet_id = {
@@ -2698,9 +2111,6 @@ mod tests {
         }
     }
 
-    /// A front conn that replays a scripted `(bytes, reported_src)` queue —
-    /// exercises the chained read path's drop-and-continue branches (junk
-    /// ciphertext, foreign wire source) without sockets.
     struct ScriptedFront {
         remote: SocketAddr,
         script: Mutex<std::collections::VecDeque<(Vec<u8>, SocketAddr)>>,
@@ -2723,8 +2133,6 @@ mod tests {
     impl ProxyPacketConn for ScriptedFront {
         async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
             let Some((pkt, src)) = self.script.lock().unwrap().pop_front() else {
-                // Script exhausted: park forever (a real conn would block on
-                // the wire); tests close via `close`/drop.
                 return std::future::pending().await;
             };
             let n = pkt.len().min(buf.len());
@@ -2753,7 +2161,6 @@ mod tests {
         }
     }
 
-    /// Dialer variant that returns a [`ScriptedFront`] conn.
     struct ScriptedFrontDialer {
         front: Mutex<Option<Arc<ScriptedFront>>>,
     }
@@ -2791,16 +2198,10 @@ mod tests {
         }
     }
 
-    /// A `dialer-proxy` dialer whose UDP endpoint is [`FakeSsUdpServer`] —
-    /// installed after adapter construction because the fake needs the
-    /// adapter's crypto context.
     #[derive(Default)]
     struct FakeChainedDialer {
         server: Mutex<Option<Arc<FakeSsUdpServer>>>,
         dialed: Mutex<Vec<UdpTarget>>,
-        /// Refuse `UdpTarget::Name` dials `Unsupported` (a front that cannot
-        /// carry a domain) — exercises the caller's local-resolution
-        /// fallback (issue #657).
         refuse_name: bool,
     }
 
@@ -2870,8 +2271,6 @@ mod tests {
         .expect("adapter builds")
     }
 
-    /// Variant whose server is named by domain — exercises the
-    /// `UdpTarget::Name` dial (issue #657).
     fn ss_adapter_named(
         udp: bool,
         server: &str,
@@ -2892,25 +2291,11 @@ mod tests {
         .expect("adapter builds")
     }
 
-    /// Fail-closed: under a `dialer-proxy` chain the plain SS UDP relay must
-    /// never reach the raw-socket path — a front that cannot carry UDP
-    /// refuses the association instead of leaking the real source path.
-    ///
-    /// `dial_udp` is the enforcement point on purpose: routing probes do
-    /// consult `support_udp` for target eligibility (tunnel.rs
-    /// `RouteTargetProbe`), so the advertisement alone can steer a UDP
-    /// flow to a later rule — but the dispatch path (`meow-tunnel/src/
-    /// udp.rs`) calls `dial_udp` directly, so gating only the
-    /// advertisement would leave the leak open for any rule that
-    /// references the outbound by name.
     #[tokio::test]
     async fn chained_udp_fails_closed_when_front_cannot_carry() {
         let adapter = ss_adapter(true, Arc::new(FakeProxyDialer));
 
-        // `ProxyPacketConn` is not `Debug`, so match rather than `expect_err`.
-        // Assert the variant, not the text: `NotSupported` is the class that
-        // keeps the refusal exempt from group dead-marking — a reworded
-        // `Proxy` would silently break the exemption.
+        // Assert `NotSupported` specifically so the group dead-marking exemption holds.
         match adapter.dial_udp(&Metadata::default()).await {
             Err(MeowError::NotSupported(msg)) => assert!(
                 msg.contains("dialer-proxy"),
@@ -2926,15 +2311,8 @@ mod tests {
         );
     }
 
-    /// The `dialer-proxy` UDP path: `dial_udp` must dial the SS server's UDP
-    /// endpoint through the injected dialer (`dial_udp_conn`, never a raw
-    /// socket) and run the SS crypto layer over the returned conn.
     #[tokio::test]
     async fn chained_udp_round_trips_ss_crypto_over_front_conn() {
-        // AEAD-2022 exercises the `SsUdpSession` control path end-to-end:
-        // the fake server echoes the client session ID and stamps its own
-        // server session ID / packet counter, which `accept_reply` must
-        // accept. (Password for 2022 is base64 of the 32-byte key.)
         for (password, cipher) in [
             ("password", "aes-256-gcm"),
             (
@@ -2959,15 +2337,12 @@ mod tests {
                 .await
                 .expect("chained dial_udp");
 
-            // The dialer was handed the resolved SS server UDP endpoint.
             assert_eq!(
                 dialer.dialed.lock().unwrap().as_slice(),
                 &[UdpTarget::Addr("127.0.0.1:8388".parse().unwrap())],
             );
 
             let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
-            // Two datagrams: the 2022 reply filter must accept increasing
-            // server packet IDs within one server session.
             for payload in [b"hello chained udp".as_slice(), b"second".as_slice()] {
                 conn.write_packet(payload, &target).await.expect("write");
                 let mut buf = [0u8; 2048];
@@ -2976,8 +2351,6 @@ mod tests {
                 assert_eq!(src, target, "reply source is the inner SS target");
             }
 
-            // Wire shape: the front conn saw only the SS-server endpoint —
-            // the real destination rode encrypted inside the SS payload.
             assert_eq!(
                 server.outer.lock().unwrap().as_slice(),
                 &[
@@ -2992,9 +2365,6 @@ mod tests {
         }
     }
 
-    /// Chained read path: junk ciphertext and foreign wire sources drop
-    /// per-datagram without killing the association — the filter then
-    /// delivers the first valid reply.
     #[tokio::test]
     async fn chained_udp_drops_junk_and_foreign_sources() {
         let remote: SocketAddr = "127.0.0.1:8388".parse().unwrap();
@@ -3010,8 +2380,6 @@ mod tests {
             .await
             .expect("chained dial_udp");
 
-        // Mint a server reply with the same crypto/context the server would
-        // use, so the client arm's decrypt + session filter must accept it.
         let server = FakeSsUdpServer::new(remote, &adapter.core);
         let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let mut reply = bytes::BytesMut::new();
@@ -3028,11 +2396,8 @@ mod tests {
         let foreign: SocketAddr = "9.9.9.9:1234".parse().unwrap();
         {
             let mut q = front.script.lock().unwrap();
-            // 1. junk ciphertext from the right source → decrypt fails → drop
             q.push_back((vec![0xde, 0xad, 0xbe, 0xef], remote));
-            // 2. valid ciphertext from a foreign source → source filter drops
             q.push_back((reply.to_vec(), foreign));
-            // 3. the real reply from the bound remote → delivered
             q.push_back((reply.to_vec(), remote));
         }
 
@@ -3042,10 +2407,6 @@ mod tests {
         assert_eq!(src, target);
     }
 
-    /// Chained write path: ciphertext beyond u16::MAX is refused before the
-    /// write (stream fronts frame with a u16 length — a wrap would desync),
-    /// and a front that returns a short write is an error, never a silent
-    /// truncation of ciphertext.
     #[tokio::test]
     async fn chained_udp_rejects_oversized_and_short_writes() {
         let remote: SocketAddr = "127.0.0.1:8388".parse().unwrap();
@@ -3063,8 +2424,6 @@ mod tests {
 
         let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
 
-        // Oversized: a u16::MAX payload encrypts to > u16::MAX under any
-        // cipher's overhead — but the write must never reach the front.
         let big = vec![0u8; u16::MAX as usize];
         let writes_before = front.written.lock().unwrap().len();
         match conn.write_packet(&big, &target).await {
@@ -3078,7 +2437,6 @@ mod tests {
             Ok(n) => panic!("oversized datagram reported success ({n})"),
         }
 
-        // Short write: the front reports fewer bytes written.
         front
             .short_write
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3093,9 +2451,6 @@ mod tests {
         }
     }
 
-    /// A domain-named SS server dials the front as `UdpTarget::Name` — the
-    /// front resolves the server with the same view that carried the TCP
-    /// leg, closing the split-horizon/GeoDNS divergence (issue #657).
     #[tokio::test]
     async fn chained_udp_domain_server_dials_name_target() {
         let dialer = Arc::new(FakeChainedDialer::default());
@@ -3120,8 +2475,6 @@ mod tests {
             "domain server must reach the front as a name, not a local resolution"
         );
 
-        // Writes take the advisory placeholder dst; replies filtered by
-        // port only (the front's resolution legitimately differs from ours).
         let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
         conn.write_packet(b"ping", &target).await.expect("write");
         let mut buf = [0u8; 2048];
@@ -3130,9 +2483,6 @@ mod tests {
         assert_eq!(src, target);
     }
 
-    /// A front that cannot carry a domain target answers `Unsupported`;
-    /// the adapter resolves the name locally and redials the literal —
-    /// the pre-#657 behavior, still fail-closed through the chain.
     #[tokio::test]
     async fn chained_udp_name_unsupported_falls_back_to_literal() {
         let dialer = Arc::new(FakeChainedDialer {
@@ -3167,10 +2517,6 @@ mod tests {
         assert_eq!(addr.port(), 8388);
     }
 
-    /// This adapter as a *front*: host-only metadata (the dialer layer's
-    /// encoding of `UdpTarget::Name`) stamps the *inner* SS payload target
-    /// with the domain so the SS server resolves it — while the front
-    /// conn's wire destination stays the SS server endpoint (issue #657).
     #[tokio::test]
     async fn front_udp_domain_target_encrypts_domain_inner() {
         let remote: SocketAddr = "127.0.0.1:8388".parse().unwrap();
@@ -3181,7 +2527,6 @@ mod tests {
                 front: Mutex::new(Some(Arc::clone(&front))),
             }),
         );
-        // The dialer-layer encoding of `UdpTarget::Name`: host set, no dst_ip.
         let meta = Metadata {
             network: meow_common::Network::Udp,
             host: "back.internal".into(),
@@ -3189,15 +2534,12 @@ mod tests {
             ..Default::default()
         };
         let conn = adapter.dial_udp(&meta).await.expect("front dial_udp");
-        // The caller holds no literal — its write arg is the placeholder.
         conn.write_packet(b"payload", &"0.0.0.0:8388".parse().unwrap())
             .await
             .expect("write");
 
-        // One ciphertext frame went to the SS server endpoint on the wire...
         let written = front.written.lock().unwrap().clone();
         assert_eq!(written.len(), 1);
-        // ...and decrypts to a *domain* target addressed to back.internal.
         use shadowsocks::relay::udprelay::crypto_io::decrypt_client_payload;
         let mut pkt = written[0].clone();
         let (n, target, _ctrl) = decrypt_client_payload(
@@ -3216,23 +2558,15 @@ mod tests {
         );
     }
 
-    /// Every built-in TCP-only plugin must refuse `dial_udp` and name
-    /// itself in the refusal — the tunnel's UDP dispatch never consults
-    /// `support_udp`, so this is the enforcement seam.
-    ///
-    /// `mux=false` on the gost fixture keeps it valid under a
-    /// `ss`-without-`mux` build (the upstream mux default is a parse
-    /// error there).
     #[tokio::test]
     async fn builtin_tcp_plugins_refuse_udp() {
-        // Typed slice: every entry is feature-gated, so an `ss`-only build
-        // leaves the table empty (the loop is then a vacuous pass).
         let cases: &[(&str, &str, &str)] = &[
             #[cfg(feature = "ss-v2ray-plugin")]
             ("v2ray-plugin", "host=cdn.example.com", "v2ray-plugin"),
             #[cfg(feature = "gost-plugin")]
             (
                 "gost-plugin",
+                // `mux=false` keeps the fixture valid when built without the `mux` feature.
                 "mode=websocket;mux=false;host=cdn.example.com",
                 "gost-plugin",
             ),
@@ -3280,10 +2614,6 @@ mod tests {
         }
     }
 
-    /// A relay-supplied stream already terminates at the real SS server —
-    /// a built-in transport that owns its TCP dial (shadow-tls) must fail
-    /// loudly on `connect_over` rather than send unwrapped SS traffic
-    /// through the front hop.
     #[cfg(feature = "shadow-tls")]
     #[tokio::test]
     async fn shadow_tls_refuses_relay_supplied_stream() {
@@ -3314,9 +2644,6 @@ mod tests {
         }
     }
 
-    /// SIP022 §3.2.2/§3.2.4: a client session mints a non-zero ID, counts
-    /// packets up, and filters replies — echo match, replay drop, and
-    /// server-session rotation resetting the window.
     #[test]
     fn ss_udp_session_allocates_ids_and_filters_replies() {
         let ctx = Context::new_shared(ServerType::Local);
@@ -3349,18 +2676,13 @@ mod tests {
             !session.accept_reply(&foreign),
             "an echo for a different client session is not ours"
         );
-        // A foreign echo must not have touched session 77's window.
         reply.packet_id = 9;
         assert!(session.accept_reply(&reply));
 
-        // Server-session rotation (a restart legitimately re-keys): a fresh
-        // ID gets its own window — reusing packet IDs is legal under it.
         reply.server_session_id = 88;
         reply.packet_id = 0;
         assert!(session.accept_reply(&reply));
 
-        // Interleaved sessions keep independent windows: flapping back to
-        // 77 must NOT re-accept its already-seen packet IDs.
         reply.server_session_id = 77;
         reply.packet_id = 0;
         assert!(
@@ -3370,8 +2692,6 @@ mod tests {
         reply.packet_id = 10;
         assert!(session.accept_reply(&reply));
 
-        // `server_session_id == 0` is the reserved "no session" sentinel:
-        // it never opens a window.
         reply.server_session_id = 0;
         reply.packet_id = 42;
         assert!(
@@ -3380,11 +2700,6 @@ mod tests {
         );
     }
 
-    /// The client packet-ID space is terminal rather than wrapping:
-    /// `send_control` returns `None` once exhausted (32-bit targets run out
-    /// at 2^32 datagrams) so the caller can error the association and the
-    /// next datagram re-dials under a fresh session — and the space never
-    /// emits `Uint::MAX`, the window's always-reject sentinel.
     #[test]
     fn send_control_none_on_exhaustion() {
         let ctx = Context::new_shared(ServerType::Local);
@@ -3405,11 +2720,6 @@ mod tests {
         );
     }
 
-    /// §3.2.4: reaching [`MAX_TRACKED_SERVER_SESSIONS`] evicts the least
-    /// recently used window only — never clears the table. A `clear()`
-    /// would let an on-path attacker replay N distinct captured
-    /// server-session IDs to re-open every window at once; per-entry
-    /// eviction bounds the damage to the single evicted session.
     #[test]
     fn server_reply_tracker_evicts_lru_not_all() {
         let ctx = Context::new_shared(ServerType::Local);
@@ -3422,13 +2732,10 @@ mod tests {
             c
         };
 
-        // Fill the table: server sessions 1..=4 each record packet ID 5.
         for s in 1..=MAX_TRACKED_SERVER_SESSIONS as u64 {
             assert!(session.accept_reply(&reply(s, 5)));
         }
 
-        // A fifth distinct session ID evicts exactly the LRU entry
-        // (session 1) — every other window must keep its state.
         assert!(session.accept_reply(&reply(5, 5)));
         for s in 2..=4u64 {
             assert!(
@@ -3437,16 +2744,12 @@ mod tests {
             );
         }
 
-        // The evicted session is the only one whose recorded IDs are
-        // re-accepted — the bounded blast radius of per-entry eviction.
         assert!(
             session.accept_reply(&reply(1, 5)),
             "only the evicted LRU window forgets its IDs"
         );
     }
 
-    /// The same adapter with the default direct dialer keeps advertising UDP —
-    /// the guard must not regress the non-chained path.
     #[test]
     fn plain_udp_still_advertised_under_direct_dialer() {
         assert!(ss_adapter(true, Arc::new(crate::dialer::DirectDialer)).support_udp());
@@ -3466,7 +2769,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_http_yaml_keys() {
-        // YAML map form serializes to `mode=http;host=foo`.
         let got = parse_obfs_opts(Some("mode=http;host=bing.com"), "1.2.3.4").unwrap();
         match got {
             BuiltinObfs::Http { host } => assert_eq!(host, "bing.com"),
@@ -3487,7 +2789,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_sip003_alias_keys() {
-        // Native SIP003 keys (`obfs`/`obfs-host`).
         let got = parse_obfs_opts(Some("obfs=http;obfs-host=cloudflare.com"), "1.2.3.4").unwrap();
         match got {
             BuiltinObfs::Http { host } => assert_eq!(host, "cloudflare.com"),
@@ -3498,10 +2799,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_rejects_ctl_host() {
-        // `host` lands verbatim in the emitted `Host:` header (http) or SNI
-        // (tls) — provider-supplied CTLs and oversized names must not parse
-        // (issue #648). An embedded `;`/`=` is already unusable as a value
-        // (the tokenizer splits there), so CTLs are the injection vector.
         for opts in [
             "mode=http;host=a\rb\nc",
             "mode=tls;obfs-host=a\0b",
@@ -3532,7 +2829,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_extra_whitespace() {
-        // Tolerate whitespace around `;` and `=`, similar to the Go reference.
         let got = parse_obfs_opts(Some("  mode = http ;  host = bing.com  "), "1.2.3.4").unwrap();
         match got {
             BuiltinObfs::Http { host } => assert_eq!(host, "bing.com"),
@@ -3543,7 +2839,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_unknown_keys_ignored() {
-        // Forward-compat: unknown keys must be silently dropped.
         let got = parse_obfs_opts(
             Some("mode=http;host=foo;fastopen=1;something=else"),
             "1.2.3.4",
@@ -3591,7 +2886,6 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_empty_opts_errors() {
-        // Empty / missing opts is also "no mode" — must error.
         assert!(parse_obfs_opts(None, "1.2.3.4").is_err());
         assert!(parse_obfs_opts(Some(""), "1.2.3.4").is_err());
         assert!(parse_obfs_opts(Some("   "), "1.2.3.4").is_err());
@@ -3616,19 +2910,12 @@ mod tests {
     #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_yaml_overrides_sip003_when_both_present() {
-        // If both `mode=` and `obfs=` are passed (unusual but legal), the last
-        // one wins after iteration order. Document the behavior so future
-        // changes notice if it breaks: with the current parser, `obfs` and
-        // `mode` are aliases, so the latter parsed wins.
         let got = parse_obfs_opts(Some("mode=http;obfs=tls;host=foo"), "1.2.3.4").unwrap();
         assert!(matches!(got, BuiltinObfs::Tls { .. }));
         let got = parse_obfs_opts(Some("obfs=tls;mode=http;host=foo"), "1.2.3.4").unwrap();
         assert!(matches!(got, BuiltinObfs::Http { .. }));
     }
 
-    /// The shadowsocks crate `assert!`s `domain.len() <= u8::MAX` while
-    /// serializing — a >255-byte target must error, never panic (issue #657
-    /// review; the TCP `parse_address` hole predates the UDP path).
     #[test]
     fn parse_address_rejects_oversized_domain() {
         let meta = Metadata {
@@ -3641,7 +2928,6 @@ mod tests {
         };
         assert!(matches!(e, MeowError::NotSupported(_)), "{e:?}");
 
-        // 255 stays encodable.
         let meta = Metadata {
             host: "a".repeat(255).into(),
             dst_port: 443,
@@ -3653,10 +2939,6 @@ mod tests {
         ));
     }
 
-    /// Front role: a chained `UdpTarget::Name` arrives as host-only UDP
-    /// metadata — an oversized name must refuse `NotSupported` (so the
-    /// caller falls back to a literal `Addr`) rather than trip the crate's
-    /// assert during packet encode.
     #[tokio::test]
     async fn front_udp_refuses_oversized_domain_target() {
         let adapter = ss_adapter_named(true, "127.0.0.1", Arc::new(FakeProxyDialer));
@@ -3673,10 +2955,7 @@ mod tests {
     }
 }
 
-/// [`SsConn`]'s deferred-header handling against an in-process
-/// `ProxyServerStream` over an in-memory duplex. The clock is paused, so it
-/// only moves when every task is idle (or on `advance`): the window expires
-/// at exactly [`SS_HEADER_WINDOW`] of virtual time.
+/// `start_paused = true` advances virtual time directly to `SS_HEADER_WINDOW` and `DEADLINE`.
 #[cfg(test)]
 mod ss_conn_tests {
     use super::*;
@@ -3688,12 +2967,9 @@ mod ss_conn_tests {
 
     type Cipher = (&'static str, &'static str);
     const AEAD: Cipher = ("aes-128-gcm", "server-first-test");
-    /// 16-byte iPSK ("1234567890123456"), base64.
     const AEAD_2022: Cipher = ("2022-blake3-aes-128-gcm", "MTIzNDU2Nzg5MDEyMzQ1Ng==");
     const NONE: Cipher = ("none", "unused");
     const BANNER: &[u8] = b"220 smtp.test ESMTP ready\r\n";
-    /// Virtual-time bound for an exchange: without a header the client
-    /// waits forever, and the paused clock jumps straight to this.
     const DEADLINE: Duration = Duration::from_secs(5);
 
     fn target() -> Address {
@@ -3714,8 +2990,6 @@ mod ss_conn_tests {
         )
     }
 
-    /// Transport under the SS codec: records the size of every completed
-    /// write, i.e. each encrypted chunk (or chunk prefix) put on the wire.
     struct Recorder {
         inner: DuplexStream,
         writes: Arc<Mutex<Vec<usize>>>,
@@ -3765,8 +3039,6 @@ mod ss_conn_tests {
         server: ProxyServerStream<DuplexStream>,
     }
 
-    /// A client `SsConn` and the matching server stream over a duplex pipe
-    /// holding at most `capacity` bytes per direction.
     fn pair(cipher: Cipher, capacity: usize) -> Pair {
         let (c, s) = tokio::io::duplex(capacity);
         let writes = Arc::new(Mutex::new(Vec::new()));
@@ -3795,7 +3067,6 @@ mod ss_conn_tests {
         writes.lock().unwrap().clone()
     }
 
-    /// Poll the client's read side exactly once, like one relay turn.
     async fn poll_read_once<R: AsyncRead + Unpin>(conn: &mut R) -> Poll<io::Result<usize>> {
         let mut storage = [0u8; 64];
         std::future::poll_fn(|cx| {
@@ -3809,8 +3080,6 @@ mod ss_conn_tests {
         .await
     }
 
-    /// SMTP-like server: greets as soon as the request header names the
-    /// target, before the client sent a byte, then answers one line.
     async fn smtp_server(mut server: ProxyServerStream<DuplexStream>) -> io::Result<()> {
         let addr = server.handshake().await?;
         assert_eq!(addr, target());
@@ -3823,17 +3092,11 @@ mod ss_conn_tests {
         server.flush().await
     }
 
-    /// shadowsocks 1.24 draws the AEAD-2022 padding of a payload-less
-    /// header from `0..=900` (`relay/mod.rs` `get_aead_2022_padding_size`),
-    /// while its own server rejects a payload-less header with zero padding
-    /// — 1 in 901 header-only requests fails upstream. Not this adapter's
-    /// bug: tests re-run that exchange rather than flake.
+    /// shadowsocks 1.24 randomly draws 0-byte AEAD-2022 padding (1/901) that its own server rejects.
     fn is_zero_padding_reject(e: &io::Error) -> bool {
         e.to_string().contains("padding is 0")
     }
 
-    /// One server-first exchange through `conn`, which has written nothing
-    /// yet. `None`: the server hit the upstream zero-padding reject.
     async fn banner_exchange<C: AsyncRead + AsyncWrite + Unpin>(
         conn: &mut C,
         server: tokio::task::JoinHandle<io::Result<()>>,
@@ -3859,7 +3122,6 @@ mod ss_conn_tests {
         assert!(elapsed < Duration::from_secs(2), "banner took {elapsed:?}");
         if let Some(w) = writes {
             assert_eq!(recorded(w).len(), 1, "the header goes out as one write");
-            // Once the header is out, an empty write is a no-op on the wire.
             assert_eq!(conn.write(&[]).await.unwrap(), 0);
             assert_eq!(
                 recorded(w).len(),
@@ -3879,9 +3141,6 @@ mod ss_conn_tests {
         Some(())
     }
 
-    /// The client never writes before the banner (SMTP/FTP/IMAP/MySQL...):
-    /// the header goes out alone once the window expires, the banner
-    /// arrives, and the connection carries data both ways afterwards.
     async fn server_first(cipher: Cipher) {
         for _ in 0..3 {
             let Pair {
@@ -3910,9 +3169,6 @@ mod ss_conn_tests {
         server_first(AEAD_2022).await;
     }
 
-    /// The relay reads the remote side first, which arms the window; a
-    /// first payload inside it still carries the header in the same single
-    /// write, and the expired window adds nothing afterwards.
     async fn client_first(cipher: Cipher) {
         let Pair {
             mut client,
@@ -3926,7 +3182,6 @@ mod ss_conn_tests {
             let n = server.read(&mut buf).await?;
             server.write_all(&buf[..n]).await?;
             server.flush().await?;
-            // Nothing else may arrive before the client's EOF.
             server.read(&mut buf).await
         });
 
@@ -3965,9 +3220,6 @@ mod ss_conn_tests {
         client_first(AEAD_2022).await;
     }
 
-    /// An explicit empty write still asks for the header (the crate's
-    /// documented hook), once; a second one must not put an empty AEAD
-    /// chunk on the wire.
     #[tokio::test(start_paused = true)]
     async fn explicit_empty_write_sends_header_once() {
         let Pair {
@@ -3992,10 +3244,6 @@ mod ss_conn_tests {
         assert_eq!(server.handshake().await.unwrap(), target());
     }
 
-    /// The header-only write stalls on a full pipe and the caller's first
-    /// payload arrives meanwhile. While stalled the crate ignores the buffer
-    /// it is handed and would report the payload written — it must instead
-    /// go out intact after the header.
     #[tokio::test(start_paused = true)]
     async fn stalled_header_write_keeps_first_payload() {
         // 16 bytes cannot hold even the AEAD salt plus the length chunk.
@@ -4030,11 +3278,6 @@ mod ss_conn_tests {
         assert_eq!(&got, b"payload");
     }
 
-    /// A first write longer than one chunk (0x3FFF bytes for AEAD, 0xFFFF
-    /// for AEAD-2022) arrives whole. Over the small pipe the write also
-    /// returns `Pending` and the caller retries it with its whole buffer,
-    /// and with `none` the pipe takes less than `header ‖ payload` at once.
-    /// Returns the transport's recorded writes.
     async fn large_first_write(cipher: Cipher) -> Vec<usize> {
         let Pair {
             mut client,
@@ -4073,13 +3316,10 @@ mod ss_conn_tests {
     #[tokio::test(start_paused = true)]
     async fn large_first_write_arrives_whole_none() {
         let writes = large_first_write(NONE).await;
-        // ATYP + length + "smtp.test" + port.
+        // ATYP + len + "smtp.test" + port.
         assert_eq!(writes[0], 1 + 1 + 9 + 2, "the header must leave alone");
     }
 
-    /// A first write that returned `Pending` and is retried with a longer
-    /// buffer reports only the bytes that went to the crate with the
-    /// header; the crate itself would report the longer buffer written.
     #[tokio::test(start_paused = true)]
     async fn pending_first_write_retried_longer_reports_committed_bytes() {
         // 16 bytes cannot hold even the AEAD salt plus the length chunk.
@@ -4111,9 +3351,6 @@ mod ss_conn_tests {
         assert_eq!(got, data);
     }
 
-    /// A caller that closes without writing sends no header, as before, and
-    /// the expired window must not write after the shutdown (that would
-    /// fail the read side with a write error).
     #[tokio::test(start_paused = true)]
     async fn shutdown_before_first_write_sends_nothing() {
         let Pair {
@@ -4129,8 +3366,6 @@ mod ss_conn_tests {
         assert!(server.handshake().await.is_err(), "EOF before any header");
     }
 
-    /// Relay-chain last hop: `connect_over` must return the same
-    /// server-first-aware conn as a direct dial.
     #[tokio::test(start_paused = true)]
     async fn connect_over_sends_header_for_server_first() {
         let adapter = ShadowsocksAdapter::new(
@@ -4198,9 +3433,6 @@ mod ss_conn_tests {
         }
     }
 
-    /// Regression: replaying an already-seen packet from a retired server
-    /// session must NOT refresh its LRU timestamp or evict an active session,
-    /// and `packet_id == u64::MAX` must not evict any tracked window.
     #[test]
     fn accept_reply_replay_does_not_poison_lru_or_evict_active_session() {
         let ctx = Context::new_shared(ServerType::Local);
@@ -4216,12 +3448,9 @@ mod ss_conn_tests {
         for sid in 1..=MAX_TRACKED_SERVER_SESSIONS as u64 {
             assert!(session.accept_reply(&mk(sid, 10)));
         }
-        // Replay on session 1 fails and must NOT bump session 1's LRU above session 2.
         assert!(!session.accept_reply(&mk(1, 10)));
-        // Invalid sentinel packet_id on an untracked session must NOT evict session 1.
         assert!(!session.accept_reply(&mk(99, u64::MAX)));
         assert!(!session.accept_reply(&mk(1, 10)));
-        // Inserting a brand-new session 5 must evict session 1 (oldest), keeping session 2.
         assert!(session.accept_reply(&mk(5, 1)));
         assert!(
             !session.accept_reply(&mk(2, 10)),
@@ -4229,9 +3458,6 @@ mod ss_conn_tests {
         );
     }
 
-    /// Regression: chained SS UDP `read_packet` must receive wire ciphertext
-    /// into a buffer with AEAD/padding headroom so small caller buffers (e.g.
-    /// 512 B NTP) do not truncate AEAD-2022 replies and fail decryption.
     #[tokio::test]
     async fn chained_ss_udp_read_packet_survives_small_caller_buffer() {
         struct CannedFront(bytes::Bytes, SocketAddr);
@@ -4278,7 +3504,6 @@ mod ss_conn_tests {
             &plain,
             &mut wire,
         );
-        // Ensure ciphertext+padding genuinely exceeds a 512-byte caller buffer.
         assert!(wire.len() > 512, "wire len was {}", wire.len());
 
         let remote_sa: SocketAddr = "127.0.0.1:8388".parse().unwrap();
