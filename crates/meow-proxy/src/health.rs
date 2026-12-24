@@ -659,7 +659,9 @@ async fn sweep_member(
     // passive strike against the chosen front member; single-hop members keep
     // `(url, expected)` verbatim.
     let known_front = chain_of(fronts, &name);
-    let resolved_front = proxy.dialer_front().and_then(active_chain_front);
+    let resolved_front = proxy
+        .dialer_front()
+        .and_then(crate::group::active_chain_front);
     let pre_target = known_front
         .as_ref()
         .map(|(_, target)| target.clone())
@@ -697,7 +699,20 @@ async fn sweep_member(
         Ok(delay) => (delay, None),
         Err(error) => {
             let reason = url_test_reason(&error);
-            match chain_of(fronts, &name) {
+            let matched_front = chain_of(fronts, &name)
+                .map(|(front, target)| (Arc::clone(front), target))
+                .or_else(|| {
+                    let front = resolved_front.as_ref()?;
+                    let target = pre_target.as_ref()?;
+                    let in_fronts = fronts
+                        .iter()
+                        .find(|f| Arc::ptr_eq(f, front) || f.name() == front.name())?;
+                    if let Some(health) = in_fronts.chain_health() {
+                        health.note_owner(target, &name);
+                    }
+                    Some((Arc::clone(in_fronts), target.clone()))
+                });
+            match matched_front {
                 Some((front, target)) => {
                     let round_chain_url = chain_url.or_else(|| front.chain_url());
                     let (round_url, round_expected, _) =
@@ -706,7 +721,7 @@ async fn sweep_member(
                         .then(|| front_pick.as_ref().map(|member| (member.name(), reason)))
                         .flatten();
                     let round = ChainRound {
-                        group: front,
+                        group: &front,
                         target: &target,
                         owner: &proxy,
                         url: round_url,
@@ -746,20 +761,6 @@ fn chain_of<'a>(
             .find(|(_, owners)| owners.iter().any(|o| o == owner))?;
         Some((front, target))
     })
-}
-
-fn active_chain_front(mut front: Arc<dyn Proxy>) -> Option<Arc<dyn Proxy>> {
-    for _ in 0..crate::dialer::MAX_DIALER_CHAIN_DEPTH {
-        if front.chain_health().is_some() {
-            return Some(front);
-        }
-        let selected = front.current()?;
-        front = front
-            .member_proxies()?
-            .into_iter()
-            .find(|m| m.name() == selected)?;
-    }
-    None
 }
 
 /// [`sweep_members`]' chain check of `owner`, whose health check failed
@@ -1000,6 +1001,79 @@ fn quoted(names: &[String]) -> String {
         .join(", ")
 }
 
+/// Thin wrapper around `owner` inside [`ChainProbe`] that attributes
+/// capability refusals strictly to `owner.connect_over` — never to hop 0
+/// (`member`) or an intermediate hop inside a nested `RelayGroup` member.
+struct ProbeOwner {
+    inner: Arc<dyn Proxy>,
+    unsupported: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ProxyAdapter for ProbeOwner {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn adapter_type(&self) -> AdapterType {
+        self.inner.adapter_type()
+    }
+
+    fn addr(&self) -> &str {
+        self.inner.addr()
+    }
+
+    fn support_udp(&self) -> bool {
+        self.inner.support_udp()
+    }
+
+    async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+        self.inner.dial_tcp(metadata).await
+    }
+
+    async fn dial_udp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.inner.dial_udp(metadata).await
+    }
+
+    async fn connect_over(
+        &self,
+        stream: Box<dyn ProxyConn>,
+        metadata: &Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyConn>> {
+        let result = self.inner.connect_over(stream, metadata).await;
+        if result.as_ref().is_err_and(MeowError::is_capability_error) {
+            self.unsupported.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn health(&self) -> &ProxyHealth {
+        self.inner.health()
+    }
+}
+
+impl Proxy for ProbeOwner {
+    fn alive(&self) -> bool {
+        self.inner.alive()
+    }
+
+    fn alive_for_url(&self, url: &str) -> bool {
+        self.inner.alive_for_url(url)
+    }
+
+    fn last_delay(&self) -> u16 {
+        self.inner.last_delay()
+    }
+
+    fn last_delay_for_url(&self, url: &str) -> u16 {
+        self.inner.last_delay_for_url(url)
+    }
+
+    fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+        self.inner.delay_history()
+    }
+}
+
 /// `[member, owner]` as one adapter for [`url_test`]. The relay dials the
 /// owner's protocol fresh over a front hop through `member`, so no pooled
 /// or multiplexed session of the owner's, which may ride another member,
@@ -1007,17 +1081,22 @@ fn quoted(names: &[String]) -> String {
 struct ChainProbe {
     name: String,
     hops: [Arc<dyn Proxy>; 2],
-    /// The relay refused the chain for a capability, not health.
-    unsupported: AtomicBool,
+    /// `owner.connect_over` refused the chain for a capability, not health.
+    unsupported: Arc<AtomicBool>,
     health: ProxyHealth,
 }
 
 impl ChainProbe {
     fn new(member: &Arc<dyn Proxy>, owner: &Arc<dyn Proxy>) -> Self {
+        let unsupported = Arc::new(AtomicBool::new(false));
+        let owner_hop: Arc<dyn Proxy> = Arc::new(ProbeOwner {
+            inner: Arc::clone(owner),
+            unsupported: Arc::clone(&unsupported),
+        });
         Self {
             name: format!("{} via {}", owner.name(), member.name()),
-            hops: [Arc::clone(member), Arc::clone(owner)],
-            unsupported: AtomicBool::new(false),
+            hops: [Arc::clone(member), owner_hop],
+            unsupported,
             health: ProxyHealth::new(),
         }
     }
@@ -1042,11 +1121,7 @@ impl ProxyAdapter for ChainProbe {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
-        let result = crate::group::relay::relay_tcp(&self.hops, metadata, None).await;
-        if result.as_ref().is_err_and(MeowError::is_capability_error) {
-            self.unsupported.store(true, Ordering::Relaxed);
-        }
-        result
+        crate::group::relay::relay_tcp(&self.hops, metadata, None).await
     }
 
     async fn dial_udp(
@@ -2885,6 +2960,216 @@ mod tests {
                 owner_auto.relayed_targets(),
                 vec![("www.gstatic.com".to_string(), 443)],
             );
+        }
+
+        /// Regression (Bug #5.1): a capability error (`NotSupported`) returned
+        /// by hop 0 (`member`) in `ChainProbe` must NOT mark `owner` as
+        /// unsupported or abort `probe_chain_target` / `diagnose_chain`.
+        #[tokio::test]
+        async fn chain_probe_hop0_capability_error_does_not_abort_round_or_diagnosis() {
+            struct TcpUnsupportedMember {
+                health: ProxyHealth,
+            }
+            #[async_trait]
+            impl ProxyAdapter for TcpUnsupportedMember {
+                fn name(&self) -> &str {
+                    "hop0-unsupported"
+                }
+                fn adapter_type(&self) -> AdapterType {
+                    AdapterType::Reject
+                }
+                fn addr(&self) -> &str {
+                    "198.51.100.9:443"
+                }
+                fn support_udp(&self) -> bool {
+                    false
+                }
+                async fn dial_tcp(&self, _m: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+                    Err(MeowError::NotSupported("hop0 refuses tcp".into()))
+                }
+                async fn dial_udp(
+                    &self,
+                    _m: &Metadata,
+                ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+                    Err(MeowError::UdpNotSupported)
+                }
+                fn health(&self) -> &ProxyHealth {
+                    &self.health
+                }
+            }
+            impl Proxy for TcpUnsupportedMember {
+                fn alive(&self) -> bool {
+                    true
+                }
+                fn alive_for_url(&self, _: &str) -> bool {
+                    true
+                }
+                fn last_delay(&self) -> u16 {
+                    5
+                }
+                fn last_delay_for_url(&self, _: &str) -> u16 {
+                    5
+                }
+                fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                    Vec::new()
+                }
+            }
+
+            let bad_hop0: Arc<dyn Proxy> = Arc::new(TcpUnsupportedMember {
+                health: ProxyHealth::new(),
+            });
+            let good_hop0 = StreamProxy::new("HK-01", "10.0.0.2:443");
+            good_hop0.set_delay(20);
+            let owner = StreamProxy::new("daniel", "snell.example.com:8443");
+            let owner_dyn: Arc<dyn Proxy> = Arc::clone(&owner) as _;
+
+            let group: Arc<dyn Proxy> = Arc::new(crate::group::urltest::UrlTestGroup::new(
+                "fast",
+                vec![Arc::clone(&bad_hop0), Arc::clone(&good_hop0) as _],
+                0,
+            ));
+            let chain_target = ChainTarget::from_server_addr("snell.example.com:8443").unwrap();
+            let report = probe_chain_target(
+                &group,
+                &chain_target,
+                &owner_dyn,
+                URL,
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(600),
+            )
+            .await;
+            assert_eq!(report.reached.len(), 1, "good member must still be probed");
+            assert_eq!(report.reached[0].0, "HK-01");
+            assert_eq!(report.blocked, vec!["hop0-unsupported".to_string()]);
+
+            let diag = diagnose_chain(
+                &owner_dyn,
+                &[bad_hop0, good_hop0 as _],
+                URL,
+                None,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("hop0 NotSupported must not return ChainDiagnosisError::Unsupported");
+            assert_eq!(diag.len(), 2);
+            assert!(matches!(diag[0].diagnosis, ChainDiagnosis::Down { .. }));
+            assert!(matches!(diag[1].diagnosis, ChainDiagnosis::Reached { .. }));
+        }
+
+        /// Regression (Bug #5.2): when an owner is not listed in
+        /// `chain_health.targets()` (e.g. a pooled/provider outbound whose
+        /// step-1 probe failed before calling `note_owner`, or evicted past
+        /// `MAX_OWNERS`), `sweep_members` must fall back to
+        /// `proxy.dialer_front()` so the chain check still rescues the node.
+        #[tokio::test]
+        async fn sweep_member_falls_back_to_resolved_front_when_evicted_from_owners() {
+            struct UnregisteredChainedOwner {
+                inner: Arc<StreamProxy>,
+                front: Arc<dyn Proxy>,
+            }
+            #[async_trait]
+            impl ProxyAdapter for UnregisteredChainedOwner {
+                fn name(&self) -> &str {
+                    self.inner.name()
+                }
+                fn adapter_type(&self) -> AdapterType {
+                    AdapterType::Snell
+                }
+                fn addr(&self) -> &str {
+                    self.inner.addr()
+                }
+                fn support_udp(&self) -> bool {
+                    false
+                }
+                fn has_configured_dialer(&self) -> bool {
+                    true
+                }
+                fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+                    Some(Arc::clone(&self.front))
+                }
+                async fn dial_tcp(
+                    &self,
+                    _metadata: &Metadata,
+                ) -> meow_common::Result<Box<dyn ProxyConn>> {
+                    // Fail without calling `note_owner` on `front` (simulating a
+                    // stale pooled session or evicted owner).
+                    Err(MeowError::Proxy("pooled session reset".into()))
+                }
+                async fn dial_udp(
+                    &self,
+                    _metadata: &Metadata,
+                ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+                    Err(MeowError::UdpNotSupported)
+                }
+                async fn connect_over(
+                    &self,
+                    stream: Box<dyn ProxyConn>,
+                    metadata: &Metadata,
+                ) -> meow_common::Result<Box<dyn ProxyConn>> {
+                    self.inner.connect_over(stream, metadata).await
+                }
+                fn health(&self) -> &ProxyHealth {
+                    self.inner.health()
+                }
+            }
+            impl Proxy for UnregisteredChainedOwner {
+                fn alive(&self) -> bool {
+                    self.inner.alive()
+                }
+                fn alive_for_url(&self, url: &str) -> bool {
+                    self.inner.alive_for_url(url)
+                }
+                fn last_delay(&self) -> u16 {
+                    self.inner.last_delay()
+                }
+                fn last_delay_for_url(&self, url: &str) -> u16 {
+                    self.inner.last_delay_for_url(url)
+                }
+                fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                    self.inner.delay_history()
+                }
+            }
+
+            let chain_target = ChainTarget::from_server_addr("snell.example.com:8443").unwrap();
+            let audited = StreamProxy::auditing("SG-01", "10.0.0.1:443", 8443);
+            audited.set_delay(10);
+            let clean = StreamProxy::new("HK-01", "10.0.0.2:443");
+            clean.set_delay(20);
+            let fast: Arc<dyn Proxy> = Arc::new(crate::group::urltest::UrlTestGroup::new(
+                "fast",
+                vec![Arc::clone(&audited) as _, Arc::clone(&clean) as _],
+                0,
+            ));
+            let chain = fast.chain_health().unwrap();
+            for i in 0..5 {
+                chain.note_owner(&chain_target, &format!("sibling-{i}"));
+            }
+            assert!(chain_of(std::slice::from_ref(&fast), "daniel").is_none());
+
+            let daniel: Arc<dyn Proxy> = Arc::new(UnregisteredChainedOwner {
+                inner: StreamProxy::new("daniel", "snell.example.com:8443"),
+                front: Arc::clone(&fast),
+            });
+
+            let swept = sweep_members(
+                vec![("daniel".to_string(), Arc::clone(&daniel))],
+                std::slice::from_ref(&fast),
+                URL,
+                None,
+                None,
+                Duration::from_secs(5),
+                1,
+                Duration::from_secs(600),
+            )
+            .await;
+            assert!(
+                swept[0].delay > 0,
+                "sweep_members must rescue via resolved_front: {swept:?}"
+            );
+            assert!(daniel.alive());
+            assert!(chain.is_blocked(&chain_target, "SG-01"));
         }
     }
 }
