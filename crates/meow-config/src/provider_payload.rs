@@ -258,14 +258,20 @@ fn truthy(value: Option<&String>) -> bool {
 fn parse_ss(rest: &str) -> Result<HashMap<String, Value>, String> {
     let (body, fragment) = split_fragment(rest);
     let (body, query) = split_query(body);
-    let params = query_map(query);
+    let mut params = query_map(query);
 
     let (credentials, hostport) = match body.rsplit_once('@') {
         Some((credentials, hostport)) => (percent_decode(credentials), hostport.to_string()),
         None => {
-            let decoded = base64_text(body)
+            let decoded = base64_text(body.trim_end_matches('/'))
                 .ok_or_else(|| "ss link is neither userinfo@host:port nor base64".to_string())?;
-            let (credentials, hostport) = decoded
+            let (decoded_body, embedded_query) = split_query(&decoded);
+            if let Some(eq) = embedded_query {
+                for (k, v) in query_map(Some(eq)) {
+                    params.entry(k).or_insert(v);
+                }
+            }
+            let (credentials, hostport) = decoded_body
                 .rsplit_once('@')
                 .ok_or_else(|| "ss link has no host".to_string())?;
             (credentials.to_string(), hostport.to_string())
@@ -344,6 +350,10 @@ fn apply_ss_plugin(
                 None => true,
                 Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => true,
                 Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => false,
+                Some(s) if k == "mux" => s
+                    .parse::<u32>()
+                    .map(|n| n > 0)
+                    .map_err(|_| format!("ss plugin invalid mux value '{s}'"))?,
                 Some(other) => return Err(format!("ss plugin invalid boolean value '{other}'")),
             };
             out.insert(k, Value::Bool(parsed));
@@ -794,6 +804,20 @@ mod tests {
         assert_eq!(node.get("port").and_then(Value::as_u64), Some(443));
         assert_eq!(string(&node, "cipher"), "chacha20-ietf-poly1305");
         assert_eq!(string(&node, "name"), "legacy");
+
+        // Legacy fully-base64 payload with embedded /?plugin=... and integer mux=8.
+        let with_plugin = base64::engine::general_purpose::STANDARD.encode(
+            "aes-128-gcm:pw@127.0.0.1:8388/?plugin=v2ray-plugin%3Btls%3Bmux%3D8%3Bhost%3Dcdn.example",
+        );
+        let node = single(&format!("ss://{with_plugin}/#embedded"));
+        assert_eq!(string(&node, "plugin"), "v2ray-plugin");
+        let opts = node.get("plugin-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(opts.get("tls").and_then(Value::as_bool), Some(true));
+        assert_eq!(opts.get("mux").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            opts.get("host").and_then(Value::as_str),
+            Some("cdn.example")
+        );
     }
 
     #[test]

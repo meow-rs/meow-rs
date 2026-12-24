@@ -1,7 +1,7 @@
 use base64::Engine;
 use meow_common::{MeowError, Result};
 
-use crate::plugin_util::{format_ws_authority, parse_bool, sip003_opts};
+use crate::plugin_util::{format_ws_authority, parse_bool, sip003_opts, sni_from_authority};
 use meow_transport::{
     tls::{EchOpts, TlsConfig, TlsLayer},
     ws::{WsConfig, WsLayer},
@@ -70,7 +70,10 @@ pub fn parse_opts(s: &str) -> Result<EchTlsTunnelConfig> {
             "ech-tls-tunnel: 'path' must start with '/'".into(),
         ));
     }
-    if path.chars().any(|c| c.is_ascii_control() || c == ' ') {
+    if path
+        .chars()
+        .any(|c| c.is_ascii_control() || c == ' ' || c == '#')
+    {
         return Err(MeowError::Config(
             "ech-tls-tunnel: 'path' contains an invalid character".into(),
         ));
@@ -116,7 +119,7 @@ pub fn build_tls_layer(
     cfg: &EchTlsTunnelConfig,
     client_fingerprint: Option<&str>,
 ) -> Result<TlsLayer> {
-    let mut tls_config = TlsConfig::new(cfg.sni.clone());
+    let mut tls_config = TlsConfig::new(sni_from_authority(&cfg.sni).to_string());
     tls_config.alpn = vec!["http/1.1".to_string()];
     tls_config.ech = Some(EchOpts::Config(cfg.ech_config.clone()));
     tls_config.fingerprint = cfg.resolved_fingerprint(client_fingerprint);
@@ -130,6 +133,7 @@ pub fn build_ws_layer(cfg: &EchTlsTunnelConfig) -> Result<WsLayer> {
         host_header: Some(host_header),
         ..WsConfig::default()
     })
+    .map(|l| l.with_half_close_on_shutdown(true))
     .map_err(transport_to_proxy_err)
 }
 
@@ -324,5 +328,9 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(!err.contains(SECRET), "error leaked path secret: {err}");
+        assert!(parse_opts(&format!(
+            "mode=client;sni=t.example;path=/ws#frag;ech_config={FAKE_ECH_B64}"
+        ))
+        .is_err());
     }
 }
