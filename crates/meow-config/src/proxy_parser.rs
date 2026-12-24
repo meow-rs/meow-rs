@@ -3578,9 +3578,9 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
 }
 
 #[cfg(feature = "ss")]
-fn escape_sip003_value(val: &str) -> String {
+fn escape_sip003_value(val: &str) -> std::borrow::Cow<'_, str> {
     if !val.contains(['\\', ';']) {
-        return val.to_string();
+        return std::borrow::Cow::Borrowed(val);
     }
     let mut out = String::with_capacity(val.len() + 4);
     for c in val.chars() {
@@ -3589,11 +3589,10 @@ fn escape_sip003_value(val: &str) -> String {
         }
         out.push(c);
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
-#[cfg(feature = "ss")]
-fn parse_sip003_string_opts(raw: &str) -> Vec<(String, Option<String>)> {
+pub(crate) fn parse_sip003_string_opts(raw: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut split_idx: Option<usize> = None;
@@ -3649,6 +3648,19 @@ fn is_inline_pem_value(val: &str) -> bool {
 }
 
 #[cfg(feature = "ss")]
+#[inline(never)]
+fn confine_plugin_cert_path(k: &str, val: &str) -> std::result::Result<String, String> {
+    let resolved = crate::resolve_home_contained(std::path::Path::new(val)).map_err(|_| {
+        format!("ss: plugin-opts '{k}' path escapes the home / SAFE_PATHS directory")
+    })?;
+    resolved
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("ss: plugin-opts '{k}' resolved path is not valid UTF-8"))
+}
+
+#[cfg(feature = "ss")]
+#[inline(never)]
 fn plugin_opts_has_cert_path(opts: &serde_json::Value) -> bool {
     match opts {
         serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
@@ -3670,94 +3682,47 @@ fn plugin_opts_has_cert_path(opts: &serde_json::Value) -> bool {
 }
 
 #[cfg(feature = "ss")]
+#[inline(never)]
 fn serialize_and_confine_plugin_opts(
     opts: &serde_json::Value,
 ) -> std::result::Result<Option<String>, String> {
-    match opts {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::String(raw) => {
-            if !plugin_opts_has_cert_path(opts) {
-                return Ok(Some(raw.clone()));
-            }
-            // Canonicalize and confine cert/key paths to home/SAFE_PATHS to prevent path traversal.
-            let mut parts = Vec::new();
-            for (k, v) in parse_sip003_string_opts(raw) {
-                match v {
-                    Some(val)
-                        if is_plugin_cert_key(&k)
-                            && !val.is_empty()
-                            && !is_inline_pem_value(&val) =>
-                    {
-                        let resolved = crate::resolve_home_contained(std::path::Path::new(&val))
-                            .map_err(|_| {
-                                format!(
-                                    "ss: plugin-opts '{k}' path escapes the home / SAFE_PATHS directory"
-                                )
-                            })?;
-                        let resolved_str = resolved.to_str().ok_or_else(|| {
-                            format!("ss: plugin-opts '{k}' resolved path is not valid UTF-8")
-                        })?;
-                        parts.push(format!("{k}={}", escape_sip003_value(resolved_str)));
-                    }
-                    Some(val) => parts.push(format!("{k}={}", escape_sip003_value(&val))),
-                    None => parts.push(k),
-                }
-            }
-            Ok(if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(";"))
-            })
-        }
-        serde_json::Value::Object(map) => {
-            let mut confined = map.clone();
-            for (k, v) in &mut confined {
-                if is_plugin_cert_key(k) {
-                    if let Some(s) = v.as_str().map(str::trim) {
-                        if !s.is_empty() && !is_inline_pem_value(s) {
-                            let resolved =
-                                crate::resolve_home_contained(std::path::Path::new(s)).map_err(
-                                    |_| {
-                                        format!(
-                                            "ss: plugin-opts '{k}' path escapes the home / SAFE_PATHS directory"
-                                        )
-                                    },
-                                )?;
-                            let resolved_str = resolved.to_str().ok_or_else(|| {
-                                format!("ss: plugin-opts '{k}' resolved path is not valid UTF-8")
-                            })?;
-                            *v = serde_json::Value::String(resolved_str.to_string());
-                        }
-                    }
-                }
-            }
-            Ok(serialize_plugin_opts(&serde_json::Value::Object(confined)))
-        }
-        _ => Err("ss: `plugin-opts` must be a mapping or string".to_string()),
-    }
+    serialize_plugin_opts_inner(opts, true)
+}
+
+#[cfg(all(test, feature = "ss"))]
+fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
+    serialize_plugin_opts_inner(opts, false).ok().flatten()
 }
 
 #[cfg(feature = "ss")]
-fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
-    fn push_scalar(parts: &mut Vec<String>, key: &str, v: &serde_json::Value) {
-        let val = match v {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            serde_json::Value::Number(n) => n.to_string(),
-            // Comma-joined for shadow-tls alpn; drop items containing ',' to avoid list smuggling.
+#[inline(never)]
+fn serialize_plugin_opts_inner(
+    opts: &serde_json::Value,
+    confine: bool,
+) -> std::result::Result<Option<String>, String> {
+    fn scalar_to_string(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn push_scalar(
+        parts: &mut Vec<String>,
+        key: &str,
+        v: &serde_json::Value,
+        confine: bool,
+    ) -> std::result::Result<(), String> {
+        let mut val = match v {
             serde_json::Value::Array(seq) => seq
                 .iter()
                 .filter_map(|i| {
-                    let s = match i {
-                        serde_json::Value::String(s) => s.clone(),
-                        serde_json::Value::Bool(b) => b.to_string(),
-                        serde_json::Value::Number(n) => n.to_string(),
-                        _ => {
-                            tracing::warn!(
-                                "plugin-opts: dropping non-scalar sequence element under '{key}'"
-                            );
-                            return None;
-                        }
+                    let Some(s) = scalar_to_string(i) else {
+                        tracing::warn!(
+                            "plugin-opts: dropping non-scalar sequence element under '{key}'"
+                        );
+                        return None;
                     };
                     if s.contains(',') {
                         tracing::warn!(
@@ -3769,21 +3734,53 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            _ => {
-                tracing::warn!("plugin-opts: dropping non-scalar value for '{key}'");
-                return;
-            }
+            other => match scalar_to_string(other) {
+                Some(s) => s,
+                None => {
+                    tracing::warn!("plugin-opts: dropping non-scalar value for '{key}'");
+                    return Ok(());
+                }
+            },
         };
+        if confine && is_plugin_cert_key(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !is_inline_pem_value(trimmed) {
+                val = confine_plugin_cert_path(key, trimmed)?;
+            }
+        }
         if key.contains([';', '=']) {
             tracing::warn!(
                 "plugin-opts: dropping '{key}' — ';' and '=' cannot appear in serialized opt names"
             );
-            return;
+            return Ok(());
         }
         parts.push(format!("{key}={}", escape_sip003_value(&val)));
+        Ok(())
     }
     match opts {
-        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(raw) => {
+            if !confine || !plugin_opts_has_cert_path(opts) {
+                return Ok(Some(raw.clone()));
+            }
+            // Canonicalize and confine cert/key paths to home/SAFE_PATHS to prevent path traversal.
+            let mut parts = Vec::new();
+            for (k, v) in parse_sip003_string_opts(raw) {
+                match v {
+                    Some(val)
+                        if is_plugin_cert_key(&k)
+                            && !val.is_empty()
+                            && !is_inline_pem_value(&val) =>
+                    {
+                        let resolved = confine_plugin_cert_path(&k, &val)?;
+                        parts.push(format!("{k}={}", escape_sip003_value(&resolved)));
+                    }
+                    Some(val) => parts.push(format!("{k}={}", escape_sip003_value(&val))),
+                    None => parts.push(k),
+                }
+            }
+            Ok((!parts.is_empty()).then(|| parts.join(";")))
+        }
         serde_json::Value::Object(map) => {
             let mut parts: Vec<String> = Vec::new();
             for (k, v) in map {
@@ -3792,16 +3789,11 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                     serde_json::Value::Object(inner) if key.eq_ignore_ascii_case("headers") => {
                         for (hk, hv) in inner {
                             let hk = hk.as_str();
-                            let hv = match hv {
-                                serde_json::Value::String(s) => s.clone(),
-                                serde_json::Value::Bool(b) => b.to_string(),
-                                serde_json::Value::Number(n) => n.to_string(),
-                                _ => {
-                                    tracing::warn!(
-                                        "plugin-opts: dropping non-scalar value for header '{hk}'"
-                                    );
-                                    continue;
-                                }
+                            let Some(hv) = scalar_to_string(hv) else {
+                                tracing::warn!(
+                                    "plugin-opts: dropping non-scalar value for header '{hk}'"
+                                );
+                                continue;
                             };
                             if hk.contains([';', '=', ':']) {
                                 tracing::warn!(
@@ -3814,20 +3806,16 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                     }
                     serde_json::Value::Object(inner) => {
                         for (sk, sv) in inner {
-                            let sk = sk.as_str();
-                            push_scalar(&mut parts, &format!("{key}.{sk}"), sv);
+                            push_scalar(&mut parts, &format!("{key}.{sk}"), sv, false)?;
                         }
                     }
-                    other => push_scalar(&mut parts, key, other),
+                    other => push_scalar(&mut parts, key, other, confine)?,
                 }
             }
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(";"))
-            }
+            Ok((!parts.is_empty()).then(|| parts.join(";")))
         }
-        _ => None,
+        _ if confine => Err("ss: `plugin-opts` must be a mapping or string".to_string()),
+        _ => Ok(None),
     }
 }
 

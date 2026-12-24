@@ -1142,14 +1142,7 @@ impl ProxyProvider {
                 continue;
             }
             if is_remote_http && proxy_parser::node_has_plugin_cert_path(raw_map) {
-                let label = if raw_name.is_empty() { "?" } else { raw_name };
-                warn!(
-                    provider = %self.name,
-                    "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
-                    self.name,
-                    idx,
-                    label
-                );
+                warn_dropped_plugin_cert_path(&self.name, idx, raw_name);
                 continue;
             }
 
@@ -1190,14 +1183,7 @@ impl ProxyProvider {
                 && overridden.is_some()
                 && proxy_parser::node_has_plugin_cert_path(node_map)
             {
-                let label = if node_name.is_empty() { "?" } else { node_name };
-                warn!(
-                    provider = %self.name,
-                    "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
-                    self.name,
-                    idx,
-                    label
-                );
+                warn_dropped_plugin_cert_path(&self.name, idx, node_name);
                 continue;
             }
 
@@ -1661,6 +1647,18 @@ pub(crate) fn record_failure(name: &str, error: &str) {
     .field("error", error)
     .coalesce()
     .record();
+}
+
+#[inline(never)]
+fn warn_dropped_plugin_cert_path(provider: &str, idx: usize, name: &str) {
+    let label = if name.is_empty() { "?" } else { name };
+    warn!(
+        provider = %provider,
+        "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
+        provider,
+        idx,
+        label
+    );
 }
 
 /// How `ingest` handles DNS-sourced ECH configs; `Defer` skips DNS I/O on the mutation lane and sets `ech_pending`.

@@ -13,7 +13,7 @@ use tracing::warn;
 /// Parses `;`-separated `key=value` SIP003 opts (bare keys -> `"true"`; unescapes `\;`/`\=`/`\\`, preserving other backslashes; keys lowercased for upstream parity).
 pub(crate) fn sip003_opts(s: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     let mut token = String::new();
     let mut split_eq: Option<usize> = None;
 
@@ -35,12 +35,13 @@ pub(crate) fn sip003_opts(s: &str) -> Vec<(String, String)> {
 
     while let Some(c) = chars.next() {
         match c {
-            '\\' => match chars.peek().copied() {
-                Some(esc @ (';' | '=' | '\\')) => {
-                    chars.next();
-                    token.push(esc);
+            '\\' => match chars.next() {
+                Some(esc @ (';' | '=' | '\\')) => token.push(esc),
+                Some(other) => {
+                    token.push('\\');
+                    token.push(other);
                 }
-                _ => token.push('\\'),
+                None => token.push('\\'),
             },
             ';' => push_token(&mut out, &mut token, &mut split_eq),
             '=' if split_eq.is_none() => {
