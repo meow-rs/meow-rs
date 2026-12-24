@@ -3,6 +3,7 @@
 #[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
 mod aead;
 #[cfg(any(
+    feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",

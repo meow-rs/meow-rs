@@ -3,21 +3,100 @@
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",
-    feature = "kcptun"
+    feature = "kcptun",
+    feature = "ech-tls-tunnel"
 ))]
 use meow_common::error::{MeowError, Result};
 #[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]
 use tracing::warn;
 
-/// Parses `;`-separated `key=value` SIP003 opts (bare keys -> `"true"`; keys lowercased for upstream parity).
-pub(crate) fn sip003_opts(s: &str) -> impl Iterator<Item = (String, String)> + '_ {
-    s.split(';')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|token| match token.split_once('=') {
-            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_string()),
-            None => (token.to_ascii_lowercase(), "true".to_string()),
-        })
+/// Parses `;`-separated `key=value` SIP003 opts (bare keys -> `"true"`; unescapes `\;`/`\=`/`\\`, preserving other backslashes; keys lowercased for upstream parity).
+pub(crate) fn sip003_opts(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars();
+    let mut token = String::new();
+    let mut split_eq: Option<usize> = None;
+
+    let push_token = |out: &mut Vec<(String, String)>, tok: &mut String, eq: &mut Option<usize>| {
+        if let Some(pos) = eq.take() {
+            let k = tok[..pos].trim().to_ascii_lowercase();
+            let v = tok[pos + 1..].trim().to_string();
+            if !k.is_empty() {
+                out.push((k, v));
+            }
+        } else {
+            let k = tok.trim().to_ascii_lowercase();
+            if !k.is_empty() {
+                out.push((k, "true".to_string()));
+            }
+        }
+        tok.clear();
+    };
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(esc @ (';' | '=' | '\\')) => token.push(esc),
+                Some(other) => {
+                    token.push('\\');
+                    token.push(other);
+                }
+                None => token.push('\\'),
+            },
+            ';' => push_token(&mut out, &mut token, &mut split_eq),
+            '=' if split_eq.is_none() => {
+                split_eq = Some(token.len());
+                token.push('=');
+            }
+            other => token.push(other),
+        }
+    }
+    push_token(&mut out, &mut token, &mut split_eq);
+    out
+}
+
+/// Rejects control/space chars without echoing the raw path (may carry an auth token).
+#[cfg(any(feature = "ss-v2ray-plugin", feature = "gost-plugin"))]
+pub(crate) fn normalize_ws_path(plugin: &str, value: &str) -> Result<String> {
+    if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err(MeowError::Config(format!(
+            "{plugin}: 'path' contains an invalid character"
+        )));
+    }
+    if value.is_empty() {
+        Ok("/".to_string())
+    } else if value.starts_with('/') {
+        Ok(value.to_string())
+    } else {
+        Ok(format!("/{value}"))
+    }
+}
+
+/// Brackets bare IPv6 literals and rejects URI-smuggling bytes (`/`, `?`, `#`, `@`, `\`, control/space).
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "ech-tls-tunnel"
+))]
+pub(crate) fn format_ws_authority(plugin: &str, host: &str) -> Result<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(MeowError::Config(format!(
+            "{plugin}: host/authority must not be empty"
+        )));
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(format!("[{trimmed}]"));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return Err(MeowError::Config(format!(
+            "{plugin}: host/authority contains an invalid character"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Lenient bool for legacy plugins; use `parse_bool_strict` for security-sensitive flags.
@@ -51,10 +130,19 @@ pub(crate) fn parse_bool_strict(s: &str, plugin: &str, key: &str) -> Result<bool
     }
 }
 
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls", feature = "restls"))]
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls",
+    feature = "restls"
+))]
 pub(crate) use crate::certificate_pin::parse_cert_pin;
 
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls"))]
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls"
+))]
 mod pem {
     use meow_common::error::{MeowError, Result};
 
@@ -164,7 +252,11 @@ mod pem {
     }
 }
 
-#[cfg(any(feature = "gost-plugin", feature = "shadow-tls"))]
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls"
+))]
 pub(crate) use pem::*;
 
 #[cfg(test)]
@@ -173,7 +265,7 @@ mod tests {
 
     #[test]
     fn sip003_opts_tokenizes_and_lowercases_keys() {
-        let got: Vec<_> = sip003_opts(" Host=example.com ;TLS; path = /x ;").collect();
+        let got = sip003_opts(" Host=example.com ;TLS; path = /x ;");
         assert_eq!(
             got,
             [
@@ -183,10 +275,20 @@ mod tests {
             ]
         );
         assert_eq!(
-            sip003_opts("k=a=b=c").collect::<Vec<_>>(),
+            sip003_opts("k=a=b=c"),
             [("k".to_string(), "a=b=c".to_string())]
         );
-        assert_eq!(sip003_opts("  ;; ").next(), None);
+        // SIP003 backslash escaping preserves `;`, `=`, `\` inside values while
+        // keeping ordinary backslash sequences (e.g. Windows paths) intact.
+        assert_eq!(
+            sip003_opts(r"password=a\;b\\c\=d;path=C:\certs\ca.pem;tls"),
+            [
+                ("password".to_string(), r"a;b\c=d".to_string()),
+                ("path".to_string(), r"C:\certs\ca.pem".to_string()),
+                ("tls".to_string(), "true".to_string()),
+            ]
+        );
+        assert!(sip003_opts("  ;; ").is_empty());
     }
 
     #[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]

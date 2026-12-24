@@ -1,7 +1,4 @@
-//! YAML configuration parsing for the meow-rs proxy kernel.
-//!
-//! Turns a Clash Meta-style `config.yaml` into typed structs consumed by
-//! the tunnel, listeners, DNS, and API.
+//! Configuration parsing, validation, subscriptions, and proxy/rule providers.
 
 pub mod auth;
 pub mod dns_parser;
@@ -9,8 +6,7 @@ mod dns_proxy;
 mod dns_response_rules;
 pub mod dropped_providers;
 pub mod ech_dns;
-// Force-disabled on iOS/Android: mobile apps embed their own UI and must not
-// ship the unzip/download path regardless of the feature flag (issue #223).
+// Force-disabled on mobile: apps embed their own UI and must not ship the unzip/download path.
 #[cfg(all(
     feature = "external-ui-download",
     not(any(target_os = "ios", target_os = "android"))
@@ -36,12 +32,7 @@ pub mod subscription_userinfo;
 #[cfg(test)]
 mod test_support;
 
-/// Serializes tests that write `meow_common::set_global_ua` — a
-/// process-global the internal-HTTP/health emitters read per request, so
-/// a parallel test's setter would race a wire check. Callers must restore
-/// the cleared state before returning. `#[doc(hidden)]`: reached from the
-/// `global_ua_internal_http_test` integration binary, which `#[cfg(test)]`
-/// helpers cannot serve — not public API.
+/// Serializes tests mutating `set_global_ua`; `#[doc(hidden)]` for integration tests only.
 #[doc(hidden)]
 pub fn global_ua_serial() -> &'static tokio::sync::Mutex<()> {
     static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -104,46 +95,20 @@ pub struct Config {
     pub dns: DnsConfig,
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub proxy_providers: HashMap<String, Arc<ProxyProvider>>,
-    /// Registry that provider-sourced nodes' `dialer-proxy` targets resolve
-    /// against (issue #489). Unlike the per-build registry inside
-    /// `rebuild_from_raw_impl`, this handle outlives a single build: the
-    /// tunnel republishes the live route map into it on every routing
-    /// update, so provider nodes — which persist across rebuilds — always
-    /// resolve the *current* name map.
+    /// Shared across rebuilds so long-lived provider nodes always resolve the current route map.
     pub provider_dialer_registry: meow_proxy::dialer::ProxyRegistry,
-    /// Live-resolver indirection every `type: dns` leaf this build
-    /// produced binds (issue #974): static `proxies:` entries parse
-    /// against it directly, and `ProxyProvider`s carry it so nodes their
-    /// payloads declare — parsed before DNS exists, refreshed long after
-    /// — resolve the same slot. Install it on the tunnel
-    /// (`Tunnel::set_dns_outbound_cell`) so `install_resolver_everywhere`
-    /// republishes the tunnel's `ResolverSlot` into it; until then it
-    /// stays empty and bound leaves SERVFAIL rather than guess an
-    /// upstream.
+    /// Shared indirection bound by `type: dns` leaves; empty until `install_resolver_everywhere` populates it (SERVFAIL until then).
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
     pub direct_policy: meow_common::DirectPolicyCell,
     pub rules: Vec<Box<dyn Rule>>,
-    /// The `sub-rules:` blocks `listeners[].rule` selects by name —
-    /// published into the route table in the same snapshot as `rules` so
-    /// a listener's named scan never observes a block and a route that
-    /// disagree.
+    /// Published into the route table in the same snapshot as `rules` so `listeners[].rule` never sees mismatched state.
     pub sub_rules: sub_rules_parser::SubRuleBlocks,
     pub rule_providers: HashMap<String, Arc<rule_provider::RuleProvider>>,
-    /// Providers the load left out leniently. The embedder records them once
-    /// it runs this config ([`DroppedProviders::record`]).
     pub dropped_providers: DroppedProviders,
-    /// The `dialer-proxy` registry generation `proxies` was published into.
-    /// Hand it to `Tunnel::update_routing` so the route table retains it —
-    /// chained adapters resolve through it weakly (issue #533).
+    /// Must outlive this build in `Tunnel` because chained adapters hold it weakly.
     pub dialer_registry: meow_proxy::dialer::ProxyRegistry,
-    /// The config-scoped `profile.store-selected` persistence owner —
-    /// install it on the `Tunnel` (`set_selection_backing`) so every
-    /// runtime rebuild lane shares this build's store and epoch
-    /// (issue #974).
+    /// Config-scoped `profile.store-selected` owner shared across all runtime rebuild lanes.
     pub selection: std::sync::Arc<meow_proxy::SelectionBacking>,
-    /// The resolved `ntp:` service configuration — the supervisor
-    /// reconciles workers against it; `PUT` diffs a new resolution on
-    /// this (issue #974).
     pub ntp: NtpConfig,
     pub listeners: ListenerConfig,
     pub tun: TunConfig,
@@ -152,11 +117,7 @@ pub struct Config {
     pub auth: Arc<AuthConfig>,
     pub raw: raw::RawConfig,
     pub geodata: GeoDataConfig,
-    /// Which geodata databases this config's rules/DNS reference — computed
-    /// once at build time from the same scan that gates `ensure_geodata`.
-    /// The auto-update loop refreshes only these; it is a startup snapshot
-    /// and does not track later `PUT /configs` changes (same freeze as the
-    /// rebuild path's own geo-download semantics).
+    /// Startup snapshot of referenced geodata DBs; frozen across later `PUT /configs` changes.
     pub geo_needs: GeoDataNeeds,
 }
 
@@ -168,47 +129,21 @@ pub struct GeneralConfig {
     pub allow_inbound_loopback: bool,
     pub disallow_inbound_private: bool,
     pub bind_address: String,
-    /// `connection-notes` — see `Tunnel::set_connection_notes`.
     pub connection_notes: bool,
-    /// `logbook.enable` — see `meow_common::logbook::apply`.
     pub logbook: bool,
-    /// `tcp-idle-timeout` — whole-connection relay idle bound handed to
-    /// `Tunnel::set_tcp_idle_timeout`: an established relay silent in both
-    /// directions for this long is torn down. `None` disables the bound
-    /// (`tcp-idle-timeout: 0`).
+    /// Whole-connection idle bound; `None` (`tcp-idle-timeout: 0`) disables it.
     pub tcp_idle_timeout: Option<std::time::Duration>,
-    /// `tcp-concurrent` — the resolved live dial policy; the process-wide
-    /// value dialers consult lives in `meow_common::dial` (installed at
-    /// the startup/PATCH/PUT commit points). Deliberate divergence from
-    /// upstream: mihomo defaults `false`, meow-rs keeps its historical
-    /// race unless the operator opts out.
+    /// Defaults to `true` (deliberate divergence from mihomo's `false` to preserve candidate racing).
     pub tcp_concurrent: bool,
-    /// `find-process-mode` — the resolved live lookup policy installed on
-    /// the tunnel's `meow_common::ProcessLookupPolicy` at startup/PATCH/
-    /// PUT-commit (issue #974). Defaults to `strict`.
     pub find_process_mode: meow_common::ProcessLookupMode,
 }
 
-/// Single source of truth for the effective `ipv6` setting of a config
-/// whose `ipv6:` key is unset. The literal was previously scattered
-/// across six `unwrap_or(...)` call sites (review), which is how the
-/// parser and `GET /configs` ended up disagreeing in the first place.
-///
-/// Defaults to **`false`**, matching Go mihomo / Clash: an operator must
-/// opt in to IPv6 resolution explicitly. (The temporary flip to `true`
-/// was reverted to stay consistent with the upstream ecosystem; see the
-/// CHANGELOG.) When `false`, AAAA lookups are skipped and the resolver
-/// answers IPv4-only — set `ipv6: true` for dual-stack resolution.
+/// Single source of truth for `ipv6` default (`false`, matching mihomo) across parser and API.
 pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
     raw_ipv6.unwrap_or(false)
 }
 
-/// The effective `tcp-concurrent` of a config whose key is unset — one
-/// helper so startup install, `GeneralConfig`, `GET /configs` and PUT
-/// commit can never disagree. Defaults to **`true`**: omission preserves
-/// meow-rs's existing candidate race (a deliberate divergence — upstream
-/// mihomo defaults `false`); only an explicit `false` requests strictly
-/// sequential dialing.
+/// Single source of truth for `tcp-concurrent` default (`true`, diverging from mihomo's `false`).
 pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
 }
@@ -235,8 +170,7 @@ pub struct RuleAdmissionOverride {
     pub strict_key_present: bool,
 }
 
-/// Grant subscription leniency only when tracked claims cover every copy of
-/// a rule string, so ambiguous operator duplicates stay fail-closed.
+/// Grants subscription leniency only if tracked claims cover every copy of a rule string (fail-closed on duplicates).
 fn subscription_lenient_rule_indices(
     raw: &raw::RawConfig,
     strict_key_present: bool,
@@ -268,40 +202,22 @@ fn subscription_lenient_rule_indices(
     indexes
 }
 
-/// Static mirror of the real loader's download-proxy resolution for one
-/// http rule-provider (issue #1062 review): the build's
-/// `effective_download_proxy` drops the provider leniently when the
-/// resolution errors, and a dropped provider turns every referencing
-/// `RULE-SET` into an unknown-provider admission failure at boot. The
-/// forced-admission stand-in must replicate that verdict or it would
-/// register a provider the boot rejects and wave the candidate through.
-/// Fail-closed by construction: any uncertainty (a leaf dry-run that
-/// cannot decide, a build-fatal dialer-edge graph) reads as unresolvable,
-/// so the candidate is rejected rather than committed on a guess.
-/// Resolution here is name *presence* — even an unavailable placeholder
-/// occupies the built map's slot exactly like a live adapter, which is
-/// all the lookup needs; whether the dial itself would succeed is the
-/// runtime's concern, not admission's.
+/// Mirrors `effective_download_proxy` fail-closed for forced admission: any uncertainty or fatal dialer graph counts as unresolvable.
 fn download_proxy_declared_resolvable(
     cfg: &raw::RawRuleProvider,
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> bool {
     match cfg.proxy.as_deref() {
-        // No override — the global default never errors resolution (it
-        // resolves to direct when nothing is configured).
         None | Some("") => true,
-        // Whitespace-only is a hard resolution error in the real loader,
-        // so the provider never registers.
+        // Whitespace-only errors resolution in the real loader, so the provider never registers.
         Some(s) if s.trim().is_empty() => false,
         Some(s) => {
             let name = s.trim();
             if name.eq_ignore_ascii_case("DIRECT") {
                 return true;
             }
-            // Built-ins and GLOBAL occupy the built map unconditionally
-            // (a failed user GLOBAL is backstopped by the auto-created
-            // selector), so they always resolve.
+            // Built-ins and GLOBAL always occupy the built map (failed GLOBAL is backstopped by auto-GLOBAL).
             if BUILTIN_ADAPTER_NAMES.contains(&name) || name == "GLOBAL" {
                 return true;
             }
@@ -422,12 +338,7 @@ pub fn validate_rule_admission_candidate(
     Ok(())
 }
 
-/// Acquire the file-provider payload snapshot one standalone DNS provider
-/// load validates and installs. A caller-shared rebuild snapshot always wins;
-/// otherwise local files are read here exactly once, with read failures
-/// recorded in the same snapshot, so a mutable file cannot validate as one
-/// document at shape-check time and install different bytes moments later
-/// (issue #1062 review).
+/// Reads local files once into a snapshot so shape-check and matcher-load judge identical bytes.
 fn dns_lane_payload_snapshot(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
@@ -453,27 +364,8 @@ fn dns_lane_payload_snapshot(
     ))
 }
 
-/// Shape-validate the local (`inline`/`file`) rule-provider payloads the
-/// standalone DNS lane is about to load matchers from (issue #1062
-/// review). The lane's real parser context can lack the geo databases the
-/// main admission build resolved against — its scan is payload-aware only
-/// when payloads are prefetched, and the databases may be absent in a
-/// rebuild environment — so matcher construction there must stay lenient.
-/// Shape defects are different in kind: a bare `MATCH`, a bad arity, an
-/// unknown rule type fail to parse even against EMPTY geo stand-ins, so
-/// validating against the stand-ins strict-rejects exactly the non-geo
-/// malformed entries the main build's admission rejects, while
-/// GEOIP/GEOSITE entries parse clean and stay the admission authority's
-/// concern. Acquisition failures (a missing or unreadable file) are not
-/// shape and never fire here — the lenient load below warn-drops them the
-/// same way the main boot does.
-///
-/// `prefetched` must be the same snapshot the lane's matcher load consumes:
-/// the loader prefers prefetched bytes over the on-disk file, so validating
-/// a fresh disk read would judge bytes the lane never installs — a
-/// prefetched-malformed payload behind an on-disk-valid file would slip
-/// past strict admission and lenient-load into the matchers (issue #1062
-/// review).
+/// Strict-checks local provider payload shapes against empty geo stand-ins (using `prefetched`, not disk)
+/// so malformed non-geo entries fail without false-firing on GEOIP/GEOSITE.
 fn validate_dns_lane_local_payload_shapes(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
@@ -517,55 +409,25 @@ fn validate_dns_lane_local_payload_shapes(
 
 pub struct DnsConfig {
     pub resolver: Arc<Resolver>,
-    /// Shared slot wrapping `resolver` — the tunnel shares it and every
-    /// `rebuild_from_raw_*` receives it, so the built-in DIRECT adapter
-    /// tracks `set_resolver` swaps (issue #514).
+    /// Shared slot wrapped around `resolver` so built-in DIRECT tracks `set_resolver` swaps.
     pub resolver_slot: meow_dns::ResolverSlot,
     pub listen_addr: Option<SocketAddr>,
-    /// `dns.enable` from the config. False means `resolver` is the
-    /// system-backed fallback (`Resolver::new_system`) rather than a
-    /// user-configured DNS pipeline — desktop targets leave the
-    /// process-wide `meow_common::HostResolver` hook unset.
+    /// When false, `resolver` is a system fallback and desktop targets leave `HostResolver` unset.
     pub enabled: bool,
-    /// Dedicated resolver built from `dns.proxy-server-nameserver` (mihomo
-    /// `ProxyServerHostResolver`). `None` when the option is unset or DNS is
-    /// disabled — proxy server hostnames then resolve via `resolver`.
     pub proxy_resolver: Option<Arc<Resolver>>,
-    /// `dns.respect-rules` indirection. `Some` when the option is on: every
-    /// rule-routed nameserver dials through the proxy published here, and the
-    /// owning application must install its tunnel-backed dialer (startup and
-    /// each DNS install) or those dials fail.
+    /// Present when `dns.respect-rules` is on; caller must install its tunnel-backed dialer or dials fail.
     pub respect_rules_cell: Option<meow_dns::RespectRulesCell>,
-    /// `dns.respect-rules` bootstrap resolver built from
-    /// `dns.default-nameserver` — the resolver the rule-routed dialer uses
-    /// for a hostname upstream's dial-time resolution (mihomo hands every
-    /// list's clients the one `defaultResolver`). `None` when the flag is
-    /// off or no default-nameserver is configured — in the empty case load
-    /// validation already failed any config carrying a rule-routed hostname
-    /// upstream, so the missing resolver is unreachable.
+    /// Bootstrap resolver (`dns.default-nameserver`) for `respect-rules` hostname upstreams.
     pub respect_rules_bootstrap: Option<Arc<Resolver>>,
 }
 
-/// Listener specification — the `type:` field of a `listeners:` entry together
-/// with the per-type parameters that used to live as loose fields on
-/// `NamedListener` (e.g. `tproxy_sni`). Carrying the data inside the variant
-/// makes "a `TProxy` listener always has a `sni` flag" a compile-time invariant
-/// instead of a runtime `Option::expect`, and keeps `NamedListener` from
-/// accumulating one `Option<ProtoConfig>` per future listener type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListenerSpec {
     Mixed,
     Http,
     Socks5,
-    /// Transparent-proxy listener; `sni` is the per-listener override of the
-    /// global `tproxy-sni` sniffer default (resolved at config-build time).
-    /// `firewall` (default `true`) selects whether meow installs and owns the
-    /// platform firewall rules; `false` delegates rule management to an
-    /// external system (issue #563).
-    /// `udp` (default `false`) adds a Linux UDP TPROXY datagram path on the
-    /// same port (issue #564); `udp_timeout` is the per-flow idle timeout in
-    /// seconds (default 60).
+    /// `firewall: false` delegates rules externally; `udp: true` adds Linux UDP TPROXY.
     TProxy {
         sni: bool,
         #[serde(default = "default_tproxy_firewall")]
@@ -574,95 +436,41 @@ pub enum ListenerSpec {
         udp: bool,
         #[serde(default = "default_udp_timeout_secs")]
         udp_timeout: u64,
-        /// TCP by real TPROXY (local address = original destination)
-        /// instead of REDIRECT; requires `firewall: false`. Set by a
-        /// `listeners:` `type: tproxy` entry's `transparent:` key — never
-        /// by the `tproxy-port`/`redir-port` shorthands (both are
-        /// REDIRECT-shaped: managed vs. deployer-owned rules).
+        /// Real TPROXY instead of REDIRECT (requires `firewall: false`); never set by port shorthands.
         #[serde(default)]
         transparent: bool,
     },
-    /// Shadowsocks encrypted-server inbound. The listener terminates SS
-    /// encryption (TCP stream cipher / AEAD, UDP relay), reads the SOCKS
-    /// target address, and hands the decrypted flow to the tunnel. Mirrors
-    /// upstream mihomo's `type: shadowsocks` listener.
     Shadowsocks(SsListenerConfig),
-    /// WireGuard server-side inbound (`type: wireguard`): meow is the WG
-    /// responder on one UDP port serving a static peer table; inner
-    /// TCP/UDP flows are routed by the tunnel — semantically a TUN inbound
-    /// carried over WireGuard. The variant always parses (no config-side
-    /// feature gate); servability is gated at runtime by the
-    /// `listener-wireguard` build feature — the same pattern as
-    /// `type: shadowsocks` vs. `listener-shadowsocks`.
+    /// Always parses; servability is gated at runtime by the `listener-wireguard` feature.
     WireGuard(WgListenerConfig),
-    /// Named TUN device inbound (`type: tun`): the entry's flat options
-    /// resolve to the same [`TunConfig`] the top-level `tun:` section
-    /// produces (its own defaults profile — the entry's presence is the
-    /// enabled state, MTU 9000, UDP timeout 300 s, auto-route off). It
-    /// owns no socket port (`NamedListener.port`/`listen` are inert).
-    /// Servability is gated by the `listener-tun` build feature and at
-    /// most one effective TUN may exist: one named entry, or the
-    /// top-level section — never both (spec §3).
+    /// Named `type: tun` owns no socket port; at most one effective TUN (named or top-level) may exist.
     Tun(TunConfig),
-    /// AnyTLS server inbound (`type: anytls`, mihomo-compatible): a
-    /// BoringSSL TLS termination (or an explicitly opted-in plaintext
-    /// mode) carrying authenticated AnyTLS v1/v2 sessions; every SYN'd
-    /// logical stream is routed through the tunnel as a normal inbound
-    /// flow, UoT v2 as UDP. Always parses; servability is gated by the
-    /// `listener-anytls` build feature.
+    /// Always parses; servability is gated at runtime by `listener-anytls`.
     Anytls(AnytlsListenerConfig),
-    /// VLESS server inbound (`type: vless`, mihomo-compatible) with the
-    /// XTLS `xtls-rprx-vision` flow: an outer TLS 1.3 termination —
-    /// either a standard certificate pair or a REALITY server — carrying
-    /// UUID-authenticated VLESS TCP flows, plus XUDP over Mux.Cool when
-    /// `udp` is on. Always parses; servability is gated by the
-    /// `listener-vless` build feature — the same pattern as
-    /// `type: anytls` vs. `listener-anytls`.
+    /// Always parses; servability is gated at runtime by `listener-vless`.
     Vless(VlessListenerConfig),
 }
 
-/// Per-listener config for the `anytls` inbound (`ListenerSpec::Anytls`).
-///
-/// Built by `build_anytls_listener_spec`, the single semantic entry
-/// point shared by startup, `-t` and `PUT /configs` — no file I/O
-/// happens here; `certificate`/`private_key` stay as-written (PEM
-/// literal or path) for the app's bind-time resolution.
+/// No file I/O at build; `certificate`/`private_key` stay raw for bind-time resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AnytlsListenerConfig {
-    /// SHA-256-keyed user table in declaration order. EMPTY is a legal
-    /// shape — "authenticate nothing", the upstream reject-all state
-    /// (warned once at build); the listener still serves TLS.
+    /// Empty is valid (reject-all authentication while still serving TLS).
     pub users: Vec<AnytlsUser>,
-    /// `certificate` — PEM literal or path, `None` only in the
-    /// `allow-insecure` plaintext mode.
     pub certificate: Option<String>,
-    /// `private-key` — same dual form; `private_key` name because the
-    /// raw field is shared with `type: wireguard`.
     pub private_key: Option<String>,
-    /// Explicit plaintext opt-in (`allow-insecure: true`); `false` means
-    /// the certificate pair above is mandatory.
     pub allow_insecure: bool,
-    /// Raw `padding-scheme` bytes as written — already validated by the
-    /// shared `meow_common::anytls_padding` contract, whose MD5 the
-    /// protocol layer computes itself.
     pub padding_scheme: Option<String>,
-    /// Every normalized bind target in declaration order — `listen` may
-    /// carry a comma-separated list; the listener binds them atomically.
-    /// Always non-empty after a successful build.
+    /// Normalized bind targets in declaration order; always non-empty after build.
     pub addresses: Vec<ListenerBind>,
 }
 
-/// One normalized `(ip, port)` bind target inside a multi-address
-/// `type: anytls` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerBind {
     pub listen: String,
     pub port: u16,
 }
 
-/// One `users:` entry: the username verbatim plus its wire credential —
-/// `SHA256(password)`, the key the auth preface looks up (upstream
-/// `userMap` semantics).
+/// Wire credential is `SHA256(password)`, matching the auth preface lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnytlsUser {
     pub name: String,
@@ -670,9 +478,7 @@ pub struct AnytlsUser {
     pub password_sha256: [u8; 32],
 }
 
-/// `[u8; 32]` serde as a lowercase hex string — keeps `PUT /configs`
-/// round-trips and API diagnostics readable without ever carrying the
-/// plaintext password.
+/// Hex serde for `[u8; 32]` digests to avoid storing plaintext passwords.
 mod digest_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -693,8 +499,7 @@ mod digest_serde {
             ));
         }
         let mut out = [0u8; 32];
-        // Slice BYTES, not `&str` — a 64-byte non-ASCII string would
-        // panic splitting a multi-byte char boundary.
+        // Slice bytes, not `&str`, so non-ASCII 64-byte input cannot panic on a char boundary.
         let (pairs, _rest) = s.as_bytes().as_chunks::<2>();
         for (b, pair) in out.iter_mut().zip(pairs) {
             let hi = (pair[0] as char).to_digit(16);
@@ -708,36 +513,18 @@ mod digest_serde {
     }
 }
 
-/// Per-listener config for the `vless` inbound (`ListenerSpec::Vless`).
-///
-/// Built by `build_vless_listener_spec`, the single semantic entry point
-/// shared by startup, `-t` and `PUT /configs` — no file I/O happens here;
-/// certificate material stays as-written (PEM literal or path) for the
-/// app's bind-time resolution, REALITY key material stays decoded but is
-/// never logged (hand-rolled redacting [`Debug`]).
-/// Redaction lives in the nested types (`VlessUser`, `VlessSecurity`), so
-/// the derive is safe here.
+/// No file I/O at build; secrets are redacted in nested types' `Debug` impls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VlessListenerConfig {
-    /// User table in declaration order — always non-empty after a
-    /// successful build. Usernames unique, UUIDs unique post-normalization,
-    /// every flow the literal `xtls-rprx-vision` (invariant, not stored).
+    /// Non-empty, unique usernames and normalized UUIDs; flow is always `xtls-rprx-vision`.
     pub users: Vec<VlessUser>,
-    /// The outer-transport security mode: exactly one of standard TLS
-    /// (certificate pair) or REALITY. There is no plaintext mode.
     pub security: VlessSecurity,
-    /// `udp` — default `true`; `false` rejects Mux/XUDP (`command=0x03`)
-    /// at the VLESS header layer.
     pub udp: bool,
-    /// Every normalized bind target in declaration order — `listen` may
-    /// carry a comma-separated list; the listener binds them atomically.
-    /// Always non-empty after a successful build.
+    /// Normalized bind targets in declaration order; always non-empty after build.
     pub addresses: Vec<ListenerBind>,
 }
 
-/// One `users:` entry of a `type: vless` listener: the username (never on
-/// the wire — it feeds `Metadata.in_user` for `IN-USER` rules) plus the
-/// 16-byte wire credential pre-decoded at build time.
+/// `username` feeds `Metadata.in_user` for `IN-USER` rules (never sent on the wire).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VlessUser {
     pub username: String,
@@ -747,8 +534,7 @@ pub struct VlessUser {
 
 impl std::fmt::Debug for VlessUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Usernames identify principals and UUIDs are bearer credentials;
-        // the v2 diagnostic redaction list covers both.
+        // Both fields are on the redaction list.
         f.debug_struct("VlessUser")
             .field("username", &"[REDACTED]")
             .field("uuid", &"[REDACTED]")
@@ -756,26 +542,14 @@ impl std::fmt::Debug for VlessUser {
     }
 }
 
-/// The outer-transport security mode of a `type: vless` listener —
-/// exactly one per entry; the flat certificate pair and `reality-config`
-/// are mutually exclusive and there is no plaintext mode.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VlessSecurity {
-    /// Standard TLS 1.3 termination on a certificate pair.
     StandardTls {
-        /// `certificate` — PEM literal or path, as written.
         certificate: String,
-        /// `private-key` — same dual form, same form as `certificate`.
         private_key: String,
-        /// `alpn` — validated printable-ASCII protocol list, empty when
-        /// absent: no ALPN is negotiated then. An explicit list selects
-        /// in server order; a client offering no overlap fails the
-        /// handshake, a client offering no ALPN still connects. ALPN is
-        /// only a TLS negotiation value here — it enables neither HTTP/2
-        /// nor any camouflage promise.
+        /// Empty means no ALPN negotiated; ALPN selection alone does not enable H2.
         alpn: Vec<String>,
     },
-    /// REALITY server termination (see [`VlessRealityConfig`]).
     Reality(VlessRealityConfig),
 }
 
@@ -788,8 +562,7 @@ impl std::fmt::Debug for VlessSecurity {
                 alpn,
             } => f
                 .debug_struct("StandardTls")
-                // Both fields may be inline PEM rather than paths; redact
-                // unconditionally rather than trying to distinguish the form.
+                // Fields may contain inline PEM literals rather than paths; always redact.
                 .field("certificate", &"[REDACTED]")
                 .field("private_key", &"[REDACTED]")
                 .field("alpn", &alpn)
@@ -799,55 +572,33 @@ impl std::fmt::Debug for VlessSecurity {
     }
 }
 
-/// The `reality-config` block of a `type: vless` listener — the REALITY
-/// server parameters, validated at build time. `dest` stays as-written
-/// (host may be a domain resolved per cover dial); the private key is
-/// stored decoded and never logged.
+/// `dest` stays unresolved for per-cover-dial resolution; `private_key` is redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VlessRealityConfig {
-    /// Cover target `host:port` as written — shape-validated (port
-    /// 1..=65535, bracketed IPv6), never resolved at build time.
     pub dest: String,
-    /// Host half of [`Self::dest`], split once by the config validator so
-    /// the runtime does not need its own copy of the shape parser.
     pub dest_host: String,
-    /// Port half of [`Self::dest`], likewise prevalidated in `1..=65535`.
     pub dest_port: u16,
-    /// X25519 static private key, 32 bytes. Never logged.
     #[serde(with = "reality_key_serde")]
     pub private_key: [u8; 32],
-    /// Accepted short IDs, each right-zero-padded to 8 bytes and deduped
-    /// by padded value; empty strings and all-zero values are rejected
-    /// at build time.
+    /// Right-zero-padded to 8 bytes and deduped; empty and all-zero entries are rejected.
     #[serde(with = "short_ids_serde")]
     pub short_ids: Vec<[u8; 8]>,
-    /// Exact-match SNI allowlist — validated ASCII DNS A-labels, no
-    /// wildcards/IPs/trailing dots, deduped case-insensitively.
+    /// Exact-match ASCII DNS A-labels, deduped case-insensitively.
     pub server_names: Vec<String>,
-    /// ClientHello freshness window in microseconds — the default is
-    /// 120 seconds (`120_000_000`); `0` disables the freshness check.
+    /// Freshness window in microseconds (default 120s; `0` disables).
     pub max_time_difference_us: u64,
-    /// Cover-direction rate limits (upload/download independent). Zero
-    /// fields disable the corresponding limiter.
     pub limit_fallback_upload: RealityLimitFallback,
     pub limit_fallback_download: RealityLimitFallback,
-    /// REALITY v2 mirror orchestration, normalized at build time. The
-    /// default is dial-first; `off` is the explicit v1 rollback.
     #[serde(default)]
     pub mimic: meow_common::VlessRealityMimicSpec,
-    /// Authenticate only a ClientHello with a usable X25519MLKEM768 share.
-    /// Omitted and `false` keep the X25519 fallback. `true` sends every
-    /// other hello, including a valid classical REALITY client, to the
-    /// cover target instead of completing the session.
+    /// When true, ClientHellos without a usable X25519MLKEM768 share fall back to the cover target.
     #[serde(default)]
     pub require_x25519_mlkem768: bool,
 }
 
 impl std::fmt::Debug for VlessRealityConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The v2 diagnostic redaction list covers the cover identity,
-        // admission names, key material and short IDs; only non-identifying
-        // counts and numeric limits may surface.
+        // Redact cover identity, SNI allowlist, key material, and short IDs.
         f.debug_struct("VlessRealityConfig")
             .field("dest", &"[REDACTED]")
             .field("private_key", &"[REDACTED]")
@@ -868,11 +619,7 @@ impl std::fmt::Debug for VlessRealityConfig {
     }
 }
 
-/// One direction of the REALITY cover-branch rate limit —
-/// `after-bytes`/`bytes-per-sec`/`burst-bytes-per-sec`, all zero when
-/// unset. `bytes_per_sec: 0` never engages the limiter; a burst not
-/// exceeding the base rate is treated as the base rate by the runtime
-/// (the config layer only validates shape, not the token bucket).
+/// `bytes_per_sec: 0` disables the limiter; burst <= base rate uses base rate at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RealityLimitFallback {
     pub after_bytes: u64,
@@ -880,9 +627,6 @@ pub struct RealityLimitFallback {
     pub burst_bytes_per_sec: u64,
 }
 
-/// `[u8; 16]` UUID serde as the canonical dashed lowercase string —
-/// keeps `PUT /configs` round-trips and API diagnostics in the form
-/// operators recognize without ever carrying dashes on the wire.
 mod uuid_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -901,9 +645,6 @@ mod uuid_serde {
     }
 }
 
-/// `[u8; 32]` REALITY private-key serde as unpadded URL-safe base64 —
-/// the same spelling the operator writes under `reality-config`, so a
-/// persisted spec reads like the input document.
 mod reality_key_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -925,9 +666,7 @@ mod reality_key_serde {
     }
 }
 
-/// `Vec<[u8; 8]>` short-ID serde as hex strings — each entry the padded
-/// 8-byte form (16 lowercase hex chars), matching how operators write
-/// the (shorter) input while staying unambiguous on round-trip.
+/// Serializes padded 8-byte short IDs as 16-char lowercase hex.
 mod short_ids_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -955,16 +694,9 @@ mod short_ids_serde {
     }
 }
 
-/// Parse a UUID string in exactly the two spellings the VLESS inbound
-/// accepts — the canonical hyphenated form (`8-4-4-4-12` hex groups,
-/// hyphens ONLY at those positions) or 32 bare hex digits; case is
-/// insignificant. Unlike the outbound node's lenient parser, arbitrary
-/// hyphen placement is rejected: the inbound pre-decodes holder
-/// credentials and an ambiguous spelling is a configuration bug, not a
-/// variant to accommodate.
+/// Strict UUID parser (canonical 8-4-4-4-12 or 32 bare hex) — rejects ambiguous hyphenation.
 pub(crate) fn parse_strict_uuid(s: &str) -> Result<[u8; 16], String> {
     let hex_digits = if s.len() == 36 {
-        // Hyphenated form: dashes exactly at 8/13/18/23, hex elsewhere.
         for (i, c) in s.char_indices() {
             let expect_dash = matches!(i, 8 | 13 | 18 | 23);
             if expect_dash != (c == '-') {
@@ -988,9 +720,7 @@ pub(crate) fn parse_strict_uuid(s: &str) -> Result<[u8; 16], String> {
             s.len()
         ));
     };
-    // len is 32 in both arms by construction (36 - 4 hyphens). The
-    // candidate is never echoed into the error — UUIDs are credentials
-    // and parse errors are on the redaction list.
+    // Never echo the candidate input into errors (UUIDs are redacted credentials).
     let mut bytes = [0u8; 16];
     for (i, chunk) in hex_digits.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).map_err(|_| "invalid uuid".to_string())?;
@@ -1000,12 +730,9 @@ pub(crate) fn parse_strict_uuid(s: &str) -> Result<[u8; 16], String> {
     Ok(bytes)
 }
 
-/// Decode a REALITY short-id entry: even-length hex of at most 16 chars
-/// (8 bytes), right-zero-padded to the fixed 8-byte comparison form —
-/// the padding mihomo applies, which is why `"ab"` and `"ab00"` collide.
+/// Decodes even-length hex <= 16 chars, right-zero-padded to 8 bytes (matching mihomo).
 pub(crate) fn decode_padded_short_id(s: &str) -> Result<[u8; 8], String> {
-    // The candidate is never echoed — short IDs are on the reality
-    // spec's redaction list even when malformed (a typo'd real one).
+    // Never echo the candidate input into errors (short IDs are redacted).
     if !s.len().is_multiple_of(2) || s.len() > 16 {
         return Err("must be an even number of hex digits, at most 16 chars".to_string());
     }
@@ -1020,13 +747,7 @@ pub(crate) fn decode_padded_short_id(s: &str) -> Result<[u8; 8], String> {
     Ok(out)
 }
 
-/// Per-listener config for the `shadowsocks` inbound (`ListenerSpec::Shadowsocks`).
-///
-/// `cipher` and `password` are required and validated at config-build time.
-/// `udp` defaults to `true` (matching upstream `ShadowSocksOption{UDP: true}`).
-/// `simple_obfs` enables the SIP004 HTTP/TLS obfuscation wrapper; the server
-/// codec lives in `meow_transport::simple_obfs::server`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsListenerConfig {
     pub cipher: String,
     pub password: String,
@@ -1035,62 +756,45 @@ pub struct SsListenerConfig {
     pub simple_obfs: Option<SimpleObfsConfig>,
 }
 
+impl std::fmt::Debug for SsListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsListenerConfig")
+            .field("cipher", &self.cipher)
+            .field("password", &"[REDACTED]")
+            .field("udp", &self.udp)
+            .field("simple_obfs", &self.simple_obfs)
+            .finish()
+    }
+}
+
 fn default_ss_udp() -> bool {
     true
 }
 
-/// Per-listener config for the `wireguard` inbound (`ListenerSpec::WireGuard`).
-///
-/// Validated at config-build time by `build_wg_listener_spec`: `private_key`
-/// is the listener's static private key (base64 → exactly 32 bytes in the
-/// YAML, stored decoded) and `peers` is the static peer table (never empty,
-/// at most `2^24 - 1` entries — the `index << 8` demux namespace).
-/// `port`/`listen`/`max_connections` live on [`NamedListener`], the same
-/// split as [`SsListenerConfig`].
-///
-/// [`Debug`] is hand-rolled: the struct carries key material that must
-/// never land in a log line (the `WireGuardConfig` outbound precedent).
+/// `peers` is non-empty and capped at 2^24-1 (`index << 8` demux namespace); `Debug` redacts keys.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WgListenerConfig {
-    /// Listener static private key, 32 bytes. Never logged.
     pub private_key: [u8; 32],
-    /// Static peer table — at least one entry after validation.
     pub peers: Vec<WgPeerConfig>,
-    /// Outer (wire) MTU; `inner_mtu = mtu - 64` stays ≥ 576. Default 1420.
+    /// Outer wire MTU (`inner_mtu = mtu - 64 >= 576`).
     #[serde(default = "default_wg_mtu")]
     pub mtu: u16,
-    /// `false` silently drops inner UDP datagrams. Default `true`.
     #[serde(default = "default_wg_udp")]
     pub udp: bool,
-    /// Inner UDP flow idle timeout (default 60s; `0` is rejected at build
-    /// time, matching the `tproxy`/`tun` `udp-timeout` contract).
+    /// Inner UDP flow idle timeout (`0` rejected at build time).
     #[serde(default = "default_wg_udp_timeout")]
     pub udp_timeout: std::time::Duration,
 }
 
-/// One static peer of a `type: wireguard` listener.
-///
-/// `public_key` doubles as the handshake demux key and must be unique
-/// inside the listener's peer table; `allowed_ips` is the inbound
-/// inner-source-IP ACL (spoofing guard) and is never empty — an explicit
-/// `0.0.0.0/0` + `::/0` is required for full openness, deliberately
-/// unlike the outbound's empty-means-open default.
-///
-/// [`Debug`] is hand-rolled to redact `preshared_key`; `public_key` is
-/// *not* redacted — a public key is safe to log and needed for diagnosis.
+/// `allowed_ips` is a non-empty ACL (unlike outbound's empty-means-open); `Debug` redacts `preshared_key`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WgPeerConfig {
-    /// Peer static public key, 32 bytes.
     pub public_key: [u8; 32],
-    /// Optional pre-shared symmetric key (Noise `psk` mixing). Never logged.
     pub preshared_key: Option<[u8; 32]>,
-    /// Inbound inner-source-IP ACL for this peer — non-empty.
     pub allowed_ips: Vec<ipnet::IpNet>,
-    /// Log/diagnostic label only (`peer-<index>` when unnamed) — never
-    /// enters `Metadata`.
+    /// Diagnostic label only (`peer-<index>` when unnamed); never enters `Metadata`.
     pub name: SmolStr,
-    /// WARP-style 3-byte `reserved` field stamped onto wire datagrams
-    /// headed to this peer; inbound reserved bytes are cleared regardless.
+    /// WARP 3-byte `reserved` stamped on outbound datagrams; inbound reserved bytes are always cleared.
     pub reserved: Option<[u8; 3]>,
 }
 
@@ -1118,47 +822,32 @@ impl std::fmt::Debug for WgPeerConfig {
     }
 }
 
-/// `WgListenerConfig::mtu` serde default — the usual WG baseline, same as
-/// the outbound adapter's.
 fn default_wg_mtu() -> u16 {
     1420
 }
 
-/// `WgListenerConfig::udp` serde default: the inner-UDP path is on.
 fn default_wg_udp() -> bool {
     true
 }
 
-/// `WgListenerConfig::udp_timeout` serde default — matches the `tproxy`
-/// `udp-timeout` and `tun.udp-timeout` default (60s).
 fn default_wg_udp_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(default_udp_timeout_secs())
 }
 
-/// `ListenerSpec::TProxy::firewall` serde default: managed firewall rules
-/// stay on when a persisted spec predates the field (issue #563).
 fn default_tproxy_firewall() -> bool {
     true
 }
 
-/// `ListenerSpec::TProxy::udp_timeout` serde default, in seconds — matches
-/// `tun.udp-timeout` and upstream's `DefaultUDPTimeout` (issue #564).
 fn default_udp_timeout_secs() -> u64 {
     60
 }
 
-/// `simple-obfs` sub-config for a shadowsocks listener.
-///
-/// Only `mode` is needed on the server side: the HTTP/TLS obfuscation codec
-/// strips fake framing without reference to a host name (the client-supplied
-/// fake `Host`/SNI is discarded). The outbound adapter keeps its own
-/// host-bearing obfs config in `meow-proxy`.
+/// Only `mode` is needed server-side; client fake Host/SNI is discarded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimpleObfsConfig {
     pub mode: ObfsMode,
 }
 
-/// Obfuscation mode for `simple-obfs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ObfsMode {
@@ -1167,8 +856,6 @@ pub enum ObfsMode {
 }
 
 impl ListenerSpec {
-    /// Canonical lowercase `type:` string used by the API (`GET /listeners`)
-    /// and startup logs. Equivalent to the upstream mihomo `type:` value.
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Mixed => "mixed",
@@ -1190,80 +877,47 @@ impl std::fmt::Display for ListenerSpec {
     }
 }
 
-/// A single resolved named-listener entry (either from `listeners:` or auto-named shorthand).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedListener {
     pub name: String,
-    /// Protocol kind + per-type parameters (e.g. `TProxy { sni }`).
     pub spec: ListenerSpec,
     pub port: u16,
     pub listen: String,
-    /// Cap on concurrent in-flight inbound connections for this listener.
-    /// `0` explicitly disables the cap; the default is 256. Resolved from the per-listener
-    /// `max-connections` field, falling back to the global `max-connections`.
+    /// Concurrent connection cap (`0` disables; default 256).
     #[serde(default)]
     pub max_connections: usize,
-    /// `listeners[].proxy`/`listeners[].rule` — the named-listener route
-    /// override stamped onto every flow's `Metadata` (upstream's
-    /// `BaseOption` Additions). `None` on the port shorthands and on
-    /// entries that declare neither key.
     #[serde(default)]
     pub route_override: Option<meow_common::InboundRouteOverride>,
-    /// `listeners[].routing-mark` — `SO_MARK` on the listener socket at
-    /// bind; Linux only (warned and ignored elsewhere).
+    /// `SO_MARK` applied to the listener socket at bind (Linux only; warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
     #[serde(skip)]
     pub client_acl: Option<Arc<meow_common::LanAcl>>,
 }
 
-/// Parsed + validated `tun:` section (issue #326). Consumed by the app
-/// layer, which maps it onto `meow_listener::TunListenerConfig` when the
-/// `listener-tun` feature is compiled in. A named `listeners:`
-/// `type: tun` entry resolves to the same type ([`ListenerSpec::Tun`])
-/// — under its own defaults profile, never sharing the top-level ones.
+/// Named `type: tun` listeners resolve here too under their own defaults profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunConfig {
     pub enable: bool,
-    /// Device name; `None` = platform default.
     pub device: Option<String>,
     pub mtu: u16,
-    /// Address + prefix assigned to the device. Defaults to the fake-IP
-    /// range's first /30 ([`default_tun_inet4_address`]).
     pub inet4_address: ipnet::Ipv4Net,
-    /// IPv6 address + prefix assigned to the device (`inet6-address`).
-    /// Only ever `Some` in global route mode, where it also captures IPv6
-    /// (#375); `None` = the device is IPv4-only.
+    /// Only populated in global route mode; `None` means IPv4-only.
     pub inet6_address: Option<ipnet::Ipv6Net>,
     pub auto_route: bool,
-    /// Which routes `auto-route` installs (#375). Only meaningful when
-    /// `auto_route` is true.
     pub route_mode: TunRouteMode,
-    /// Destination CIDRs normalized for policy routing.
     #[serde(default)]
     pub route_exclude_address: Vec<ipnet::IpNet>,
-    /// Physical interface outbound sockets bind to in global mode; `None`
-    /// = auto-detect from the default route at listener startup.
     pub outbound_interface: Option<String>,
-    /// True when `dns-hijack` is absent or contains at least one usable
-    /// (`:53`) entry; an empty list turns it off.
+    /// True when `dns-hijack` is absent or has a usable `:53` entry; `[]` disables.
     pub dns_hijack: bool,
     pub udp_timeout: std::time::Duration,
-    /// Cap on concurrent TUN TCP flows. Inherited from the top-level
-    /// `max-connections` key (default 256; `0` = unlimited). The accept
-    /// loop has no listen-queue back-pressure of its own — this is what
-    /// stops a reconnect storm from spawning unbounded `handle_tcp` tasks.
+    /// Caps concurrent TUN TCP flows (the accept loop has no listen-queue backpressure).
     pub max_connections: usize,
-    /// Which stack terminates the TUN's TCP (`tun.stack`).
     pub stack: TunStack,
 }
 
-/// `tun.stack`. `system` and `mixed` hand TCP to the host
-/// kernel's stack, as mihomo's system stack does (Linux; elsewhere the
-/// listener falls back to lwIP); anything else (`gvisor`, `mips`, `lwip`,
-/// unset) keeps the userspace lwIP stack. Under `system` UDP is handled
-/// in the pump (UDP fragments and ICMP still go to lwIP; fragmented TCP
-/// is dropped).
+/// `system`/`mixed` use host kernel TCP (Linux, falling back to lwIP elsewhere); others use lwIP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TunStack {
     #[default]
@@ -1271,24 +925,14 @@ pub enum TunStack {
     System,
 }
 
-/// Scope of the routes `tun.auto-route` installs (#375).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TunRouteMode {
-    /// `auto-route: fake-ip`: route only the fake-IP range into the
-    /// device. Loop-free by construction; IP-literal traffic is not
-    /// captured.
     FakeIp,
-    /// `auto-route: true` (or `global`): route all traffic the host
-    /// originates — IPv4, and IPv6 when `inet6-address` is set — into the
-    /// device, and bind outbound sockets to the physical interface for
-    /// loop avoidance. Linux, macOS and Windows.
     Global,
 }
 
 impl Default for TunRouteMode {
-    /// What `auto-route: true`, and an unset `auto-route`, select: global
-    /// where outbound sockets can be bound to the physical interface,
-    /// fake-IP elsewhere.
+    /// Global where outbound sockets can bind to the physical interface; fake-IP elsewhere.
     fn default() -> Self {
         if cfg!(any(
             target_os = "linux",
@@ -1322,23 +966,14 @@ impl Default for TunConfig {
     }
 }
 
-/// Minimum MTU accepted for the TUN device — the IPv6 floor (RFC 8200 §5);
-/// smaller values break v6 traffic through the userspace stack.
+/// IPv6 minimum MTU floor (RFC 8200 §5); smaller values break v6 in userspace stack.
 const TUN_MIN_MTU: u16 = 1280;
 
-/// The TUN device's address when `tun.inet4-address` is unset: the first
-/// /30 of `fake_ip_range` (`dns.fake-ip-range`), its gateway as the host,
-/// like mihomo. The fake-IP pool never hands out a range's first four
-/// addresses, so the device cannot take a fake IP; and the default range,
-/// 198.18.0.0/16, is outside every LAN and container network. A fixed
-/// private subnet is not: `172.19.0.1/30`, the old default, took the
-/// gateway and first containers of a Docker network on 172.19.0.0/16.
-/// A range that is not IPv4, or too small for the pool, falls back to
-/// the default range's /30.
+/// First /30 of `fake_ip_range` (pool skips first 4 IPs, avoiding collisions and private-subnet conflicts like 172.19/16).
 pub fn default_tun_inet4_address(fake_ip_range: Option<&str>) -> ipnet::Ipv4Net {
     let from_range = |range: &str| {
         let range = range.parse::<ipnet::Ipv4Net>().ok()?;
-        // The pool's first allocatable address is network + 4.
+        // Pool's first allocatable address is network + 4.
         if range.prefix_len() > 29 {
             return None;
         }
@@ -1351,7 +986,6 @@ pub fn default_tun_inet4_address(fake_ip_range: Option<&str>) -> ipnet::Ipv4Net 
         .expect("the default fake-IP range is an IPv4 /16")
 }
 
-/// Reject capacities Tokio cannot represent before any listener starts.
 fn validate_connection_limit(value: usize) -> Result<(), anyhow::Error> {
     anyhow::ensure!(
         value <= tokio::sync::Semaphore::MAX_PERMITS,
@@ -1361,14 +995,8 @@ fn validate_connection_limit(value: usize) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Validate the raw `global-ua` value (issue #974): `None`/empty resolves
-/// to the default UA. A value with CR/LF/NUL/control bytes is a Class A
-/// rejection — the emitters format it into a raw request head, so an
-/// unchecked newline is header injection. The byte check runs on the
-/// UNTRIMMED string: `str::trim` strips `\r`/`\n`/`\x0b`/`\x0c` at the
-/// edges, which would smuggle `"evil\r\n"` past the check while callers
-/// keep the untrimmed value. Only `' '`/`'\t'` — HTTP OWS — are trimmed
-/// for the returned value; a bare `"\r\n"` is an error, not `None`.
+/// Validates `global-ua` against header injection on the UNTRIMMED string (`str::trim` would strip `\r`/`\n`).
+/// Only HTTP OWS (`' '`/`'\t'`) is trimmed; bare `"\r\n"` errors rather than returning `None`.
 pub fn validate_global_ua(raw_ua: Option<&str>) -> Result<Option<&str>, anyhow::Error> {
     let Some(raw) = raw_ua else {
         return Ok(None);
@@ -1381,9 +1009,7 @@ pub fn validate_global_ua(raw_ua: Option<&str>) -> Result<Option<&str>, anyhow::
     Ok(Some(raw.trim_matches([' ', '\t'])).filter(|s| !s.is_empty()))
 }
 
-/// Validate `external-ui-name` so joining it onto `external-ui` can never
-/// replace the base directory (absolute/prefix path) or traverse outside it
-/// (`..` / `.`). Empty or `None` means unset and is allowed.
+/// Rejects path traversal (`..`/`.`) or absolute/prefix paths in `external-ui-name`.
 pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error> {
     let Some(name) = name.filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -1404,8 +1030,6 @@ pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error
     Ok(())
 }
 
-/// Normalize a validated `external-ui-name` to `/`-separated normal segments
-/// (trimming trailing slashes) so URLs and filesystem joins stay consistent.
 fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
     let name = name.filter(|s| !s.is_empty())?;
     let parts: Vec<&str> = std::path::Path::new(name)
@@ -1422,8 +1046,6 @@ fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
     }
 }
 
-/// Resolve `external-ui` against `cache_dir` (which prefers `-d`, then the
-/// config file's directory, then XDG home) rather than the process CWD.
 fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(base);
     if path.is_absolute() {
@@ -1433,10 +1055,7 @@ fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
         Some(dir) => dir.join(&path),
         None => meow_common::resolved_home_dir().join(&path),
     };
-    // Backwards-compatibility fallback when `-d` was not specified and the user
-    // launched from a working directory containing a pre-extracted `external-ui`
-    // while `primary` does not exist yet. Auto-download still targets `primary`
-    // when neither exists on disk.
+    // Compatibility fallback for CWD `external-ui` when `-d` was omitted and `primary` doesn't exist yet.
     if meow_common::meow_home_dir().is_none() && !primary.is_dir() && path.is_dir() {
         path
     } else {
@@ -1444,8 +1063,6 @@ fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Validate a TUN section against the candidate DNS configuration before
-/// committing a reload or stopping the current listener.
 pub fn parse_tun_config_with_dns(
     tun: Option<&raw::RawTun>,
     max_connections: Option<usize>,
@@ -1457,10 +1074,7 @@ pub fn parse_tun_config_with_dns(
     Ok(tun)
 }
 
-// The allocator and DNS redirect use the whole pool. A hole in the route
-// could send a synthetic address onto the physical network. Match the
-// active pools in dns_parser, including the implicit IPv4 default and a
-// possible IPv6-only primary pool.
+// Route exclusions must not punch holes in active fake-IP pools (matches `dns_parser` pool selection).
 fn check_fake_ip_exclusions(
     owner: &str,
     excluded: &[ipnet::IpNet],
@@ -1482,8 +1096,7 @@ fn check_fake_ip_exclusions(
         .parse()
         .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{primary}' is not a valid CIDR: {e}"))?;
 
-    // dns_parser installs range6 last, replacing a primary IPv6 pool.
-    // An IPv4 primary (including the default) remains active alongside it.
+    // `dns_parser` installs range6 last, replacing a primary IPv6 pool while keeping an IPv4 primary.
     if matches!(pool, ipnet::IpNet::V4(_)) || dns.fake_ip_range6.is_none() {
         check_excluded_pool(owner, excluded, "dns.fake-ip-range", pool)?;
     }
@@ -1512,8 +1125,7 @@ fn check_excluded_pool(
 }
 
 impl TunConfig {
-    /// A reload may retain the prior resolver. Check the pools that will
-    /// serve queries even when the raw DNS configuration no longer describes them.
+    /// Also checks pools retained from a prior resolver across reloads.
     pub fn check_resolver_exclusions(&self, resolver: &meow_dns::Resolver) -> anyhow::Result<()> {
         for pool in resolver
             .fake_ip_v4_net()
@@ -1531,10 +1143,6 @@ impl TunConfig {
     }
 }
 
-/// Parse and validate the raw `tun:` block. Returns `TunConfig::default()`
-/// (disabled) when the block is absent. `fake_ip_range` is the config's
-/// `dns.fake-ip-range`, which sets the default `inet4-address`. Use
-/// [`parse_tun_config_with_dns`] for full pool overlap validation.
 pub fn parse_tun_config(
     raw: Option<&raw::RawTun>,
     global_max_connections: Option<usize>,
@@ -1542,9 +1150,7 @@ pub fn parse_tun_config(
 ) -> Result<TunConfig, anyhow::Error> {
     validate_connection_limit(global_max_connections.unwrap_or(256))?;
     let Some(r) = raw else {
-        // Keep the global-cap folding symmetric with the `Some` arm: an
-        // absent section still inherits `max-connections`, so callers
-        // diffing parsed configs see the same value either way.
+        // Inherit `max-connections` symmetrically so config diffs match the `Some` arm.
         return Ok(TunConfig {
             max_connections: global_max_connections.unwrap_or(256),
             inet4_address: default_tun_inet4_address(fake_ip_range),
@@ -1552,8 +1158,6 @@ pub fn parse_tun_config(
         });
     };
 
-    // Warn on upstream-only fields (Class B per ADR-0002; policy of #328:
-    // never silently ignore a mihomo flag).
     for (name, val) in [
         ("strict-route", &r.strict_route),
         ("auto-detect-interface", &r.auto_detect_interface),
@@ -1588,8 +1192,6 @@ pub fn parse_tun_config(
         None => default_tun_inet4_address(fake_ip_range),
     };
 
-    // Absent: on. An empty list turns it off. Only the exact wildcard
-    // :53 forms enable the UDP hijack.
     let mut dns_hijack = r.dns_hijack.is_none();
     for entry in r.dns_hijack.as_deref().unwrap_or(&[]) {
         match dns_hijack_entry(entry) {
@@ -1608,8 +1210,7 @@ pub fn parse_tun_config(
                 "tun.udp-timeout: must be at least 1 second"
             ));
         }
-        // Feeds `Instant::now() + udp_timeout` in the flow idle loop — an
-        // absurd u64 overflows and aborts the process (issue #648).
+        // Feeds `Instant::now() + udp_timeout`; unbounded u64 overflows and panics.
         Some(secs) if secs > meow_common::MAX_DURATION_SECS => {
             return Err(anyhow::anyhow!(
                 "tun.udp-timeout: {secs}s exceeds the {}s ceiling",
@@ -1630,17 +1231,9 @@ pub fn parse_tun_config(
              ('auto-route: true'); ignored"
         );
     }
-    // Normalise the ignored value out: the commit path diffs parsed
-    // `TunConfig`s to decide on a restart, and a field that does nothing
-    // must not trigger one — a PUT touching only `outbound-interface`
-    // under fake-ip scope would otherwise bounce a healthy listener
-    // (issue #543 review).
+    // Normalize out ignored fields in non-global scope so config diffs don't bounce an unchanged listener.
     let outbound_interface = outbound_interface.filter(|_| global);
 
-    // `inet6-address` is validated in every mode, but only global mode has
-    // IPv6 routes to send into the device — elsewhere an address on the
-    // device would capture nothing, so it is normalised out for the same
-    // restart-diff reason as `outbound-interface` above.
     let inet6_address = parse_inet6_address("tun.inet6-address", r.inet6_address.as_ref())?;
     if inet6_address.is_some() && !global {
         warn!(
@@ -1736,37 +1329,17 @@ fn parse_tun_stack(raw: Option<&serde_json::Value>) -> TunStack {
     }
 }
 
-/// `listeners[]` `type: tun` defaults — the named profile, deliberately
-/// distinct from the top-level section's (upstream `NewTun`/`sing_tun`
-/// supplies these): the entry's presence is the enabled state, MTU 9000,
-/// UDP idle timeout 300 s, `auto-route` OFF. On this path an explicit
-/// `0` for `mtu`/`udp-timeout` also means "default" (upstream fills the
-/// zero with the fallback).
+/// Named `type: tun` profile defaults (explicit `0` for `mtu`/`udp-timeout` also selects these).
 const NAMED_TUN_MTU: u16 = 9000;
 const NAMED_TUN_UDP_TIMEOUT_SECS: u64 = 300;
 
-/// Parse and validate a `listeners:` `type: tun` entry — the flat
-/// `TunOption` shape, never a nested `tun:` map. Shares the top-level
-/// parser's normalization (same address forms, fake-IP-derived default
-/// address, global-only IPv6, MTU floor, duration ceiling) but applies
-/// the named defaults profile (`NAMED_TUN_MTU`,
-/// `NAMED_TUN_UDP_TIMEOUT_SECS`, auto-route off, enabled by presence).
-/// `global_max_connections`/`fake_ip_range` are the same inherited
-/// inputs `parse_tun_config` takes.
-///
-/// Unlike the top-level parser this errors on unknown `stack` spellings —
-/// upstream `-t` rejects an invalid flat `stack` (it only tolerates one
-/// under the ignored nested `tun:` map).
+/// Parses a flat `listeners:` `type: tun` entry; unlike top-level `tun:`, unknown `stack` values hard-error.
 pub fn parse_named_tun_config(
     raw_l: &raw::RawListener,
     global_max_connections: usize,
     fake_ip_range: Option<&str>,
 ) -> Result<TunConfig, anyhow::Error> {
     let name = &raw_l.name;
-    // Warn on the upstream keys meow does not implement (Class B per
-    // ADR-0002) — `auto-detect-interface` gets its specific reason: it
-    // never controlled the outbound-interface binding meow installs for
-    // loop protection under global route scope.
     if raw_l.auto_detect_interface.is_some() {
         warn!(
             "listeners[{name}].auto-detect-interface: meow's loop-protection \
@@ -1793,8 +1366,7 @@ pub fn parse_named_tun_config(
         }
     }
 
-    // Explicit `0` = the named default on this path (upstream fills a
-    // zero with the fallback); below the IPv6 floor is a hard error.
+    // Explicit `0` maps to `NAMED_TUN_MTU`, whereas below `TUN_MIN_MTU` is a hard error.
     let mtu = raw_l.mtu.unwrap_or(0);
     let mtu = if mtu == 0 { NAMED_TUN_MTU } else { mtu };
     if mtu < TUN_MIN_MTU {
@@ -1805,8 +1377,7 @@ pub fn parse_named_tun_config(
     }
 
     let udp_timeout = std::time::Duration::from_secs(match raw_l.udp_timeout {
-        // `0` = the 300 s named default here (the tproxy/wireguard
-        // surfaces keep their `0`-is-an-error contract).
+        // `0` maps to `NAMED_TUN_UDP_TIMEOUT_SECS` here (unlike tproxy/wireguard where `0` errors).
         Some(0) | None => NAMED_TUN_UDP_TIMEOUT_SECS,
         Some(secs) if secs > meow_common::MAX_DURATION_SECS => {
             return Err(anyhow::anyhow!(
@@ -1831,10 +1402,6 @@ pub fn parse_named_tun_config(
     }
     let outbound_interface = outbound_interface.filter(|_| global);
 
-    // Absent: on. An empty list turns it off. Only the exact wildcard
-    // :53 forms enable the UDP hijack — a `tcp:` target (the pump has no
-    // TCP/53 diversion), a specific address, or any other shape warns and
-    // is ignored rather than broadening what the device diverts.
     let mut dns_hijack = raw_l.dns_hijack.is_none();
     for entry in raw_l.dns_hijack.as_deref().unwrap_or(&[]) {
         match dns_hijack_entry(entry) {
@@ -1853,13 +1420,9 @@ pub fn parse_named_tun_config(
         Some(s) => s
             .parse::<ipnet::Ipv4Net>()
             .map_err(|e| anyhow::anyhow!("{key4}: invalid CIDR '{s}': {e}"))?,
-        // Deliberate meow behaviour: the fake-IP-range-derived /30, the
-        // same default the top-level section uses.
         None => default_tun_inet4_address(fake_ip_range),
     };
-    // IPv6 is honoured only in global route scope, same as the top-level
-    // section — elsewhere it is normalised out so nothing capture-less
-    // sits on the device.
+    // Normalized out outside global scope so restart diffs ignore inert fields.
     let key6 = format!("listeners[{name}].inet6-address");
     let inet6_address = parse_inet6_address(&key6, raw_l.inet6_address.as_ref())?;
     if inet6_address.is_some() && !global {
@@ -1895,11 +1458,6 @@ pub fn parse_named_tun_config(
     })
 }
 
-/// `listeners[].stack` for `type: tun` — like `parse_tun_stack` but
-/// strict: `system`/`mixed` select the kernel TCP path, `mips`/`gvisor`
-/// fold to lwIP with a warning (upstream names; meow has no such stack),
-/// `lwip`/empty select lwIP, and every other value is a hard error —
-/// upstream `-t` rejects an invalid flat `stack`.
 fn parse_named_tun_stack(
     name: &str,
     raw: Option<&serde_json::Value>,
@@ -1938,28 +1496,14 @@ fn parse_named_tun_stack(
     }
 }
 
-/// The `dns-hijack` targets meow admits — the wildcard UDP/53 spellings
-/// only. `tcp:`-schemed targets name a TCP diversion meow does not
-/// implement; a specific host address or another port is outside the
-/// hijack's "every UDP :53 flow" contract.
+/// Wildcard UDP/53 spellings only (`tcp:` and host-specific targets are unsupported).
 const DNS_HIJACK_FORMS: &str = "(0.0.0.0:53, any:53, *:53, [::]:53)";
 
-/// Whether `entry` is one of [`DNS_HIJACK_FORMS`]' exact spellings.
 fn dns_hijack_entry(entry: &str) -> bool {
     matches!(entry, "0.0.0.0:53" | "any:53" | "*:53" | "[::]:53")
 }
 
-/// The CIDR string of an `inet{4,6}-address`: a string or mihomo's list
-/// form (`[]netip.Prefix`), of which the first entry is used — with a
-/// warning when there are more — since the device takes a single address.
-/// `''` and `[]` are "unset". A `Value::Null` is an error, not unset:
-/// YAML `null` lands in the `None` arm (the `Option` layer's `visit_none`),
-/// so only a non-finite float (`.nan`, `.inf`, `1e999`) — which
-/// `serde_json::Value` maps to `Null` — reaches it, and those were a hard
-/// error when `inet4-address` was `Option<String>` (the spelling reached
-/// the CIDR parse as text). `key` is the fully qualified key name
-/// (`tun.inet4-address`, `listeners[name].inet4-address`, …) used in
-/// diagnostics.
+/// `Value::Null` errors rather than unsetting because non-finite YAML floats (`.nan`/`.inf`) deserialize as `Null`.
 fn first_cidr<'a>(
     key: &str,
     family: &str,
@@ -2013,16 +1557,7 @@ fn parse_inet6_address(
         .map_err(|e| anyhow::anyhow!("{key}: invalid CIDR '{cidr}': {e}"))
 }
 
-/// `auto-route` (#375): mihomo boolean, or a mode string selecting what
-/// gets routed. `true` captures all traffic where that is supported
-/// ([`TunRouteMode::default`]); `fake-ip` opts into the narrower
-/// loop-free scope, and `global` names the full one explicitly.
-/// `default_on` is the surface's absent-value policy: `true` for the
-/// top-level `tun:` section, `false` for a named `type: tun` entry.
-/// Shared by [`parse_tun_config`], [`parse_named_tun_config`],
-/// [`global_route_outbound_interface`] and
-/// [`named_tun_global_route_interface`] so the four can never disagree on
-/// what selects global scope.
+/// Shared `auto-route` parser (`default_on`: `true` for top-level `tun:`, `false` for named `type: tun`).
 fn parse_auto_route_value(
     value: Option<&raw::RawAutoRoute>,
     default_on: bool,
@@ -2053,22 +1588,11 @@ fn parse_auto_route(r: &raw::RawTun) -> Result<(bool, TunRouteMode), anyhow::Err
     )
 }
 
-/// `tun.outbound-interface` with the empty string normalised to "unset".
 fn raw_outbound_interface(r: &raw::RawTun) -> Option<String> {
     r.outbound_interface.clone().filter(|s| !s.is_empty())
 }
 
-/// Whether a `listeners:` `type: tun` entry selects global route scope,
-/// and if so its configured `outbound-interface` (`Some(None)` =
-/// auto-detect). `None` when the entry is absent, its `auto-route` is
-/// unset/`false`/fake-IP, or it fails [`parse_named_tun_config`]'s
-/// mode check.
-///
-/// Side-effect free, like [`global_route_outbound_interface`]: the binary
-/// calls it on the raw document *before* [`build_config`] so a named
-/// global-route TUN gets the same pre-first-dial outbound-interface
-/// binding the top-level section does (issue #695 — the sole TUN must
-/// be selected before the first bootstrap dial).
+/// Side-effect-free pre-build probe so the binary can bind the outbound interface before the first dial.
 pub fn named_tun_global_route_interface(raw: &raw::RawConfig) -> Option<Option<String>> {
     let l = raw
         .listeners
@@ -2083,17 +1607,7 @@ pub fn named_tun_global_route_interface(raw: &raw::RawConfig) -> Option<Option<S
     }
 }
 
-/// Whether `raw` selects an enabled TUN in global route scope, and if so
-/// the configured `outbound-interface` (`Some(None)` = auto-detect).
-/// `None` for a disabled TUN, fake-IP scope, `auto-route: false`, or a
-/// section [`parse_tun_config`] would reject.
-///
-/// Side-effect free — no validation warnings — so the binary can call it
-/// on the raw document *before* [`build_config`] to install the outbound
-/// interface binding ahead of the first startup dial (issue #695): a
-/// socket created before the binding exists stays unbound and loops into
-/// the TUN once its split default routes go in. [`parse_tun_config`] stays
-/// the authoritative validator and runs later in [`build_config`].
+/// Side-effect-free pre-build probe so the binary can bind the outbound interface before the first dial.
 pub fn global_route_outbound_interface(raw: Option<&raw::RawTun>) -> Option<Option<String>> {
     let r = raw.filter(|r| r.enable)?;
     match parse_auto_route(r) {
@@ -2110,32 +1624,21 @@ pub struct ListenerConfig {
     pub tproxy_port: Option<u16>,
     pub tproxy_sni: bool,
     pub routing_mark: Option<u32>,
-    /// `tcp-keepalive*` — the keepalive posture every inbound listener
-    /// applies to its accepted sockets (see
-    /// [`meow_common::TcpKeepaliveConfig`]). Engine-wide: per-listener
-    /// overrides are deliberately not offered.
     pub tcp_keepalive: meow_common::TcpKeepaliveConfig,
     pub lan_acl: std::sync::Arc<meow_common::LanAcl>,
     pub lan_acl_slot: meow_common::LanAclSlot,
-    /// All active listeners (shorthand + named), deduplicated and validated.
     pub named: Vec<NamedListener>,
 }
 
-/// The `external-controller-cors:` section resolved for serving (issue
-/// #974) — a startup snapshot like the listener addresses: `PUT /configs`
-/// commits the raw section but the live policy stays frozen until restart.
+/// Startup snapshot (like listener addresses); `PUT /configs` commits raw config without hot-reloading CORS.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiCorsConfig {
-    /// Resolved `allow-origins`: default `["*"]`; an explicit `[]` and a
-    /// `*` entry both mean allow-all (weird-but-real, probe-verified).
+    /// Both `[]` and `["*"]` mean allow-all (matching upstream).
     pub allow_origins: Vec<String>,
-    /// Resolved `allow-private-network`: default `true`.
     pub allow_private_network: bool,
 }
 
 impl Default for ApiCorsConfig {
-    /// Upstream's `cors.New` defaults — the same resolution an absent
-    /// `external-controller-cors:` map gets under a configured secret.
     fn default() -> Self {
         Self {
             allow_origins: vec!["*".to_string()],
@@ -2145,10 +1648,7 @@ impl Default for ApiCorsConfig {
 }
 
 impl ApiCorsConfig {
-    /// Resolve the raw section. Under a configured secret, absent and
-    /// present maps resolve identically on the `["*"]`/`true` defaults —
-    /// upstream gates its permissive `AllowAll` middleware on an explicit
-    /// `secret: ""`, not on the map's presence (issue #974).
+    /// Under a configured secret, absent and present maps share the same `["*"]`/`true` defaults.
     pub fn from_raw(raw: Option<&raw::RawCors>) -> Self {
         match raw {
             None => Self::default(),
@@ -2165,42 +1665,21 @@ impl ApiCorsConfig {
 
 pub struct ApiConfig {
     pub external_controller: Option<SocketAddr>,
-    /// `external-controller-tls` — the HTTPS controller's listen address,
-    /// still a string: `-t` validates shape only, and the endpoint may be
-    /// a hostname resolved at bind time (issue #974).
+    /// Kept as string because `-t` validates shape only and hostnames resolve at bind time.
     pub external_controller_tls: Option<String>,
-    /// `external-controller-unix` — the Unix-domain socket path (relative
-    /// resolves under the meow home at bind time).
     pub external_controller_unix: Option<String>,
-    /// `external-controller-pipe` — the Windows named-pipe name; parsed
-    /// on every platform, served only on Windows.
     pub external_controller_pipe: Option<String>,
-    /// `tls.certificate` — inline PEM or path; used only with
-    /// `external_controller_tls`. `None` (both absent) means the listener
-    /// generates an ephemeral self-signed identity at bind, like mihomo.
     pub tls_certificate: Option<String>,
-    /// `tls.private-key` — the `tls_certificate` pair.
     pub tls_private_key: Option<String>,
-    /// `external-controller-cors` resolved for serving.
     pub cors: ApiCorsConfig,
     pub secret: Option<String>,
-    /// Resolved root directory of static files for a third-party web UI,
-    /// mounted at `/ui/` in place of the built-in panel. `None` keeps the
-    /// built-in panel.
     pub external_ui: Option<PathBuf>,
-    /// Validated relative sub-directory under `external_ui` (e.g. `metacubexd`).
     pub external_ui_name: Option<String>,
-    /// Zip archive URL from `external-ui-url` used to populate the target UI
-    /// directory when absent or empty.
     pub external_ui_url: Option<String>,
 }
 
 impl ApiConfig {
-    /// Whether any controller endpoint is configured that this platform
-    /// can serve — a Unix socket needs `cfg(unix)`, the named pipe needs
-    /// Windows (issue #974). The `external-controller-tls` check reports
-    /// *configured*, not *compiled*: meow-app's `api-tls` feature owns
-    /// that gate and warns at startup when the binary lacks it.
+    /// `external-controller-tls` counts if configured even when the `api-tls` feature is disabled.
     pub fn has_servable_endpoint(&self) -> bool {
         self.external_controller.is_some()
             || self.external_controller_tls.is_some()
@@ -2209,63 +1688,24 @@ impl ApiConfig {
     }
 }
 
-/// When set, config loading validates structure only and performs no remote
-/// proxy-provider / subscription fetch. `meow -t` sets it so a config that
-/// references a slow or unreachable subscription still validates promptly
-/// instead of blocking on the network — which is what a config *test* should
-/// do, and what LuCI's pre-save `meow -t` validation needs (a hung fetch
-/// exceeds rpcd's exec timeout and surfaces as "XHR request aborted by
-/// browser" on Save). Process-global because `-t` is a one-shot; the flag is
-/// never set on the live-serving path.
+/// One-shot flag for `meow -t` to skip remote fetches so validation never blocks on network.
 static OFFLINE_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Enable offline (no remote fetch) config validation for this process. Call
-/// before [`load_config`] in the `-t` path.
-///
-/// Hostname-bearing DNS upstreams are not resolved either — the built
-/// resolver binds them to an unroutable `192.0.2.1` placeholder (RFC 5737
-/// TEST-NET-1). The flag is never reset; a process that sets it must not
-/// serve queries with the resulting resolver (it is meant to exit).
+/// Never reset; binds hostname DNS upstreams to TEST-NET-1 (`192.0.2.1`) so the built resolver must not serve.
 pub fn set_offline_validate(on: bool) {
     OFFLINE_VALIDATE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// True when config loading must skip remote proxy-provider fetches (see
-/// [`set_offline_validate`]).
 pub fn is_offline_validate() -> bool {
     OFFLINE_VALIDATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Upper bound, in milliseconds, on how long a config load waits for the
-/// remote proxy- and rule-provider fetches that have no usable on-disk
-/// cache. `u64::MAX` = wait for every fetch to finish (the default).
+/// Max wait (ms) for uncached provider fetches; `u64::MAX` waits indefinitely.
 static PROVIDER_FETCH_DEADLINE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// Bound how long a config load waits for provider downloads that have no
-/// cache to fall back on. `None` (the default) waits for every fetch, as
-/// mihomo does; `Some(d)` returns after `d` and lets the stragglers finish
-/// in the background, where they populate their `use:` groups or `RULE-SET`
-/// rules as they land. `Some(Duration::ZERO)` never waits.
-///
-/// For embedders that must not hold their own startup on a third-party feed
-/// — a mobile VPN cannot establish its tunnel until `load_config` returns,
-/// and with "block connections without VPN" the fetch cannot even succeed
-/// before then. Proxy-providers and rule-providers each get the window in
-/// turn (rule-provider downloads can ride proxies, so they start after
-/// the proxy-providers), and runtime rebuilds (`PUT /configs`, subscription
-/// applies) honour it for rule-providers too.
-///
-/// Providers the deadline leaves empty are retried in the background:
-/// proxy-providers by [`proxy_provider::spawn_deferred_initial_fetches`],
-/// rule-providers by [`rule_provider::RuleProvider::spawn_initial_fetch`]
-/// (which [`rule_provider_refresh::RefreshSupervisor::reconcile`] runs).
-/// Every embedder runs both after its first routing install anyway; they
-/// also revalidate the cache-loaded providers. Cached providers never wait
-/// on the network, whatever this is set to. Under `strict`, a remote
-/// payload defect degrades to the same registered-empty-and-retry shape
-/// whether it lands before or after the deadline — only local (`file:` /
-/// `inline:`) payloads and document content keep the fatal verdict.
+/// Bounds uncached provider wait during config load; stragglers finish in background (cached providers never wait).
+/// Under `strict`, remote payload defects degrade to empty+retry; local payloads and document defects remain fatal.
 pub fn set_provider_fetch_deadline(deadline: Option<std::time::Duration>) {
     let ms = deadline.map_or(u64::MAX, |d| {
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX - 1)
@@ -2273,7 +1713,6 @@ pub fn set_provider_fetch_deadline(deadline: Option<std::time::Duration>) {
     PROVIDER_FETCH_DEADLINE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The deadline set by [`set_provider_fetch_deadline`].
 pub fn provider_fetch_deadline() -> Option<std::time::Duration> {
     match PROVIDER_FETCH_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed) {
         u64::MAX => None,
@@ -2281,7 +1720,6 @@ pub fn provider_fetch_deadline() -> Option<std::time::Duration> {
     }
 }
 
-/// Process policy for hosts accepting configurations from delegated users.
 static EXTERNAL_PLUGINS_ALLOWED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
@@ -2299,11 +1737,7 @@ pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
     build_config(raw, Some(cache_dir.as_path())).await
 }
 
-/// Read and parse the config file at `path` into a [`raw::RawConfig`]
-/// without building it — no network I/O. [`load_config`] is this followed
-/// by [`build_config`]; the binary splits the two so it can act on the raw
-/// document (the TUN global-route interface binding, issue #695) before
-/// the build's provider / geodata / ECH fetches open their first socket.
+/// Network-free raw parse so callers can inspect `tun:` before `build_config` opens sockets.
 pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error> {
     load_raw_config_with_hash(path).await.map(|(raw, _)| raw)
 }
@@ -2313,54 +1747,9 @@ pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error
     build_config(raw, None).await
 }
 
-/// Shared serde-saphyr options for every untrusted-document ingest point
-/// (`parse_raw_yaml`, subscription/proxy-provider/rule-set payloads). Each
-/// field pins the semantics the previous backend (serde_norway) provided:
-///
-/// - `strict_booleans`: only `true`/`false` spellings resolve as booleans —
-///   saphyr's default would additionally read `yes/no/on/off/y/n` (YAML 1.1)
-///   as bools, where norway kept them strings. Residual: saphyr still
-///   case-folds `TrUe`/`nUll` — a divergence from *both* serde_norway
-///   and mihomo's yaml.v3, whose resolve tables only accept the fixed
-///   `true`/`True`/`TRUE`-style spellings and keep them strings.
-/// - `reject_unsupported_tags`: a `!tag` node fails the document instead of
-///   being silently detagged — norway errored the same way when a
-///   `Value::Tagged` reached a `serde_json::Value`/struct target.
-/// - `ignore_binary_tag_for_string`: a `!!binary`-tagged scalar still
-///   delivers as a plain string, matching norway.
-/// - `non_finite_float_policy: PassThrough`: `.inf`/`-.inf`/`.nan` map to
-///   `null` inside `serde_json::Value` subtrees and to the IEEE values in
-///   typed `f64` fields — norway's exact behaviour. Under `parse_raw_yaml`
-///   the span tree keeps them as `YamlNode::Float`, so `Option<u16>: .inf`
-///   is the same `invalid u16` the direct path reported rather than a
-///   silent `None` (PR #827 review).
-/// - `budget.max_depth`: both saphyr targets (`serde_json::Value` and the
-///   `yaml_tree` node tree) deserialize recursively, one stack frame per
-///   nesting level, so the depth bound must trip inside the parser before
-///   the descend overflows — the value is `meow_common::yaml::MAX_DEPTH`
-///   (32), the single definition meow-cli's config parse shares so every
-///   front-end enforces the same contract.
-///   The budget is only a real guard because every parse below runs on a
-///   dedicated `meow_common::yaml::PARSE_STACK_SIZE` thread: on the 1 MiB
-///   main thread the fatal depth measured ≈25 — *below* 32 — so an inline
-///   parse let deep documents abort the process before the budget could
-///   fire (migration review F1).
-/// - `merge_keys`/`duplicate_keys` stay at their defaults
-///   (`Merge`/`Error`): merge expansion replaces `Value::apply_merge` with
-///   identical precedence, and duplicate keys failing closed is deliberate
-///   hardening over norway's silent last-wins.
-///
-/// Stays crate-private: backend types must never sit in a `pub` signature
-/// (`serde_json::Value` is the public value namespace), so sibling modules
-/// ingest through [`parse_yaml_value`] below.
-///
-/// Production ingest really does funnel through `parse_raw_yaml` and
-/// `parse_yaml_value` only: the ~90 `serde_saphyr::from_str` call sites
-/// left in this crate's `src/*.rs` all sit inside `#[cfg(test)]` modules
-/// and deliberately pin *direct-path* semantics — the contract reference
-/// the `yaml_tree` deserializer is held to. The single direct use outside
-/// this crate is meow-cli's two-field `ConfigDoc` reader, which mirrors
-/// this option profile by hand.
+/// Shared `serde_saphyr` options for untrusted YAML ingest (`strict_booleans`, tag rejection, `PassThrough` floats, `MAX_DEPTH`).
+/// Note: saphyr still case-folds `TrUe`/`nUll`; `yaml_tree` avoids streaming monomorphization bloat and preserves key order.
+/// The depth budget relies on callers running inside `meow_common::yaml::run_on_parse_stack` (1 MiB main stacks overflow around depth 25 < 32).
 fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
         strict_booleans: true,
@@ -2371,14 +1760,9 @@ fn yaml_options() -> serde_saphyr::Options {
     }
 }
 
-/// Shared YAML→[`serde_json::Value`] ingest under [`yaml_options`] —
-/// subscription, provider and rule-set payloads all parse through this so
-/// the option profile lives in exactly one place and no sibling module
-/// names a backend type.
+/// Shared YAML-to-`Value` ingest keeping `serde_saphyr` out of public signatures.
 pub(crate) fn parse_yaml_value(content: &str) -> Result<serde_json::Value, anyhow::Error> {
-    // Dedicated parse thread, same as `parse_raw_yaml`: the budget above
-    // only guards depth while the descend's frames still fit — on a small
-    // caller stack they do not (see `meow_common::yaml`).
+    // Run on dedicated parse stack so `budget.max_depth` trips before stack overflow.
     let value = meow_common::yaml::run_on_parse_stack(content, |doc| {
         serde_saphyr::from_str_with_options(doc, yaml_options())
     })
@@ -2386,55 +1770,16 @@ pub(crate) fn parse_yaml_value(content: &str) -> Result<serde_json::Value, anyho
     Ok(value?)
 }
 
-/// Shared serde-saphyr serializer options for every config-emission point.
-/// `folded_wrap_chars: usize::MAX` disables saphyr's default 80-column
-/// `>`-folded block style: serde_norway never re-wrapped long scalars, and a
-/// folded emission would be a noisy byte-level change to saved configs.
+/// Disables 80-col `>` folding to avoid re-wrapping long scalars in saved configs.
 fn yaml_ser_options() -> serde_saphyr::SerializerOptions {
     serde_saphyr::ser_options! {
         folded_wrap_chars: usize::MAX,
     }
 }
 
-/// Parse a Clash/mihomo YAML document into [`raw::RawConfig`], expanding YAML
-/// anchor merge keys (`<<: *anchor`) as part of deserialization.
-///
-/// `serde_saphyr` resolves anchors and, under the default
-/// `MergeKeyPolicy::Merge`, substitutes merge keys into the surrounding
-/// mapping with explicit keys taking precedence — the same expansion
-/// `serde_yaml::Value::apply_merge` used to perform. Upstream mihomo
-/// configs (e.g. `rule-anchor` patterns) rely on this — see meow-ios#112.
-///
-/// Shared YAML→[`raw::RawConfig`] entry — nesting-depth guard plus
-/// merge-key expansion. Every untrusted config ingest point (config file,
-/// subscription/provider payloads, and `PUT /configs`) must use this so a
-/// remotely-supplied document can't bypass the depth bound or silently
-/// lose merged fields (issue #648 review).
-///
-/// Deserialization is one pass over the `serde_saphyr` event stream: the
-/// parser (still enforcing `<<:` merge expansion, `DuplicateKeyPolicy::Error`,
-/// `reject_unsupported_tags`, `strict_booleans`,
-/// `NonFiniteFloatPolicy::PassThrough`, and `budget.max_depth` via
-/// `yaml_options`) materializes a `yaml_tree::YamlNode` tree inside
-/// `yaml_tree::SpannedNode` wrappers — scalar type, document order and
-/// every node's `line:column` retained — and `yaml_tree`'s compact
-/// `serde::Deserializer` walks the tree into [`raw::RawConfig`]. Routing the
-/// 17-struct/4-untagged-enum `RawConfig` tree through that small handwritten
-/// deserializer, instead of `serde_saphyr`'s streaming
-/// `deserialize_map`/`deserialize_struct` state machines monomorphized
-/// across every `Raw*` type, keeps the `minimal` binary within the
-/// ADR-0007 size budget — while restoring the scalar coercions
-/// (`port: "7890"`, `secret: 123456`), `hosts`/`nameserver-policy` document
-/// order, and `line {l} column {c}`/`field.path` diagnostics a
-/// `serde_json::Value` intermediate had lost (PR #827).
+/// Untrusted YAML-to-`RawConfig` entry enforcing merge-key expansion (`<<:`), duplicate-key rejection, and depth bounds.
+/// Uses `yaml_tree` instead of `serde_saphyr`'s streaming struct deserializers to preserve scalar coercions, key order, spans, and binary size.
 pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
-    // The descend runs on a dedicated `PARSE_STACK_SIZE` thread so the
-    // `budget.max_depth` above always trips before the recursion can
-    // overflow — callers reach here on the 1 MiB main thread (config test,
-    // startup, `--config-string`) where the fatal depth measured ≈25,
-    // below the 32-level budget (migration review F1). The join is a
-    // synchronous block on paths that already parsed inline — startup and
-    // reload — so nothing downstream changes. See `meow_common::yaml`.
     let raw = meow_common::yaml::run_on_parse_stack(
         content,
         |doc| -> Result<raw::RawConfig, anyhow::Error> {
@@ -2444,19 +1789,14 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
-    // Alias-conflict warnings are scoped to the document admission — this
-    // parse — not to the rebuild passes it later fans out to (issue #974).
+    // Scope alias-conflict warnings to document admission, not later rebuild passes.
     validation::warn_store_fake_ip_alias(&raw);
     Ok(raw)
 }
 
-/// Unique-per-call scratch sibling for atomic write-then-rename saves —
-/// a shared `{path}.tmp` lets one writer's create+truncate land inside
-/// another's `write_all`, and the victim's `rename` then publishes the
-/// mixed file (issue #543). Names are `{path}.{pid}.{counter}.tmp`.
+/// Per-call unique scratch path (`{path}.{pid}.{counter}.tmp`) to prevent concurrent save truncation/splicing.
 pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
-    // `AtomicU` resolves to AtomicU32 on targets without 64-bit atomics
-    // (mips32-class) — u32 wrap is unreachable at any real save rate.
+    // `AtomicU` may be 32-bit on some targets; u32 wrap is unreachable at save rates.
     static COUNTER: meow_common::atomic::AtomicU = meow_common::atomic::AtomicU::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
@@ -2464,14 +1804,7 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Save a RawConfig atomically and keep a best-effort .bak copy of the
-/// previous regular file. On Unix, new files use owner-only permissions
-/// and preserve any stricter owner permissions on existing files.
-///
-/// Unique scratch names keep concurrent saves from tearing, but file
-/// *order* is only guaranteed when callers serialize under the
-/// `CONFIG_MUTATION` lane (meow-api) — an unsynchronized pair can still
-/// land an older document's rename last (issue #543).
+/// Atomic save with `.bak` and owner-only permissions; ordering across concurrent callers requires `CONFIG_MUTATION`.
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
     private_file::save_config(Path::new(path), &yaml)?;
@@ -2479,9 +1812,6 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
     Ok(())
 }
 
-/// Async counterpart to [`save_raw_config`] for Tokio request/background paths.
-/// Same ordering contract: callers persisting a committed config should hold
-/// the `CONFIG_MUTATION` lane so file order follows commit order (issue #543).
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
     private_file::save_config_async(Path::new(path), yaml).await?;
@@ -2491,9 +1821,6 @@ pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(
 
 #[cfg(test)]
 mod save_scratch_tests {
-    //! Issue #543: every save gets a unique scratch file, so an
-    //! interleaved pair of writers can never publish a splice of two
-    //! payloads — and a failed save must not leave scratch behind.
     use super::*;
 
     fn leftovers(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
@@ -2587,8 +1914,6 @@ mod save_scratch_tests {
             }
         });
 
-        // Whichever rename landed last, the file is one whole document —
-        // never a splice (byte-exact: save writes the same serialization).
         let final_doc = std::fs::read_to_string(&path).unwrap();
         assert!(
             final_doc == ser_a || final_doc == ser_b,
@@ -2600,9 +1925,6 @@ mod save_scratch_tests {
         );
     }
 
-    /// `nameserver-policy` key order is the lookup priority — saving must
-    /// write it back in document order (the old `HashMap` wrote an
-    /// arbitrary order and permanently reshuffled the file each save).
     #[test]
     fn save_preserves_nameserver_policy_key_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -2620,16 +1942,12 @@ mod save_scratch_tests {
             i_first < i_second && i_second < i_third,
             "saved document must keep the policy key order:\n{saved}"
         );
-        // And a reload of the saved file yields the same order.
         let reloaded: raw::RawConfig = serde_saphyr::from_str(&saved).unwrap();
         let map = reloaded.dns.unwrap().nameserver_policy.unwrap();
         let keys: Vec<&String> = map.keys().collect();
         assert_eq!(keys, ["+.first.example", "second.example", "rule-set:x"]);
     }
 
-    /// `hosts:` key order is written back verbatim too — it decides
-    /// same-slot collision winners, and the old `HashMap` reshuffled the
-    /// section on every save.
     #[test]
     fn save_preserves_hosts_key_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -2647,7 +1965,6 @@ mod save_scratch_tests {
             i_first < i_second && i_second < i_third,
             "saved document must keep the hosts key order:\n{saved}"
         );
-        // And a reload of the saved file yields the same order.
         let reloaded: raw::RawConfig = serde_saphyr::from_str(&saved).unwrap();
         let map = reloaded.hosts.unwrap();
         let keys: Vec<&String> = map.keys().collect();
@@ -2662,8 +1979,6 @@ mod save_scratch_tests {
         let dir = tempfile::tempdir().unwrap();
         let raw: raw::RawConfig = serde_saphyr::from_str("mode: rule\n").unwrap();
 
-        // The final rename cannot replace a directory with a file and
-        // must remove its scratch.
         let bad = dir.path().join("as-dir");
         std::fs::create_dir(&bad).unwrap();
         assert!(save_raw_config(bad.to_str().unwrap(), &raw).is_err());
@@ -2679,8 +1994,7 @@ mod save_scratch_tests {
     #[test]
     fn unwritable_dir_leaves_no_scratch() {
         use std::os::unix::fs::PermissionsExt as _;
-        // Root bypasses permission checks (CAP_DAC_OVERRIDE), so the write
-        // would succeed and the assertion below would fail vacuously.
+        // Root bypasses permission checks (CAP_DAC_OVERRIDE), making the write test vacuous.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipping: running as root");
             return;
@@ -2701,65 +2015,23 @@ mod save_scratch_tests {
     }
 }
 
-/// The result of rebuilding proxies and rules from a RawConfig: the proxy
-/// map, the rule list, the [`meow_proxy::dialer::ProxyRegistry`] the
-/// build published into, this generation's provider sets, and the
-/// prefetched rule-provider payload snapshot a DNS rebuild should reuse.
-///
-/// The registry must reach every long-lived owner of this build's adapters
-/// (`Tunnel::update_routing` / `reload_routing` take it for the route table;
-/// rule-provider fetch contexts retain a clone internally) — chained
-/// `dialer-proxy` adapters hold it weakly, so dropping it makes their dials
-/// fail closed (issue #533).
+/// Callers must retain `dialer_registry` across adapter lifetimes because chained adapters hold it weakly.
 #[derive(Default)]
 pub struct RebuildResult {
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub rules: Vec<Box<dyn Rule>>,
-    /// The `sub-rules:` blocks this build parsed — passed through to
-    /// `Tunnel::update_routing`/`reload_routing` so a listener's `rule:`
-    /// override publishes in the same route snapshot as `rules`.
     pub sub_rules: sub_rules_parser::SubRuleBlocks,
     pub dialer_registry: meow_proxy::dialer::ProxyRegistry,
-    /// The rule-provider set parsed for this generation — shared by the
-    /// rules, any DNS `rule-set:` policy matchers, and (once the caller
-    /// commits) the live provider registry. The committing caller swaps it
-    /// into `state.rule_providers` only *after* every fallible check has
-    /// passed: a rejected candidate must never leave its provider objects
-    /// live, since their fetch contexts pin this generation's dialer cell
-    /// (issue #533 review).
+    /// Commit into live state only after all validation passes; rejected builds' fetch contexts pin this dialer cell.
     pub rule_providers: HashMap<String, Arc<rule_provider::RuleProvider>>,
-    /// The proxy-provider set this build's groups resolved `use:`/
-    /// `include-all` against — the candidate's own declarations
-    /// materialized by `materialize_proxy_providers`: live objects reused
-    /// for still-declared names, empty providers constructed for new defs.
-    /// Committing callers install it into `state.proxy_providers` after all
-    /// validation passes, so a removed provider's `use:` can't zombie-bind
-    /// and a newly declared provider becomes refreshable (issue #533
-    /// review).
+    /// Materialized from candidate declarations only; commit after validation so removed providers cannot zombie-bind.
     pub proxy_providers: HashMap<String, Arc<ProxyProvider>>,
-    /// Providers this build left out leniently. The committing caller
-    /// records them with the commit ([`DroppedProviders::record`]).
     pub dropped_providers: DroppedProviders,
-    /// The file/http rule-provider payload bytes this rebuild prefetched.
-    /// The same commit's DNS rebuild should reuse them rather than
-    /// fetching again inside `CONFIG_MUTATION`, and its geo-scan needs
-    /// them to see `GEOSITE`/`GEOIP`/`IP-ASN` rules that live only inside
-    /// provider payloads (issue #543). Empty when the rebuild bound a
-    /// caller-shared provider set — nothing parses payloads then.
+    /// Shared with the commit's DNS rebuild to avoid re-fetching and to scan payloads for geo keys; empty when `shared_rule_providers` is bound.
     pub prefetched_payloads: Arc<rule_provider::PrefetchedPayloads>,
 }
 
-/// Rebuild proxies and rules from a RawConfig (used for runtime updates).
-///
-/// Does not resolve rule-provider cache paths; use
-/// [`rebuild_from_raw_with_cache_dir`] when a working directory is available.
-///
-/// Provider caution: any [`RebuildResult::proxy_providers`] built here bind
-/// their nodes' `dialer-proxy` targets to a throwaway registry cell that
-/// nothing ever publishes — committing them leaves every chained dial
-/// failing closed. Committing callers must use
-/// [`rebuild_from_raw_runtime`], which takes the live
-/// `Config::provider_dialer_registry` (issue #489).
+/// Non-committing rebuild (binds providers to a throwaway dialer registry; committing callers must use `rebuild_from_raw_runtime`).
 pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::Error> {
     rebuild_from_raw_impl(
         raw,
@@ -2779,69 +2051,20 @@ pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::E
     )
 }
 
-/// Rebuild proxies/rules and inject `resolver` into the built-in DIRECT
-/// adapter so it avoids the OS resolver when dialing hostnames.
-///
-/// `resolver` is the tunnel's shared [`meow_dns::ResolverSlot`] — the
-/// built `DIRECT` keeps reading the *live* generation, so a later
-/// `Tunnel::set_resolver` swap reaches it (issue #514). Pass
-/// `Some(meow_dns::new_resolver_slot(r))` for a private, fixed generation.
-///
-/// `cache_dir` should be the same provider-cache directory the config was
-/// originally loaded with (see [`resource_cache_dir_for_config_path`]) —
-/// this is a *trusted* rebuild of the daemon's own running config, not an
-/// untrusted candidate, so relative rule-provider `path`s must keep
-/// resolving the same way they did at startup instead of hard-failing
-/// (issue #429 follow-up).
-///
-/// The result's [`RebuildResult::rule_providers`] carries this build's
-/// provider set — a committing caller swaps it into the live registry
-/// *after* all validation has passed (issue #533 review).
-///
-/// `shared_rule_providers` binds an already-loaded provider set into the
-/// build instead of parsing `raw.rule_providers` fresh: rules-only
-/// refreshes (geodata fetch/auto-update) pass a snapshot of the LIVE
-/// registry so the rebuilt `RULE-SET` rules keep referencing the same
-/// provider objects the API mutates, rather than a parallel set that
-/// would diverge on the next refresh (issue #533 review). Committing
-/// callers pass `None` — their candidate set must load fresh so a
-/// rejected build never aliases live state.
-///
-/// `providers` is the live proxy-provider map — group `use:` names
-/// resolve against it. Callers that hold no providers pass an empty map;
-/// under `strict: true` every `use:` reference then fails the build
-/// (there is nothing to resolve against), so background refresh callers
-/// must pass the live map, not a placeholder.
-///
-/// `shared_rule_providers` also skips payload prefetch: bound providers
-/// are never re-parsed, so the result's
-/// [`RebuildResult::prefetched_payloads`] comes back empty and must not
-/// be forwarded to `parse_dns_from_raw` as a shared snapshot (the DNS
-/// pass does its own private load for rules-only rebuilds).
-///
-/// Provider caution: like [`rebuild_from_raw`], this variant binds new
-/// providers to a throwaway dialer registry — do not commit
-/// [`RebuildResult::proxy_providers`] from it; use
-/// [`rebuild_from_raw_runtime`] for committing rebuilds (issue #489).
+/// Rebuilds with `resolver` slot and `cache_dir`; `shared_rule_providers` reuses live providers (and skips payload prefetch/DNS sharing).
+/// Binds new proxy providers to a throwaway dialer registry — committing callers must use `rebuild_from_raw_runtime`.
 pub fn rebuild_from_raw_with_resolver(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
     cache_dir: Option<&Path>,
     providers: &HashMap<String, Arc<ProxyProvider>>,
     shared_rule_providers: Option<HashMap<String, Arc<rule_provider::RuleProvider>>>,
-    // The running config's selection-persistence owner — pass
-    // `Tunnel::selection_backing()` for committed-state republishes so
-    // rebuilt groups keep the user's persisted pick (issue #974);
-    // SelectionBacking::unpersisted() otherwise.
     selection: &meow_proxy::SelectionBacking,
 ) -> Result<RebuildResult, anyhow::Error> {
     let store_selected = resolve_profile(raw).store_selected;
     selection.prepare_sync(store_selected);
     let writer = selection.attach(store_selected);
-    // This lane hands in a live resolver slot but no long-lived dns
-    // outbound cell — bind the slot so `type: dns` leaves built here
-    // answer the same generation instead of sitting unbound (issue
-    // #974; the geodata lane's proxies are never committed anyway).
+    // Bind `resolver` into a temporary dns-outbound cell so `type: dns` leaves aren't left unbound.
     let dns_cell = meow_dns::new_dns_outbound_cell();
     *dns_cell.write() = resolver.cloned();
     rebuild_from_raw_impl(
@@ -2862,38 +2085,14 @@ pub fn rebuild_from_raw_with_resolver(
     )
 }
 
-/// Runtime rebuild variant that keeps live proxy-provider slots and the
-/// process-wide selection store wired into rebuilt groups. It is the
-/// live-reload path (`PUT /configs`, subscription refresh), so it also
-/// downloads a GeoIP/ASN/geosite DB the candidate references but the disk
-/// lacks, through the candidate's own egress, before the rules that need it
-/// are parsed — call it from a blocking thread.
-///
-/// See [`rebuild_from_raw_with_resolver`] for why `cache_dir` must be the
-/// startup provider-cache directory rather than `None`, and for the
-/// [`RebuildResult::rule_providers`] commit contract (issue #533 review).
-/// Callers that support live `PATCH /configs` updates to
-/// `allow-inbound-loopback` / `disallow-inbound-private` should use
-/// [`rebuild_from_raw_runtime_with_policy`] and pass `Some(&tunnel.direct_policy_cell())`.
+/// Live-reload rebuild (`PUT /configs`, subscription refresh); downloads missing geodata on a blocking thread.
 pub fn rebuild_from_raw_runtime(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
     providers: &HashMap<String, Arc<ProxyProvider>>,
     cache_dir: Option<&Path>,
-    // The live provider-dialer cell — providers a commit materializes for
-    // newly declared defs must share the registry the tunnel republishes,
-    // or their `dialer-proxy` chains never resolve (issue #489). Pass
-    // `Config::provider_dialer_registry`.
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
-    // The running config's selection-persistence owner — the same
-    // SelectionBacking startup built, so a rebuilt group keeps the user's
-    // persisted pick and the PUT commit's epoch bump fences these groups'
-    // writers correctly (issue #974). Pass
-    // SelectionBacking::unpersisted() for embedders without a backing file.
     selection: &meow_proxy::SelectionBacking,
-    // The live-resolver indirection `type: dns` leaves bind (issue #974) —
-    // pass `Tunnel::dns_outbound_cell()` so leaves the candidate builds
-    // resolve the same slot the running generation's leaves do.
     provider_dns_cell: &meow_dns::DnsOutboundCell,
 ) -> Result<RebuildResult, anyhow::Error> {
     rebuild_from_raw_runtime_with_rule_strict(
@@ -2908,11 +2107,7 @@ pub fn rebuild_from_raw_runtime(
     )
 }
 
-/// [`rebuild_from_raw_runtime`] with an explicit effective rule-admission
-/// policy. API force retry uses this to keep the candidate's persisted
-/// `strict` semantics for `rules:`/`sub-rules:`/local rule-provider payloads
-/// while degrading unrelated sections leniently; ordinary callers pass
-/// `None` and derive the policy from the candidate itself.
+/// Allows API force-retry to retain strict rule admission while degrading other sections leniently.
 #[allow(
     clippy::too_many_arguments,
     reason = "the runtime rebuild wires several independent live-owner slots"
@@ -2955,8 +2150,7 @@ pub fn rebuild_from_raw_runtime_with_policy(
     direct_policy: Option<&meow_common::DirectPolicyCell>,
     rule_admission_override: Option<RuleAdmissionOverride>,
 ) -> Result<RebuildResult, anyhow::Error> {
-    // This lane always runs on a blocking thread (spawn_blocking in the
-    // API/subscription callers), so the lazy store open is safe inline.
+    // Safe to open store synchronously: callers always run on a blocking thread.
     let store_selected = resolve_profile(raw).store_selected;
     selection.prepare_sync(store_selected);
     let writer = selection.attach(store_selected);
@@ -2978,13 +2172,6 @@ pub fn rebuild_from_raw_runtime_with_policy(
     )
 }
 
-/// Same as [`rebuild_from_raw`] but accepts a `cache_dir` used to resolve
-/// relative rule-provider paths and to cache fetched HTTP payloads, and an
-/// optional DNS `resolver` slot injected into the built-in DIRECT and
-/// COMPATIBLE adapters.
-///
-/// Same provider caveat as [`rebuild_from_raw`]: committed providers need
-/// [`rebuild_from_raw_runtime`]'s live registry (issue #489).
 pub fn rebuild_from_raw_with_cache_dir(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
@@ -3010,42 +2197,8 @@ pub fn rebuild_from_raw_with_cache_dir(
     )
 }
 
-/// Parse a raw config's `dns:` section into a runnable [`DnsConfig`] with
-/// the same geodata context startup uses — `raw.geodata` path overrides,
-/// MMDB/geosite loads keyed on the config's own geo references (incl.
-/// `nameserver-policy` / `fallback-filter` entries, which the context
-/// builder scans). Used by `PUT /configs` DNS hot reload (issue #514);
-/// `proxy_registry` should be the freshly rebuilt map so
-/// `proxy-server-nameserver` circular-detection sees current names.
-///
-/// `rule-set:` nameserver-policy keys resolve against the CANDIDATE's own
-/// `rule-providers:` declarations — loaded here on demand — never a live
-/// registry snapshot: a PUT that adds a provider and references it in the
-/// same payload must succeed, and a PUT removing one must not let the old
-/// matcher zombie-bind (issue #514 review).
-///
-/// `prior_resolver` is the resolver generation being replaced — reload
-/// paths pass the tunnel's live resolver so the rebuilt one can inherit
-/// the fake-IP pool when the range and store identity (in-memory vs the
-/// same backing file) are unchanged (issue #514 review follow-up).
-/// `None` on cold start.
-/// `dialer_registry` is the registry generation `proxy_registry` was built
-/// from — provider fetch contexts retain it so a chained download adapter
-/// keeps resolving after later rebuilds (issue #533).
-/// `rule_providers` is the provider set built alongside `proxy_registry` —
-/// DNS `rule-set:` policy matchers clone these Arcs so one provider object
-/// is shared by the rules, the matchers, and the live registry the caller
-/// commits (issue #533 review). `None` loads `raw.rule_providers`
-/// standalone (callers that never wired a rebuild, e.g. tests).
-///
-/// `prefetched_payloads` is the same commit's prefetched file/http
-/// provider payload bytes (`RebuildResult::prefetched_payloads`) — the
-/// geo-scan context needs them to see `GEOSITE`/`GEOIP`/`IP-ASN` rules
-/// that live only inside provider payloads, and a private provider load
-/// parses the same bytes instead of fetching again inside
-/// `CONFIG_MUTATION` (issue #543). `None` builds a payload-blind context
-/// and fetches on demand — the status quo for callers without a routing
-/// rebuild in flight.
+/// Parses `dns:` for hot reload against candidate `rule-providers:` (never live state) and optional `prior_resolver` fake-IP inheritance.
+/// Pass the rebuild's `rule_providers` and `prefetched_payloads` when available to share provider objects and avoid re-fetching.
 pub async fn parse_dns_from_raw(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
@@ -3065,22 +2218,7 @@ pub async fn parse_dns_from_raw(
         match rule_providers {
             Some(shared) => shared.clone(),
             None => {
-                // Payload-aware split admission (issue #1062 review): this
-                // auxiliary DNS-only load is not the rule-admission
-                // authority — its payload scan can lack the geo databases
-                // the main build admitted against — so the matcher
-                // construction below stays lenient. But the shape of
-                // operator-authored local payload entries is not a
-                // geo concern: a bare `MATCH` or bad arity fails to parse
-                // even against empty geo stand-ins. Validate that shape
-                // here under the document's persisted strictness so the
-                // DNS lane cannot admit what the main build would reject,
-                // while GEOIP/GEOSITE entries (which parse fine against
-                // the stand-ins and were strict-checked by the admission
-                // authority) never mis-fire. The snapshot handed in is the
-                // one the matcher load below consumes, so the shape
-                // verdict judges the bytes the lane actually installs
-                // (issue #1062 review).
+                // Validate local payload shapes strictly against empty geo stand-ins using the same snapshot the lenient matcher load consumes.
                 let lane_payloads = dns_lane_payload_snapshot(raw, cache_dir, prefetched_payloads);
                 validate_dns_lane_local_payload_shapes(raw, cache_dir, &lane_payloads)?;
                 load_rule_providers_async(
@@ -3092,19 +2230,10 @@ pub async fn parse_dns_from_raw(
                     lane_payloads,
                     dialer_registry.cloned(),
                     raw.strict.unwrap_or(false),
-                    // This auxiliary DNS-only load is not the rule-admission
-                    // authority: startup/PUT parse the same local payloads in
-                    // the main rebuild before these matchers are committed.
-                    // Strict admission here would mis-fire — the payload-blind
-                    // geo scan intentionally lacks the databases the main
-                    // build admitted against, so a committed config whose
-                    // payload carries GEOIP/GEOSITE entries would fail its
-                    // post-commit DNS rebuild (issue #1062 review: the scan
-                    // lane stays payload-lenient by design).
+                    // Keep matcher load lenient here: payload-blind geo scan may lack DBs already validated by the main build.
                     raw.strict.unwrap_or(false),
                 )
                 .await?
-                // Never committed: these providers only back the matchers.
                 .0
             }
         }
@@ -3127,46 +2256,17 @@ pub async fn parse_dns_from_raw(
     Ok(dns)
 }
 
-/// Prefix of the sentinel dialer target [`collect_dialer_edges`] binds to a
-/// node whose `dialer-proxy` value is malformed in lenient mode. It is never
-/// registered in the proxy map, so the node's dials fail loudly ("not in the
-/// proxy registry", naming the node via the suffix) instead of silently
-/// dialling direct — the same "node loads, dial fails" shape mihomo gives a
-/// dialer name that resolves to nothing.
+/// Unregistered sentinel target for malformed `dialer-proxy` in lenient mode so dials fail loudly instead of bypassing direct.
 const MALFORMED_DIALER_PREFIX: &str = "__malformed_dialer_proxy__";
 
-/// The `dialer-proxy` edges of one `proxies:` list, collected before any
-/// leaf is built.
-///
-/// [`insert_parsed_leaves`] injects each edge into the *single* parse of the
-/// block that declared it — the same shape provider nodes already use —
-/// instead of building every node bare and re-parsing the chained ones
-/// afterwards (issue #513 rework: one construction per block, so an `ss`
-/// node on an external SIP003 plugin spawns its subprocess exactly once).
+/// Collected upfront so each edged block builds once (avoiding double SIP003 plugin spawns).
 struct DialerEdges {
-    /// `(proxy name, dialer name)` per effective declaration, in collection
-    /// order — the same list the old post-build pass returned, feeding the
-    /// post-build checks and [`seed_chain_owners`].
     declared: Vec<(SmolStr, SmolStr)>,
-    /// `raw_proxies` index of each edge's *effective* block (the last block
-    /// of a duplicated name) → its dialer name, so
-    /// [`insert_parsed_leaves`]'s forward pass can tell which block carries
-    /// the chain. A superseded duplicate must not get it: the registry
-    /// insert is last-wins, and injecting the edge into a block that is
-    /// about to be overwritten would both waste a construction (a second
-    /// plugin subprocess for `ss` + external SIP003) and resurrect the
-    /// earlier definition the file superseded.
+    /// Maps only the winning (last) block index per duplicate name so superseded duplicates don't spawn extra plugins or get chained.
     by_index: HashMap<usize, SmolStr>,
 }
 
-/// The name a static `proxies:` block can bind under — a string that is
-/// neither empty nor all-whitespace (interior whitespace is verbatim). Every
-/// consumer of the raw blocks must apply this one determination:
-/// [`insert_parsed_leaves`] skips anything else leniently and rejects it
-/// under strict/`-t`, so an unbindable entry never enters the registry — and
-/// therefore must not contribute a `dialer-proxy` edge at collection time
-/// nor count as landed in the declared-side mirrors, or the three readers
-/// disagree about entries the build never binds.
+/// Single definition of bindable static leaf names shared across edge collection, leaf insertion, and declared-side mirrors.
 fn bindable_leaf_name(block: &HashMap<String, serde_json::Value>) -> Option<&str> {
     match block.get("name").and_then(|v| v.as_str()) {
         Some(name) if !name.trim().is_empty() => Some(name),
@@ -3174,32 +2274,7 @@ fn bindable_leaf_name(block: &HashMap<String, serde_json::Value>) -> Option<&str
     }
 }
 
-/// Collect proxy -> dialer edges from the raw `proxies:` list, before any
-/// leaf is built.
-///
-/// Iterate in reverse and keep only the first sighting (the *last* block in
-/// the file) per name: the registry-building loop uses `insert`, so for
-/// duplicate `name:` entries the last block is the effective definition.
-/// Collecting edges from superseded duplicates would apply a chain the
-/// effective block never declared.
-///
-/// A self-referencing dialer is a hard config error in either mode — the
-/// old post-build pass never warn-skipped it, and silently keeping the node
-/// unchained would dial past the chain the user configured for
-/// policy/security reasons (Class A, ADR-0002). A dialer cycle is a hard
-/// error for the same reason: late binding would turn it into unbounded
-/// recursion on the first dial. The cycle peel here runs on the *declared*
-/// name graph — every member of a pure leaf chain must itself declare an
-/// edge — so it needs no built adapters. Cycles *through group membership*
-/// are checked separately by [`reject_group_membership_cycles`], which runs
-/// after the group build where the real membership is known.
-///
-/// A malformed (non-string, non-null) `dialer-proxy` value rejects the whole
-/// config under strict; lenient mode instead binds the node to a
-/// [`MALFORMED_DIALER_PREFIX`]-prefixed sentinel target so its dials fail
-/// loudly naming the node — the same "node loads, dial fails" shape mihomo
-/// gives a dialer name that resolves to nothing — rather than silently
-/// egressing direct.
+/// Rejects self-references and leaf cycles in `dialer-proxy` edges (group cycles are checked post-group-build).
 fn reject_dialer_leaf_cycles(edges: &[(SmolStr, SmolStr)]) -> Result<(), anyhow::Error> {
     if edges.is_empty() {
         return Ok(());
@@ -3209,8 +2284,6 @@ fn reject_dialer_leaf_cycles(edges: &[(SmolStr, SmolStr)]) -> Result<(), anyhow:
             anyhow::bail!("proxy '{name}': dialer-proxy points to itself");
         }
     }
-    // Peel every edge whose dialer declares no dialer of its own. What survives
-    // is on a cycle or feeds one, and late binding would recurse forever on it.
     let mut live: std::collections::HashSet<&SmolStr> = edges.iter().map(|(n, _)| n).collect();
     loop {
         let before = live.len();
@@ -3246,21 +2319,11 @@ fn collect_dialer_edges(
             continue;
         };
         let is_last_for_name = seen_names.insert(name);
-        // Entries shadowing a built-in are dropped by `insert_parsed_leaves`;
-        // collecting their edge would wrap the *built-in* in a
-        // `DialerProxyAdapter` (or replace it via re-parse), chaining global
-        // `DIRECT`/`REJECT` traffic through the shadowed node's dialer.
+        // Built-in-shadowing entries are dropped by leaf insertion; never chain their edges onto the built-in.
         if BUILTIN_ADAPTER_NAMES.contains(&name) {
             continue;
         }
-        // `type: rematch` owns no dialer — `check_rematch_node` already
-        // rejected a non-blank `dialer-proxy`, so a leftover blank value
-        // is unset, not malformed. Binding the sentinel here would wrap
-        // the control leaf in `DialerProxyAdapter` and hide its rematch
-        // action (issue #974). `type: dns` is the same shape: an
-        // in-process resolver leaf owns no transport to chain, and
-        // mihomo reads no `dialer-proxy` off it — skip the edge entirely
-        // (`parse_dns_node` emits the ignored-key warning instead).
+        // `rematch` and `dns` leaves never dial; skip their edges so they aren't wrapped or bound to sentinels.
         if matches!(
             raw_proxy.get("type").and_then(|v| v.as_str()),
             Some("rematch") | Some("dns")
@@ -3270,33 +2333,22 @@ fn collect_dialer_edges(
         let dialer: SmolStr = match raw_proxy.get("dialer-proxy") {
             None => continue,
             Some(v) => match v.as_str() {
-                // Trimmed like the provider-node path so
-                // `dialer-proxy: " front "` resolves `front` identically
-                // on statics instead of missing the `dialable` check in
-                // [`apply_dialer_proxies_validate`].
+                // Trim to match provider-node resolution.
                 Some(s) if !s.trim().is_empty() => SmolStr::from(s.trim()),
-                // `""` and `~` unset the chain in mihomo — not malformed.
+                // `""` and null unset the chain.
                 Some("") => continue,
                 _ if v.is_null() => continue,
                 _ if strict => {
                     anyhow::bail!("proxy '{name}': malformed dialer-proxy value (strict mode)");
                 }
-                // Lenient keeps the node but binds it to a target that
-                // never resolves, so its dials fail loudly naming the node
-                // instead of silently dialling direct past the chain the
-                // operator asked for. The sentinel is exempt from the
-                // `dialable` check below and never collides with a real
-                // name by construction.
+                // Bind malformed values to the sentinel target so dials fail closed rather than egressing direct.
                 _ => {
                     warn!("proxy '{name}': malformed dialer-proxy value; the node will fail its dials");
                     SmolStr::from(format!("{MALFORMED_DIALER_PREFIX}{name}"))
                 }
             },
         };
-        // Record every edged entry's index so an earlier valid duplicate with
-        // `dialer-proxy` never loses its chain if a later same-name entry
-        // fails to parse in lenient mode (ADR-0002 Class A: never silently
-        // strip a declared chain into a direct dial).
+        // Index every edged block so an earlier chained duplicate retains its chain if a later duplicate fails in lenient mode.
         by_index.insert(index, dialer.clone());
         if is_last_for_name {
             declared.push((SmolStr::from(name), dialer));
@@ -3307,24 +2359,14 @@ fn collect_dialer_edges(
     Ok(DialerEdges { declared, by_index })
 }
 
-/// The `dialer-proxy` edges `collect_dialer_edges` will actually bind
-/// at build — the verbatim/validation view of the same graph, so a
-/// shadowed duplicate's, a built-in-shadowing entry's or a rematch
-/// node's raw `dialer-proxy` key is not judged as an edge it never
-/// becomes (issue #974 review). Lenient collection: a malformed value
-/// resolves to the sentinel target instead of erroring, matching the
-/// lenient boot it would commit under.
+/// Lenient declared-side mirror of `collect_dialer_edges` (matches winning, non-built-in, non-control edges).
 pub fn declared_dialer_edges(
     raw_proxies: &[HashMap<String, serde_json::Value>],
 ) -> Result<Vec<(SmolStr, SmolStr)>, anyhow::Error> {
     collect_dialer_edges(raw_proxies, false).map(|edges| edges.declared)
 }
 
-/// The names whose final `proxies:` binding is a rematch leaf — the
-/// verbatim/validation view of the map `insert_parsed_leaves` produces:
-/// last-wins like its `proxies.insert` (a later same-name declaration
-/// replaces the earlier type), and an entry named after a built-in
-/// never binds at all (issue #974 review).
+/// Last-wins declared-side set of `type: rematch` names (excluding built-in shadows).
 pub fn declared_rematch_names(
     raw_proxies: &[HashMap<String, serde_json::Value>],
 ) -> std::collections::HashSet<SmolStr> {
@@ -3344,20 +2386,7 @@ pub fn declared_rematch_names(
     rematch
 }
 
-/// The names a `proxies:` document could leave bound to a `type: dns`
-/// leaf — the CONSERVATIVE view the verbatim lanes need (issue #974
-/// review). A dns leaf answers queries in-process and never dials, so a
-/// `dialer-proxy` front or relay hop that names one must be refused
-/// exactly like a rematch target.
-///
-/// Unlike [`declared_rematch_names`]'s straight last-wins view this
-/// cannot trust the last raw declaration: `insert_parsed_leaves` only
-/// replaces a binding on a *successful* bind — a later same-named node
-/// that lenient parsing warn-drops leaves an earlier dns binding
-/// standing, and a verbatim lane (whose build failed by definition)
-/// cannot prove a later decl binds. So ANY named dns declaration marks
-/// the name unless it is built-in-shadowed — the built-in always wins,
-/// the entry never binds.
+/// Conservative set of any named `type: dns` declaration (excluding built-in shadows) since lenient drops can leave an earlier binding live.
 pub fn declared_dns_names(
     raw_proxies: &[HashMap<String, serde_json::Value>],
 ) -> std::collections::HashSet<SmolStr> {
@@ -3376,22 +2405,7 @@ pub fn declared_dns_names(
     dns
 }
 
-/// Validate the `dialer-proxy` edges [`collect_dialer_edges`] declared, now
-/// that every leaf has been built — the check half of the old
-/// `apply_dialer_proxies` pass. The chains themselves are already applied:
-/// [`insert_parsed_leaves`] injected each edge into the single construction
-/// it feeds, so nothing is parsed or replaced here.
-///
-/// Names a dialer may reference: leaf proxies are in the registry already;
-/// groups are built after this pass, so only their *declared* names count
-/// here, plus `GLOBAL`, which is auto-created when the config omits it. A
-/// reference to a name the config does not declare is a hard config error —
-/// silently falling back to a direct dial would let traffic egress from the
-/// real source path past a chain the user configured for policy/security
-/// reasons (Class A, ADR-0002). The caller re-validates every target again
-/// against the finished registry once groups exist (a *declared* group that
-/// failed to build satisfies `dialable` but never enters the registry) and
-/// runs [`reject_group_membership_cycles`] on the same edges.
+/// Validates `dialer-proxy` targets against built leaves, declared groups, and `GLOBAL` (caller re-checks against finished registry post-groups).
 fn apply_dialer_proxies_validate(
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
     dialer_edges: &[(SmolStr, SmolStr)],
@@ -3410,11 +2424,7 @@ fn apply_dialer_proxies_validate(
         if !dialable.contains(dialer.as_str()) && !dialer.starts_with(MALFORMED_DIALER_PREFIX) {
             anyhow::bail!("proxy '{name}': dialer-proxy '{dialer}' not found");
         }
-        // A statically resolvable rematch or dns leaf can never carry
-        // the hop — a rematch's only action is a routing re-entry, and a
-        // dns leaf answers in-process; neither dials (issue #974). Group
-        // fronts resolve their pick at dial time, where the leaf's own
-        // dial fails closed instead.
+        // Control/in-process leaves (`rematch`/`dns`) cannot carry dialer hops; group fronts check this at dial time.
         if proxies.get(dialer.as_str()).is_some_and(|p| {
             matches!(
                 p.adapter_type(),
@@ -3430,27 +2440,7 @@ fn apply_dialer_proxies_validate(
     Ok(())
 }
 
-/// Reject cycles in the declared group-membership graph (issue #562).
-///
-/// Groups may name other groups as members, and the multi-pass build defers
-/// a group until its declared group dependencies have built. A cyclic set
-/// can never satisfy that: every member waits on another, and without this
-/// check the lenient fallback silently drops the unresolved edges — the
-/// built graph loses the declared cycle and the outcome depends on
-/// declaration order. Detect the cycle on the *declared* graph and report
-/// its path (`A -> B -> A`) before any construction, matching mihomo's
-/// `proxyGroupsDagSort` rejection (which reports only the involved names).
-///
-/// Edges come only from explicit `proxies:` members that name a declared
-/// group. Provider slots (`use:`/`include-all`) resolve to leaf nodes and
-/// `include-all-proxies` expands to leaf proxies only, so neither can close
-/// a cycle here. Callers must run the duplicate-name check first — this
-/// function assumes each group name is declared at most once.
-///
-/// A declared self-reference is rejected even when `exclude-filter`
-/// would have matched it — the same as upstream, whose DAG check reads
-/// the raw `proxies:` member names before any filter applies (meow-rs
-/// likewise never applies `exclude-filter` to static members).
+/// Rejects cycles in declared `proxy-groups:` before construction (before lenient passes drop unresolved edges); assumes unique group names.
 fn reject_declared_group_cycles(raw_groups: &[raw::RawProxyGroup]) -> Result<(), anyhow::Error> {
     debug_assert!(
         raw_groups
@@ -3479,8 +2469,6 @@ fn reject_declared_group_cycles(raw_groups: &[raw::RawProxyGroup]) -> Result<(),
         })
         .collect();
 
-    // Iterative three-colour DFS — `stack`/`progress` track the live DFS
-    // path in lockstep so a back-edge reports the actual cycle.
     #[derive(Clone, Copy)]
     enum Mark {
         Visiting,
@@ -3531,26 +2519,8 @@ fn reject_declared_group_cycles(raw_groups: &[raw::RawProxyGroup]) -> Result<(),
     Ok(())
 }
 
-/// Reject any `dialer-proxy` edge whose target can route the front-hop dial
-/// back to the chained proxy through group membership — a loop that never
-/// reaches I/O: it is synchronous nested polls and exhausts the native stack
-/// on the first dial (mihomo's `validateDialerProxies` only sees proxy→proxy
-/// edges and has the same blind spot).
-///
-/// Runs after the group build so the model matches the *built* registry:
-/// groups that failed to build contribute no membership edges, and a declared
-/// `GLOBAL` that failed to build is backstopped by the auto-created one
-/// holding every registry entry — modelling declared membership before the
-/// build would miss both.
-///
-/// Conservative over-approximations, all fail-closed: `include-all-proxies`
-/// expands to the successfully parsed top-level `proxies:` entries; relay
-/// members are all
-/// treated as reachable heads (only the first member's dialer can actually
-/// fire); provider-slot members (`use:` / `include-all`) are dead ends —
-/// provider nodes CAN carry a `dialer-proxy` (issue #489) but provider
-/// membership is dynamic and unknowable here, so that recursion shape is
-/// caught by the dial-time depth guard in `meow_proxy::dialer` instead.
+/// Rejects `dialer-proxy` edges that loop back through built group membership (preventing synchronous poll stack exhaustion).
+/// Provider-slot cycles are dynamic and caught at dial time by `meow_proxy::dialer`.
 fn reject_group_membership_cycles(
     edges: &[(SmolStr, SmolStr)],
     raw_groups: &[raw::RawProxyGroup],
@@ -3564,8 +2534,6 @@ fn reject_group_membership_cycles(
     let mut members_of: HashMap<&str, Vec<&str>> = HashMap::new();
     for group in raw_groups {
         if !proxies.contains_key(group.name.as_str()) {
-            // Never built — its entry is absent, so it contributes no
-            // membership edges at runtime.
             continue;
         }
         let mut members: Vec<&str> = group
@@ -3590,28 +2558,17 @@ fn reject_group_membership_cycles(
             .extend(members);
     }
     if global_auto_created {
-        // `or_default().extend` also covers the corner where a GLOBAL
-        // group was declared but failed to build: its declared members
-        // merged with this all-registry list. Those phantom edges are
-        // safe — they can only point at the filtered built-ins
-        // (PASS/REJECT-DROP/COMPATIBLE), which are dead ends in this
-        // graph (built-ins are never dialer sources and have no
-        // members), so the merge cannot produce a false-positive cycle.
+        // `or_default().extend` safely handles a failed declared `GLOBAL` (filtered built-ins are dead ends in this graph).
         members_of
             .entry("GLOBAL")
             .or_default()
             .extend(proxies.keys().map(SmolStr::as_str));
     }
-    // Only edges whose source actually entered the registry produce a wrapped
-    // adapter; an unparseable source can never fire its chain, so following
-    // its edge would be a phantom.
     let edge_map: HashMap<&str, &str> = edges
         .iter()
         .filter(|(name, _)| proxies.contains_key(name))
         .map(|(name, dialer)| (name.as_str(), dialer.as_str()))
         .collect();
-    // DFS from each dialer over dialer edges and membership edges; reaching the
-    // edge's source means the first dial recurses without bound.
     for (name, dialer) in edges {
         if !proxies.contains_key(name) {
             continue;
@@ -3640,9 +2597,7 @@ fn reject_group_membership_cycles(
     Ok(())
 }
 
-/// Policy names resolved internally rather than declared as usable outbounds.
-/// They must not become the default member of an auto-created `GLOBAL` group:
-/// choosing `DIRECT` would make global mode silently bypass every proxy.
+/// Internal policies excluded as default pick for auto-created `GLOBAL`.
 const BUILTIN_GLOBAL_POLICIES: [&str; 8] = [
     "DIRECT",
     "REJECT",
@@ -3654,11 +2609,7 @@ const BUILTIN_GLOBAL_POLICIES: [&str; 8] = [
     "BLOCK",
 ];
 
-/// Built-in adapter names a `proxies:` leaf or `proxy-groups:` entry must
-/// not shadow. Upstream hard-errors on the duplicate (`proxy %s is the
-/// duplicate name`); meow keeps the built-in and drops the shadowing entry
-/// instead — a shadowed `PASS` would silently invert "skip this rule" into
-/// "proxy it" (issue #533).
+/// Built-ins cannot be shadowed (e.g. shadowing `PASS` would invert rule-skip into proxying).
 const BUILTIN_ADAPTER_NAMES: [&str; 6] = [
     "DIRECT",
     "REJECT",
@@ -3672,25 +2623,13 @@ fn is_usable_global_target(name: &str, proxies: &HashMap<SmolStr, Arc<dyn Proxy>
     !BUILTIN_GLOBAL_POLICIES
         .iter()
         .any(|policy| name.eq_ignore_ascii_case(policy))
-        // Rematch and dns leaves are routing controls / in-process resolver
-        // endpoints, not dialable outbounds — they stay in the member list
-        // (upstream `proxyList` semantics) but can never be the synthetic
-        // GLOBAL selector's primary pick, on ANY path this predicate feeds:
-        // the last-MATCH scan, the first-group scan, the leaf scan — the
-        // picked name then becomes `default_position`, which is also the
-        // selector's fallback for a saved/invalid selection (issue #974
-        // review: an ordinary TCP flow must never default to a dns leaf).
+        // `Rematch`/`Dns` stay in `GLOBAL` members but cannot be its default pick.
         && proxies.get(name).is_some_and(|p| {
             !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
         })
 }
 
-/// The target of the LAST top-level `MATCH,<target>` rule — the config's
-/// default egress. A `MATCH` line can only appear at top level (the rule
-/// parser rejects it inside logic rules and classical rule-sets; inside
-/// `sub-rules:` it is a block-local terminator, not the default route), so
-/// a scan of `raw.rules` is complete. Compared case-insensitively — the
-/// rule parser lowercases the rule type before dispatch.
+/// Target of the last top-level `MATCH` rule (case-insensitive); `MATCH` cannot occur in logic rules or classical rule-sets.
 fn last_match_target(raw: &raw::RawConfig) -> Option<&str> {
     raw.rules
         .as_deref()
@@ -3706,9 +2645,6 @@ fn last_match_target(raw: &raw::RawConfig) -> Option<&str> {
         })
 }
 
-/// Find the outbound a config is built around, preserving declaration order.
-/// The final valid `MATCH` target is authoritative; otherwise prefer the first
-/// successfully-built group, then the first successfully-built leaf proxy.
 fn primary_global_target<'a>(
     raw: &'a raw::RawConfig,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -3736,9 +2672,7 @@ fn primary_global_target<'a>(
         .find(|name| is_usable_global_target(name, proxies))
 }
 
-/// Post-#562 a declared group dep that stays unbuilt can only mean it
-/// *failed* to build — cycles are rejected before the build loop, so
-/// stalling here is never "still waiting on a cyclic dep".
+/// Cycles are rejected upfront, so any unbuilt declared group here failed to build.
 fn has_unresolved_group_dependency(
     group: &raw::RawProxyGroup,
     declared_group_names: &std::collections::HashSet<&str>,
@@ -3749,23 +2683,7 @@ fn has_unresolved_group_dependency(
     })
 }
 
-/// Bind a node that failed to parse to a permanently-dead stand-in instead of
-/// dropping it from the registry (see [`meow_proxy::UnavailableAdapter`]).
-///
-/// Used for the protocols where a *missing* member is worse than a broken one:
-/// a `select` group, an explicit `MATCH`/rule target or a `dialer-proxy`
-/// chain that names the node fails its dials instead of quietly shifting
-/// that traffic to a sibling member or, once no member survives, degrading
-/// to a direct dial. Liveness-checked groups (`fallback`, `url-test`,
-/// `load-balance`) skip the dead entry exactly like any unavailable member —
-/// the placeholder deliberately does not pin those.
-/// Rejecting the enclosing `proxies:` block or provider payload closes the
-/// same hole, but it also fires for a protocol the running binary simply does
-/// not contain — which the operator cannot repair by editing anything — and on
-/// a provider payload it hands a third party a daemon-wide kill switch.
-/// `declared` keeps the node's own type in the registry, so the placeholder
-/// reads as "the node you asked for, dead" rather than as a REJECT the
-/// operator wrote on purpose.
+/// Binds a failed node to a dead stand-in so `select`/rules/`dialer-proxy` fail closed instead of shifting traffic; liveness groups still skip it.
 pub(crate) fn unavailable_placeholder(
     name: &str,
     reason: &str,
@@ -3783,16 +2701,9 @@ pub(crate) fn unavailable_placeholder(
     )))
 }
 
-/// What one `proxies:` block resolved to in [`insert_parsed_leaves`]: the
-/// value to bind under the block's key, plus whether it is an unavailable
-/// placeholder (which fills only a vacant slot) rather than a live adapter.
-/// `None` means the block was skipped after its own warn.
+/// `Some((proxy, is_placeholder))` or `None` if warn-skipped.
 type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 
-/// The terminal parse-failure error `-t` surfaces for one static leaf. The
-/// node parse error itself often names only the deficient field, so add the
-/// index/name/type context here. `type` is configuration shape, not a secret;
-/// credential-bearing values are never interpolated by error sources.
 fn static_leaf_terminal_error(
     index: usize,
     name: &str,
@@ -3809,45 +2720,8 @@ fn static_leaf_terminal_error(
     )
 }
 
-/// Parse the `dialer-proxy`-edged half of one `proxies:` block for
-/// [`insert_parsed_leaves`] — a single construction attempt per parse path,
-/// the same shape provider nodes already use.
-///
-/// First tries [`proxy_parser::parse_proxy_with_dialer`] with a late-bound
-/// [`meow_proxy::dialer::NamedProxyDialer`] injected (mihomo `proxyDialer`
-/// model): the adapter's own dial + handshake runs on the tunnelled stream.
-/// `<name>` is bound *late* — the injected dialer keeps the name plus a
-/// [`meow_proxy::dialer::ProxyRegistry`] handle and looks the front proxy up
-/// on every dial — so a dialer may name a group or a node declared later in
-/// the file, and nested chains need no ordering pass. A successful
-/// injection is wrapped in [`proxy_parser::ChainedProxy`]: the marker is
-/// what reports the configured chain to the UDP probe
-/// (`is_dialer_proxy_non_transparent`, issue #969), since an injected leaf
-/// carries no `DialerProxyAdapter` to answer for it.
-///
-/// Adapter types that do not establish their underlying connection through
-/// the pluggable dialer — `direct` (resolver-threaded dials stay on the real
-/// path) and `ss` with an external SIP003
-/// plugin — reject the injected dialer at parse time. Those are re-parsed
-/// *directly* — via [`proxy_parser::parse_static_proxy`] so the
-/// `dns.direct-nameserver` slot wiring matches the unedged path — and
-/// wrapped with a [`meow_proxy::DialerProxyAdapter`] (relay chain), which
-/// works where `connect_over` is implemented and fails loudly at dial time
-/// otherwise. The fallback never degrades to a direct dial, so a configured
-/// chain cannot be silently bypassed.
-///
-/// When both parses fail, lenient mode keeps the old pass's verdicts by
-/// looking up what the name already resolves to: a bound unavailable
-/// placeholder stays unwrapped (a `DialerProxyAdapter` over a dead inner
-/// is non-transparent, so its `support_udp()` is `false` and would hide
-/// the placeholder's `true` guard that keeps a UDP rule from sliding to
-/// DIRECT); a live earlier binding still takes the wrapper; an empty slot
-/// gets the unavailable placeholder when the block is placeholder-eligible,
-/// else a warn-drop.
-///
-/// Return contract mirrors the unedged match arm:
-/// `Ok(Some((proxy, placeholder_bound)))` binds through the shared tail;
-/// `Ok(None)` skips the block (a warn was already emitted); `Err` bails.
+/// Builds a `dialer-proxy`-edged leaf once via injected `NamedProxyDialer`, falling back to direct parse + `DialerProxyAdapter` relay.
+/// In lenient mode, preserves an existing placeholder (unwrapped so `support_udp` stays `true`) or wraps a live prior binding.
 #[allow(clippy::too_many_arguments)]
 fn parse_dialered_leaf(
     raw_proxy: &HashMap<String, serde_json::Value>,
@@ -3862,8 +2736,6 @@ fn parse_dialered_leaf(
     dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<ParsedLeaf, anyhow::Error> {
-    // Edged blocks always carry `name:` — `collect_dialer_edges` only emits
-    // an edge for a block whose name parses.
     let name = raw_proxy
         .get("name")
         .and_then(|v| v.as_str())
@@ -3882,19 +2754,12 @@ fn parse_dialered_leaf(
     )
     .map_err(proxy_parser::StaticProxyError::into_message)
     {
-        // `WrappedProxy::dialing_through` records `chained = true`, which pins
-        // the #969 fail-closed verdict (`is_dialer_proxy_non_transparent`)
-        // directly on the injected leaf without an extra marker wrapper.
+        // `WrappedProxy::dialing_through` sets `chained = true` for `is_dialer_proxy_non_transparent`.
         Ok(built) => Ok(Some((built, false))),
-        Err(chain_err) if strict => {
-            // Under `strict` the dial-time failure the relay wrapper defers
-            // to is not acceptable — surface it at load, exactly as the old
-            // post-build pass did.
-            Err(anyhow::anyhow!(
-                "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
+        Err(chain_err) if strict => Err(anyhow::anyhow!(
+            "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                  (strict mode): {chain_err}"
-            ))
-        }
+        )),
         Err(chain_err) => match proxy_parser::parse_static_proxy(
             raw_proxy,
             ipv6,
@@ -3950,27 +2815,7 @@ fn parse_dialered_leaf(
     }
 }
 
-/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`
-/// (`proxy.name()` only as fallback — `DirectAdapter::name()` is hardcoded to
-/// "DIRECT" and would overwrite the built-in, hiding a user-named direct proxy
-/// from groups). `static_proxy_names` collects the same keys so the caller can
-/// distinguish static leaves from group/provider members when modelling
-/// `include-all-proxies` and membership cycles. Factored out of
-/// `build_proxy_layer` so the key derivation lives in exactly one place.
-///
-/// `dialer_edges` maps each block index [`collect_dialer_edges`] assigned a
-/// `dialer-proxy` edge to the dialer name; those blocks go through
-/// [`parse_dialered_leaf`]'s single chained parse (plus direct re-parse
-/// fallback) instead of the bare [`proxy_parser::parse_static_proxy`], so an
-/// edged block is constructed at most once per parse path — never built
-/// bare and then rebuilt for the chain. `registry` is the late-binding
-/// handle the injected [`meow_proxy::dialer::NamedProxyDialer`]s keep; the
-/// caller must publish the finished map into it or every injected dial
-/// fails "not in the proxy registry".
-///
-/// Returns the names this pass bound as unavailable placeholders — edged
-/// blocks consult it mid-loop to keep an already-bound placeholder
-/// unwrapped, and tests reuse it for assertions.
+/// Inserts `proxies:` keyed by YAML `name:` (not `proxy.name()`, which is hardcoded to `"DIRECT"` on `DirectAdapter`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn insert_parsed_leaves(
@@ -4007,8 +2852,6 @@ struct InsertedLeaves {
     effective_edges: Vec<(SmolStr, SmolStr)>,
 }
 
-/// [`insert_parsed_leaves`] plus the winning `(name, dialer)` edges that
-/// actually survived duplicate resolution.
 #[allow(clippy::too_many_arguments)]
 fn insert_parsed_leaves_with_edges(
     proxies: &mut HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -4033,11 +2876,6 @@ fn insert_parsed_leaves_with_edges(
         }
     };
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
-        // Only a block with a usable string name may bind — the same
-        // determination [`collect_dialer_edges`] and the declared-side
-        // mirrors apply. Lenient startup skips it with an indexed warning;
-        // strict and `-t` reject it because no placeholder can safely stand
-        // in for a name the routing config cannot reference.
         let Some(leaf_name) = bindable_leaf_name(raw_proxy) else {
             let msg = format!(
                 "proxies[{index}].name: static proxy entries require a non-empty string name"
@@ -4081,13 +2919,7 @@ fn insert_parsed_leaves_with_edges(
                         e.message()
                     ));
                 }
-                // Every bindable static terminal failure keeps its slot as a
-                // dead placeholder: an explicit rule target, group member or
-                // dialer front must fail on that name instead of vanishing and
-                // shifting traffic to a later rule, a sibling member or DIRECT.
-                // `-t` rejects the same terminal failure even when an earlier
-                // same-name binding would survive it — the document still
-                // contains a defective declaration.
+                // Bindable terminal failures keep a dead placeholder (never silently drop); `-t` still rejects.
                 Err(e) => {
                     if crate::is_offline_validate() {
                         return Err(static_leaf_terminal_error(
@@ -4117,11 +2949,6 @@ fn insert_parsed_leaves_with_edges(
                 }
             }
         };
-        // Prefer the YAML `name:` as the registry key. `proxy.name()`
-        // is fine for SS/Trojan/VLESS (their parsers thread the name
-        // into the adapter) but `DirectAdapter::name()` is hardcoded
-        // to "DIRECT" and would overwrite the built-in, hiding any
-        // user-named direct proxy (e.g. `name: "直连"`) from groups.
         let key: SmolStr = leaf_name.into();
         if BUILTIN_ADAPTER_NAMES.contains(&key.as_str()) {
             if strict {
@@ -4135,16 +2962,10 @@ fn insert_parsed_leaves_with_edges(
             );
             continue;
         }
-        // A repeated leaf name last-wins here — a deliberate
-        // divergence from upstream's `proxy %s is the duplicate
-        // name` hard error. Leaf duplicates are safe to keep: all
-        // leaves settle before any group captures members, so they
-        // cannot split the registry the way group duplicates did
-        // (#561). Warn so a typo doesn't silently rebind (#625).
+        // Repeated leaf names are last-wins (safe because leaves settle before groups capture members).
         let repeated = !static_proxy_names.insert(key.clone());
         if placeholder_bound {
-            // A dead placeholder fills only an empty slot: an unparseable
-            // later duplicate must not shadow a live earlier binding.
+            // Dead placeholders only fill vacant slots so they never overwrite a live earlier binding.
             if let std::collections::hash_map::Entry::Vacant(slot) = proxies.entry(key.clone()) {
                 slot.insert(proxy);
                 placeholder_names.insert(key.clone());
@@ -4161,10 +2982,7 @@ fn insert_parsed_leaves_with_edges(
             if repeated {
                 warn!("duplicate proxy name '{key}': the later entry replaces the earlier one");
             }
-            // A *live* duplicate still wins over an earlier placeholder —
-            // the normal insert replaces it, so unmark the name first or a
-            // later same-named edged block would mistake it for a bound
-            // placeholder and leave it unwrapped.
+            // Unmark before overwriting a placeholder so later edged duplicates don't treat the live binding as one.
             placeholder_names.remove(&key);
             if let Some(dialer) = dialer_edges.get(&index) {
                 set_winning_edge(&mut effective_edges, key.clone(), dialer.clone());
@@ -4180,45 +2998,8 @@ fn insert_parsed_leaves_with_edges(
     })
 }
 
-/// Materialize the proxy-provider set for one candidate build (issue #533
-/// strict-mode review): the candidate's own `proxy-providers:` declarations
-/// are the `use:`/`include-all` authority — not the caller's live map.
-///
-/// - A name still declared with an unchanged definition reuses the live
-///   [`Arc`] — provider slots, fetched content, and health state carry over
-///   into the rebuilt groups. A *changed* definition rebuilds the provider:
-///   reusing the old object would keep fetching the old `url`/`path` with the
-///   old filters forever while the committed config claims otherwise
-///   (issue #533 review). A rebuild whose *only* change is
-///   `global-client-fingerprint` — the adapters bake the profile at parse,
-///   so the object cannot be reused — adopts the predecessor's last
-///   committed payload into the fresh provider instead of serving an empty
-///   slot until the detached post-commit fetch lands (issue #974 review).
-/// - A newly declared def constructs an empty [`ProxyProvider`]. A `file:`
-///   provider's payload is operator-authored local content, so it is read
-///   and parsed right here — local I/O only, and the ECH DNS preresolve
-///   runs in `Defer` mode so no lookup can serialize the lane (the same
-///   discipline `apply_raw_to_tunnel` keeps, issue #533 review); a strict
-///   payload defect fails the candidate before commit, the same verdict
-///   boot gives it. `Ok(false)` — a read failure or a lenient
-///   whole-payload failure — still registers the provider empty; the
-///   committing caller then spawns a detached first acquisition that
-///   retries the read — a stronger retry than boot, which leaves a failed
-///   first read to the interval/manual refresh, deliberately: the commit
-///   knows the provider is new — and finishes the deferred preresolve
-///   off-lane so the nodes a `file:` provider serves match a boot load.
-///   Remote (`http:`) payloads keep the detached-fetch contract: no fetch
-///   runs on this path, so a slow or blackholed provider URL cannot hold
-///   the config mutation lane, and a malformed remote payload degrades
-///   (empty + retry) instead of rejecting.
-/// - A def that fails construction is warn-skipped leniently and a hard
-///   error under `strict` — the same gate startup's
-///   [`proxy_provider::load_proxy_providers`] applies, so a committed
-///   candidate cannot carry a def that would fail the next boot.
-///
-/// Providers absent from the candidate's declarations drop out: `use:` of a
-/// removed name then fails loudly (strict) or warns (lenient) instead of
-/// silently resolving to the zombie object.
+/// Materializes candidate `proxy-providers:`: reuses unchanged live providers, adopts retained payloads on fingerprint-only changes,
+/// and validates new `file:` payloads locally (with deferred ECH DNS) while keeping `http:` fetches detached.
 #[allow(
     clippy::too_many_arguments,
     reason = "wires independent live-owner cells into provider materialization"
@@ -4228,14 +3009,7 @@ fn materialize_proxy_providers(
     live: &HashMap<String, Arc<ProxyProvider>>,
     cache_dir: Option<&Path>,
     strict: bool,
-    // The long-lived cell the tunnel republishes the route map into —
-    // newly declared providers must share it, or their `dialer-proxy`
-    // nodes can never resolve (issue #489).
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
-    // The live-resolver indirection `type: dns` leaves bind (issue #974):
-    // shared into every provider this call constructs so a node parsed
-    // from a payload — before DNS exists, or on a refresh long after —
-    // resolves the same slot the commit populates.
     provider_dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
     dropped: &mut DroppedProviders,
@@ -4249,25 +3023,14 @@ fn materialize_proxy_providers(
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
         if let Some(provider) = live.get(name) {
-            // Escalating `strict: false` -> `strict: true` on `PUT /configs`
-            // must not reuse a local (`inline` / `file`) provider that was
-            // only ingested leniently — otherwise malformed nodes warn-skipped
-            // during lenient load would commit under `strict: true` even though
-            // the next boot and `-t` reject them.
+            // Don't reuse a leniently ingested local provider when escalating to `strict: true`.
             let strict_reuse_ok =
                 !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
             if strict_reuse_ok && provider.matches_def(def, ipv6, global_fp) {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
-            // A rebuild that fails `matches_def` on the fingerprint leg
-            // alone inherits the predecessor's last committed payload —
-            // re-parsed under the new `global-client-fingerprint` — so
-            // `use:` groups and provider-backed selectors never see the
-            // empty slot a `--config-string` run (no on-disk cache) would
-            // otherwise serve until the detached post-commit fetch lands
-            // (issue #974 review). `None` when nothing was ever committed:
-            // the provider starts empty and retries, same as today.
+            // Adopt predecessor's payload on fingerprint-only changes so `use:` slots don't go empty awaiting re-fetch.
             if provider.matches_def_modulo_fingerprint(def, ipv6) {
                 inherited = provider.retained_payload();
             }
@@ -4284,25 +3047,11 @@ fn materialize_proxy_providers(
         ) {
             Ok(provider) => {
                 let provider = provider.with_direct_policy(Some(direct_policy.clone()));
-                // A new `file:` provider's payload is local content —
-                // validate it now so a strict candidate cannot commit a
-                // payload the next boot would refuse (PUT /configs → 400
-                // leaving live state untouched). The load stays
-                // network-free on this lane — the ECH preresolve is
-                // deferred to the committed provider's detached first
-                // fetch. `Ok(false)` — unreadable file, or a lenient
-                // whole-payload failure — registers the provider empty;
-                // the commit's detached acquisition retries the read.
-                // Reused providers above are never reloaded; remote
-                // providers never load on this path.
+                // Validate new `file:` payloads now (strict failures reject PUT); remote providers stay detached.
                 if provider.is_local_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 } else if let Some(content) = inherited {
-                    // Remote bytes degrade rather than reject — the same
-                    // payload parsed under the old fingerprint, so a
-                    // re-parse the new one rejects (e.g. a REALITY node
-                    // left without a profile) is a feed defect, not a
-                    // config defect: the commit's detached fetch retries.
+                    // Remote payload failures degrade to empty+retry rather than rejecting config.
                     if let Err(e) = provider.adopt_transferred_payload(content) {
                         warn!(provider = %name, error = %e,
                             "inherited proxy-provider payload failed to re-parse under \
@@ -4325,29 +3074,12 @@ fn materialize_proxy_providers(
     Ok(out)
 }
 
-/// The registry map one `build_proxy_layer` produces plus the names it
-/// bound to unavailable placeholders — [`check_ntp_dialer_target`] needs
-/// the set: `contains_key` alone cannot tell a placeholder (every dial
-/// fails) from a live leaf.
 type BuiltProxyLayer = (
     HashMap<SmolStr, Arc<dyn Proxy>>,
     std::collections::HashSet<SmolStr>,
 );
 
-/// Build the complete proxy layer for one config: built-ins, `proxies:` leaf
-/// adapters, `dialer-proxy` chains, proxy groups and the auto-created GLOBAL
-/// selector, with every chain/cycle invariant validated. Shared between the
-/// real build and the pre-registry prefetch map so a prefetch resolves
-/// `dialer-proxy`/`proxy:` names against exactly the layer the runtime will
-/// publish (issue #533).
-///
-/// `resolver` is injected into `DIRECT`/`COMPATIBLE` (pass 2 of the startup
-/// build); the prefetch map and pass 1 pass `None`, matching their
-/// no-resolver stage.
-/// `registry` is the cell the `dialer-proxy` targets bind to weakly — the
-/// caller publishes the returned map into it and must keep the cell alive
-/// for as long as the adapters are used. `providers` is the candidate
-/// provider set from [`materialize_proxy_providers`].
+/// Builds the complete proxy layer; shared between real builds and the pre-registry prefetch map.
 #[allow(clippy::too_many_arguments)]
 fn build_proxy_layer(
     raw: &raw::RawConfig,
@@ -4355,9 +3087,6 @@ fn build_proxy_layer(
     providers: &HashMap<String, Arc<ProxyProvider>>,
     selection: Option<&meow_proxy::SelectorWriter>,
     registry: &meow_proxy::dialer::ProxyRegistry,
-    // The live-resolver indirection static `type: dns` leaves bind
-    // (issue #974) — the same handle the provider set carries, so both
-    // node origins resolve one slot.
     dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
     strict: bool,
@@ -4365,10 +3094,7 @@ fn build_proxy_layer(
     let ipv6 = effective_ipv6(raw.ipv6);
     let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
     let mut static_proxy_names = std::collections::HashSet::new();
-    // `tcp-connect-timeout` seconds feed `tokio::time::timeout` per dial —
-    // an absurd u64 overflows `Instant + Duration` and aborts the process
-    // (issue #648). Checked here, in the Result-returning scope, because the
-    // `make_direct` closure cannot propagate.
+    // Prevent `Instant + Duration` overflow panic in `tokio::time::timeout` (checked here because `make_direct` is infallible).
     if let Some(secs) = raw.tcp_connect_timeout {
         anyhow::ensure!(
             secs <= meow_common::MAX_DURATION_SECS,
@@ -4376,8 +3102,6 @@ fn build_proxy_layer(
             meow_common::MAX_DURATION_SECS
         );
     }
-    // Built-in proxies — upstream registers DIRECT, REJECT, REJECT-DROP,
-    // COMPATIBLE, PASS, PASS-RULE (`config.go` ~line 891).
     let make_direct = |compatible: bool| {
         let mut direct = if compatible {
             meow_proxy::DirectAdapter::compatible()
@@ -4411,16 +3135,11 @@ fn build_proxy_layer(
             meow_proxy::RejectAdapter::new(true),
         ))),
     );
-    // `COMPATIBLE` dials direct like DIRECT but carries its own type tag —
-    // upstream uses it as GLOBAL's default member; here rules may target
-    // it for an explicit direct dial.
     proxies.insert(
         SmolStr::new_static("COMPATIBLE"),
         Arc::new(proxy_parser::WrappedProxy::new(Box::new(make_direct(true)))),
     );
-    // `PASS` / `PASS-RULE` are Reject-shaped nops; the match engines read
-    // their type tags (Pass → silent rule skip, PassRule → inner-rule skip
-    // inside SUB-RULE blocks) instead of ever dialing them.
+    // `PASS`/`PASS-RULE` are match-engine skip signals, never dialed.
     proxies.insert(
         SmolStr::new_static("PASS"),
         Arc::new(proxy_parser::WrappedProxy::new(Box::new(
@@ -4434,22 +3153,8 @@ fn build_proxy_layer(
         ))),
     );
 
-    // Collect `dialer-proxy` edges (issue #210) *before* any leaf is built:
-    // the raw-name, self-reference, malformed-value and declared-cycle checks
-    // all run on the declared name graph, so they need no adapters. The
-    // collected edges then steer [`insert_parsed_leaves`]'s single chained
-    // parse — the same shape provider nodes already use — instead of the old
-    // build-bare-then-re-parse pass, whose double construction could spawn an
-    // `ss` node's external SIP003 subprocess twice.
     let raw_proxies = raw.proxies.as_deref().unwrap_or(&[]);
-    // A malformed `type: rematch` action fails the whole load in either
-    // mode — warn-dropping it would silently remove the flow's first
-    // routing decision (issue #974). Run the structural gate before the
-    // leaf pass so `-t`, boot, PUT and provider-less rebuilds agree.
-    // `type: dns` gets the same treatment: a nameless node parses away to
-    // nothing under leniency, so a `PUT /configs?force=true` retry could
-    // otherwise commit a document the verbatim gate — and the next
-    // boot — would reject (issue #974 review).
+    // Reject malformed `rematch`/`dns` upfront in both modes so they can't vanish under leniency.
     for raw_proxy in raw_proxies {
         match raw_proxy.get("type").and_then(|v| v.as_str()) {
             Some("rematch") => {
@@ -4467,9 +3172,7 @@ fn build_proxy_layer(
     }
     let dialer_edges = collect_dialer_edges(raw_proxies, strict)?;
 
-    // `global-client-fingerprint` (issue #974) is normalized once per
-    // build and baked into each adapter that inherits it — config-threaded,
-    // not a runtime global, so a `PUT /configs` flip rebuilds cleanly.
+    // Normalized once per build and baked into adapters (config-threaded so `PUT /configs` rebuilds cleanly).
     let global_fp =
         proxy_parser::normalize_client_fingerprint(raw.global_client_fingerprint.as_deref());
     let InsertedLeaves {
@@ -4488,32 +3191,15 @@ fn build_proxy_layer(
         dns_cell,
         direct_policy,
     )?;
-    // Re-check self-references and leaf cycles on the edges that actually
-    // survived lenient duplicate fallback (an earlier chained duplicate can
-    // survive when a later same-name entry fails to parse).
+    // Re-check cycles on surviving edges (an earlier chained duplicate may survive a failed later one).
     reject_dialer_leaf_cycles(&effective_dialer_edges)?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
 
-    // Reject duplicate group names before construction (issue #561). The
-    // multi-pass build below captures member `Arc`s eagerly: a same-named
-    // group built in a later pass would replace the registry entry while
-    // parents that already built keep the superseded instance, so the
-    // registry and such parents would disagree about what the name resolves
-    // to. Mirroring mihomo's `proxy group %s: the duplicate name` check, a
-    // group name must not collide with an existing registry entry (built-in
-    // or parsed proxy) or another declared group. All six built-ins —
-    // DIRECT/REJECT/REJECT-DROP plus COMPATIBLE/PASS/PASS-RULE — are
-    // already in `proxies`, so the registry check covers them. The forced
-    // verbatim commit runs the same gate through
-    // [`check_declared_group_name_conflicts`].
+    // Reject duplicate group/built-in/leaf names upfront so multi-pass member resolution can't split references.
     ensure_group_names_unique(|name| proxies.contains_key(name), raw_groups)?;
     for group in raw_groups {
-        // `interval` (seconds) reaches `tokio::time::interval` in the
-        // health-check supervisor — an absurd u64 overflows
-        // `Instant + Duration` and, with `panic = "abort"`, kills the
-        // process. Subscription-controlled groups reach the same path
-        // (issue #648).
+        // Prevent `Instant + Duration` overflow panic in health-check intervals.
         anyhow::ensure!(
             group.interval.unwrap_or(0) <= meow_common::MAX_DURATION_SECS,
             "proxy group '{}': interval exceeds the {}s ceiling",
@@ -4524,18 +3210,10 @@ fn build_proxy_layer(
 
     reject_declared_group_cycles(raw_groups)?;
 
-    // Validate the `dialer-proxy` targets now that every leaf is built: the
-    // static contract accepts leaf names, *declared* group names and
-    // `GLOBAL`, and the post-build recheck below narrows that to what
-    // actually landed. The chains themselves are already applied by the
-    // leaf pass — groups built afterwards clone the finished (chained or
-    // wrapped) members eagerly, which is what keeps a grouped node from
-    // bypassing its chain (issue #513).
+    // Validate edges before groups are built (groups clone already-chained leaves); re-checked against built groups below.
     apply_dialer_proxies_validate(&proxies, &effective_dialer_edges, raw_groups)?;
 
-    // Mihomo expands `include-all-proxies` from the top-level `proxies:`
-    // entries only. Capture those adapters after dialer chaining but before
-    // any groups enter the registry, and keep mihomo's name-sorted order.
+    // Expand `include-all-proxies` from top-level `proxies:` only, in sorted order.
     let mut include_all_names: Vec<&str> = static_proxy_names
         .iter()
         .map(SmolStr::as_str)
@@ -4547,19 +3225,7 @@ fn build_proxy_layer(
         .map(|name| Arc::clone(&proxies[name]))
         .collect();
 
-    // A statically known `type: rematch` or `type: dns` hop can never
-    // carry a relay chain — rematch's only action is a routing re-entry
-    // and a dns leaf answers in-process; neither dials a transport hop
-    // (issue #974: "Rematch is not a meow relay transport hop; reject
-    // statically known uses"). Both static memberships a relay can have
-    // — a declared `proxies:` name resolving to the leaf, and the
-    // `include-all-proxies` expansion — are checked here so the verdict
-    // is a hard error in both build modes, ahead of the lenient group
-    // passes that would warn-drop it. `parse_relay_group` repeats the
-    // member-vec check for its own callers. A *group* member's dynamic
-    // rematch pick is the probe's business instead:
-    // `RelayGroup::unwrap_proxy` surfaces it and the cycle guard closes
-    // the loop.
+    // Reject static `rematch`/`dns` members in relay groups upfront (dynamic group picks are caught at dial time).
     let is_non_transport_leaf =
         |p: &Arc<dyn Proxy>| p.rematch_action().is_some() || p.adapter_type() == AdapterType::Dns;
     for group in raw_groups {
@@ -4593,16 +3259,9 @@ fn build_proxy_layer(
         }
     }
 
-    // Strict mode: a `use:` name that resolves to nothing is a permanent
-    // miss — providers are all loaded before groups, so check upfront rather
-    // than letting the lenient group passes silently drop the reference.
     if strict {
         for raw_group in raw_groups {
-            // `use:` is never consulted when `include-all`/
-            // `include-all-providers` supplies the membership, or when the
-            // group is a `relay` (chains only static `proxies:` members —
-            // the parser ignores provider slots) — don't reject a name the
-            // build would never look up (issue #533 review).
+            // `use:` is ignored when `include-all*` is set or on `relay` groups; don't reject unused names.
             if raw_group.include_all.unwrap_or(false)
                 || raw_group.include_all_providers.unwrap_or(false)
                 || raw_group.group_type == "relay"
@@ -4621,8 +3280,6 @@ fn build_proxy_layer(
         }
     }
 
-    // Multi-pass group resolution: groups can reference other groups.
-    // Keep trying until no new groups are resolved.
     let declared_group_names: std::collections::HashSet<&str> =
         raw_groups.iter().map(|group| group.name.as_str()).collect();
     let mut built_group_names: std::collections::HashSet<SmolStr> =
@@ -4650,10 +3307,6 @@ fn build_proxy_layer(
                 Ok(group) => {
                     let name = SmolStr::from(group.name());
                     built_group_names.insert(name.clone());
-                    // The declaration-level check above already rejected
-                    // every name present in `proxies` (built-ins and
-                    // parsed leaves) and every repeat, so this name is
-                    // fresh by construction.
                     proxies.insert(name, group);
                     strict_progress = true;
                 }
@@ -4672,13 +3325,7 @@ fn build_proxy_layer(
             continue;
         }
 
-        // Strict member-resolution has stalled. Under `strict: true` there is
-        // no lenient rescue: every group left here has a permanent failure —
-        // a missing static member, an invalid definition, or a declared group
-        // dependency that itself failed to build (unknown `use:` providers
-        // were already rejected upfront). Re-parse each strictly so the
-        // reported error names the offending member, then fail the load with
-        // all of them.
+        // Stalled in strict mode: re-parse strictly to surface the exact missing member error.
         if strict {
             let mut details = Vec::new();
             for raw_group in &still_remaining {
@@ -4699,11 +3346,7 @@ fn build_proxy_layer(
             ));
         }
 
-        // Strict parsing stalled. Leniently build only groups whose declared
-        // group dependencies are ready, then resume strict passes. This keeps
-        // missing static members from blocking forward group references while
-        // preserving the existing build timing for groups that can resolve
-        // strictly (notably include-all-proxies registry snapshots).
+        // Leniently build ready groups first so missing static members don't block forward group references.
         let mut lenient_remaining = Vec::new();
         let mut lenient_progress = false;
         for raw_group in &still_remaining {
@@ -4733,11 +3376,6 @@ fn build_proxy_layer(
         }
 
         if !lenient_progress {
-            // No strict or dependency-aware lenient progress is possible.
-            // Preserve meow-rs's final fallback: warn about unresolved members
-            // and build each group with whatever resolved. Unlike mihomo,
-            // which rejects missing static members, meow-rs does not fail the
-            // entire config here.
             for raw_group in &lenient_remaining {
                 match proxy_parser::parse_proxy_group_lenient_with_store(
                     raw_group,
@@ -4750,8 +3388,6 @@ fn build_proxy_layer(
                         let name = SmolStr::from(group.name());
                         proxies.insert(name, group);
                     }
-                    // Unreachable under `strict` — a stalled strict pass
-                    // already returned above — so no strict arm here.
                     Err(e) => warn!("Failed to parse proxy group '{}': {}", raw_group.name, e),
                 }
             }
@@ -4760,10 +3396,6 @@ fn build_proxy_layer(
         remaining = lenient_remaining;
     }
 
-    // Defensive: `max_passes` (groups + 1) is provably sufficient — every
-    // pass either shrinks `remaining` or stalls out loudly — but never let
-    // an exhausted loop silently drop groups under `strict` (issue #533
-    // review).
     if strict && !remaining.is_empty() {
         let names: Vec<&str> = remaining.iter().map(|g| g.name.as_str()).collect();
         return Err(anyhow::anyhow!(
@@ -4774,21 +3406,12 @@ fn build_proxy_layer(
         ));
     }
 
-    // Auto-create GLOBAL selector if not defined by user (mihomo compatibility).
-    // clash-nyanpasu and other frontends depend on GLOBAL to build proxy tree.
-    // Keep the complete sorted list they expect, but put the config's primary
-    // outbound first: SelectorGroup uses its first member when no choice has
-    // been stored, and sorting every registry key previously made global mode
-    // default to DIRECT or an alphabetically-first quota/expiry pseudo-node.
+    // Auto-create `GLOBAL` with the primary outbound first so global mode doesn't default to `DIRECT`.
     let had_global = proxies.contains_key("GLOBAL");
     if !had_global {
         let mut all_proxy_names: Vec<String> = proxies
             .iter()
-            // Upstream seeds the GLOBAL member provider from `proxyList` —
-            // DIRECT, REJECT, user leaves and groups — so RejectDrop and
-            // Compatible never appear as members (COMPATIBLE is only the
-            // default selection), and the Pass/PassRule types are filtered
-            // as match-loop signals (config.go ~line 967).
+            // Exclude `RejectDrop`/`Compatible`/`Pass`/`PassRule` from `GLOBAL` members (matching mihomo).
             .filter(|(_, p)| {
                 !matches!(
                     p.adapter_type(),
@@ -4802,10 +3425,7 @@ fn build_proxy_layer(
             .collect();
         all_proxy_names.sort();
         let primary = primary_global_target(raw, &proxies).map(str::to_string);
-        // The member at index 0 is the selector's default pick: the
-        // primary when it resolves, else the first non-control member —
-        // a sorted-first rematch or dns leaf answers no ordinary flow
-        // and can never be a dialable default (issue #974 review).
+        // Default pick (`index 0`) must be a dialable outbound, never a `Rematch`/`Dns` leaf.
         let default_position = match primary.as_deref() {
             Some(primary) => all_proxy_names.iter().position(|name| name == primary),
             None => all_proxy_names.iter().position(|name| {
@@ -4841,16 +3461,9 @@ fn build_proxy_layer(
             Err(e) => warn!("Failed to create GLOBAL selector: {}", e),
         }
     }
-    // Whether `GLOBAL` is the auto-created all-registry selector or a declared
-    // group changes what a `dialer-proxy: GLOBAL` edge can reach.
     let global_auto_created = !had_global && proxies.contains_key("GLOBAL");
 
-    // `dialable` admitted *declared* group names before the group build ran;
-    // a group that failed to build never entered the registry, so re-check
-    // every dialer target against the finished map instead of letting the
-    // first dial report it late. Lenient-mode malformed-value sentinels are
-    // exempt: they are deliberately unresolvable so the node's dials fail
-    // loudly at dial time rather than here at load.
+    // Re-check dialer targets against the finished map (skipping `MALFORMED_DIALER_PREFIX` sentinels).
     for (name, dialer) in &effective_dialer_edges {
         if !proxies.contains_key(dialer.as_str()) && !dialer.starts_with(MALFORMED_DIALER_PREFIX) {
             anyhow::bail!(
@@ -4860,9 +3473,6 @@ fn build_proxy_layer(
         }
     }
 
-    // Cycles that run through group membership — including a declared-but-
-    // failed GLOBAL that the auto-create just backstopped — are only decidable
-    // now that the registry is finished.
     reject_group_membership_cycles(
         &effective_dialer_edges,
         raw_groups,
@@ -4876,14 +3486,7 @@ fn build_proxy_layer(
     Ok((proxies, placeholder_names))
 }
 
-/// Tell each automatic group used as a `dialer-proxy` which outbounds dial
-/// which server through it, so the group's first health check already
-/// probes those chains (see [`meow_common::chain_health`]). Groups also
-/// learn this from the dials themselves; seeding only makes it earlier.
-///
-/// Outbounds on the relay-based `DialerProxyAdapter` fallback are left out:
-/// their front hop picks a member without the chain verdicts, so probing
-/// for them would cost probes and change nothing.
+/// Seed automatic dialer groups with their chained targets so initial health checks probe them (skipping `DialerProxyAdapter` relays).
 fn seed_chain_owners(
     dialer_edges: &[(SmolStr, SmolStr)],
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -4910,11 +3513,7 @@ fn seed_chain_owners(
     }
 }
 
-/// A full proxy layer for the pre-registry payload prefetch — built by the
-/// same [`build_proxy_layer`] the real build uses, then published into a
-/// private registry cell so chained adapters resolve their front hops during
-/// the fetch (issue #533). `_registry` must stay alive for the map's whole
-/// use: the adapters hold it weakly.
+/// Pre-registry proxy layer for payload prefetch; `_registry` must outlive `map` because adapters hold it weakly.
 struct PrefetchProxies {
     map: HashMap<SmolStr, Arc<dyn Proxy>>,
     _registry: meow_proxy::dialer::ProxyRegistry,
@@ -4924,34 +3523,18 @@ fn prefetch_proxy_map(
     raw: &raw::RawConfig,
     providers: &HashMap<String, Arc<ProxyProvider>>,
     selection: Option<&meow_proxy::SelectorWriter>,
-    // The cell provider-sourced nodes' `dialer-proxy` targets resolve
-    // against — the same handle the providers were loaded with. The
-    // layer's own `registry` covers static `proxies:` chains only, so
-    // without publishing here a provider node's front hop resolves to
-    // nothing during the prefetch window (issue #974 review).
+    // Also publish into `provider_dialer_registry` so provider-sourced chained nodes resolve during prefetch.
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
-    // The same dns-outbound cell the real build binds — prefetch dns
-    // leaves behave identically to the runtime map's (issue #974).
     provider_dns_cell: &meow_dns::DnsOutboundCell,
 ) -> Result<Option<PrefetchProxies>, anyhow::Error> {
-    // No `proxies:` and no `proxy-groups:` means nothing to tunnel
-    // through — named `proxy:` lookups and the default proxy all come
-    // back empty either way, and provider `proxy:` names defer to the
-    // load pass, which resolves them against the pass-1 registry. Groups
-    // alone still justify the layer: a provider-fed group can be a
-    // `geodata.proxy`/provider `proxy:` target, and one selecting a
-    // provider's rematch leaf must fail the fetch loudly instead of
-    // leaking it direct (issue #974).
+    // Groups alone still need a prefetch layer (e.g. a provider-fed group targeted by `geodata.proxy`).
     if raw.proxies.as_deref().unwrap_or(&[]).is_empty()
         && raw.proxy_groups.as_deref().unwrap_or(&[]).is_empty()
     {
         return Ok(None);
     }
     let registry = meow_proxy::dialer::ProxyRegistry::default();
-    // A rejected layer (bad chain, group-declaration or membership
-    // cycle) hard-fails the real build with the same error; surface it
-    // now instead of letting default-proxy provider/geodata fetches
-    // egress direct on a config that intends chained egress.
+    // Let bad-chain/cycle errors abort before default-proxy fetches could egress direct.
     let throwaway_policy = meow_common::DirectPolicyCell::new(
         effective_allow_inbound_loopback(raw.allow_inbound_loopback),
         effective_disallow_inbound_private(raw.disallow_inbound_private),
@@ -4967,9 +3550,6 @@ fn prefetch_proxy_map(
         raw.strict.unwrap_or(false),
     )?;
     registry.publish(Arc::new(map.clone()));
-    // The same snapshot into the provider-node cell: their front hops
-    // resolve against it until the first routing install publishes the
-    // live map over it.
     provider_dialer_registry.publish(Arc::new(map.clone()));
     Ok(Some(PrefetchProxies {
         map,
@@ -4977,12 +3557,7 @@ fn prefetch_proxy_map(
     }))
 }
 
-/// Build the prefetch proxy layer on a blocking thread — adapter and group
-/// construction can spawn plugin subprocesses and read TLS material, so it
-/// must not run inline on the async executor. `selection` is threaded
-/// in so a `select` group's persisted choice resolves to the same member
-/// the runtime build would pick. A rejected layer or a failed build task
-/// surfaces as `Err` — the same failure pass 1 of the real build reports.
+/// Runs on a blocking thread because adapter construction may spawn plugin subprocesses or read TLS files.
 async fn prefetch_proxy_layer_async(
     raw: &raw::RawConfig,
     providers: &HashMap<String, Arc<ProxyProvider>>,
@@ -5022,70 +3597,26 @@ fn rebuild_from_raw_impl(
     selection: Option<&meow_proxy::SelectorWriter>,
     shared_ctx: Option<&meow_rules::ParserContext>,
     prefetched_payloads: Option<Arc<rule_provider::PrefetchedPayloads>>,
-    // `dialer-proxy` front hops are resolved by name against this registry on
-    // every dial; it is published once the build below has finished. The
-    // caller supplies the cell so a multi-pass build (startup) can share one
-    // registry generation across passes; it is returned in [`RebuildResult`]
-    // so the generation owner can retain it (issue #533).
     registry: &meow_proxy::dialer::ProxyRegistry,
-    // The cell provider-sourced `dialer-proxy` targets resolve against —
-    // reused providers already hold it internally; newly declared ones are
-    // constructed with it here. Callers without a long-lived cell (config
-    // validation, tests) may pass a throwaway: providers built on it never
-    // dial in those contexts (issue #489).
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
-    // The live-resolver indirection `type: dns` leaves bind (issue #974) —
-    // same lifetime contract as `provider_dialer_registry`: committing
-    // lanes pass `Tunnel::dns_outbound_cell()` so leaves parsed here and
-    // by providers resolve the running slot; a throwaway leaves them
-    // unbound (SERVFAIL, never a guessed upstream).
     provider_dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: Option<&meow_common::DirectPolicyCell>,
-    // An already-loaded provider set to bind into this build (startup's
-    // two-pass build shares the set it loaded for DNS so rules, DNS
-    // `rule-set:` matchers, and `Config.rule_providers` all reference one
-    // object per provider). `None` = parse `raw.rule_providers` fresh.
     shared_providers: Option<HashMap<String, Arc<rule_provider::RuleProvider>>>,
-    // Download geodata the candidate references but the disk lacks before
-    // the parser context needs it — set by the live-reload path only
-    // (`rebuild_from_raw_runtime`); startup ensures it in `build_config`,
-    // and validation/test rebuilds must not reach the network.
     fetch_geodata: bool,
-    // Normally derived from `raw.strict`. The forced API retry supplies the
-    // candidate's original effective rule policy — strictness AND key-spelling
-    // provenance — while leniently degrading unrelated sections, so force
-    // cannot launder invalid routing policy into a persisted document
-    // (issue #1062).
+    // `rule_admission_override` lets API force-retry preserve strict rule policy while degrading other sections.
     rule_admission_override: Option<RuleAdmissionOverride>,
 ) -> Result<RebuildResult, anyhow::Error> {
-    // `global-ua` gate first: an invalid UA is a Class A rejection for
-    // every candidate — validate only; the live process-global is
-    // installed at the commit point (issue #974). The validated value is
-    // also the UA this build's own HTTP emits send: `GLOBAL_UA` still
-    // holds the committed value on this lane, so the rule-provider
-    // prefetch below is handed the candidate's UA explicitly instead of
-    // reading the static (issue #974 review). `None` resolves to the
-    // default UA, the same effective value the static would give.
+    // Validate `global-ua` upfront (live `GLOBAL_UA` is updated only at commit; pass `candidate_ua` explicitly to prefetch).
     let candidate_ua =
         validate_global_ua(raw.global_ua.as_deref())?.unwrap_or(meow_common::DEFAULT_USER_AGENT);
-    // `ntp:` shape/ranges resolve before any candidate network work —
-    // disabled included: `-t` and PUT reject an out-of-range endpoint
-    // regardless of `enable` (issue #974). The named-target reference is
-    // checked against the built map below.
     let ntp_resolved = resolve_ntp(raw)?;
     dns_parser::validate_node_policy_sources(raw)?;
-    // Warn-only unknown-key reporting (issue #974): classify-and-warn every
-    // key the typed schema dropped. Runs on every rebuild pass — startup's
-    // `-t`/load passes and `PUT`/`PATCH /configs` rebuilds all re-emit.
     validation::validate_and_warn(raw);
     let strict = raw.strict.unwrap_or(false);
     let rule_strict =
         rule_admission_override.map_or_else(|| effective_rule_strict(raw.strict), |o| o.strict);
 
-    // Subscription names key the `applied-*` contribution tracking (issue
-    // #640): two entries sharing a name would split ownership bookkeeping —
-    // an apply via one entry would credit the other's tracked set. Reject
-    // duplicates the same way groups and listeners do.
+    // Reject duplicate subscription names because `applied-*` tracking keys by name.
     let mut seen_subscription_names: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(
             raw.subscriptions.as_deref().map_or(0, <[_]>::len),
@@ -5098,17 +3629,6 @@ fn rebuild_from_raw_impl(
         );
     }
 
-    // Materialize this candidate's proxy-provider set: reuse the caller's
-    // live objects for still-declared names (their slots, health state, and
-    // fetched content carry over) and construct empty providers for newly
-    // declared defs. The candidate's own `proxy-providers:` declarations —
-    // not the caller's live map — are the `use:`/`include-all` authority:
-    // a `PUT /configs` that drops a provider must not leave `use:`
-    // resolving to a zombie Arc, and one adding a provider must let groups
-    // wire its (initially empty) slot instead of failing "unknown
-    // provider" (issue #533 review). `strict` also validates newly
-    // declared defs here so a bad def can't be committed and then fail the
-    // next startup.
     let fallback_direct_policy;
     let direct_policy = match direct_policy {
         Some(policy) => policy,
@@ -5141,32 +3661,10 @@ fn rebuild_from_raw_impl(
         direct_policy,
         strict,
     )?;
-    // An enabled `ntp.dialer-proxy` must name a BUILT target — checked
-    // here so every publication lane (startup, `-t`, PUT, warm republish)
-    // enforces it the same way, and removing a target together with its
-    // reference in one document stays legal (issue #974).
     check_ntp_dialer_target(&ntp_resolved, &proxies, &placeholder_names)?;
 
-    // Publish the finished registry: the `dialer-proxy` chains bound during
-    // the layer build resolve their front hop by name against it, and only
-    // now does it hold the groups they may name (issue #513). Nothing mutates
-    // `proxies` after this point, and publishing *before* the provider fetches
-    // below matters: they dial through `download_proxy`, which may itself be
-    // a chained node whose front hop must already resolve. A later rebuild
-    // publishes into its own registry, so adapters already handed to the
-    // tunnel keep resolving the snapshot they were built from — while the
-    // owning generation is still retained (the cell is only held weakly by
-    // the adapters, issue #533).
-    // Provider-sourced nodes may also declare `dialer-proxy` (issue #489).
-    // Their names cannot be hard-validated the way static edges are — the
-    // payload is remote content and the dialer name may point at a group
-    // built above — so warn about references that will never resolve and let
-    // the by-name lookup surface a loud dial error at runtime.
-    // A name that DOES resolve but lands on a `type: rematch`/`type: dns`
-    // leaf is the opposite verdict — the same statically resolvable
-    // control/resolver leaf `apply_dialer_proxies_validate` rejects on a
-    // static edge; provider fronts bind late, so judge them here, against
-    // the finished map, before they can commit (issue #974 review).
+    // Publish finished map before provider fetches so chained `download_proxy` targets resolve.
+    // Provider `dialer-proxy` fronts bind late: warn on unresolved targets, but fail on static `rematch`/`dns` leaves.
     for provider in candidate_providers.values() {
         for dialer in provider.declared_dialer_names() {
             match proxies.get(dialer.as_str()) {
@@ -5197,16 +3695,9 @@ fn rebuild_from_raw_impl(
     registry.publish(Arc::new(proxies.clone()));
 
     let download_proxy = internal_http::first_named_proxy(raw.proxies.as_deref(), &proxies);
-    // Per-provider `proxy:` overrides resolve against the full registry —
-    // groups and provider-sourced proxies included (issue #377).
     let proxy_lookup = |name: &str| proxies.get(name).cloned();
 
-    // Fail hard on any rule- or proxy-provider path that would escape the
-    // provider cache directory — before any fetch or on-disk write happens,
-    // so a hostile `PUT /configs` is rejected without touching the
-    // filesystem (issue #429). Proxy-providers get the same loud failure as
-    // rule-providers (PR #444 review follow-up) instead of being warn-skipped
-    // with every group referencing them silently degrading.
+    // Validate provider paths before any fetch/disk write so escaping paths fail without touching the filesystem.
     if let Some(map) = raw.rule_providers.as_ref() {
         rule_provider::validate_paths(map, cache_dir)?;
     }
@@ -5214,16 +3705,9 @@ fn rebuild_from_raw_impl(
         proxy_provider::validate_paths(map, cache_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
-    // Fetch/read rule-provider payload bytes once — the parser-context build
-    // scans them for geo keys (issue #277) and the provider load below parses
-    // the same bytes, so nothing is fetched twice. The `Arc` is returned on
-    // `RebuildResult` so the same commit's DNS rebuild can share it (issue
-    // #543).
     let payloads: Arc<rule_provider::PrefetchedPayloads> = match prefetched_payloads {
         Some(p) => p,
-        // `shared_providers` rebuilds bind the live provider objects — their
-        // payloads are never re-parsed, so prefetching would only re-fetch
-        // every http provider per geodata tick for bytes nothing reads.
+        // Skip prefetch when reusing `shared_providers` to avoid redundant HTTP fetches.
         None if shared_providers.is_some() => Arc::default(),
         None => Arc::new(match raw.rule_providers.as_ref() {
             Some(map) if !map.is_empty() => rule_provider::prefetch_payloads(
@@ -5304,12 +3788,7 @@ fn rebuild_from_raw_impl(
     )
     .map_err(|e| rule_admission_err(&e))?;
 
-    // Validate: any `SUB-RULE` reference in top-level rules must point at a
-    // defined block — plain, conditional or fallback form alike (issue
-    // #974). `parse_rules_full` warns on unknown blocks; promote
-    // undefined-block to a hard error here (Class A per ADR-0002). Only a
-    // well-formed reference head counts: a malformed one fails at the
-    // parse stage, so skipping it here leaves exactly one error channel.
+    // Promote undefined `SUB-RULE` targets to hard errors here (only well-formed refs; malformed ones fail at parse).
     if let Some(raw_rules) = raw.rules.as_deref() {
         for (index, line) in raw_rules.iter().enumerate() {
             if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
@@ -5330,9 +3809,7 @@ fn rebuild_from_raw_impl(
         }
     }
 
-    // A rematch node's `target-sub-rule` names a block by reference only —
-    // like `SUB-RULE` references, a miss falls back to the main rule list
-    // at match time, so warn once here rather than failing (issue #974).
+    // `rematch.target-sub-rule` misses fall back to main rules at match time, so warn only.
     if let Some(raw_proxies) = raw.proxies.as_deref() {
         for node in raw_proxies {
             if node.get("type").and_then(|v| v.as_str()) != Some("rematch") {
@@ -5371,15 +3848,8 @@ fn rebuild_from_raw_impl(
         }
     }
 
-    // `listeners[].proxy` forced targets resolve against this same map —
-    // validating here makes `-t`, startup and every rebuild-driven
-    // mutation reject the same dangling name identically.
     validate_listener_proxy_targets(raw, &proxies, &candidate_providers)?;
 
-    // The provider set is returned, not swapped: the committing caller
-    // publishes it into the live registry only after every fallible check
-    // has passed, so a rejected candidate never leaves its fetch contexts
-    // (and their pinned dialer cell) live (issue #533 review).
     Ok(RebuildResult {
         proxies,
         rules,
@@ -5404,13 +3874,7 @@ async fn build_parser_context_with_geo_async(
     .map_err(|e| anyhow::anyhow!("parser context build task failed: {e}"))?
 }
 
-/// Prefetch every file/http rule-provider payload on a blocking thread.
-/// `prefetch` is the shared pre-registry proxy layer built by
-/// [`prefetch_proxy_layer_async`]; `proxy:` download names and the default
-/// (first `proxies:` entry, same as [`internal_http::first_named_proxy`])
-/// resolve against it with `dialer-proxy` chains applied — previously each
-/// name was re-parsed straight from raw YAML, so a chained node fetched its
-/// provider payload WITHOUT the configured front hop (issue #533).
+/// Prefetches rule-provider payloads using the `prefetch` proxy layer so chained download proxies retain `dialer-proxy`.
 async fn prefetch_rule_provider_payloads_async(
     raw: &raw::RawConfig,
     cache_dir: Option<PathBuf>,
@@ -5422,10 +3886,7 @@ async fn prefetch_rule_provider_payloads_async(
     let raw_providers = raw_providers.clone();
     let raw_proxies: Vec<HashMap<String, serde_json::Value>> =
         raw.proxies.clone().unwrap_or_default();
-    // The startup `global-ua` (`build_config` already validated it, and
-    // installs it before this prefetch runs) — threaded explicitly so the
-    // downloads never depend on when the static was installed (issue #974
-    // review).
+    // Thread validated `global-ua` explicitly so downloads don't depend on static install timing.
     let user_agent = validate_global_ua(raw.global_ua.as_deref())
         .ok()
         .flatten()
@@ -5437,10 +3898,7 @@ async fn prefetch_rule_provider_payloads_async(
             .and_then(|m| internal_http::first_named_proxy(Some(&raw_proxies), &m.map));
         let lookup = |wanted: &str| match prefetch.as_ref() {
             Some(m) => m.map.get(wanted).cloned(),
-            // When `proxies:` and `proxy-groups:` are both empty, GLOBAL and
-            // COMPATIBLE resolve to direct egress (OS DNS); satisfy them during
-            // prefetch so `load_http` never falls back to the unpopulated
-            // startup stub resolver.
+            // Satisfy `GLOBAL`/`COMPATIBLE` directly when no proxies/groups exist so `load_http` avoids the stub resolver.
             None if wanted == "COMPATIBLE" || wanted == "GLOBAL" => Some(Arc::new(
                 proxy_parser::WrappedProxy::new(Box::new(meow_proxy::DirectAdapter::new())),
             )
@@ -5475,15 +3933,8 @@ async fn rebuild_from_raw_impl_async(
     selection: Option<meow_proxy::SelectorWriter>,
     ctx: meow_rules::ParserContext,
     provider_payloads: Arc<rule_provider::PrefetchedPayloads>,
-    // Caller's registry cell — shared into DNS `#PROXY` handles and
-    // rule-provider fetch contexts so every consumer resolves this build's
-    // published snapshot (issue #533).
     registry: meow_proxy::dialer::ProxyRegistry,
-    // The live provider-dialer cell newly declared providers share
-    // (issue #489) — see `rebuild_from_raw_impl`.
     provider_dialer_registry: meow_proxy::dialer::ProxyRegistry,
-    // The live-resolver indirection `type: dns` leaves bind (issue #974) —
-    // see `rebuild_from_raw_impl`.
     provider_dns_cell: meow_dns::DnsOutboundCell,
     direct_policy: meow_common::DirectPolicyCell,
 ) -> Result<RebuildResult, anyhow::Error> {
@@ -5520,9 +3971,6 @@ async fn load_rule_providers_async(
     download_proxy: Option<Arc<dyn Proxy>>,
     proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     provider_payloads: Arc<rule_provider::PrefetchedPayloads>,
-    // Retained inside each provider's fetch context so a chained download
-    // adapter keeps resolving its `dialer-proxy` front hop on refreshes that
-    // outlive this route generation (issue #533).
     dialer_registry: Option<meow_proxy::dialer::ProxyRegistry>,
     strict: bool,
     local_payload_strict: bool,
@@ -5554,8 +4002,6 @@ async fn load_rule_providers_async(
     .map_err(|e| anyhow::anyhow!("rule-provider load task failed: {e}"))?
 }
 
-/// The `sniffer:` block of a raw config (a TUN rebuilt on an API config
-/// change needs it).
 pub fn sniffer_config_from_raw(raw: &raw::RawConfig) -> Result<SnifferConfig, anyhow::Error> {
     parse_sniffer_config(raw, raw.strict.unwrap_or(false))
 }
@@ -5564,7 +4010,6 @@ fn parse_sniffer_config(
     raw: &raw::RawConfig,
     strict: bool,
 ) -> Result<SnifferConfig, anyhow::Error> {
-    // Deprecated alias: tproxy_sni (pre-spec) synthesises a minimal config.
     let has_tproxy_sni = raw.tproxy_sni.unwrap_or(false);
 
     match raw.sniffer.as_ref() {
@@ -5575,7 +4020,6 @@ fn parse_sniffer_config(
                     `sniffer:` wins; `tproxy_sni` is ignored."
                 );
             }
-            // Warn-and-ignore force-dns-mapping.
             if rs.force_dns_mapping.unwrap_or(false) {
                 warn!(
                     "sniffer.force-dns-mapping is accepted and ignored: meow-rs \
@@ -5589,7 +4033,6 @@ fn parse_sniffer_config(
                 anyhow::bail!("sniffer.timeout must be between 1 and 60000 ms, got {timeout_ms}");
             }
 
-            // Parse per-protocol port lists.
             let mut tls_ports: Vec<u16> = Vec::new();
             let mut http_ports: Vec<u16> = Vec::new();
             let mut quic_ports: Vec<u16> = Vec::new();
@@ -5603,11 +4046,8 @@ fn parse_sniffer_config(
                             http_ports = proto.ports.clone().unwrap_or_default();
                         }
                         "QUIC" => {
-                            // Upstream's default port for QUIC.
                             quic_ports = proto.ports.clone().unwrap_or_else(|| vec![443]);
                         }
-                        // An unrecognized key is a typo'd/dead declaration —
-                        // a defect under strict (issue #533 review).
                         other if strict => {
                             anyhow::bail!(
                                 "sniffer.sniff.{other}: unknown protocol (strict mode); \
@@ -5630,11 +4070,7 @@ fn parse_sniffer_config(
                 anyhow::bail!("sniffer.enable is true but sniffer.sniff map is absent or empty");
             }
 
-            // skip-domain / force-domain feed `DomainTrie`s in the sniffer
-            // runtime; a dead key — an empty label that can never match a
-            // query name, or an all-dots/prefix-only body the runtime's
-            // insert silently refuses — is the same dead-key shape as
-            // `hosts:` (issue #822). Surface it rather than swallow it.
+            // Reject dead domain keys upfront since the runtime's `DomainTrie` silently ignores them.
             for (field, list) in [
                 ("sniffer.skip-domain", &rs.skip_domain),
                 ("sniffer.force-domain", &rs.force_domain),
@@ -5644,12 +4080,7 @@ fn parse_sniffer_config(
                 }
             }
 
-            // Canonical order for the semantic `SnifferConfig` diff the
-            // TUN reconcile runs on a config change: the runtime dedups
-            // every list into a `HashMap`/`DomainTrie` anyway, so
-            // `[443, 8443]` and `[8443, 443]` are the same config — sort
-            // + dedup keeps a port-or-domain respelling from restarting
-            // the listener (review #887).
+            // Canonicalize port/domain order so respellings don't trigger unnecessary TUN restarts.
             for ports in [&mut tls_ports, &mut http_ports, &mut quic_ports] {
                 ports.sort_unstable();
                 ports.dedup();
@@ -5699,30 +4130,14 @@ fn parse_sniffer_config(
     }
 }
 
-/// Which geodata databases this config actually references — the union of
-/// the rule-line scan (`GEOIP`/`SRC-GEOIP`, `IP-ASN`/`SRC-IP-ASN`,
-/// `GEOSITE`, including logic-rule and provider-payload occurrences) and
-/// the DNS-side consumers (`geosite:` nameserver-policy keys, the
-/// fallback-filter geoip gate).
-///
-/// Shared by `missing_geodata_downloads` (startup fetch gating) and the
-/// geodata auto-update tick, so "is this DB referenced" is one judgment —
-/// the tick's `GeoDataNeeds` snapshot and the startup download list can
-/// never drift apart.
+/// Referenced geodata DBs across rules, DNS policies, and fallback-filter; shared by startup downloads and auto-update.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GeoDataNeeds {
-    /// GeoIP Country MMDB (`Country.mmdb`) — GEOIP rules or the
-    /// fallback-filter geoip gate.
     pub mmdb: bool,
-    /// GeoLite2-ASN MMDB — IP-ASN rules.
     pub asn: bool,
-    /// geosite DB (`.dat`/`.mrs`) — GEOSITE rules or `geosite:` policy keys.
     pub geosite: bool,
 }
 
-/// Compute [`GeoDataNeeds`] from a raw config and its geo scan lines
-/// ([`collect_geo_scan_lines`]). `pub(crate)` — `build_config` stores the
-/// result on [`Config::geo_needs`] for the auto-update loop.
 pub(crate) fn geo_references(raw: &raw::RawConfig, scan_lines: &[String]) -> GeoDataNeeds {
     GeoDataNeeds {
         mmdb: scan_lines.iter().any(|l| line_references_geoip(l))
@@ -5733,11 +4148,7 @@ pub(crate) fn geo_references(raw: &raw::RawConfig, scan_lines: &[String]) -> Geo
     }
 }
 
-/// Whether the DNS fallback filter will load the GeoIP MMDB. Mirrors the
-/// `dns_parser::parse_dns` chain: the whole `dns:` block early-returns
-/// unless `enable: true` (the filter is never built), the filter is built
-/// only when `fallback:` nameservers exist, and its geoip gate defaults to
-/// `true` when `fallback-filter` is absent.
+/// Mirrors `dns_parser::parse_dns` (`enable: true`, non-empty `fallback:`, geoip gate defaulting to `true`).
 fn dns_fallback_filter_uses_geoip(raw: &raw::RawConfig) -> bool {
     let Some(dns) = raw.dns.as_ref() else {
         return false;
@@ -5754,12 +4165,6 @@ fn dns_fallback_filter_uses_geoip(raw: &raw::RawConfig) -> bool {
         .unwrap_or(true)
 }
 
-/// The geodata files this config's rules reference that are absent on disk —
-/// `(url, destination)` pairs in scan order. Shared between the prefetch-map
-/// gate in `build_config` and [`ensure_geodata`] so both agree on what a
-/// startup actually has to download. `needs` is the
-/// [`geo_references`] verdict for this config — computing it once keeps the
-/// "is this DB referenced" judgment in one place.
 fn missing_geodata_downloads(geo: &GeoDataConfig, needs: GeoDataNeeds) -> Vec<(&String, PathBuf)> {
     if !needs.mmdb && !needs.asn && !needs.geosite {
         return Vec::new();
@@ -5789,8 +4194,6 @@ fn missing_geodata_downloads(geo: &GeoDataConfig, needs: GeoDataNeeds) -> Vec<(&
     downloads
 }
 
-/// Whether a geosite DB is on disk where the rule parser looks: the
-/// explicit `geodata.geosite-path`, else any default candidate.
 pub fn geosite_db_present(geo: &GeoDataConfig) -> bool {
     geo.geosite_path.as_ref().map_or_else(
         || {
@@ -5802,22 +4205,13 @@ pub fn geosite_db_present(geo: &GeoDataConfig) -> bool {
     )
 }
 
-/// What a name in `geodata.proxy` or a `MATCH` line points a geodata
-/// download at.
 enum DownloadTarget {
-    /// A built-in adapter: `DIRECT`/`COMPATIBLE`/`PASS`/`PASS-RULE` fetch
-    /// direct, `REJECT`/`REJECT-DROP` skip the download.
     Builtin(GeodataEgress),
     Proxy(Arc<dyn Proxy>),
     Unknown,
 }
 
-/// Classify `name` against `map` the way the tunnel binds it: an exact
-/// built-in name ([`BUILTIN_ADAPTER_NAMES`], which `proxies:`/
-/// `proxy-groups:` entries cannot shadow) is the built-in, any other name
-/// present in `map` is that proxy or group — so a user node named `pass`
-/// keeps carrying the download — and only then does a case-insensitive
-/// built-in spelling (`direct`, `Reject`) count, as in the rule parser.
+/// Exact built-ins first, then `map` entries (so a user node named `pass` wins), then case-insensitive built-ins.
 fn classify_download_target(name: &str, map: &HashMap<SmolStr, Arc<dyn Proxy>>) -> DownloadTarget {
     let builtin = |b: &&'static str| match *b {
         "REJECT" | "REJECT-DROP" => GeodataEgress::Rejected(b),
@@ -5837,41 +4231,8 @@ fn classify_download_target(name: &str, map: &HashMap<SmolStr, Arc<dyn Proxy>>) 
         })
 }
 
-/// Resolve the outbound geodata downloads ride. `map` is whatever proxy
-/// layer the caller already built — the startup prefetch map or the live
-/// route table; group entries resolve as-is (a `select` group dials its
-/// persisted or first member, `url-test`/`fallback` probe at dial time), so
-/// `map.get(name)` is already "the selector_store choice or first member".
-/// `mode` is the tunnel mode the download should follow — the config's
-/// `mode:` at startup, the live one (which `PATCH /configs` can change)
-/// afterwards. `chained_providers` names the proxy-providers whose current
-/// nodes declare `dialer-proxy` ([`chained_provider_names`]).
-///
-/// Order — first hit wins:
-///
-/// 1. **`geodata.proxy`** (`geo.proxy`) — explicit override. A blank value
-///    warns and is ignored (it's an optional key, not a hard defect); a
-///    built-in name resolves as `classify_download_target` says; any
-///    other name resolves against `map`. An unknown name warns and falls
-///    through to the default egress — a typo must not silently leak the
-///    download direct, but it also must not reject an otherwise-valid
-///    config.
-/// 2. **The mode's default route** — `direct` mode fetches direct;
-///    `global` mode rides the `GLOBAL` group (direct without one, as the
-///    tunnel does); `rule` mode takes the last top-level `MATCH,<target>`,
-///    with a name missing from `map` warning and falling through.
-/// 3. **`first_named_proxy`** — the legacy `proxies[0]` behavior, kept as
-///    the no-MATCH/no-override fallback.
-///
-/// An egress from 2 or 3 is implied, not named for the download, so a failed
-/// first dial through it may retry direct — on first boot a MATCH group fed
-/// by proxy-providers has no members yet (their fetches are detached), and
-/// without the retry every GeoIP config would fail to start. Two cases are
-/// deliberate egress and never fall back, failing loudly like a provider
-/// `proxy:` (#625): an explicit `geodata.proxy`, and an egress that can
-/// reach a static `dialer-proxy` chain, itself or through a group
-/// (`reaches_dialer_chain`) — in a region where the CDN is blocked, a dead
-/// chain must not become direct egress.
+/// Resolves geodata download egress (`geodata.proxy` > mode default > first proxy).
+/// Mode/legacy fallbacks retry direct on first-boot dial failure unless `geodata.proxy` is explicit or `reaches_dialer_chain` is true.
 pub fn resolve_geodata_egress(
     raw: &raw::RawConfig,
     geo: &GeoDataConfig,
@@ -5888,7 +4249,6 @@ pub fn resolve_geodata_egress(
         direct_fallback: !reaches_dialer_chain(raw, name, chained_providers),
     };
 
-    // 1. Explicit `geodata.proxy`.
     if let Some(name) = geo.proxy.as_deref() {
         let name = name.trim();
         if name.is_empty() {
@@ -5905,7 +4265,6 @@ pub fn resolve_geodata_egress(
         }
     }
 
-    // 2. The mode's default route.
     match mode {
         TunnelMode::Direct => return GeodataEgress::Direct,
         TunnelMode::Global => {
@@ -5927,7 +4286,6 @@ pub fn resolve_geodata_egress(
         }
     }
 
-    // 3. Legacy default — first `proxies:` entry.
     let first = raw
         .proxies
         .as_deref()
@@ -5939,17 +4297,7 @@ pub fn resolve_geodata_egress(
         .map_or(GeodataEgress::Direct, |proxy| implied(first, proxy))
 }
 
-/// Whether the outbound `name` can dial through a static `dialer-proxy`
-/// chain: a `proxies:` entry declaring a non-blank `dialer-proxy`, or a
-/// `proxy-groups:` entry that can reach one — through its `proxies:` list
-/// (recursively), or through `include-all`/`include-all-proxies`, which pull
-/// in every static proxy (counted regardless of `filter`, erring towards no
-/// fallback). A `GLOBAL` the config does not declare is synthesized over
-/// every proxy, so it counts any static chain. Provider nodes are fetched
-/// content, not in the raw config: a group reaches a chain through a
-/// provider in `chained_providers` it names in `use:`, or through any of
-/// them when `include-all`/`include-all-providers` pulls every provider in
-/// (as does a synthesized `GLOBAL`).
+/// Conservative check (ignores `filter`, assumes `GLOBAL` reaches all) whether `name` can dial a `dialer-proxy` chain.
 fn reaches_dialer_chain(
     raw: &raw::RawConfig,
     name: &str,
@@ -6008,8 +4356,6 @@ fn reaches_dialer_chain(
     false
 }
 
-/// The proxy-providers whose current nodes declare `dialer-proxy` — the
-/// `chained_providers` argument of [`resolve_geodata_egress`].
 pub fn chained_provider_names<'a>(
     providers: impl IntoIterator<Item = (&'a String, &'a Arc<ProxyProvider>)>,
 ) -> std::collections::HashSet<String> {
@@ -6020,8 +4366,6 @@ pub fn chained_provider_names<'a>(
         .collect()
 }
 
-/// The tunnel mode a config starts in — `mode:`, `rule` when absent or
-/// unparseable (as `build_config` falls back).
 fn configured_mode(raw: &raw::RawConfig) -> TunnelMode {
     raw.mode
         .as_deref()
@@ -6029,22 +4373,8 @@ fn configured_mode(raw: &raw::RawConfig) -> TunnelMode {
         .unwrap_or_default()
 }
 
-/// Whether the shared prefetch proxy layer is worth building. `http`
-/// providers need it for the payload prefetch itself; `file` providers read
-/// locally but their payloads can carry geo references whose download rides
-/// the same layer. `inline` payloads sit inside `raw`, so they are covered
-/// by the raw scan below. The payload-less scan is exact here: the only geo
-/// references it could miss live inside fetched provider payloads, and when
-/// every provider is inline there are no fetched payloads (the first clause
-/// already returned true otherwise). `proxy-providers` are out of scope:
-/// their fetches run before any proxy layer exists, and their `proxy:`
-/// field resolves later against the published `provider_dialer_registry`
-/// at fetch time (issue #625) — not through this prefetch layer.
+/// Exact check for whether a prefetch proxy layer is needed (inline providers are in `raw`; `proxy-providers` fetch later).
 fn prefetch_proxy_layer_needed(raw: &raw::RawConfig, geo: &GeoDataConfig) -> bool {
-    // Neither `proxies:` nor `proxy-groups:` → the layer can never
-    // exist; skip the spawn_blocking hop to a deterministic `Ok(None)`.
-    // Groups without `proxies:` still count — a provider-fed group can
-    // resolve the `geodata.proxy`/provider `proxy:` names below.
     if raw.proxies.as_deref().unwrap_or(&[]).is_empty()
         && raw.proxy_groups.as_deref().unwrap_or(&[]).is_empty()
     {
@@ -6061,25 +4391,7 @@ fn prefetch_proxy_layer_needed(raw: &raw::RawConfig, geo: &GeoDataConfig) -> boo
     !missing_geodata_downloads(geo, geo_references(raw, &scan)).is_empty()
 }
 
-/// Download missing geodata files that the config's rules require.
-///
-/// For `GEOSITE` entries the DB is discovered separately and loaded only if
-/// at least one GEOSITE rule is present (same lazy pattern as GeoIP/ASN).
-/// Unlike GeoIP/ASN, the GEOSITE DB is tolerated as absent — per spec the
-/// rule no-matches at query time rather than failing at parse.
-///
-/// Downloads ride the outbound [`resolve_geodata_egress`] picks through
-/// `map` — the shared pre-registry proxy layer with `dialer-proxy` chains
-/// applied at startup, the candidate's freshly built proxies on a rebuild
-/// (needed in regions where the CDN is blocked; issue #533). When no map
-/// exists — a config without `proxies:` or `proxy-groups:` — the
-/// resolution runs against an empty map: named outbounds can only warn
-/// and fall back, while `geodata.proxy`/`MATCH` builtins still gate the
-/// download (a rejected layer aborts the build before this runs).
-/// Download failures are
-/// logged as warnings — the subsequent parser-context build hard-errors on
-/// a missing GeoIP/ASN file (geosite is tolerated absent, per spec), giving
-/// a clear diagnostic.
+/// Downloads missing referenced geodata DBs; failures warn here and hard-error later for GeoIP/ASN (geosite is tolerated absent).
 async fn ensure_geodata(
     raw: &raw::RawConfig,
     geo: &GeoDataConfig,
@@ -6088,8 +4400,7 @@ async fn ensure_geodata(
     chained_providers: &std::collections::HashSet<String>,
 ) {
     if is_offline_validate() {
-        // Validate local databases when present; missing databases use empty
-        // indexes for structural checks and are fetched only at real startup.
+        // Offline `-t` validates local DBs if present and skips downloads.
         return;
     }
     let downloads = missing_geodata_downloads(geo, geo_references(raw, scan_lines));
@@ -6097,10 +4408,7 @@ async fn ensure_geodata(
         return;
     }
 
-    // No layer means no `proxies:`/`proxy-groups:` at all, so a named
-    // outbound can never resolve — but a `geodata.proxy`/`MATCH` builtin
-    // (`REJECT`, `REJECT-DROP`, `DIRECT`) still must, since it needs no
-    // map entry to classify (issue #974 review).
+    // Still classify built-in `geodata.proxy`/`MATCH` targets even without a proxy layer.
     let empty = HashMap::new();
     let egress = resolve_geodata_egress(
         raw,
@@ -6118,13 +4426,7 @@ async fn ensure_geodata(
     }
 }
 
-/// [`ensure_geodata`] for the synchronous rebuild path, which runs on a
-/// blocking thread: a `PUT /configs` or subscription refresh can reference
-/// a database startup never needed, and the parser-context build that
-/// follows hard-errors on a missing GeoIP/ASN file. The downloads run on a
-/// temporary runtime on their own thread, like the rule-provider prefetch
-/// (`rule_provider::fetch_http_blocking`); with nothing missing, no thread
-/// is spawned.
+/// Sync wrapper for blocking rebuilds; spawns a scoped thread + temporary runtime only when DBs are missing.
 fn ensure_geodata_blocking(
     raw: &raw::RawConfig,
     geo: &GeoDataConfig,
@@ -6137,9 +4439,7 @@ fn ensure_geodata_blocking(
     {
         return;
     }
-    // Carry the scoped dispatcher onto the download thread so its warns
-    // reach the caller's subscriber (same propagation
-    // `spawn_blocking_with_current_dispatcher` applies).
+    // Propagate tracing dispatcher so download warnings reach the caller's subscriber.
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let joined = std::thread::scope(|scope| {
         scope
@@ -6170,9 +4470,6 @@ fn ensure_geodata_blocking(
     }
 }
 
-/// Parse geodata paths from `raw.geodata` and build a `ParserContext` that
-/// respects any explicit path overrides. Used by both `build_config` and
-/// `rebuild_from_raw_impl` so all code paths honour the same config.
 fn build_parser_context_from_raw(
     raw: &raw::RawConfig,
     provider_payloads: &rule_provider::PrefetchedPayloads,
@@ -6198,16 +4495,6 @@ fn build_parser_context_with_geo(
     )
 }
 
-/// Same as [`build_parser_context`] but lets the caller override the mmdb
-/// paths — used by tests and by the M2 `geodata:` config path overrides.
-///
-/// Scans `raw.rules` (plus sub-rules and provider payloads, via
-/// [`collect_geo_scan_lines`]) for any GeoIP-backed entry (`GEOIP`,
-/// `SRC-GEOIP`) or ASN-backed entry (`IP-ASN`, `SRC-IP-ASN`); if present,
-/// lazy-loads the corresponding MMDB from the configured or default path and
-/// builds a `ParserContext` carrying the readers. Fail-fast — the error names
-/// the offending rule and the path tried — when the scan matches but the load
-/// fails.
 fn build_parser_context_at(
     raw: &raw::RawConfig,
     geoip_path: &Path,
@@ -6216,9 +4503,6 @@ fn build_parser_context_at(
     geosite_explicit: Option<&Path>,
     provider_payloads: &rule_provider::PrefetchedPayloads,
 ) -> Result<meow_rules::ParserContext, anyhow::Error> {
-    // Scan everything that can hold a geo rule — top-level rules, sub-rules
-    // blocks, and rule-provider payloads — so a GEOIP/IP-ASN/GEOSITE key used
-    // only outside `rules:` still gets binned into the indexes (issue #277).
     let lines = collect_geo_scan_lines(raw, provider_payloads);
 
     let geoip_trigger = lines.iter().find(|l| line_references_geoip(l));
@@ -6231,7 +4515,7 @@ fn build_parser_context_at(
             let allowed = collect_geoip_countries(&lines);
             let index = meow_rules::country_index::CountryIndex::build(&reader, &allowed)
                 .map_err(|e| anyhow::anyhow!("failed to build GeoIP country index: {e}"))?;
-            // reader is mmap-backed — pages are returned to the OS on drop.
+            // Drop mmap reader immediately so OS reclaims pages.
             drop(reader);
             Some(Arc::new(index))
         }
@@ -6283,15 +4567,12 @@ fn build_parser_context_at(
     })
 }
 
-/// Memory-map an MMDB file. The OS reclaims pages immediately on drop,
-/// unlike `Vec<u8>` where the allocator retains the freed block.
 fn load_mmdb_mmap(
     path: &Path,
     kind: &str,
     trigger: &str,
 ) -> Result<maxminddb::Reader<maxminddb::Mmap>, anyhow::Error> {
-    // Safety: the file is read-only and not modified during the reader's
-    // lifetime (dropped before the function returns to the caller).
+    // SAFETY: file is read-only and unmodified during the reader's lifetime (dropped before return).
     let reader = unsafe { maxminddb::Reader::open_mmap(path) }.map_err(|e| {
         anyhow::anyhow!(
             "Failed to load {} database at {}\n  required by rule: {}\n  underlying error: {}",
@@ -6305,32 +4586,17 @@ fn load_mmdb_mmap(
     Ok(reader)
 }
 
-/// Scan raw rule lines and return the set of country codes referenced by
-/// `GEOIP,` / `SRC-GEOIP,` payloads — including occurrences inside logic
-/// rules (`AND`/`OR`/`NOT`). The returned codes are uppercased.
-///
-/// Used to drive a targeted [`CountryIndex`] build so we never allocate
-/// per-country ranges for codes no rule cares about.
 fn geoip_scan_regex() -> &'static regex::Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // `SRC-GEOIP` keys the same country index; the `^` anchor keeps
-        // `GEOIP` in the type field — scan texts are type-first strings,
-        // so a payload mention (`DOMAIN-KEYWORD,GEOIP,x`) is data, not a
-        // declaration (issue #974).
+        // `^` anchors to rule type so payload occurrences (e.g. `DOMAIN-KEYWORD,GEOIP,x`) don't trigger a load.
         regex::Regex::new(r"(?i)^\s*(?:SRC-)?GEOIP\s*,\s*([A-Za-z0-9]+)")
             .expect("compile GEOIP scan regex")
     })
 }
 
-/// One raw rule line classified for geo discovery (issue #974): the text
-/// segments the plain `GEOIP,`/`GEOSITE,`/`IP-ASN,` regexes may scan,
-/// plus the parsed SUB-RULE condition trees — the only position cond
-/// leaves can legally live. Free-form pattern fields never become scan
-/// text: a `GEOIP,x` inside a regex or glob — or inside a logic-group
-/// leg of those types — is process/domain text, never a declaration.
-/// Malformed lines contribute nothing (the parse stage owns the error).
+/// Excludes free-form pattern/regex payloads from geo regex scans; malformed lines are left to the parser.
 #[derive(Default)]
 struct GeoLineScan<'a> {
     texts: Vec<&'a str>,
@@ -6340,9 +4606,7 @@ struct GeoLineScan<'a> {
 fn geo_scan_targets(line: &str) -> GeoLineScan<'_> {
     let mut scan = GeoLineScan::default();
     let trimmed = line.trim();
-    // The same input bound the rule parser enforces — a line it would
-    // reject contributes nothing, and the bound keeps the classifier's
-    // per-level work honest before the parse stage owns the error.
+    // Mirror the parser's length cap to bound pre-parse work.
     if !trimmed.is_empty()
         && !trimmed.starts_with('#')
         && trimmed.len() <= meow_rules::parser::MAX_RULE_LINE_LEN
@@ -6352,23 +4616,14 @@ fn geo_scan_targets(line: &str) -> GeoLineScan<'_> {
     scan
 }
 
-/// Classify one rule-position text — a top-level line or a logic leg —
-/// into scan segments, recursing through logic groups so a leg's own
-/// type governs how its text is treated (issue #974 review: a
-/// `PROCESS-*` leg's `GEOIP,x` text must not trigger a geo load).
-/// `depth` mirrors the parser's `MAX_LOGIC_DEPTH` budget — this scan
-/// runs *before* the parse stage, so an over-deep line must stop the
-/// descent here rather than overflow the stack first.
+/// Recurses logic groups up to `MAX_LOGIC_DEPTH` before parsing so over-deep lines cannot overflow the stack.
 fn collect_geo_segments<'a>(text: &'a str, scan: &mut GeoLineScan<'a>, depth: usize) {
     use meow_rules::sub_rule_cond::{parse_cond, parse_sub_rule_reference};
     let ty = text.split(',').next().map_or("", str::trim);
     let ty = meow_common::RuleType::from_mihomo_name(ty)
         .map_or_else(|| ty.to_ascii_uppercase(), |t| t.as_str().to_string());
     match ty.as_str() {
-        // The pattern field is unbounded expression text: a `GEOIP,x`
-        // inside a regex or glob is process-name/domain text, never a
-        // geo declaration. DOMAIN-REGEX joins the class: its
-        // comma-protected payload could carry `GEOIP,x` too.
+        // Pattern payloads (glob/regex) can contain `GEOIP,x` text that is not a geo rule.
         "PROCESS-NAME"
         | "PROCESS-PATH"
         | "PROCESS-NAME-REGEX"
@@ -6387,15 +4642,9 @@ fn collect_geo_segments<'a>(text: &'a str, scan: &mut GeoLineScan<'a>, depth: us
             }
         }
         "AND" | "OR" | "NOT" => {
-            // A group the parser would reject for depth can never exist
-            // as a rule — stop scanning this branch rather than recursing
-            // one stack frame per level (the parse stage owns the error).
             if depth >= meow_rules::parser::MAX_LOGIC_DEPTH {
                 return;
             }
-            // Decompose `(leg),(leg),<target>` and classify each leg on
-            // its own type; a malformed shape falls back to the raw
-            // text (conservative — the parse stage fails it anyway).
             let decomposed = text
                 .split_once(',')
                 .map(|(_, rest)| rest.trim_start())
@@ -6429,8 +4678,6 @@ fn collect_geoip_countries(lines: &[String]) -> std::collections::HashSet<String
         }
         for cond in &scan.conds {
             for leaf in cond.leaves() {
-                // `GEOIP` covers the `,src` param form; `SRC-GEOIP` is
-                // its dedicated name — both key the country index.
                 if matches!(leaf.ty.as_str(), "GEOIP" | "SRC-GEOIP") {
                     out.insert(leaf.payload.to_ascii_uppercase());
                 }
@@ -6440,12 +4687,6 @@ fn collect_geoip_countries(lines: &[String]) -> std::collections::HashSet<String
     out
 }
 
-/// Scan raw rule lines and return the set of category names referenced by
-/// `GEOSITE,<category>` payloads — including occurrences inside logic rules
-/// (`AND`/`OR`/`NOT`). The returned names are lowercased.
-///
-/// Used to drive targeted geosite loading so we only parse categories that
-/// are actually referenced by rules, skipping the rest at the byte level.
 fn geosite_scan_regex() -> &'static regex::Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -6468,8 +4709,6 @@ fn collect_geosite_categories(lines: &[String]) -> std::collections::HashSet<Str
         for cond in &scan.conds {
             for leaf in cond.leaves() {
                 if leaf.ty == "GEOSITE" {
-                    // Same `category@attr` split the GeoSite leaf build
-                    // performs — only the category keys the loader.
                     if let Some(cat) = leaf.payload.split('@').next() {
                         let cat = cat.trim();
                         if !cat.is_empty() {
@@ -6484,9 +4723,7 @@ fn collect_geosite_categories(lines: &[String]) -> std::collections::HashSet<Str
 }
 
 fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
-    // `dns.enable: false` (or absent) → `parse_dns` early-returns before the
-    // nameserver-policy is built, so the geosite reference is dead and must
-    // not count as a consumer (same posture as the fallback-filter gate).
+    // `dns.enable: false` skips building `nameserver-policy`, so ignore dead `geosite:` references.
     let enabled = raw.dns.as_ref().and_then(|dns| dns.enable).unwrap_or(false);
     if !enabled {
         return false;
@@ -6505,8 +4742,6 @@ fn collect_dns_policy_geosite_categories(
         let Some(rest) = lower.strip_prefix("geosite:") else {
             continue;
         };
-        // `expand_policy_keys` already produced one `geosite:<cat>` per
-        // segment; the `@attr` suffix still needs stripping.
         let category = rest.split('@').next().unwrap_or("").trim();
         if !category.is_empty() {
             out.insert(category.to_string());
@@ -6515,8 +4750,6 @@ fn collect_dns_policy_geosite_categories(
     out
 }
 
-/// Scan raw rule lines and return the ASN numbers referenced by `IP-ASN,` /
-/// `SRC-IP-ASN,` payloads, including occurrences inside logic rules.
 fn asn_scan_regex() -> &'static regex::Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -6551,11 +4784,6 @@ fn collect_asn_numbers(lines: &[String]) -> std::collections::HashSet<u32> {
     out
 }
 
-/// True iff `line` references the GeoIP Country database anywhere — as a
-/// top-level `GEOIP,`/`SRC-GEOIP,` rule, nested inside a logic rule
-/// (`AND`/`OR`/`NOT`), or as a SUB-RULE condition leaf (issue #974).
-/// Comment lines never match. Uses the same classifier as
-/// [`collect_geoip_countries`] so the trigger and the allowlist agree.
 fn line_references_geoip(line: &str) -> bool {
     let scan = geo_scan_targets(line);
     scan.texts.iter().any(|t| geoip_scan_regex().is_match(t))
@@ -6566,9 +4794,6 @@ fn line_references_geoip(line: &str) -> bool {
         })
 }
 
-/// True iff `line` references the geosite database anywhere (top-level,
-/// nested inside a logic rule, or a SUB-RULE condition leaf). Comment
-/// lines never match.
 fn line_references_geosite(line: &str) -> bool {
     let scan = geo_scan_targets(line);
     scan.texts.iter().any(|t| geosite_scan_regex().is_match(t))
@@ -6578,9 +4803,6 @@ fn line_references_geosite(line: &str) -> bool {
             .any(|c| c.leaves().iter().any(|l| l.ty == "GEOSITE"))
 }
 
-/// True iff `line` references the GeoLite2-ASN database anywhere — `IP-ASN,`
-/// or `SRC-IP-ASN,`, top-level, nested in a logic rule, or a SUB-RULE
-/// condition leaf. Comment lines never match.
 fn line_references_asn(line: &str) -> bool {
     let scan = geo_scan_targets(line);
     scan.texts.iter().any(|t| asn_scan_regex().is_match(t))
@@ -6591,11 +4813,7 @@ fn line_references_asn(line: &str) -> bool {
         })
 }
 
-/// Gather every rule line that can reference a geo database (issue #277):
-/// top-level `rules:`, all `sub-rules:` blocks, inline rule-provider
-/// payloads, and the prefetched payloads of file/http rule-providers.
-/// Binary MRS payloads are skipped — the MRS format holds compiled
-/// domain/ipcidr sets and can never contain GEOIP/GEOSITE/IP-ASN lines.
+/// Collects rule lines across `rules:`, `sub-rules:`, and text providers (binary MRS sets cannot contain geo rules).
 fn collect_geo_scan_lines(
     raw: &raw::RawConfig,
     provider_payloads: &rule_provider::PrefetchedPayloads,
@@ -6613,9 +4831,7 @@ fn collect_geo_scan_lines(
             }
         }
     }
-    // Only payloads belonging to providers this raw actually declares are
-    // scanned — a caller-supplied superset map must not trigger geo loads
-    // for providers the candidate does not carry (issue #543).
+    // Ignore payloads for providers not declared in `raw` (in case caller passed a superset map).
     let declared = raw.rule_providers.as_ref();
     for (name, bytes) in provider_payloads.iter() {
         let Some(cfg) = declared.and_then(|m| m.get(name)) else {
@@ -6625,9 +4841,7 @@ fn collect_geo_scan_lines(
             continue;
         }
         let text = String::from_utf8_lossy(bytes);
-        // Decode per the declared `format:` so a YAML payload's entries —
-        // not its raw `- "…"` source text — feed the geo scan (issue
-        // #974 review); an undecodable payload falls back to raw lines.
+        // Decode YAML payloads per `format:` before scanning; fall back to raw lines if undecodable.
         match rule_provider::payload_entries_for_scan(cfg, &text) {
             Some(entries) => lines.extend(entries),
             None => lines.extend(
@@ -6641,26 +4855,15 @@ fn collect_geo_scan_lines(
     lines
 }
 
-/// Default path for the GeoIP Country MMDB.
-/// Honours `-d` (set via `meow_common::set_home_dir`), then `$XDG_CONFIG_HOME`,
-/// then `$HOME/.config/meow`. An existing file is matched ignoring case, so
-/// the `country.mmdb` a mihomo GUI copies into the home directory is used
-/// rather than downloaded again.
 pub fn default_geoip_path() -> PathBuf {
     existing_or_first(&meow_config_dir(), &["Country.mmdb"])
 }
 
-/// Default path for the GeoLite2-ASN MMDB. Same discovery chain as GeoIP,
-/// with the upstream-compatible filename `GeoLite2-ASN.mmdb`; an existing
-/// `ASN.mmdb`, the name mihomo GUIs copy the same database under, is used
-/// when there is no `GeoLite2-ASN.mmdb`.
 pub fn default_asn_path() -> PathBuf {
     existing_or_first(&meow_config_dir(), &["GeoLite2-ASN.mmdb", "ASN.mmdb"])
 }
 
-/// The first of `names`, in order, that exists in `dir` as a file, matched
-/// exactly and then ignoring ASCII case; `dir/names[0]` when none does, which
-/// is where the geodata downloader puts a missing database.
+/// Case-insensitive file lookup in `dir`, falling back to `dir/names[0]` for downloads.
 fn existing_or_first(dir: &Path, names: &[&str]) -> PathBuf {
     let files: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -6680,33 +4883,16 @@ fn existing_or_first(dir: &Path, names: &[&str]) -> PathBuf {
         .map_or_else(|| dir.join(names[0]), |name| dir.join(name))
 }
 
-/// Default on-disk path for the geosite DB used by the geodata downloader.
-/// Uses `geosite.dat` since upstream MetaCubeX stopped publishing the `.mrs`
-/// release artifact; the loader transparently accepts either format.
+/// Uses `geosite.dat` (MetaCubeX stopped publishing `.mrs`), though loader accepts either.
 pub fn default_geosite_path() -> PathBuf {
     meow_config_dir().join("geosite.dat")
 }
 
-/// Return the meow home directory.
-///
-/// Priority (highest first):
-/// 1. Value set by `meow_common::set_home_dir` (from the `-d` CLI flag).
-/// 2. `$XDG_CONFIG_HOME/meow` if `XDG_CONFIG_HOME` is set.
-/// 3. `$HOME/.config/meow` if `HOME` is set.
-/// 4. `.` (current working directory) as last resort.
 pub fn meow_config_dir() -> PathBuf {
     meow_common::resolved_home_dir()
 }
 
-/// Resolve the provider-cache directory for a config file path — the same
-/// directory [`load_config`] threads through as `cache_dir` at startup.
-///
-/// Trusted runtime rebuilds (subscription refresh, geodata rebuild, the
-/// config-mutating API endpoints) must recompute this from the daemon's own
-/// `config_path` and pass it back into [`rebuild_from_raw_with_resolver`] /
-/// [`rebuild_from_raw_runtime`] rather than passing `None`, or relative
-/// rule-provider `path`s that loaded fine at startup start hard-failing on
-/// every rebuild (issue #429 follow-up).
+/// Must match startup `cache_dir` on trusted rebuilds so relative rule-provider paths keep resolving.
 pub fn resource_cache_dir_for_config_path(path: &str) -> PathBuf {
     resource_cache_dir_for_config_path_with_home(path, meow_common::meow_home_dir())
 }
@@ -6721,15 +4907,7 @@ fn resource_cache_dir_for_config_path_with_home(path: &str, home_dir: Option<Pat
         .map_or_else(meow_common::xdg_home_dir, std::path::Path::to_path_buf)
 }
 
-/// Resolve a listener `listen` field plus optional `port`.
-///
-/// `listen` may be:
-/// - an IP literal (`127.0.0.1`, `::`, `0.0.0.0`) — combined with `port`
-/// - a bracketed no-port IPv6 literal (`[::]`, `[fd00::1]`) — combined with `port`
-/// - a socket address (`127.0.0.1:0`, `[::1]:7890`) — port taken from the
-///   address unless it is `0` and an explicit `port` was also given
-///
-/// Port `0` means the OS picks an ephemeral port at bind time.
+/// Resolves `listen` + `port`; port `0` means OS ephemeral port.
 pub(crate) fn resolve_listener_bind(
     listen: &str,
     port: Option<u16>,
@@ -6762,9 +4940,7 @@ pub(crate) fn resolve_listener_bind(
     )
 }
 
-/// Validate the UDP-TPROXY listen contract against the raw `listen`
-/// spelling. This must run before [`resolve_listener_bind`], whose socket
-/// normalization drops `sin6_scope_id` from `[…%N]:port`.
+/// Must run before `resolve_listener_bind` because socket normalization drops IPv6 scope IDs.
 fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Error> {
     let (ip, scope_id) = if let Ok(ip) = listen.parse::<IpAddr>() {
         (ip, 0)
@@ -6777,8 +4953,6 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
     } else if let Some((v6, has_zone)) = parse_bracketed_v6_for_tproxy_validation(listen) {
         (IpAddr::V6(v6), u32::from(has_zone))
     } else {
-        // Not a bind literal at all — `resolve_listener_bind` produces the
-        // canonical invalid-address diagnostic just below.
         return Ok(());
     };
     let IpAddr::V6(ip) = ip else {
@@ -6798,8 +4972,7 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
              dual-stack"
         );
     }
-    // fe80::/10 — link-local delivery requires a scope zone end to end,
-    // which the v1 UDP data plane deliberately does not carry.
+    // Link-local (`fe80::/10`) requires end-to-end scope zones unsupported by v1 UDP.
     if ip.segments()[0] & 0xffc0 == 0xfe80 {
         anyhow::bail!(
             "listeners[{name}]: `udp: true` does not accept link-local IPv6 \
@@ -6810,11 +4983,7 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
     Ok(())
 }
 
-/// Extract an IPv6 literal (and whether it carried a `%zone` suffix) from
-/// bracketed forms that `SocketAddr::from_str` rejects: bracketed no-port
-/// literals (`[::]`, `[fe80::1]`, `[fe80::1%eth0]`) and named-zone socket
-/// forms (`[fe80::1%eth0]:7893`). Ensures UDP TPROXY shape-specific
-/// diagnostics fire before `resolve_listener_bind` (issue #1024).
+/// Extracts IPv6 literal + `%zone` presence before `SocketAddr` parsing rejects/drops it.
 fn parse_bracketed_v6_for_tproxy_validation(listen: &str) -> Option<(std::net::Ipv6Addr, bool)> {
     let rest = listen.strip_prefix('[')?;
     let (inner, tail) = rest.split_once(']')?;
@@ -6834,24 +5003,12 @@ fn parse_bracketed_v6_for_tproxy_validation(listen: &str) -> Option<(std::net::I
     Some((v6, has_zone))
 }
 
-/// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
-/// Hard errors on unknown types (Class A per ADR-0002).
-///
-/// `per-listener` fields (`tproxy-sni`/`firewall`/`udp`/`udp-timeout` on the
-/// Resolve every per-type listener spec directly into a complete
-/// [`ListenerSpec`] — no placeholder variants are ever constructed.
-///
-/// `sniffer_declared` says the raw config carries an explicit `sniffer:`
-/// block (even `enable: false`) — the deliberate knob then defeats the
-/// deprecated `tproxy-sni` synthesis on every arm that carries `sni`.
 fn parse_listener_spec(
     raw_l: &raw::RawListener,
     default_bind: &str,
     global_tproxy_sni: bool,
     sniffer_declared: bool,
 ) -> Result<ListenerSpec, anyhow::Error> {
-    // The resolved `sni` for `TProxy`-shaped arms — deprecated `tproxy-sni`,
-    // dead once a `sniffer:` section exists.
     let tproxy_shaped = matches!(
         raw_l.listener_type.to_lowercase().as_str(),
         "redir" | "tproxy"
@@ -6867,11 +5024,7 @@ fn parse_listener_spec(
     match raw_l.listener_type.to_lowercase().as_str() {
         "mixed" => Ok(ListenerSpec::Mixed),
         "http" => Ok(ListenerSpec::Http),
-        // mihomo spells the named SOCKS inbound `socks`; `socks5` stays
-        // the canonical meow-rs name.
         "socks" | "socks5" => Ok(ListenerSpec::Socks5),
-        // mihomo's REDIRECT inbound: meow's tproxy TCP path without managed
-        // rules — the deployer's REDIRECT rules steer traffic here.
         "redir" => {
             for (key, set) in [
                 ("firewall", raw_l.firewall.is_some()),
@@ -6904,10 +5057,7 @@ fn parse_listener_spec(
             })
         }
         "tproxy" => {
-            // #564: `udp` is opt-in, and the managed firewall only produces
-            // host TCP OUTPUT REDIRECT rules — it cannot promise LAN UDP
-            // TPROXY policy routing, so the combination is rejected rather
-            // than silently TCP-only.
+            // Managed firewall only installs host TCP REDIRECT rules and cannot set up LAN UDP TPROXY.
             let udp = raw_l.udp.unwrap_or(false);
             let firewall = raw_l.firewall.unwrap_or_else(default_tproxy_firewall);
             if raw_l.transparent.is_none() {
@@ -6919,7 +5069,6 @@ fn parse_listener_spec(
                     raw_l.name
                 );
             }
-            // mihomo's `type: tproxy` is real TPROXY: `transparent: true`.
             let transparent = raw_l.transparent.unwrap_or(false);
             if transparent && firewall {
                 anyhow::bail!(
@@ -6947,10 +5096,7 @@ fn parse_listener_spec(
                     "listeners[{}].udp-timeout: must be at least 1 second",
                     raw_l.name
                 ),
-                // Same Instant+Duration overflow class as tun.udp-timeout
-                // (issue #648) — the tproxy consumer happens to use
-                // `checked_add` today, but the bound keeps every future
-                // consumer honest.
+                // Bound `udp-timeout` to prevent `Instant + Duration` overflow.
                 Some(s) if s > meow_common::MAX_DURATION_SECS => anyhow::bail!(
                     "listeners[{}].udp-timeout: {s}s exceeds the {}s ceiling",
                     raw_l.name,
@@ -6983,14 +5129,6 @@ fn parse_listener_spec(
     }
 }
 
-/// Build a validated `SsListenerConfig` from a raw `listeners:` entry.
-///
-/// `cipher` and `password` are required (Class A). `udp` defaults to `true`
-/// (upstream `ShadowSocksOption{UDP: true}`). Unsupported upstream sub-options
-/// (`shadow-tls` / `res-tls` / `jls-config` / `kcp-tun` / `mux-option`) are
-/// warned about and ignored — never silently, matching the `tun` field policy
-/// (ADR-0002) — rather than hard-erroring, so mihomo configs that carry them
-/// still boot.
 fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, anyhow::Error> {
     for (name, val) in [
         ("shadow-tls", &raw_l.shadow_tls),
@@ -7022,10 +5160,10 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
     })?;
 
     let simple_obfs = match raw_l.simple_obfs.as_ref() {
-        Some(o) if o.enable => {
-            let mode = o.mode.as_deref().unwrap_or("");
+        Some(o) if o.enable == Some(true) => {
+            let mode = o.mode.as_deref().unwrap_or("").trim().to_ascii_lowercase();
             Some(SimpleObfsConfig {
-                mode: match mode {
+                mode: match mode.as_str() {
                     "http" => ObfsMode::Http,
                     "tls" => ObfsMode::Tls,
                     other => anyhow::bail!(
@@ -7034,6 +5172,14 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
                     ),
                 },
             })
+        }
+        Some(o) if o.enable.is_none() && o.mode.is_some() => {
+            warn!(
+                "listeners[{}].simple-obfs: `mode` is set without `enable: true`, \
+                 obfs stays disabled; set `enable: true` to activate it",
+                raw_l.name
+            );
+            None
         }
         _ => None,
     };
@@ -7046,16 +5192,10 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
     })
 }
 
-/// Decode a base64 WireGuard key field into exactly 32 bytes (standard
-/// alphabet — the spelling every WG tool emits; the same rule the
-/// outbound parser's `parse_wg_key` enforces). `ctx` carries the field
-/// path for the error, e.g. `listeners[wg].peers[0].public-key`.
 fn wg_b64_key(value: Option<&str>, ctx: &str) -> Result<[u8; 32], anyhow::Error> {
     use base64::Engine;
     let raw = match value {
         None => anyhow::bail!("{ctx}: missing base64 key"),
-        // A present-but-empty key names a different defect than an absent
-        // one — don't call it "missing".
         Some("") => anyhow::bail!("{ctx}: must not be empty"),
         Some(s) => s,
     };
@@ -7067,11 +5207,6 @@ fn wg_b64_key(value: Option<&str>, ctx: &str) -> Result<[u8; 32], anyhow::Error>
         .map_err(|_| anyhow::anyhow!("{ctx}: must decode to exactly 32 bytes"))
 }
 
-/// `reserved` on a `type: wireguard` peer — the 3-byte Cloudflare
-/// WARP-style identifier, a YAML list of three bytes or a base64 string
-/// decoding to exactly 3 bytes (the same shapes the outbound `reserved`
-/// accepts). Inbound reserved bytes are cleared unconditionally; this
-/// only stamps the wire datagrams meow sends to the peer.
 fn wg_peer_reserved(
     value: Option<&serde_json::Value>,
     ctx: &str,
@@ -7105,34 +5240,7 @@ fn wg_peer_reserved(
     }
 }
 
-/// Build a validated [`WgListenerConfig`] from a raw `listeners:` entry
-/// (`type: wireguard`).
-///
-/// Hard errors (Class A per ADR-0002): a missing/undecodable
-/// `private-key` (or the all-zero key, refused exactly like the outbound
-/// adapter), missing or empty `peers`, `peers` at/over the 2^24
-/// demux-namespace cap, a peer `public-key` that is missing, not
-/// base64 → 32 bytes, or duplicated in the table, a `preshared-key` that
-/// does not decode to 32 bytes, `allowed-ips` missing, empty, or holding
-/// a non-CIDR entry, `reserved` that is not a 3-byte list or base64 → 3
-/// bytes, `mtu` outside `640..=9000`, or `udp-timeout: 0` (the same
-/// contract `tproxy`'s `udp-timeout` enforces).
-///
-/// A peer `public-key` equal to the listener's *own* public key
-/// (`x25519_dalek::PublicKey::from(&StaticSecret)`) is a self-peering
-/// misconfiguration: rejected here when the `wireguard` feature is
-/// compiled — its `dep:x25519-dalek` puts the basepoint multiply in
-/// scope — and re-checked at listener startup on every build
-/// (meow-listener holds meow-wireguard's x25519), so `meow-config`
-/// carries no unconditional crypto dep.
-///
-/// Keys the schema knows but `type: wireguard` does not consume
-/// (`cipher`, the opaque upstream sub-options, …) and schema-unknown
-/// keys (captured by `RawListener`'s flatten field) warn-and-ignore —
-/// the same policy every other listener arm applies (ADR-0002), keeping
-/// forward-compat with keys a newer schema adds. Tproxy-only keys set
-/// on a WG entry (`tproxy-sni`, `firewall`, `transparent`) warn in the
-/// generic arms of `build_named_listeners`, not here.
+/// Self-peering (`peer.public_key == listener_public_key`) is checked here if `wireguard` feature is enabled, and always at listener startup.
 fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, anyhow::Error> {
     for (key, set) in [
         ("cipher", raw_l.cipher.is_some()),
@@ -7184,8 +5292,7 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
             "listeners[{}].udp-timeout: must be at least 1 second",
             raw_l.name
         ),
-        // Same Instant+Duration overflow class as tproxy.udp-timeout —
-        // the bound keeps every future consumer honest (issue #648).
+        // Bound `udp-timeout` to prevent `Instant + Duration` overflow.
         Some(s) if s > meow_common::MAX_DURATION_SECS => anyhow::bail!(
             "listeners[{}].udp-timeout: {s}s exceeds the {}s ceiling",
             raw_l.name,
@@ -7194,8 +5301,6 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
         Some(s) => std::time::Duration::from_secs(s),
         None => default_wg_udp_timeout(),
     };
-    // Same asymmetric-misuse diagnosis as the tproxy arm: with `udp:
-    // false` the timeout binds nothing.
     if raw_l.udp == Some(false) && raw_l.udp_timeout.is_some() {
         warn!(
             "listeners[{}].udp-timeout: has no effect unless `udp: true` is set; \
@@ -7216,8 +5321,7 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
             raw_l.name
         );
     }
-    // Peer slots feed the `index << 8` demux namespace: the low 8 bits are
-    // the per-peer session counter, so the table caps at 2^24 - 1.
+    // `index << 8` reserves 8 bits for per-peer sessions, capping peers at 2^24 - 1.
     if raw_peers.len() >= (1 << 24) {
         anyhow::bail!(
             "listeners[{}].peers: {} peers exceeds the 2^24-1 demux-namespace cap",
@@ -7325,17 +5429,10 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
     })
 }
 
-/// Whether a `certificate`/`private-key` value is the inline-PEM form
-/// (vs. a filesystem path) — the two halves must use the SAME form.
 fn is_pem_literal(value: &str) -> bool {
     value.contains("-----BEGIN")
 }
 
-/// `shadow-tls`/`res-tls`/`jls-config` opaque-block handling for
-/// `type: anytls`: present-and-enabled is a front layer (counted for
-/// mutual exclusivity); present-but-disabled warns and ignores. A value
-/// that is not a mapping, or whose `enable` is not a boolean, is a
-/// shape error.
 fn anytls_front_layer_enabled(
     raw_l: &raw::RawListener,
     key: &str,
@@ -7372,9 +5469,6 @@ fn anytls_front_layer_enabled(
     }
 }
 
-/// Resolve the multi-address `listen` contract shared by TCP server
-/// inbounds: comma-separated segments, the entry `port` merge rules, IP
-/// literal validation, and canonical duplicate detection.
 fn resolve_multi_listener_binds(
     raw_l: &raw::RawListener,
     default_bind: &str,
@@ -7393,8 +5487,7 @@ fn resolve_multi_listener_binds(
             .map_err(|e| anyhow::anyhow!("listeners[{}].listen: {e}", raw_l.name))?;
         addresses.push(ListenerBind { listen, port });
     }
-    // `::1` and `0:0:0:0:0:0:0:1` are the same bind; comparison goes
-    // through `IpAddr` so non-canonical spellings still collide.
+    // Compare via parsed `IpAddr` so non-canonical IPv6 spellings collide.
     let mut seen = std::collections::HashSet::new();
     for b in &addresses {
         let ip = b.listen.parse::<IpAddr>().map_err(|_| {
@@ -7416,27 +5509,11 @@ fn resolve_multi_listener_binds(
     Ok(addresses)
 }
 
-/// Build a validated [`AnytlsListenerConfig`] from a raw `listeners:`
-/// entry — the single semantic entry point for `type: anytls`, reached
-/// identically by startup, `-t` and `PUT /configs` via
-/// `build_named_listeners`. Performs NO file I/O: certificate material
-/// stays as-written for bind-time resolution by the app.
-///
-/// `listen` may be ONE YAML string carrying comma-separated addresses;
-/// each segment resolves through `resolve_listener_bind` in declaration
-/// order (`port`/`listen:port` merge rules identical to single-address
-/// listeners). `default_bind` fills an absent `listen`.
 fn build_anytls_listener_spec(
     raw_l: &raw::RawListener,
     default_bind: &str,
 ) -> Result<AnytlsListenerConfig, anyhow::Error> {
-    // Diagnostic order (spec §2.1): the security layer's SHAPE is judged
-    // before any other field can return — `enable`/`udp`/users errors
-    // must not mask a missing or malformed TLS declaration.
-    //
-    // ── certificate/private-key pairing shape — FIRST among the
-    // substantive checks: whether a TLS layer exists at all decides how
-    // every other key reads (`allow-insecure`, front layers, users).
+    // Judge security-layer shape first so missing/malformed TLS isn't masked by other field errors.
     let tls_selected = match (raw_l.certificate.as_deref(), raw_l.private_key.as_deref()) {
         (Some(cert), Some(key)) => {
             if cert.trim().is_empty() || key.trim().is_empty() {
@@ -7462,13 +5539,10 @@ fn build_anytls_listener_spec(
         ),
     };
 
-    // ── front-layer opaque blocks (shape + enabled flag type) ──
     let shadow_tls_on = anytls_front_layer_enabled(raw_l, "shadow-tls", raw_l.shadow_tls.as_ref())?;
     let res_tls_on = anytls_front_layer_enabled(raw_l, "res-tls", raw_l.res_tls.as_ref())?;
     let jls_on = anytls_front_layer_enabled(raw_l, "jls-config", raw_l.jls_config.as_ref())?;
 
-    // ── security-mode mutual exclusivity (`allow-insecure` is excluded
-    // from the count, matching upstream's TLS-layer enumeration) ──
     let mut enabled_layers: Vec<&str> = Vec::new();
     if tls_selected {
         enabled_layers.push("certificate/private-key");
@@ -7490,7 +5564,6 @@ fn build_anytls_listener_spec(
             enabled_layers.join(", ")
         );
     }
-    // A selected front layer is a hard gap, not an ignored key.
     for (key, on) in [
         ("shadow-tls", shadow_tls_on),
         ("res-tls", res_tls_on),
@@ -7506,9 +5579,7 @@ fn build_anytls_listener_spec(
         }
     }
 
-    // ── mTLS / ECH — any non-empty RAW value is a hard error (never
-    // silently ignored). Whitespace-only counts as a request: the key
-    // carries a value the deployer typed, and meow cannot honour it.
+    // Any non-empty (even whitespace) mTLS/ECH value errors rather than being silently ignored.
     for (key, value) in [
         ("client-auth-type", raw_l.client_auth_type.as_deref()),
         ("client-auth-cert", raw_l.client_auth_cert.as_deref()),
@@ -7523,7 +5594,6 @@ fn build_anytls_listener_spec(
         }
     }
 
-    // ── the no-security gate ──
     let allow_insecure = raw_l.allow_insecure.unwrap_or(false);
     if !tls_selected && !allow_insecure {
         anyhow::bail!(
@@ -7541,9 +5611,6 @@ fn build_anytls_listener_spec(
         );
     }
 
-    // ── `enable` — upstream-accepted but meaningless here: the entry's
-    // presence is its enabled state. `false` is a hard error (silent
-    // disable would be a dead config line); `true` warns redundant.
     match raw_l.enable {
         Some(false) => anyhow::bail!(
             "listeners[{}].enable: `false` is invalid — an AnyTLS listener entry \
@@ -7558,7 +5625,6 @@ fn build_anytls_listener_spec(
         None => {}
     }
 
-    // ── `udp` — always supported, so `false` would be a lie; warn `true`.
     match raw_l.udp {
         Some(false) => anyhow::bail!(
             "listeners[{}].udp: `false` is invalid — AnyTLS inbound always \
@@ -7573,12 +5639,7 @@ fn build_anytls_listener_spec(
         None => {}
     }
 
-    // ── `users:` — absent/null/`{}` all mean "authenticate nothing"
-    // (upstream's reject-all state): startup proceeds but warns once.
-    // Usernames and passwords stay verbatim — no trimming, no
-    // normalization — and empty values, duplicate keys and duplicate
-    // password digests are hard errors. The LIST shape is `type: vless`'s
-    // user table — a mapping is the only legal form here.
+    // `users:` must be a mapping (list form is VLESS-only); usernames/passwords are kept verbatim without trimming.
     let user_pairs: &[(String, String)] = match raw_l.users.as_ref() {
         None => &[],
         Some(raw::RawListenerUsers::Mapping(pairs)) => pairs,
@@ -7640,17 +5701,11 @@ fn build_anytls_listener_spec(
         );
     }
 
-    // ── `padding-scheme` — shared contract with `PaddingFactory::new`;
-    // validated here so `-t` and PUT fail fast, and the protocol layer
-    // re-validates (it cannot fail after this gate). `""` is mihomo's
-    // "no scheme" spelling — the listener normalizes it to the default.
     if let Some(scheme) = raw_l.padding_scheme.as_deref().filter(|s| !s.is_empty()) {
         meow_common::anytls_padding::validate_scheme(scheme.as_bytes())
             .map_err(|e| anyhow::anyhow!("listeners[{}].padding-scheme: {e}", raw_l.name))?;
     }
 
-    // ── `kcp-tun`/`mux-option` — present but never consumed: warn like
-    // the shadowsocks arm does. Shadowsocks-only keys get the same.
     for (key, set) in [
         ("kcp-tun", raw_l.kcp_tun.is_some()),
         ("mux-option", raw_l.mux_option.is_some()),
@@ -7674,9 +5729,7 @@ fn build_anytls_listener_spec(
         certificate: raw_l.certificate.clone(),
         private_key: raw_l.private_key.clone(),
         allow_insecure,
-        // Normalize `""` to `None`: both select `PaddingFactory::default()`
-        // at bind time, so `PUT /configs` projection diffs treat them as
-        // identical (F18).
+        // Normalize `""` to `None` so `PUT /configs` diffs treat both default-scheme spellings as equal.
         padding_scheme: raw_l
             .padding_scheme
             .as_deref()
@@ -7686,11 +5739,6 @@ fn build_anytls_listener_spec(
     })
 }
 
-/// Validate a REALITY `dest` string's shape: `host:port` with the port in
-/// `1..=65535`, IPv6 bracketed, no URL/userinfo/path syntax. The host is
-/// NOT charset-validated beyond separators — it may be a domain resolved
-/// at cover-dial time, and startup/`-t` never resolve it. Returns the
-/// host part and the port for the self-loop check.
 fn parse_reality_dest(dest: &str, ctx: &str) -> Result<(String, u16), anyhow::Error> {
     if dest.is_empty() {
         anyhow::bail!("{ctx}: must not be empty — a REALITY server needs a cover target");
@@ -7707,7 +5755,6 @@ fn parse_reality_dest(dest: &str, ctx: &str) -> Result<(String, u16), anyhow::Er
         );
     }
     let (host, port_str) = if let Some(rest) = dest.strip_prefix('[') {
-        // Bracketed IPv6: `]` then `:port`, nothing else.
         let Some((host, tail)) = rest.split_once(']') else {
             anyhow::bail!("{ctx}: bracketed IPv6 must close as `[addr]:port`");
         };
@@ -7719,8 +5766,6 @@ fn parse_reality_dest(dest: &str, ctx: &str) -> Result<(String, u16), anyhow::Er
         }
         (host.to_string(), port_str)
     } else {
-        // Unbracketed: exactly one colon separates host and port — more
-        // means an unbracketed IPv6 literal, none means a missing port.
         let Some((host, port_str)) = dest.rsplit_once(':') else {
             anyhow::bail!("{ctx}: missing `:port` — use `host:port`");
         };
@@ -7747,9 +5792,6 @@ fn parse_reality_dest(dest: &str, ctx: &str) -> Result<(String, u16), anyhow::Er
     Ok((host, port))
 }
 
-/// Split a REALITY cover `dest` with the same shape rules the config
-/// builder enforces. Exposed for the runtime listener conversion so the
-/// wire-format parser has one owner; no DNS or network I/O happens here.
 pub fn parse_vless_reality_dest(dest: &str) -> Result<(String, u16), anyhow::Error> {
     parse_reality_dest(dest, "reality-config.dest")
 }
@@ -7781,9 +5823,6 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-/// Load a listener certificate/private-key pair exactly as the TLS-server
-/// inbounds do: both inline PEM or both home-contained regular files, each
-/// file capped well below any plausible certificate chain.
 pub fn load_tls_identity_pair(
     cert: &str,
     key: &str,
@@ -7811,9 +5850,7 @@ pub fn load_tls_identity_pair(
     ))
 }
 
-/// Read a required string out of a `reality-config`-style captured map.
-/// `null` counts as missing — YAML writes it for a keyless `dest:` line,
-/// and a null is never the string the operator means.
+/// Treats `null` as missing (e.g. keyless YAML `dest:`).
 fn reality_required_string<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7829,7 +5866,6 @@ fn reality_required_string<'a>(
     }
 }
 
-/// Read a required non-empty list of strings out of a captured map.
 fn reality_required_string_list<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -7845,10 +5881,6 @@ fn reality_required_string_list<'a>(
     }
 }
 
-/// Validate one `server-names` entry as an exact-match ASCII DNS A-label
-/// name: no wildcard, no IP literal, no trailing/leading dot, non-empty
-/// labels of `[A-Za-z0-9-]` without leading/trailing hyphens, total
-/// length within the DNS wire limit.
 fn validate_server_name(name: &str, ctx: &str) -> Result<(), anyhow::Error> {
     if name.is_empty() {
         anyhow::bail!("{ctx}: entries must not be empty");
@@ -7897,11 +5929,6 @@ fn validate_server_name(name: &str, ctx: &str) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Validate the config-dependent parts of a VLESS listener security
-/// identity without binding sockets, resolving names, or contacting the
-/// REALITY cover. Standard TLS runs the same BoringSSL certificate/key
-/// pairing check as the server acceptor; REALITY checks the parsed cover
-/// endpoint, cardinality, and SNI names that acceptor construction gates.
 pub fn validate_vless_security_identity(security: &VlessSecurity) -> Result<(), anyhow::Error> {
     match security {
         VlessSecurity::StandardTls {
@@ -7945,9 +5972,6 @@ pub fn validate_vless_security_identity(security: &VlessSecurity) -> Result<(), 
     Ok(())
 }
 
-/// Validate one `limit-fallback-{upload,download}` sub-map: optional
-/// keys `after-bytes`/`bytes-per-sec`/`burst-bytes-per-sec`, non-negative
-/// integers; unknown keys hard-error.
 fn parse_limit_fallback(
     value: Option<&serde_json::Value>,
     ctx: &str,
@@ -7987,10 +6011,6 @@ fn parse_limit_fallback(
     Ok(out)
 }
 
-/// Parse `reality-config.mimic` into the normalized shared runtime spec.
-/// Absent and `{}` both mean the complete default; every explicit key is
-/// validated via [`meow_common::VlessRealityMimicSpec`]'s serde/range contract
-/// even when `mode: off` selects the v1 path.
 fn parse_vless_reality_mimic(
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &str,
@@ -8027,11 +6047,7 @@ fn parse_vless_reality_mimic(
     serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("{mctx}: {e}"))
 }
 
-/// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:
-/// no padding, and (unlike the crate's strict `URL_SAFE_NO_PAD`) tolerant of a
-/// final symbol's non-canonical trailing bits. 3x-ui / Xray configs in the wild
-/// carry such keys (issue #301), so both outbound `reality-opts.public-key`
-/// and inbound `reality-config.private-key` share this single decoder.
+/// Tolerates non-canonical trailing bits in Go `RawURLEncoding` keys seen in 3x-ui/Xray configs.
 pub(crate) fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
     use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
     use base64::{alphabet, Engine};
@@ -8044,14 +6060,6 @@ pub(crate) fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
     engine.decode(s).ok()
 }
 
-/// Build the `reality-config` block of a `type: vless` listener. Every
-/// key rule follows the mihomo `RealityConfig` shape as the spec
-/// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
-/// required, `max-time-difference` optional microseconds, the
-/// limit-fallback pair optional, `require-x25519mlkem768` optional (default
-/// false), everything else a hard error — unknown,
-/// Xray-only (`xver`, client-version pins, `show`, `masterKeyLog`), the
-/// outbound spelling, or the unsupported nested `proxy`.
 fn build_vless_reality_config(
     raw_l: &raw::RawListener,
     value: &serde_json::Value,
@@ -8068,9 +6076,7 @@ fn build_vless_reality_config(
         );
     }
 
-    // Unknown-key gate FIRST: a typo'd key must surface before any
-    // required-key complaint, or the operator fixes the wrong problem.
-    // Known Xray/outbound-only spellings get their migration hint.
+    // Check unknown keys first so typos aren't masked by missing-required-key errors.
     for key in obj.keys() {
         match key.as_str() {
             "dest"
@@ -8113,15 +6119,9 @@ fn build_vless_reality_config(
         }
     }
 
-    // ── dest — shape only; never resolved here (startup/`-t` do no
-    // network I/O), and a literal self-loop is checked by the caller once
-    // the listener's own binds are known.
     let dest = reality_required_string(obj, "dest", &ctx)?;
     let (dest_host, dest_port) = parse_reality_dest(dest, &format!("{ctx}.dest"))?;
 
-    // ── private-key — unpadded URL-safe base64, exactly 32 bytes of
-    // X25519 private key; never a PEM block or a path. Uses the same lenient
-    // Go RawURLEncoding decoder as outbound `reality-opts.public-key` (#301).
     let private_key_str = reality_required_string(obj, "private-key", &ctx)?;
     let private_key = {
         let bytes = decode_raw_url_base64_lenient(private_key_str).ok_or_else(|| {
@@ -8138,12 +6138,6 @@ fn build_vless_reality_config(
         })?
     };
 
-    // ── short-id — non-empty string list; each even hex, at most 16
-    // chars, right-zero-padded to the 8-byte comparison form. Empty
-    // strings and all-zero values are rejected rather than turned into
-    // implicit credentials; duplicates are judged on the padded form, so
-    // `ab` and `ab00` collide. Values are never echoed into errors —
-    // short IDs are on the reality spec's redaction list.
     let mut short_ids: Vec<[u8; 8]> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 8]> = std::collections::HashSet::new();
     for (i, entry) in reality_required_string_list(obj, "short-id", &ctx)?
@@ -8181,7 +6175,6 @@ fn build_vless_reality_config(
         );
     }
 
-    // ── server-names — the exact-match SNI allowlist.
     let mut server_names: Vec<String> = Vec::new();
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, entry) in reality_required_string_list(obj, "server-names", &ctx)?
@@ -8203,9 +6196,6 @@ fn build_vless_reality_config(
         );
     }
 
-    // ── max-time-difference — optional microseconds; absent defaults to
-    // 120 s, explicit 0 disables the freshness check. Negative or
-    // non-integer values hard-error.
     let max_time_difference_us = match obj.get("max-time-difference") {
         None | Some(serde_json::Value::Null) => 120_000_000,
         Some(serde_json::Value::Number(n)) => match n.as_u64() {
@@ -8230,8 +6220,6 @@ fn build_vless_reality_config(
         &format!("{ctx}.limit-fallback-download"),
     )?;
     let mimic = parse_vless_reality_mimic(obj, &ctx)?;
-    // Absent or null keeps the X25519 fallback. Only an explicit true
-    // refuses a hello that cannot offer a usable hybrid share.
     let require_x25519_mlkem768 = match obj.get("require-x25519mlkem768") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(value)) => *value,
@@ -8257,60 +6245,19 @@ fn build_vless_reality_config(
     })
 }
 
-/// Build a validated [`VlessListenerConfig`] from a raw `listeners:`
-/// entry — the single semantic entry point for `type: vless`, reached
-/// identically by startup, `-t` and `PUT /configs` via
-/// `build_named_listeners`. Performs NO file I/O and NO DNS resolution:
-/// certificate material stays as-written, `reality-config.dest` stays
-/// as-written (shape-checked only).
-///
-/// The contract, per the vision-inbound spec's key-by-key adjudication:
-///
-/// - The outer security mode is a union: a flat `certificate` +
-///   `private-key` pair (standard TLS 1.3) XOR a non-empty
-///   `reality-config`. Neither present, any half pair, or both present
-///   are hard errors — there is NO plaintext VLESS.
-/// - `users` is a non-empty LIST of `{username, uuid, flow}` entries;
-///   every field required, `flow` exactly `xtls-rprx-vision` (the
-///   `-udp443` suffix is client-local and meaningless on a server),
-///   usernames/UUIDs unique, UUID format strict (canonical hyphens or
-///   32 bare hex), all-zero UUID rejected.
-/// - `decryption` absent/`""`/`none` only; `encryption` (outbound key)
-///   hard-errors with a hint.
-/// - `client-auth-type`/`client-auth-cert`/`ech-key` absent or empty;
-///   `allow-insecure` absent or `false` (never `true` — no plaintext).
-/// - Deferred upstream keys (`ws-path`, `xhttp-config`,
-///   `grpc-service-name`, `shadow-tls`, `res-tls`, `jls-config`,
-///   `mux-option`) hard-error when non-null — including empty maps —
-///   rather than silently degrading to bare TCP.
-/// - Keys that are not mihomo `VlessOption` fields (`tls`,
-///   `certificates`, `fallback(s)`, `network`, top-level `flow`,
-///   `reality-opts`) hard-error with migration hints; every other
-///   unknown key hard-errors — this listener terminates credentials, so
-///   a silently-dead key is a security event, not forward-compat.
-/// - `udp` defaults `true`; `false` rejects Mux/XUDP at the VLESS header.
-/// - `alpn` is a standard-TLS-only list of printable-ASCII strings
-///   (1–255 B each, unique, at most 16); non-empty under REALITY errors.
 fn build_vless_listener_spec(
     raw_l: &raw::RawListener,
     default_bind: &str,
 ) -> Result<VlessListenerConfig, anyhow::Error> {
-    // Diagnostic order: the security-mode SHAPE first — whether TLS
-    // exists at all and in which form decides how every other key reads.
+    // Judge security-mode shape first so mode errors aren't masked by other fields.
 
-    // ── reality-config presence — explicit null is absent; anything
-    // else (even an empty map) is a REALITY request. Judged before the
-    // certificate pair so the exclusivity verdict below names the real
-    // defect (two security modes at once) instead of a half pair's.
+    // Check `reality-config` presence before `certificate`/`private-key` pairing so conflict errors win over half-pair errors.
     let reality_value = raw_l
         .reality_config
         .as_ref()
         .map(|v| &v.0)
         .filter(|v| !v.is_null());
 
-    // ── mutual exclusivity: ANY flat certificate field with REALITY is
-    // a hard error (even a half pair — the spec refuses to guess whether
-    // the operator meant TLS or REALITY).
     if reality_value.is_some() && (raw_l.certificate.is_some() || raw_l.private_key.is_some()) {
         anyhow::bail!(
             "listeners[{}]: `reality-config` is mutually exclusive with the flat \
@@ -8320,9 +6267,6 @@ fn build_vless_listener_spec(
         );
     }
 
-    // ── certificate/private-key pairing shape — the pair is validated
-    // for FORM only (non-empty, same spelling); the bytes are loaded and
-    // verified at bind time, where the identity is actually consumed.
     let cert_pair = match (raw_l.certificate.as_deref(), raw_l.private_key.as_deref()) {
         (Some(cert), Some(key)) => {
             if cert.trim().is_empty() || key.trim().is_empty() {
@@ -8348,7 +6292,6 @@ fn build_vless_listener_spec(
         ),
     };
 
-    // ── no-security gate: there is no plaintext VLESS.
     if reality_value.is_none() && cert_pair.is_none() {
         anyhow::bail!(
             "listeners[{}]: `type: vless` has no plaintext mode — configure either a \
@@ -8358,16 +6301,12 @@ fn build_vless_listener_spec(
         );
     }
 
-    // ── REALITY mode: validate the block now so a malformed one errors
-    // ahead of unrelated fields.
     let reality = match reality_value {
         Some(value) => Some(build_vless_reality_config(raw_l, value)?),
         None => None,
     };
 
-    // ── mTLS / ECH — any non-empty raw value is a hard error; a
-    // whitespace-only string still counts as a request meow cannot
-    // honour (the anytls rule).
+    // Reject any non-empty (even whitespace) mTLS/ECH value.
     for (key, value) in [
         ("client-auth-type", raw_l.client_auth_type.as_deref()),
         ("client-auth-cert", raw_l.client_auth_cert.as_deref()),
@@ -8382,8 +6321,6 @@ fn build_vless_listener_spec(
         }
     }
 
-    // ── `allow-insecure` — never a plaintext escape hatch here: only
-    // absent or `false` is legal, even with a certificate pair present.
     if raw_l.allow_insecure == Some(true) {
         anyhow::bail!(
             "listeners[{}].allow-insecure: `true` is invalid on `type: vless` — the \
@@ -8393,8 +6330,6 @@ fn build_vless_listener_spec(
         );
     }
 
-    // ── `decryption` — absent/`""`/`none` equivalent; anything else
-    // asks for VLESS encryption meow does not serve.
     if let Some(decryption) = raw_l.decryption.as_deref() {
         if !decryption.is_empty() && decryption != "none" {
             anyhow::bail!(
@@ -8406,10 +6341,7 @@ fn build_vless_listener_spec(
         }
     }
 
-    // ── deferred upstream keys — non-null configuration hard-errors
-    // (including empty maps): silently dropping them would degrade the
-    // listener to bare TCP while the operator believes a transport or
-    // front layer is in place. Explicit nulls carry no intent and pass.
+    // Non-null deferred transport/front-layer keys hard-error rather than silently degrading to bare TCP.
     for (key, value) in [
         ("shadow-tls", raw_l.shadow_tls.as_ref()),
         ("res-tls", raw_l.res_tls.as_ref()),
@@ -8427,11 +6359,7 @@ fn build_vless_listener_spec(
         }
     }
 
-    // ── unknown/misplaced keys. Everything in `extra` is a hard error
-    // on vless; the recognized misfits get their migration hint first.
-    // Sorted for determinism; only the first defect is reported — the
-    // unconditional bail below means the loop shape would never iterate
-    // twice, so an explicit `first` keeps the intent obvious.
+    // Sort for deterministic reporting; every unknown key is fatal on VLESS (credential terminator).
     let mut extra_keys: Vec<&String> = raw_l.extra.keys().collect();
     extra_keys.sort();
     if let Some(key) = extra_keys.first() {
@@ -8464,8 +6392,6 @@ fn build_vless_listener_spec(
                  release — the inbound runs on native TCP only; remove it"
             ),
             other => {
-                // Near-misses of served keys get named before the
-                // generic verdict.
                 let near = match other {
                     "user" | "username" => Some("did you mean `users`?"),
                     "privatekey" | "private_key" => Some("did you mean `private-key`?"),
@@ -8487,8 +6413,6 @@ fn build_vless_listener_spec(
         anyhow::bail!("listeners[{}].{key}: {hint}", raw_l.name);
     }
 
-    // ── `users` — a non-empty LIST of strict `{username, uuid, flow}`
-    // entries. The mapping shape is anytls's — a different protocol.
     let entries: &[serde_json::Value] = match raw_l.users.as_ref() {
         Some(raw::RawListenerUsers::List(entries)) if !entries.is_empty() => entries,
         Some(raw::RawListenerUsers::List(_)) => anyhow::bail!(
@@ -8539,8 +6463,7 @@ fn build_vless_listener_spec(
         if !name_seen.insert(username.clone()) {
             anyhow::bail!("{ctx}.username: '{username}' duplicates an earlier entry");
         }
-        // The UUID is never echoed into the error — parse errors are on
-        // the redaction list too.
+        // Never echo UUIDs into error messages (redacted credentials).
         let uuid_str = match obj.get("uuid") {
             Some(serde_json::Value::String(s)) => s,
             Some(_) => anyhow::bail!("{ctx}.uuid: must be a string"),
@@ -8601,9 +6524,6 @@ fn build_vless_listener_spec(
         users.push(VlessUser { username, uuid });
     }
 
-    // ── `alpn` — standard-TLS only; a list of printable-ASCII strings,
-    // 1–255 bytes each, unique, at most 16 entries. An empty list is the
-    // same as absent on both modes.
     let mut alpn: Vec<String> = Vec::new();
     if let Some(raw_alpn) = raw_l.alpn.as_ref().map(|v| &v.0).filter(|v| !v.is_null()) {
         let ctx = format!("listeners[{}].alpn", raw_l.name);
@@ -8644,13 +6564,8 @@ fn build_vless_listener_spec(
         );
     }
 
-    // ── `udp` — default `true`; `false` rejects Mux/XUDP at the VLESS
-    // header layer. Both spellings are meaningful, so neither warns.
     let udp = raw_l.udp.unwrap_or(true);
 
-    // ── keys consumed by other listener types land here only by
-    // mistake — schema-known, so warn-ignore (the unknown ones in
-    // `extra` already hard-errored above).
     for (key, set) in [
         ("cipher", raw_l.cipher.is_some()),
         ("password", raw_l.password.is_some()),
@@ -8669,12 +6584,7 @@ fn build_vless_listener_spec(
 
     let addresses = resolve_multi_listener_binds(raw_l, default_bind)?;
 
-    // ── REALITY self-loop static gate — the certain cases only: the
-    // cover `dest` is an IP literal that provably lands back on THIS
-    // listener (same address, or a wildcard/loopback combination).
-    // Domain dests and non-local literals are the runtime dial guard's
-    // job (it checks resolution results against every listener); an
-    // ephemeral `port: 0` bind can never match statically.
+    // Reject provable IP-literal self-loops statically; domains and `port: 0` binds are checked at runtime.
     if let Some(reality_cfg) = &reality {
         if let Ok(dest_ip) = reality_cfg.dest_host.parse::<IpAddr>() {
             for bind in &addresses {
@@ -8685,8 +6595,6 @@ fn build_vless_listener_spec(
                     continue;
                 };
                 let exact = bind_ip == dest_ip;
-                // Dialing a wildcard or loopback reaches a local socket
-                // on every host; a wildcard bind covers loopback too.
                 let wildcard_covers =
                     bind_ip.is_unspecified() && (dest_ip.is_loopback() || dest_ip.is_unspecified());
                 let loopback_pair = bind_ip.is_loopback()
@@ -8713,8 +6621,6 @@ fn build_vless_listener_spec(
             alpn,
         },
         (None, Some(reality_cfg)) => VlessSecurity::Reality(reality_cfg),
-        // Both/neither already hard-errored above; the compiler cannot
-        // see through the early bail without this arm.
         _ => unreachable!("security-mode exclusivity is enforced before this point"),
     };
 
@@ -8726,9 +6632,6 @@ fn build_vless_listener_spec(
     })
 }
 
-/// Derive the `(default_bind, global_tproxy_sni)` inputs the listener
-/// builder needs — single source so `validate_named_listeners` checks
-/// exactly what `load_config` will enforce.
 fn listener_bind_inputs(raw: &raw::RawConfig) -> (String, bool) {
     let bind_address = match raw.bind_address.as_deref() {
         None => "127.0.0.1".to_string(),
@@ -8743,35 +6646,18 @@ fn listener_bind_inputs(raw: &raw::RawConfig) -> (String, bool) {
     (bind_addr, raw.tproxy_sni.unwrap_or(true))
 }
 
-/// Validate `listeners:` exactly as `load_config` would, without
-/// constructing anything. `PUT /configs` uses the richer
-/// [`resolve_named_listeners`] so it can also gate on the running
-/// binary's compiled feature set; this remains the structural-only
-/// check.
 pub fn validate_named_listeners(raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     resolve_named_listeners(raw)?;
     Ok(())
 }
 
-/// Resolve `listeners:` into the same `NamedListener` list `load_config`
-/// produces, without constructing anything. `PUT /configs` uses the
-/// resolved list to gate the commit not just on structural validity but
-/// on runtime support — a listener type the running build did not compile
-/// (`ensure_listeners_supported`) would persist and hard-error the next
-/// boot.
+/// Resolves `listeners:` without constructing sockets so `PUT /configs` can gate on compiled listener features.
 pub fn resolve_named_listeners(raw: &raw::RawConfig) -> Result<Vec<NamedListener>, anyhow::Error> {
     let (bind_addr, global_tproxy_sni) = listener_bind_inputs(raw);
     build_named_listeners(raw, &bind_addr, global_tproxy_sni)
 }
 
-/// Why a `listeners[].proxy` name cannot force a route in this rebuilt
-/// map — `None` when it resolves. Built-ins count the way
-/// `resolve_listener_proxy` sees them: DIRECT/REJECT/PASS/COMPATIBLE and
-/// the auto-created GLOBAL are all ordinary map entries. A proxy-provider
-/// name is rejected explicitly: a provider feeds groups and is not a
-/// target — naming it would check against nothing and fail closed per
-/// flow. Shared by the build admission below and the API's prospective
-/// route guard so every publication path diagnoses the same way.
+/// Rejects proxy-provider names (providers only feed groups) and unresolved targets for `listeners[].proxy`.
 pub fn listener_proxy_target_err(
     name: &str,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -8787,14 +6673,6 @@ pub fn listener_proxy_target_err(
         .then(|| format!("'{name}' does not name a built proxy or proxy group"))
 }
 
-/// Admission check for `listeners[].proxy`: every forced target must
-/// name a proxy or group in the rebuilt map (`rule:` selects a
-/// `sub-rules:` block instead — `build_named_listeners` already gates
-/// that name against `raw.sub_rules`). Runs inside every
-/// `rebuild_from_raw_*` pass so `-t`, startup, `PUT /configs` and every
-/// warm mutation reject the same dangling reference with the same error
-/// instead of committing a document the inbound would only fail closed
-/// on per flow.
 pub fn validate_listener_proxy_targets(
     raw: &raw::RawConfig,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -8811,14 +6689,7 @@ pub fn validate_listener_proxy_targets(
     Ok(())
 }
 
-/// The document-shape half of listener-proxy admission: a forced target
-/// must name something the document itself declares — a `proxies:` entry,
-/// a `proxy-groups:` entry, or a built-in the route table always carries.
-/// Provider members are not registry keys, so a name outside the declared
-/// set can never resolve; that defect is in the document, not the build —
-/// `PUT /configs` refuses it even when `force` would persist a declared
-/// name that merely failed to build. Returns the first offending
-/// listener's message.
+/// Document-local shape check so `PUT /configs?force=true` rejects undeclared `listeners[].proxy` names.
 pub fn listener_proxy_target_shape_err(raw: &raw::RawConfig) -> Option<String> {
     for l in raw.listeners.as_deref().unwrap_or(&[]) {
         let Some(name) = l.proxy.as_deref().filter(|s| !s.is_empty()) else {
@@ -8860,22 +6731,7 @@ pub fn listener_proxy_target_shape_err(raw: &raw::RawConfig) -> Option<String> {
     None
 }
 
-/// Resolve `tcp-keepalive*` into the [`meow_common::TcpKeepaliveConfig`]
-/// every inbound listener applies to its accepted sockets, enforcing
-/// `build_config`'s semantics: all three knobs are bounded at the limits
-/// the strictest kernel enforces — Linux rejects (`EINVAL`)
-/// `TCP_KEEPIDLE`/`TCP_KEEPINTVL` above 32767 s and `TCP_KEEPCNT` above
-/// 127 — because a `setsockopt` that EINVALs is only logged at debug by
-/// `tcp_posture::apply`, silently running with OS-default timing instead
-/// of the configured posture. `tcp-keepalive: false` turns the whole
-/// feature off — a parameter key still set then is dead config (loud,
-/// never fatal), though an *invalid* value still errors even when
-/// disabled.
-///
-/// `PUT /configs` calls this for validation only — the resolved posture is
-/// a startup snapshot like `listeners:`, never hot-applied — so a
-/// committed document cannot carry a value the next boot's `build_config`
-/// would hard-error on.
+/// Caps keepalive knobs at Linux `EINVAL` bounds (32767s / 127) so `setsockopt` never silently falls back to OS defaults.
 pub fn resolve_tcp_keepalive(
     raw: &raw::RawConfig,
 ) -> Result<meow_common::TcpKeepaliveConfig, anyhow::Error> {
@@ -8931,24 +6787,13 @@ pub fn resolve_tcp_keepalive(
     Ok(config)
 }
 
-/// The effective `profile:` flags — what the running config and
-/// `GET /configs` report (issue #974).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedProfile {
-    /// `profile.store-selected` — selection persistence for `select`
-    /// groups and url-test/fallback `fix` pins. Upstream default `true`.
     pub store_selected: bool,
-    /// `profile.store-fake-ip` resolved over `dns.store-fake-ip` —
-    /// explicit `profile` wins over explicit `dns`, which wins over the
-    /// `false` default (`false` is still an explicit value; `null`
-    /// falls through, matching upstream's absent-handling).
     pub store_fake_ip: bool,
 }
 
-/// Resolve `profile:` — `store-selected` defaults to upstream's `true`;
-/// `store-fake-ip` follows `profile` > `dns` > `false`. When both
-/// explicit spellings disagree, `profile` wins and the caller warns once
-/// per admission (`validation::validate_and_warn`).
+/// Resolves `store-selected` (default `true`) and `store-fake-ip` (`profile` > `dns` > `false`; `null` falls through).
 pub fn resolve_profile(raw: &raw::RawConfig) -> ResolvedProfile {
     let profile = raw.profile.as_ref();
     ResolvedProfile {
@@ -8960,30 +6805,16 @@ pub fn resolve_profile(raw: &raw::RawConfig) -> ResolvedProfile {
     }
 }
 
-/// The resolved `ntp:` service configuration (issue #974) — what
-/// `Config` carries, `GET /configs` reports, and the supervisor
-/// reconciles against. `write-to-system` never appears here: it is
-/// warn-and-ignore at admission, not a runtime knob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NtpConfig {
     pub enable: bool,
-    /// Host or IP literal (bracketed IPv6 unwrapped) — `time.apple.com`
-    /// by upstream default.
     pub server: String,
     pub port: u16,
-    /// Poll period — `interval` minutes, `1..=525600`, default 30.
     pub interval_minutes: u32,
-    /// The named `dialer-proxy` target, `None` = direct dial. Admission
-    /// pins it to a built top-level proxy/group name or `DIRECT` when
-    /// enabled — see the check in `rebuild_from_raw_impl`.
     pub dialer_proxy: Option<String>,
 }
 
-/// Resolve `ntp:` — ranges are checked even when disabled (`-t`
-/// rejects an out-of-range endpoint the same way a running load does).
-/// `server` must be a bare host or IP literal: bracketed IPv6 unwraps,
-/// a `host:port`/`scheme://` spelling fails; `port` and `interval`
-/// hold upstream-compatible bounds.
+/// Validates `ntp:` ranges even when `enable: false` so `-t` and `PUT` reject bad endpoints consistently.
 pub fn resolve_ntp(raw: &raw::RawConfig) -> Result<NtpConfig, anyhow::Error> {
     let ntp = raw.ntp.as_ref();
     let server_raw = ntp
@@ -8992,11 +6823,6 @@ pub fn resolve_ntp(raw: &raw::RawConfig) -> Result<NtpConfig, anyhow::Error> {
     let server = {
         let s = server_raw.trim();
         anyhow::ensure!(!s.is_empty(), "ntp.server must not be empty");
-        // Bracketed IPv6 (`[::1]`) unwraps to the literal; anything else
-        // must be a hostname — `is_valid_host` is the same byte contract
-        // ingress applies, so whitespace, control bytes and every
-        // authority-shaped spelling (`host:port`, `scheme://`, `a@b`,
-        // `x/y`) fail here.
         let inner = s
             .strip_prefix('[')
             .and_then(|r| r.strip_suffix(']'))
@@ -9018,11 +6844,7 @@ pub fn resolve_ntp(raw: &raw::RawConfig) -> Result<NtpConfig, anyhow::Error> {
     );
     let interval_minutes = u32::try_from(interval)
         .map_err(|_| anyhow::anyhow!("ntp.interval {interval} is out of range"))?;
-    // `dialer-proxy` matches names verbatim — no trimming: `' DIRECT '`
-    // is not the DIRECT built-in (issue #974). Empty means direct like
-    // an absent key, and `DIRECT` normalizes to the same direct path so
-    // the two spellings compare equal at reconcile and never restart an
-    // unchanged worker.
+    // `dialer-proxy` matches verbatim (no trim); `""` and `"DIRECT"` both normalize to `None` so reconcile diffs match.
     let dialer_proxy = ntp
         .and_then(|n| n.dialer_proxy.as_deref())
         .filter(|s| !s.is_empty())
@@ -9037,17 +6859,7 @@ pub fn resolve_ntp(raw: &raw::RawConfig) -> Result<NtpConfig, anyhow::Error> {
     })
 }
 
-/// The built-map `ntp.dialer-proxy` rejection as a structured type the
-/// commit layer can downcast. A forced `PUT /configs` retries the rebuild
-/// leniently and falls back to a verbatim commit when even that fails —
-/// but a failure that IS this gate is the build's own authoritative
-/// verdict on the document, which the fallback's declared-name mirror
-/// cannot re-judge: the mirror parses with external plugin spawns
-/// suppressed, so a node dead only because its plugin never started looks
-/// live there (codex r3). Carrying the type across the rebuild boundary
-/// lets the API refuse the candidate instead of committing a document the
-/// next startup rejects the same way. Display text is the gate's original
-/// message — the type exists for `downcast`, not for new wording.
+/// Structured rejection downcast by forced `PUT /configs` so an authoritative built-map `ntp.dialer-proxy` error cannot persist verbatim.
 #[derive(Debug)]
 pub struct NtpDialerTargetRejection(String);
 
@@ -9059,14 +6871,7 @@ impl std::fmt::Display for NtpDialerTargetRejection {
 
 impl std::error::Error for NtpDialerTargetRejection {}
 
-/// Typed wrapper for a rule-admission rejection — a failure of the
-/// candidate's `rules:`/`sub-rules:` under the policy the document will
-/// persist (issue #1062 review). The forced API fallback downcasts it:
-/// when even the lenient retry fails with this verdict, the document's
-/// routing policy is authoritatively invalid — not an environment or
-/// unrelated-section defect — so the commit must be rejected rather than
-/// persisted verbatim (a verbatim commit the next boot would reject
-/// identically, since rule admission has no force leniency).
+/// Structured rejection downcast by forced `PUT /configs` so invalid `rules:`/`sub-rules:` cannot persist verbatim.
 #[derive(Debug)]
 pub struct RuleAdmissionRejection(String);
 
@@ -9078,50 +6883,23 @@ impl std::fmt::Display for RuleAdmissionRejection {
 
 impl std::error::Error for RuleAdmissionRejection {}
 
-/// Tag an error as a [`RuleAdmissionRejection`] verdict.
 fn rule_admission_err(e: &anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(RuleAdmissionRejection(format!("{e:#}")))
 }
 
-/// The `ntp.enable + dialer-proxy` reference gate every prospective
-/// routing publication runs (issue #974): an enabled named target must
-/// resolve to a built top-level proxy/group or `DIRECT` — provider-only
-/// names and non-transport built-ins are not valid dialers. Runs against
-/// the BUILT map, not the raw names, so a group dropped by lenient
-/// parsing still fails and a `use:`-only name never slips through.
-/// Called on every `rebuild_from_raw_impl` — startup, `-t`, PUT and the
-/// subscription/geodata republish lanes all pass through it.
-///
-/// `placeholder_names` is [`insert_parsed_leaves`]'s set: lenient builds
-/// bind a parse-failed placeholder-eligible node to an
-/// `UnavailableAdapter` that stays in the map but fails every dial — the
-/// same exclusion the declared-side fallback applies to `Some(true)`
-/// bindings (Codex review). Group names never appear in it — the
-/// duplicate-name gate keeps them disjoint — so a group whose members
-/// are unusable today still passes, matching how the target actually
-/// dials once membership changes (provider refresh, a re-pick).
+/// Requires enabled `ntp.dialer-proxy` to resolve to a built non-placeholder top-level proxy/group or `DIRECT`.
 pub(crate) fn check_ntp_dialer_target(
     cfg: &NtpConfig,
     proxies: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
     placeholder_names: &std::collections::HashSet<SmolStr>,
 ) -> Result<(), anyhow::Error> {
-    // DIRECT/COMPATIBLE dial directly and GLOBAL is a real group — the
-    // map carries all three; DIRECT is also spelled out for hand-built
-    // `NtpConfig`s that skipped `resolve_ntp`'s normalization.
     check_ntp_dialer_target_impl(cfg, |name| {
         name == "DIRECT" || (proxies.contains_key(name) && !placeholder_names.contains(name))
     })
     .map_err(|e| anyhow::Error::new(NtpDialerTargetRejection(e.to_string())))
 }
 
-/// The duplicate-name gate for `proxy-groups:` — one implementation shared
-/// by the real build (exact registry occupancy) and the forced
-/// verbatim-commit mirror ([`check_declared_group_name_conflicts`],
-/// declared occupancy prediction) so the two lanes cannot drift. `occupied`
-/// answers whether a name is already taken by a built-in or a bound leaf at
-/// group-build time. `GLOBAL` is deliberately not occupied: it enters the
-/// registry only after this gate runs, and a user-declared `GLOBAL` group
-/// is the supported way to customize the auto-created one.
+/// Shared duplicate-name gate; `GLOBAL` is excluded from `occupied` because user-declared `GLOBAL` groups are allowed.
 fn ensure_group_names_unique(
     occupied: impl Fn(&str) -> bool,
     raw_groups: &[raw::RawProxyGroup],
@@ -9144,20 +6922,7 @@ fn ensure_group_names_unique(
     Ok(())
 }
 
-/// The forced-verbatim-commit mirror of the build's duplicate-name gate.
-/// With no built candidate to consult, occupancy is what the lenient build
-/// produces: the six built-ins plus every bindable static leaf declaration.
-/// Lenient leaf insertion always binds such a name — a live adapter when the
-/// constructor succeeds, an unavailable placeholder when it fails — so the
-/// mirror need not re-run constructors to answer occupancy. Built-in-shadowed
-/// leaves never bind, but their names are already occupied by the built-ins.
-///
-/// Group/group duplicates are deliberately excluded: issue #561 pins the
-/// forced verbatim commit of those documents. A leaf/builtin collision is
-/// different in kind: the colliding leaf is often itself the validation
-/// failure that routed the PUT into this fallback, so nothing in the ceremony
-/// ever surfaced the conflict before the commit persisted a startup-fatal
-/// document.
+/// Forced-commit mirror of `ensure_group_names_unique`; allows group/group duplicates while rejecting group collisions with built-ins or leaves.
 pub fn check_declared_group_name_conflicts(raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
     if raw_groups.is_empty() {
@@ -9182,41 +6947,16 @@ pub fn check_declared_group_name_conflicts(raw: &raw::RawConfig) -> Result<(), a
     Ok(())
 }
 
-/// The same `ntp.enable + dialer-proxy` gate where no built candidate
-/// exists — the forced verbatim-commit fallback (issue #974 review). The
-/// name must be one the candidate's own `proxies:`/`proxy-groups:`
-/// declare with a `type:` this build's dispatch can construct, or a
-/// transport built-in: only those can possibly enter its built map, so
-/// anything else would commit a document the next startup's built-map
-/// check hard-fails — including a same-name node whose unknown `type:`
-/// the lenient build drops. `use:`-only provider names fail here the
-/// same way they fail there — and only a *buildable* provider counts as
-/// supplying members, since `materialize_proxy_providers` warn-drops a
-/// def it cannot construct.
-///
-/// `cache_dir` is the provider-cache directory the rebuild would use —
-/// safe-path containment inside it is part of buildability. The check
-/// runs the real provider constructor, which canonicalizes paths on
-/// disk: callers must not hold the raw write guard and should dispatch
-/// it off the async lane.
+/// Forced-commit mirror of `check_ntp_dialer_target`; canonicalizes provider paths on disk (call off write guard / async lane).
 pub fn check_ntp_dialer_target_declared(
     cfg: &NtpConfig,
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     check_ntp_dialer_target_impl(cfg, |name| {
-        // The transports the built map always carries are spelled out —
-        // there is no map to consult here.
         match name {
-            // The transports the built map always carries are spelled out —
-            // there is no map to consult here.
             "DIRECT" | "COMPATIBLE" => true,
-            // A bindable static `GLOBAL` leaf occupies the name before the
-            // user/auto group decision. Only a live binding is a dialer; a
-            // placeholder keeps every dial failed. When no such leaf exists,
-            // a landed user group is dialable and a missing/dropped one is
-            // replaced by the auto-created GLOBAL selector, so the unoccupied
-            // spelling remains valid.
+            // Static `GLOBAL` leaf shadows user/auto `GLOBAL` group (placeholder still fails dials).
             "GLOBAL" => {
                 let static_leaf = raw
                     .proxies
@@ -9238,64 +6978,28 @@ pub fn check_ntp_dialer_target_declared(
     })
 }
 
-/// Whether a `proxies:` declaration named `name` would land in the
-/// lenient build's map — the same parse the build runs, restricted to
-/// the name's own blocks (local and synchronous; a parse never dials —
-/// issue #974 review). Mirrors [`insert_parsed_leaves`]: later same-name
-/// blocks win a live binding; a block on a `dialer-proxy` edge goes
-/// through [`parse_dialered_leaf`] against the earlier same-name
-/// binding; an unparseable block fills the slot with an unavailable
-/// placeholder only while nothing live is bound and its `type:` is
-/// placeholder-eligible — so a `{type: socks5}` without `server` drops
-/// out, while a compiled-out `trusttunnel` still binds a placeholder.
-/// The placeholder counts for *group membership* (a group listing it
-/// still lands) but not as the dialer target itself: it carries no
-/// transport, so an NTP dialer named on it would fail every dial.
-/// A build-fatal error (self-edge, a `strict` parse failure, a
-/// malformed-edges bail) can never land the name.
-/// Returns `Some(false)` for a live binding, `Some(true)` when only an
-/// unavailable placeholder holds the slot, `None` when nothing lands.
+/// Returns `Some(false)` for live leaf, `Some(true)` for placeholder, `None` if unlanded.
 fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
-    // A block shadowing a built-in is dropped before it binds — the
-    // built-in itself was already answered by the caller's arms.
     if BUILTIN_ADAPTER_NAMES.contains(&name) {
         return None;
     }
-    // An empty or all-whitespace name can never bind: the leaf pass skips
-    // the entry before parsing, so nothing lands under it no matter how
-    // the block would parse.
     if name.trim().is_empty() {
         return None;
     }
-    // This mirror runs the real constructors for their verdicts only —
-    // an `ss` node's external SIP003 plugin must not spawn a local
-    // subprocess just to answer "would the name land" for a candidate
-    // that may still be rejected (Codex review). Every other check in
-    // the arm still applies, so the verdict stays the constructor's
-    // modulo the spawn itself.
+    // Suppress SIP003 plugin subprocess spawns during dry-run mirror checks.
     #[cfg(feature = "ss")]
     let _plugin_dry_run = proxy_parser::plugin_spawn_dry_run();
     let raw_proxies = raw.proxies.as_ref()?;
-    // This mirror exists for the forced fallback, which is reached only
-    // after the lenient retry also failed. Model that retry even when the
-    // candidate itself says `strict: true`: a leaf strict mode would reject
-    // still occupies its name as a placeholder in the build whose failure
-    // the fallback is judging.
+    // Model the lenient retry (`strict = false`) even if the candidate sets `strict: true`.
     let strict = false;
     let Ok(edges) = collect_dialer_edges(raw_proxies, strict) else {
-        // The whole build bails on the declared edges — no map exists
-        // for the name to land in.
         return None;
     };
     let ipv6 = effective_ipv6(raw.ipv6);
     let fp = raw.global_client_fingerprint.as_deref();
     let registry = meow_proxy::dialer::ProxyRegistry::default();
-    // Dry-run verdicts only need a throwaway cell — a `type: dns` leaf
-    // lands either way; which resolver slot it would serve is runtime
-    // state this mirror never consults (issue #974).
     let dns_cell = meow_dns::new_dns_outbound_cell();
     let key = SmolStr::from(name);
-    // (binding, is_placeholder) — `parse_dialered_leaf` consults both.
     let mut bound: Option<(Arc<dyn Proxy>, bool)> = None;
     for (index, block) in raw_proxies.iter().enumerate() {
         if block.get("name").and_then(|v| v.as_str()) != Some(name) {
@@ -9325,7 +7029,6 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                         bound = Some((p, placeholder));
                     }
                 }
-                // Skipped — the earlier same-name binding stands.
                 Ok(None) => {}
                 Err(_) => return None,
             }
@@ -9350,21 +7053,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
     bound.map(|(_, placeholder)| placeholder)
 }
 
-/// Whether a `proxy-groups:` declaration named `name` lands in the
-/// lenient build — mirroring [`proxy_parser::parse_proxy_group_inner`]'s
-/// kept-verdict without fabricating provider objects: the group survives
-/// when at least one static member or provider slot resolves and its
-/// type-specific gates pass. Member names resolve against the set the
-/// build's map carries at group-parse time — the transports (built-ins),
-/// every landed leaf, and every group that already landed — settled by
-/// the same multi-pass structure `build_config` uses, not a plain
-/// fixpoint, so a late landing does not rescue an earlier deferred
-/// dependency (Codex review).
-///
-/// `cache_dir` must be the provider-cache directory the rebuild would
-/// use: it feeds [`declared_provider_buildable`]'s safe-path mirror, and
-/// that constructor's canonicalize touches the filesystem — keep this
-/// off the raw write guard and off the async lane.
+/// Mirrors `build_config`'s multi-pass group settle (not a plain fixpoint); canonicalizes provider paths on disk.
 fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Path>) -> bool {
     let Some(groups) = raw.proxy_groups.as_ref() else {
         return false;
@@ -9375,30 +7064,18 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     let mut landed_leaves = 0usize;
     let mut seen = std::collections::HashSet::new();
     for block in raw.proxies.as_deref().unwrap_or(&[]) {
-        // Same determination the leaf pass applies: a name that can never
-        // bind contributes no member here either — counting it would land
-        // groups the real build drops (e.g. an `include-all-proxies` group
-        // whose every leaf is unbindable expands empty and never builds).
         let Some(n) = bindable_leaf_name(block) else {
             continue;
         };
         if !seen.insert(n) {
             continue;
         }
-        // Placeholder-bound names resolve as members too — they occupy
-        // the built map's slot exactly like a live adapter.
         if declared_leaf_binding(n, raw).is_some() {
             resolvable.insert(n);
             landed_leaves += 1;
         }
     }
-    // Only a provider that would construct supplies member slots —
-    // `materialize_proxy_providers` warn-drops a def that fails
-    // `ProxyProvider::new_with_client_fingerprint` (an `http` provider
-    // without `url`, a `file` one without `path` or whose `path` escapes
-    // the cache dir, an unknown `type`), and the real build wires slots
-    // from its materialized map, not the declared one (Codex review:
-    // declared membership counted slots the construction drops).
+    // Only providers that would actually construct supply member slots.
     let providers: std::collections::HashSet<&str> = raw
         .proxy_providers
         .as_ref()
@@ -9412,15 +7089,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     let declared: std::collections::HashSet<&str> =
         groups.iter().map(|g| g.name.as_str()).collect();
     let mut landed: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    // Mirror the build's multi-pass settle (`build_config`'s group loop):
-    // a group whose `proxies:` member names a declared-but-unlanded group
-    // is deferred to a later pass — a member resolves only once its group
-    // landed in an earlier pass. When a pass lands nothing, the build
-    // makes one final lenient pass over what is left, in declaration
-    // order and without revisiting — so a group landing late in that
-    // pass does NOT rescue an earlier group's dependency on it. A plain
-    // fixpoint would revisit and admit it, letting a forced commit claim
-    // a `dialer-proxy` target the next boot drops (Codex review).
+    // Final lenient pass runs once in declaration order without revisiting late-landed dependencies.
     let mut remaining: Vec<&raw::RawProxyGroup> = groups.iter().collect();
     loop {
         let mut still = Vec::new();
@@ -9461,14 +7130,6 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     landed.contains(name)
 }
 
-/// Whether the declared `proxy-providers:` def would construct — the
-/// exact gate `materialize_proxy_providers` applies when it decides
-/// whether a name enters the built map (`use:`/`include-all` wire slots
-/// against that map). Runs the real constructor with a throwaway dialer
-/// registry and the same `ipv6`/`strict`/fingerprint resolution the
-/// rebuild applies — including safe-path containment, which reads the
-/// filesystem, so callers must stay off the write guard and dispatch to
-/// the blocking pool.
 fn declared_provider_buildable(
     name: &str,
     def: &raw::RawProxyProvider,
@@ -9483,19 +7144,11 @@ fn declared_provider_buildable(
         raw.strict.unwrap_or(false),
         meow_proxy::dialer::ProxyRegistry::default(),
         raw.global_client_fingerprint.as_deref(),
-        // Dry-run verdict only: the candidate never serves, so dns leaves
-        // stay unbound here (issue #974).
         None,
     )
     .is_ok()
 }
 
-/// The kept-verdict of one group parse — see [`declared_group_lands`].
-/// `resolvable` is the member-name set the built map would hold at this
-/// point (transports + landed leaves + landed groups); `providers` the
-/// declared `proxy-providers:` names — a slot wires for every declared
-/// name `use:` references and for `include-all*` only while providers
-/// exist, matching the map lookups in `parse_proxy_group_inner`.
 fn declared_group_would_land(
     g: &raw::RawProxyGroup,
     resolvable: &std::collections::HashSet<&str>,
@@ -9506,20 +7159,14 @@ fn declared_group_would_land(
     if !declared_group_type_buildable(&g.group_type) {
         return false;
     }
-    // A bad group filter rejects the parse outright.
     if crate::proxy_provider::GroupFilter::from_raw_group(g).is_err() {
         return false;
     }
     let is_relay = g.group_type == "relay";
     let proxy_names = g.proxies.as_deref().unwrap_or(&[]);
-    // `parse_proxy_group_inner` consults `use:` only when include-all
-    // supplies no provider slots: with `include-all`/`include-all-providers`
-    // set the slot list is every provider and `use:` is never iterated —
-    // an unknown name there cannot fail the parse even under `strict`.
+    // `include-all*` ignores `use:`, so an unknown `use:` entry cannot fail the parse.
     let include_all_providers =
         g.include_all.unwrap_or(false) || g.include_all_providers.unwrap_or(false);
-    // Under `strict` an unresolved static member (or a non-relay group's
-    // unknown `use:`) fails the parse — and the build it belongs to.
     if strict {
         if proxy_names.iter().any(|n| !resolvable.contains(n.as_str())) {
             return false;
@@ -9542,8 +7189,6 @@ fn declared_group_would_land(
     if g.include_all_proxies.unwrap_or(false) {
         members += landed_leaves;
     }
-    // Provider slots never supply relay members — a `use:` there is
-    // inert (issue #533) — so they count only for the other types.
     let slots = if is_relay {
         0
     } else if include_all_providers {
@@ -9571,15 +7216,11 @@ fn declared_group_would_land(
                 .is_none_or(meow_proxy::health::is_valid_probe_url)
                 && proxy_parser::parse_lb_strategy(g.strategy.as_deref()).is_ok()
         }
-        // `proxies` is the only member source a relay parses — it
-        // hard-errors below 2 members.
         "relay" => members >= 2,
         _ => true,
     }
 }
 
-/// The `proxy-groups:` `type:` spellings the group builder dispatches
-/// on — anything else fails the parse before membership is read.
 fn declared_group_type_buildable(group_type: &str) -> bool {
     matches!(
         group_type,
@@ -9595,9 +7236,6 @@ fn check_ntp_dialer_target_impl(
         return Ok(());
     }
     if let Some(name) = &cfg.dialer_proxy {
-        // REJECT/REJECT-DROP/PASS/PASS-RULE sit in the built map but are
-        // match-engine signals, not transports — they can never carry the
-        // exchange on either lane.
         anyhow::ensure!(
             !matches!(
                 name.as_str(),
@@ -9617,20 +7255,7 @@ fn check_ntp_dialer_target_impl(
     Ok(())
 }
 
-/// Resolve `keep-alive-idle`/`keep-alive-interval`/`disable-keep-alive`
-/// — mihomo's keepalive knobs, scoped here to *outbound* dials (the
-/// inbound side stays with `tcp-keepalive*` / [`resolve_tcp_keepalive`],
-/// an independence upstream's shared keys did not have) — into the
-/// [`meow_common::OutboundTcpKeepalive`] `connect_tcp` snapshots once per
-/// dial. Omitted or `0` timings resolve to the 15 s upstream default;
-/// `disable-keep-alive` defaults to `false`. Timing bounds hold at
-/// 0–32767 s even when disabled, like `tcp-keepalive*` — Linux EINVALs
-/// `TCP_KEEPIDLE`/`TCP_KEEPINTVL` above it. Negative values never reach
-/// here: the `u64` raw fields already failed serde.
-///
-/// `PUT`/`PATCH /configs` gate persistence on this resolver so a
-/// committed document cannot fail the next boot's `build_config`; the
-/// install itself happens at the caller's commit point, not here.
+/// Resolves outbound TCP keepalive (`0` -> 15s default), bounded at Linux `EINVAL` limits (0..=32767s).
 pub fn resolve_outbound_tcp_keepalive(
     raw: &raw::RawConfig,
 ) -> Result<meow_common::OutboundTcpKeepalive, anyhow::Error> {
@@ -9657,12 +7282,7 @@ pub fn resolve_outbound_tcp_keepalive(
     })
 }
 
-/// `lan-allowed-ips`/`lan-disallowed-ips` nested under a `listeners:`
-/// entry would land in its `extra` map and silently do nothing — an
-/// access guard that never engages is worse than none, so misplacement
-/// is a hard error pointing at the top level. Shared by
-/// `build_named_listeners` (boot/`-t`/`PUT`) and [`resolve_lan_acl`]
-/// (which `PUT /configs` additionally gates on under `force`).
+/// Rejects `lan-*-ips` nested under `listeners:` so access controls cannot silently land in `extra`.
 fn check_listener_acl_placement(l: &raw::RawListener) -> Result<(), anyhow::Error> {
     for key in ["lan-allowed-ips", "lan-disallowed-ips"] {
         if l.extra.contains_key(key) {
@@ -9676,9 +7296,7 @@ fn check_listener_acl_placement(l: &raw::RawListener) -> Result<(), anyhow::Erro
     Ok(())
 }
 
-/// `<ip>/<prefix>` with host bits accepted and normalized — the
-/// `lan-*-ips` contract (mihomo's `netip.Prefix` takes host bits; bare
-/// IPs and malformed prefixes are rejected).
+/// Accepts `<ip>/<prefix>` with host bits (normalized); rejects bare IPs.
 fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
     let (addr, plen) = s
         .split_once('/')
@@ -9694,17 +7312,7 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
         .map_err(|e| anyhow::anyhow!("'{s}': {e}"))
 }
 
-/// Resolve `lan-allowed-ips`/`lan-disallowed-ips` into the shared
-/// immutable [`meow_common::LanAcl`] the mixed/HTTP/SOCKS TCP accept
-/// loops consult (mihomo's `adapter/inbound/ipfilter`): admit = at
-/// least one allow match AND no deny match. An omitted allow list
-/// defaults to `0.0.0.0/0` + `::/0`; explicit `[]` admits nobody on the
-/// gated path. The deny list defaults to empty. Errors name the key
-/// and the offending element index.
-///
-/// `PUT /configs` calls this for both validation and hot-apply — the
-/// resolved ACL is published into the shared [`meow_common::LanAclSlot`]
-/// at the commit point so boot and reload stay in sync.
+/// Resolves allow/deny CIDR pair (omitted allow defaults to all; explicit `[]` admits none).
 fn parse_cidr_acl_pair(
     allow_key: &str,
     allowed_raw: Option<&[String]>,
@@ -9774,15 +7382,7 @@ pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyh
     )
 }
 
-/// Resolve `tcp-idle-timeout` into the whole-connection relay idle bound,
-/// enforcing `build_config`'s semantics: `0` disables the bound entirely,
-/// absent also disables it (preserving pre-894 behaviour — no idle bound
-/// by default), and explicit seconds feed `Instant + Duration` inside the
-/// relay so they get the same ceiling as `tcp-connect-timeout` (issue #648).
-///
-/// `PUT /configs` calls this for both validation and hot-apply (the bound
-/// is replayed into `Tunnel::set_tcp_idle_timeout` at the commit point),
-/// so boot and reload can never diverge on the value.
+/// Resolves `tcp-idle-timeout` (`0`/absent disables; bounded to prevent `Instant + Duration` overflow).
 pub fn resolve_tcp_idle_timeout(
     raw: &raw::RawConfig,
 ) -> Result<Option<std::time::Duration>, anyhow::Error> {
@@ -9796,10 +7396,6 @@ pub fn resolve_tcp_idle_timeout(
     }
 }
 
-/// Build the authoritative list of named listeners from the raw config.
-/// Merges shorthand fields with the `listeners:` array and validates:
-///   - No duplicate ports (Class A per ADR-0002)
-///   - No duplicate names (Class A per ADR-0002)
 fn build_named_listeners(
     raw: &raw::RawConfig,
     default_bind: &str,
@@ -9825,10 +7421,7 @@ fn build_named_listeners(
      -> Result<(), anyhow::Error> {
         validate_connection_limit(max_connections)
             .map_err(|e| anyhow::anyhow!("listener '{name}': {e}"))?;
-        // Port 0 is "OS assigns an ephemeral port" — each such listener binds
-        // a distinct port at runtime, so they are not duplicates of each other.
-        // `seen` dedupes candidates within one listener: an anytls entry may
-        // legitimately bind the same port on several addresses.
+        // Port 0 is ephemeral (never conflicts); `seen` dedupes multi-address binds within one listener.
         let mut seen = std::collections::HashSet::new();
         for candidate in std::iter::once(port).chain(extra_ports.iter().copied()) {
             if candidate != 0 && seen.insert(candidate) {
@@ -9858,10 +7451,7 @@ fn build_named_listeners(
         Ok(())
     };
 
-    // Shorthand fields → auto-named listeners (inherit global max-connections).
-    // Port `0` on a shorthand field means "disabled", matching upstream mihomo
-    // (`mixed-port: 0` is how generated configs turn an inbound off). Ephemeral
-    // ports are an explicit `listeners:`-entry opt-in only.
+    // Port 0 on shorthands means disabled (ephemeral ports are `listeners:`-only).
     if let Some(port) = raw.mixed_port.filter(|p| *p != 0) {
         add(
             "mixed",
@@ -9920,9 +7510,6 @@ fn build_named_listeners(
              the top-level key is ignored (issue #564)"
         );
     }
-    // `redir-port` means what it means in mihomo — an inbound for the
-    // deployer's own REDIRECT rules (OpenWrt front-ends generate it), bound
-    // like the other shorthands.
     if let Some(port) = raw.redir_port.filter(|p| *p != 0) {
         add(
             "redir",
@@ -9947,11 +7534,6 @@ fn build_named_listeners(
             "tproxy",
             ListenerSpec::TProxy {
                 sni: global_tproxy_sni,
-                // The shorthand keeps the managed-firewall default (issue
-                // #563): external management is an explicit `listeners:`
-                // opt-in only. UDP likewise stays opt-in (issue #564).
-                // mihomo's real-TPROXY `tproxy-port` is `listeners:` with
-                // `transparent: true` here.
                 firewall: true,
                 udp: false,
                 udp_timeout: default_udp_timeout_secs(),
@@ -9967,26 +7549,12 @@ fn build_named_listeners(
         )?;
     }
 
-    // Explicit `listeners:` entries
     let mut named_tun_seen: Option<String> = None;
     for raw_l in raw.listeners.as_deref().unwrap_or(&[]) {
-        // `type: redir` lowers to a `TProxy` spec, which erases its origin —
-        // the listen-default and warn-dedupe branches below still need it.
         let is_redir = raw_l.listener_type.eq_ignore_ascii_case("redir");
-        // `lan-*-ips` nested under a listener would land in `extra` as a
-        // silently-dead access guard — hard error before `warn_extra`
-        // can mislabel them unrecognized.
         check_listener_acl_placement(raw_l)?;
         let client_acl = resolve_listener_client_acl(raw_l)?;
-        // `type: tun` — a named TUN device, not a socket listener: it owns
-        // no port/listen and stays out of the socket-port registry, but it
-        // does share the name-uniqueness check (upstream `parseListeners`
-        // rejects duplicate names). meow admits ONE effective TUN — a
-        // named entry, or an enabled top-level `tun:` — because the single
-        // handle, the routes, the outbound binding, DNS hijack and the
-        // lwIP generation are not isolated for concurrent devices. The
-        // options are flat on the entry (upstream `TunOption`); a nested
-        // `tun:` map, `enable`, `listen` or `port` are shape errors.
+        // Only one effective TUN (named or top-level) is permitted because global TUN/lwIP state is singular.
         if raw_l.listener_type.eq_ignore_ascii_case("tun") {
             if raw.tun.as_ref().is_some_and(|t| t.enable) {
                 anyhow::bail!(
@@ -10020,9 +7588,6 @@ fn build_named_listeners(
                 }
             }
             validation::warn_extra(&format!("listener '{}'", raw_l.name), &raw_l.extra);
-            // Keys meaningful only on socket listener types — including
-            // the anytls-only set the shared diagnostics would warn
-            // about below, which this early-`continue` arm never reaches.
             for (key, set) in [
                 ("firewall", raw_l.firewall.is_some()),
                 ("tproxy-sni", raw_l.tproxy_sni.is_some()),
@@ -10030,10 +7595,14 @@ fn build_named_listeners(
                 ("udp", raw_l.udp.is_some()),
                 ("cipher", raw_l.cipher.is_some()),
                 ("password", raw_l.password.is_some()),
+                ("simple-obfs", raw_l.simple_obfs.is_some()),
+                ("shadow-tls", raw_l.shadow_tls.is_some()),
+                ("res-tls", raw_l.res_tls.is_some()),
+                ("jls-config", raw_l.jls_config.is_some()),
+                ("kcp-tun", raw_l.kcp_tun.is_some()),
+                ("mux-option", raw_l.mux_option.is_some()),
                 ("private-key", raw_l.private_key.is_some()),
                 ("peers", raw_l.peers.is_some()),
-                // No inbound socket exists to mark — the ingress
-                // `routing-mark` contract does not reach a TUN device.
                 ("routing-mark", raw_l.routing_mark.is_some()),
                 ("users", raw_l.users.is_some()),
                 ("certificate", raw_l.certificate.is_some()),
@@ -10054,7 +7623,6 @@ fn build_named_listeners(
                     );
                 }
             }
-            // Same `sub-rules:` selection contract as the socket types.
             if let Some(name) = raw_l.rule.as_deref().filter(|s| !s.is_empty()) {
                 let defined = raw.sub_rules.as_ref().is_some_and(|m| m.contains_key(name));
                 if !defined {
@@ -10078,9 +7646,7 @@ fn build_named_listeners(
             add(
                 &raw_l.name,
                 ListenerSpec::Tun(tun),
-                // No socket port exists — `0`/"" keep the entry inert for
-                // the port registry (`0` never registers) and `GET
-                // /listeners` (which reports name/type only for it).
+                // Port `0` keeps the named TUN inert in the port-uniqueness registry.
                 0,
                 "",
                 raw_l.max_connections.unwrap_or(global_max_conns),
@@ -10092,12 +7658,6 @@ fn build_named_listeners(
             continue;
         }
         let spec = parse_listener_spec(raw_l, default_bind, global_tproxy_sni, sniffer_declared)?;
-        // `type: wireguard` entries already warned their extra keys inside
-        // `build_wg_listener_spec` (peer extras too); `type: vless`
-        // hard-errors every extra key inside its own builder (unknown keys
-        // are fatal there, so the warn pass would be pure noise); on every
-        // other type the extras would drop silently — classify-and-warn
-        // here (issue #974).
         if !matches!(spec, ListenerSpec::WireGuard(_) | ListenerSpec::Vless(_)) {
             validation::warn_extra(&format!("listener '{}'", raw_l.name), &raw_l.extra);
             if let Some(obfs) = &raw_l.simple_obfs {
@@ -10107,200 +7667,175 @@ fn build_named_listeners(
                 );
             }
         }
-        if raw_l.firewall.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].firewall: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        #[inline(never)]
+        fn warn_fields_only_on(name: &str, only_on: &str, fields: &[(&str, bool)]) {
+            for &(key, set) in fields {
+                if set {
+                    warn!(
+                        "listeners[{name}].{key}: only meaningful on {only_on}, ignored; \
+                         remove it to suppress this warning"
+                    );
+                }
+            }
+        }
+        if !matches!(spec, ListenerSpec::TProxy { .. }) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`",
+                &[
+                    ("firewall", raw_l.firewall.is_some()),
+                    ("tproxy-sni", raw_l.tproxy_sni.is_some()),
+                    ("transparent", raw_l.transparent.is_some()),
+                ],
             );
         }
-        if raw_l.tproxy_sni.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].tproxy-sni: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !is_redir
+            && matches!(
+                spec,
+                ListenerSpec::Mixed
+                    | ListenerSpec::Http
+                    | ListenerSpec::Socks5
+                    | ListenerSpec::TProxy { .. }
+            )
+        {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: shadowsocks`",
+                &[
+                    ("cipher", raw_l.cipher.is_some()),
+                    ("password", raw_l.password.is_some()),
+                    ("simple-obfs", raw_l.simple_obfs.is_some()),
+                    ("shadow-tls", raw_l.shadow_tls.is_some()),
+                    ("res-tls", raw_l.res_tls.is_some()),
+                    ("jls-config", raw_l.jls_config.is_some()),
+                    ("kcp-tun", raw_l.kcp_tun.is_some()),
+                    ("mux-option", raw_l.mux_option.is_some()),
+                ],
             );
         }
         match (&spec, raw_l.udp_timeout) {
-            // `wireguard` consumes `udp-timeout` itself (inner-UDP flow
-            // idle bound) — no warning on it either.
             (ListenerSpec::TProxy { udp: true, .. }, _)
             | (ListenerSpec::WireGuard(_), _)
             | (_, None) => {}
-            // `type: redir` already warned that `udp-timeout` is ignored
-            // on it at spec-parse — don't warn a second time here.
             (ListenerSpec::TProxy { .. }, Some(_)) if is_redir => {}
             (ListenerSpec::TProxy { .. }, Some(_)) => warn!(
                 "listeners[{}].udp-timeout: has no effect unless `udp: true` is set; \
                  remove it to suppress this warning",
                 raw_l.name
             ),
-            (_, Some(_)) => warn!(
-                "listeners[{}].udp-timeout: only meaningful on `type: tproxy`/`wireguard`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            ),
-        }
-        // `udp` is meaningful on tproxy (issue #564), shadowsocks,
-        // wireguard and vless (XUDP gate); `type: anytls` diagnoses the
-        // key itself inside `build_anytls_listener_spec` (`true`
-        // redundant, `false` a hard error). Any other listener type
-        // ignoring it is warned about.
-        if raw_l.udp.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::TProxy { .. }
-                    | ListenerSpec::Shadowsocks(_)
-                    | ListenerSpec::WireGuard(_)
-                    | ListenerSpec::Anytls(_)
-                    | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].udp: only meaningful on `type: tproxy`/`shadowsocks`/`wireguard`/`vless`, \
-                 ignored; remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        // WireGuard/TUN-only fields set on another listener type warn —
-        // the same shape as the `firewall`/`tproxy-sni` checks above
-        // (`type: tun` consumed them in its own arm above and never
-        // reaches here).
-        // `private-key` is shared with `type: anytls`/`vless` (TLS
-        // material) — `mtu`/`peers` remain WG/TUN-only and warn there too.
-        if raw_l.private_key.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].private-key: only meaningful on `type: wireguard`/`anytls`/`vless`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        for (key, set) in [
-            ("mtu", raw_l.mtu.is_some()),
-            ("peers", raw_l.peers.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::WireGuard(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: wireguard`/`tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
+            (_, Some(_)) => {
+                warn_fields_only_on(
+                    &raw_l.name,
+                    "`type: tproxy`/`wireguard`",
+                    &[("udp-timeout", true)],
                 );
             }
         }
-        // AnyTLS/VLESS-shared TLS-identity fields set on another listener
-        // type warn — same shape as the wireguard check above. `users` and
-        // the certificate pair are consumed by both types (in their own
-        // shapes); `padding-scheme` stays AnyTLS-only.
-        for (key, set) in [
-            ("users", raw_l.users.is_some()),
-            ("certificate", raw_l.certificate.is_some()),
-            ("client-auth-type", raw_l.client_auth_type.is_some()),
-            ("client-auth-cert", raw_l.client_auth_cert.is_some()),
-            ("ech-key", raw_l.ech_key.is_some()),
-            ("allow-insecure", raw_l.allow_insecure.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`/`vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::TProxy { .. }
+                | ListenerSpec::Shadowsocks(_)
+                | ListenerSpec::WireGuard(_)
+                | ListenerSpec::Anytls(_)
+                | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`/`shadowsocks`/`wireguard`/`vless`",
+                &[("udp", raw_l.udp.is_some())],
             );
         }
-        // VLESS-only fields set on another listener type warn — same
-        // shape. (`type: vless` validates these keys inside its own
-        // builder; every other type has no use for them.)
-        for (key, set) in [
-            ("decryption", raw_l.decryption.is_some()),
-            ("alpn", raw_l.alpn.is_some()),
-            ("reality-config", raw_l.reality_config.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        // `enable` is meaningful on `type: anytls` (diagnosed inside its
-        // builder) and hard-errors on `type: tun` above; elsewhere it is
-        // a silently-dead key unless warned about here.
-        if raw_l.enable.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].enable: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`anytls`/`vless`",
+                &[("private-key", raw_l.private_key.is_some())],
             );
         }
-        // Named-TUN-only fields set on another listener type warn —
-        // same shape as the wireguard-field check above.
-        for (key, set) in [
-            ("device", raw_l.device.is_some()),
-            ("stack", raw_l.stack.is_some()),
-            ("dns-hijack", raw_l.dns_hijack.is_some()),
-            ("auto-route", raw_l.auto_route.is_some()),
-            ("outbound-interface", raw_l.outbound_interface.is_some()),
-            ("inet4-address", raw_l.inet4_address.is_some()),
-            ("inet6-address", raw_l.inet6_address.is_some()),
-            ("dns-mode", raw_l.dns_mode.is_some()),
-            ("strict-route", raw_l.strict_route.is_some()),
-            (
-                "auto-detect-interface",
-                raw_l.auto_detect_interface.is_some(),
-            ),
-            ("auto-redirect", raw_l.auto_redirect.is_some()),
-            (
-                "endpoint-independent-nat",
-                raw_l.endpoint_independent_nat.is_some(),
-            ),
-            ("mtu-v6", raw_l.mtu_v6.is_some()),
-            ("route-address", raw_l.route_address.is_some()),
-            (
-                "route-exclude-address",
-                raw_l.route_exclude_address.is_some(),
-            ),
-            ("include-uid", raw_l.include_uid.is_some()),
-            ("exclude-uid", raw_l.exclude_uid.is_some()),
-            ("gso", raw_l.gso.is_some()),
-            ("file-descriptor", raw_l.file_descriptor.is_some()),
-        ] {
-            if set {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        // `transparent` is tproxy-only — on `type: redir` it already
-        // warned at spec-parse, so non-TProxy specs are all that remain.
-        if raw_l.transparent.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].transparent: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(spec, ListenerSpec::WireGuard(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`tun`",
+                &[
+                    ("mtu", raw_l.mtu.is_some()),
+                    ("peers", raw_l.peers.is_some()),
+                ],
             );
         }
+        if !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`/`vless`",
+                &[
+                    ("users", raw_l.users.is_some()),
+                    ("certificate", raw_l.certificate.is_some()),
+                    ("client-auth-type", raw_l.client_auth_type.is_some()),
+                    ("client-auth-cert", raw_l.client_auth_cert.is_some()),
+                    ("ech-key", raw_l.ech_key.is_some()),
+                    ("allow-insecure", raw_l.allow_insecure.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`",
+                &[
+                    ("padding-scheme", raw_l.padding_scheme.is_some()),
+                    ("enable", raw_l.enable.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: vless`",
+                &[
+                    ("decryption", raw_l.decryption.is_some()),
+                    ("alpn", raw_l.alpn.is_some()),
+                    ("reality-config", raw_l.reality_config.is_some()),
+                ],
+            );
+        }
+        warn_fields_only_on(
+            &raw_l.name,
+            "`type: tun`",
+            &[
+                ("device", raw_l.device.is_some()),
+                ("stack", raw_l.stack.is_some()),
+                ("dns-hijack", raw_l.dns_hijack.is_some()),
+                ("auto-route", raw_l.auto_route.is_some()),
+                ("outbound-interface", raw_l.outbound_interface.is_some()),
+                ("inet4-address", raw_l.inet4_address.is_some()),
+                ("inet6-address", raw_l.inet6_address.is_some()),
+                ("dns-mode", raw_l.dns_mode.is_some()),
+                ("strict-route", raw_l.strict_route.is_some()),
+                (
+                    "auto-detect-interface",
+                    raw_l.auto_detect_interface.is_some(),
+                ),
+                ("auto-redirect", raw_l.auto_redirect.is_some()),
+                (
+                    "endpoint-independent-nat",
+                    raw_l.endpoint_independent_nat.is_some(),
+                ),
+                ("mtu-v6", raw_l.mtu_v6.is_some()),
+                ("route-address", raw_l.route_address.is_some()),
+                (
+                    "route-exclude-address",
+                    raw_l.route_exclude_address.is_some(),
+                ),
+                ("include-uid", raw_l.include_uid.is_some()),
+                ("exclude-uid", raw_l.exclude_uid.is_some()),
+                ("gso", raw_l.gso.is_some()),
+                ("file-descriptor", raw_l.file_descriptor.is_some()),
+            ],
+        );
         let listen_raw = raw_l.listen.as_deref().unwrap_or_else(|| {
-            // A `type: redir` or `transparent: true` entry only ever sees
-            // PREROUTING-steered traffic, which the kernel delivers to the
-            // inbound interface address — a loopback default would be a
-            // dead listener, so those take the allow-lan-honoring bind the
-            // port shorthands use. Other tproxy entries keep the
-            // historical 127.0.0.1 default (issue #563 shape).
+            // `redir` and `transparent: true` see PREROUTING traffic on interface IPs, so default to `default_bind`; other tproxy defaults to `127.0.0.1`.
             let gateway_facing = is_redir
                 || matches!(
                     spec,
@@ -10310,10 +7845,7 @@ fn build_named_listeners(
                     }
                 );
             if matches!(spec, ListenerSpec::WireGuard(_)) {
-                // A WG responder exists to accept peers from the network —
-                // the spec pins `0.0.0.0` rather than the shared
-                // `default_bind` convention (spec §2.1); loopback is
-                // always writable explicitly for tests.
+                // WireGuard defaults to `0.0.0.0` to accept network peers.
                 "0.0.0.0"
             } else if gateway_facing || !matches!(spec, ListenerSpec::TProxy { .. }) {
                 default_bind
@@ -10321,25 +7853,16 @@ fn build_named_listeners(
                 "127.0.0.1"
             }
         });
-        // The UDP-TPROXY address-family contract is checked on the raw
-        // spelling first: socket normalization below drops an IPv6 zone
-        // (`[…%N]:port`), and scoped input must fail rather than lose it.
+        // Check raw `listen` before socket normalization strips IPv6 zone IDs.
         if matches!(&spec, ListenerSpec::TProxy { udp: true, .. }) {
             validate_tproxy_udp_listen(listen_raw, &raw_l.name)?;
         }
-        // The anytls/vless builders already normalized every bind target;
-        // the first address plays `NamedListener.listen`/`port` while the
-        // full `addresses` list stays on the spec.
         let (listen, port) = match &spec {
             ListenerSpec::Anytls(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             ListenerSpec::Vless(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             _ => resolve_listener_bind(listen_raw, raw_l.port)?,
         };
-        // `listeners[].rule` selects a `sub-rules:` block BY NAME — not a
-        // rule-provider and not an `IN-NAME` rule (upstream
-        // `WithSpecialRules`). Requiring the block in this same document
-        // is the `SUB-RULE,…` hard-error contract (Class A per ADR-0002);
-        // a block a later PUT removes fails closed in the resolver.
+        // `listeners[].rule` selects a `sub-rules:` block by name (required in the same document).
         if let Some(name) = raw_l.rule.as_deref().filter(|s| !s.is_empty()) {
             let defined = raw.sub_rules.as_ref().is_some_and(|m| m.contains_key(name));
             if !defined {
@@ -10354,15 +7877,7 @@ fn build_named_listeners(
             raw_l.rule.as_deref(),
             raw_l.disallow_private.unwrap_or(false),
         );
-        // `listeners[].routing-mark` marks the LISTENER socket at bind
-        // (ingress SO_MARK, upstream `InboundOption.RoutingMark`) —
-        // Linux-only; the top-level `routing-mark` outbound key is a
-        // different consumer and is not altered. `0` normalizes to
-        // "unset" like the top-level key — a literal mark-0 `setsockopt`
-        // would tag the socket 0, the firewall-exempt wildcard.
-        // TPROXY (`redir` lowers to it) and WireGuard have no ingress
-        // mark contract — steered/responder sockets are not marked, so
-        // the key warns and ignores there.
+        // `0` normalizes to `None` (a literal mark-0 `setsockopt` would match the firewall-exempt wildcard).
         let routing_mark = match spec {
             ListenerSpec::TProxy { .. } | ListenerSpec::WireGuard(_) => {
                 if raw_l.routing_mark.is_some() {
@@ -10382,10 +7897,7 @@ fn build_named_listeners(
             }
             _ => raw_l.routing_mark.filter(|m| *m != 0),
         };
-        // Same predicate the mark impls use (`SO_MARK` is set only under
-        // `all(linux, not(ohos))`): OHOS reports `target_os = "linux"` but
-        // its impl is cfg'd out, so a plain `not(linux)` guard would let an
-        // OHOS mark pass silently instead of warning like other platforms.
+        // Match the impls' `cfg`: OHOS has `target_os = "linux"` but omits `SO_MARK`.
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         if routing_mark.is_some() {
             warn!(
@@ -10395,8 +7907,6 @@ fn build_named_listeners(
             );
         }
         let max_connections = raw_l.max_connections.unwrap_or(global_max_conns);
-        // Every port a multi-address `type: anytls`/`type: vless` binds
-        // must join the duplicate-port registry, not just the primary one.
         let extra_ports: Vec<u16> = match &spec {
             ListenerSpec::Anytls(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
             ListenerSpec::Vless(cfg) => cfg.addresses[1..].iter().map(|a| a.port).collect(),
@@ -10418,30 +7928,12 @@ fn build_named_listeners(
     Ok(result)
 }
 
-/// Build a runnable [`Config`] from an already-parsed raw document. This is
-/// where startup network I/O happens (ECH pre-resolution, proxy-provider
-/// and rule-provider fetches, geodata downloads). `cache_dir` is the
-/// resource cache for provider/geodata files — pass
-/// [`resource_cache_dir_for_config_path`] of the config file, or `None`
-/// for a document with no backing file (`--config-string`).
 pub async fn build_config(
     raw: raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<Config, anyhow::Error> {
     dns_parser::validate_node_policy_sources(&raw)?;
-    // `global-ua` (issue #974): validate, then install the process-global
-    // *before* any provider/subscription/geodata/ECH fetch below emits a
-    // `User-Agent`. Unlike `routing-mark`/`interface-name` (application
-    // and API commit points install those), the install lives here so
-    // library callers — `load_config`/`load_config_from_str` — also send
-    // the UA on startup fetches. A `PUT`/`PATCH` candidate does not reach
-    // this lane; the API's commit point re-asserts it there.
-    //
-    // The install is live process state, so a failed build must not keep
-    // it: snapshot the installed value first and restore it on every
-    // error path out of `build_config_inner` — a rejected config's UA
-    // would otherwise linger on the emitters of whatever config stays
-    // live (issue #974 review).
+    // Snapshot and restore `global_ua` on build error so a rejected config never leaks its UA.
     let previous_ua = meow_common::global_ua();
     meow_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
     let built = build_config_inner(raw, cache_dir).await;
@@ -10451,44 +7943,18 @@ pub async fn build_config(
     built
 }
 
-/// [`build_config`]'s build body, split out so the wrapper can restore the
-/// previous process-global `User-Agent` on every error path — the
-/// candidate's UA is installed before the fetches below, and a late `?`
-/// must not leave it live (issue #974 review).
 async fn build_config_inner(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<Config, anyhow::Error> {
-    // Local shape/range gates BEFORE any candidate network work (issue
-    // #974): a defect in `ntp:`/`keep-alive-*`/`tcp-*`/`listeners:`/`tun:`
-    // must reject the document without the ECH pre-resolution or provider
-    // fetches below ever opening a socket. The resolvers are pure over
-    // `raw` — nothing they read is mutated by the passes that follow.
+    // Run pure local validations before any ECH/provider network work.
     let ntp_resolved_for_config = resolve_ntp(&raw)?;
-    // `tcp-idle-timeout` — resolution and validation live in
-    // [`resolve_tcp_idle_timeout`], which `PUT /configs` also gates
-    // persistence and hot-apply on so a committed document cannot fail
-    // this boot path.
     let tcp_idle_timeout = resolve_tcp_idle_timeout(&raw)?;
-    // `tcp-keepalive*` — the keepalive posture every inbound listener
-    // applies to accepted sockets. Resolution and validation live in
-    // [`resolve_tcp_keepalive`], which `PUT /configs` also gates
-    // persistence on so a committed document cannot fail this boot path.
     let tcp_keepalive = resolve_tcp_keepalive(&raw)?;
-    // `keep-alive-*` — the keepalive posture `connect_tcp` applies to
-    // outbound dials. Validated here (and on `-t`) so a bad value fails
-    // admission; the process-global install belongs to the launcher's
-    // commit point — a candidate build must never mutate live policy.
     let _ = resolve_outbound_tcp_keepalive(&raw)?;
-    // `lan-allowed-ips`/`lan-disallowed-ips` — the shared inbound TCP ACL.
-    // Startup-only like `listeners:` (upstream live-patches the prefix
-    // lists; meow deliberately matches its listener-auth lifecycle).
     let lan_acl = Arc::new(resolve_lan_acl(&raw)?);
-    // The `listeners:` shape: duplicate names/ports, `rule:`/`proxy:`
-    // declaration checks, the one-TUN gates — all document-local.
     let (bind_addr, global_tproxy_sni) = listener_bind_inputs(&raw);
     let named_listeners = build_named_listeners(&raw, &bind_addr, global_tproxy_sni)?;
-    // TUN inbound (issue #326) — parses `tun:`/`sniffer:` off raw only.
     let tun = parse_tun_config_with_dns(raw.tun.as_ref(), raw.max_connections, raw.dns.as_ref())?;
     let sniffer = parse_sniffer_config(&raw, raw.strict.unwrap_or(false))?;
     let auth = Arc::new(
@@ -10498,11 +7964,7 @@ async fn build_config_inner(
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
-    // Geodata config — `geox-url` is the mihomo top-level alias, merged
-    // per-key under the explicit `geodata.url.*` values.
     let geodata = geodata::parse_geodata(&raw)?;
-    // `mode` is a shape check too — under `strict` an unknown value
-    // hard-fails.
     let mode = match raw.mode.as_deref().unwrap_or("rule").parse::<TunnelMode>() {
         Ok(m) => m,
         Err(e) if raw.strict.unwrap_or(false) => {
@@ -10514,30 +7976,18 @@ async fn build_config_inner(
         }
     };
 
-    // `smux:`/`mux:` blocks on the static leaves are the last local
-    // shape check: a malformed one must reject here, before the ECH
-    // pre-resolution below opens sockets (issue #974 review). The gate
-    // mirrors the parse's strictness — the rejection it orders ahead of
-    // the socket work is the strict one; lenient mode warn-drops the
-    // node in the real parse below instead.
+    // Validate mux shape before ECH pre-resolution opens sockets.
     proxy_parser::check_mux_shape(&raw, raw.strict.unwrap_or(false))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Pre-resolve any DNS-sourced ECH configs into inline base64 so the
-    // sync `parse_proxy` path that follows can stay sync. Failures warn
-    // and leave the map unchanged — except the `enable: true` with no
-    // query-source defect, which `strict` promotes to an error.
+    // Pre-resolve DNS-sourced ECH configs so sync `parse_proxy` can stay synchronous.
     if let Some(ps) = raw.proxies.as_mut() {
         ech_dns::preresolve_ech(ps, raw.strict.unwrap_or(false))
             .await
             .map_err(|e| anyhow::anyhow!("{e} (strict mode)"))?;
     }
 
-    // General config
     let log_level = raw.log_level.clone().unwrap_or_else(|| "info".to_string());
-    // mihomo (and Clash Verge output) use `bind-address: '*'` as the
-    // all-interfaces wildcard; normalize it here so listeners never see the
-    // raw `*`, which is not an IP literal (#388). Dual-stack wildcard stays
-    // spellable as `'::'`.
+    // Normalize mihomo's `'*'` wildcard to `0.0.0.0` (`'::'` stays dual-stack).
     let bind_address = match raw.bind_address.as_deref() {
         None => "127.0.0.1".to_string(),
         Some("*" | "") => "0.0.0.0".to_string(),
@@ -10561,23 +8011,11 @@ async fn build_config_inner(
         find_process_mode: raw.find_process_mode.unwrap_or_default(),
     };
 
-    // Registry the provider nodes' `dialer-proxy` targets resolve against
-    // (issue #489). It is shared into every provider *before* they load so
-    // nodes parsed during the initial refresh already hold the handle; the
-    // tunnel publishes the live route map into it on every routing install.
     let provider_dialer_registry = meow_proxy::dialer::ProxyRegistry::default();
-    // The cell `type: dns` leaves bind (issue #974) — shared into every
-    // provider before it loads and every static leaf the passes below
-    // build, then handed to the tunnel (`Tunnel::set_dns_outbound_cell`)
-    // so `install_resolver_everywhere` republishes the live resolver
-    // slot into it. `Config::provider_dns_cell` retains it like
-    // `provider_dialer_registry`.
     let provider_dns_cell = meow_dns::new_dns_outbound_cell();
     let direct_policy =
         meow_common::DirectPolicyCell::new(allow_inbound_loopback, disallow_inbound_private);
 
-    // Load proxy providers (async: may HTTP-fetch provider files). The build
-    // passes below leave out the same ones again; this load's are kept.
     let mut dropped_providers = DroppedProviders::default();
     let proxy_providers = if let Some(raw_pp) = raw.proxy_providers.as_ref() {
         if raw_pp.is_empty() {
@@ -10601,27 +8039,9 @@ async fn build_config_inner(
         HashMap::new()
     };
 
-    // Single-pass startup build (ADR-0012):
-    //
-    //   1. Create one shared `ResolverSlot` upfront (holding a disabled stub
-    //      until step 3 fills it) and bind `provider_dns_cell` to it.
-    //   2. Build proxies, rule-providers, rules, and sub-rules ONCE with that
-    //      slot attached to DIRECT, COMPATIBLE, and user `type: direct`
-    //      leaves. Rule-provider payloads were already prefetched above, so
-    //      neither step 2 nor step 3 dials DIRECT during construction.
-    //   3. Build the DNS resolver using the published proxy registry and
-    //      loaded rule-providers, then swap the built `ResolverGen` into the
-    //      same `ResolverSlot` so every adapter and `Config.dns.resolver_slot`
-    //      share one generation without rebuilding proxies or re-emitting
-    //      validation warnings.
+    // Single-pass startup: create shared `ResolverSlot` upfront, build proxies/rules once, then swap the built `ResolverGen` in.
     let dialer_registry = meow_proxy::dialer::ProxyRegistry::default();
-    // Open the persistent selector store (one JSON file in cache_dir).
-    // Missing/unreadable files yield an empty store — no fatal errors.
     let cache_dir_buf = cache_dir.map(Path::to_path_buf);
-    // The config-scoped selection-persistence owner: the file-backed
-    // store opens lazily for an enabled `profile.store-selected` only —
-    // a disabled profile never touches disk, and `-t` validation never
-    // reaches this point's fs work at all (issue #974).
     let selection_backing = std::sync::Arc::new(meow_proxy::SelectionBacking::new(
         cache_dir_buf
             .as_ref()
@@ -10635,10 +8055,6 @@ async fn build_config_inner(
     }
     let selector_writer = selection_backing.attach(resolved_profile.store_selected);
 
-    // One shared pre-registry proxy layer for the two startup fetches that
-    // can ride a proxy (rule-provider prefetch + geodata download). Built
-    // only when at least one of them could need it — a full layer costs an
-    // adapter construction per `proxies:` entry (issue #533).
     let prefetch_proxies = if prefetch_proxy_layer_needed(&raw, &geodata) {
         prefetch_proxy_layer_async(
             &raw,
@@ -10652,10 +8068,6 @@ async fn build_config_inner(
         None
     };
 
-    // Fetch/read rule-provider payloads once; the geodata check, the parser
-    // context build, and every provider load pass below reuse these bytes so
-    // geo keys referenced only inside provider payloads are seen (issue #277)
-    // and nothing is fetched twice.
     let provider_payloads = Arc::new(
         prefetch_rule_provider_payloads_async(
             &raw,
@@ -10665,13 +8077,7 @@ async fn build_config_inner(
         .await,
     );
 
-    // Ensure geodata files exist — download any that are missing and needed
-    // by the config's rules (including sub-rules and provider payloads). This
-    // must happen before building the parser context, which hard-errors on
-    // missing GeoIP/ASN files.
     let geo_scan_lines = collect_geo_scan_lines(&raw, &provider_payloads);
-    // The same reference verdict gates the startup fetch and rides the
-    // Config out to the auto-update loop — one judgment, two consumers.
     let geo_needs = geo_references(&raw, &geo_scan_lines);
     ensure_geodata(
         &raw,
@@ -10684,7 +8090,6 @@ async fn build_config_inner(
     drop(geo_scan_lines);
     drop(prefetch_proxies);
 
-    // Build the parser context once.
     let ctx = build_parser_context_with_geo_async(
         raw.clone(),
         geodata.clone(),
@@ -10698,10 +8103,7 @@ async fn build_config_inner(
         general.ipv6,
     ));
     let resolver_slot = meow_dns::new_resolver_slot_state(stub_resolver, false);
-    // Bind the dns-outbound cell to this slot upfront so `type: dns` leaves
-    // parsed by proxy-providers or the build below resolve the live generation
-    // once `parse_dns` publishes it below. Until then `enabled: false` serves
-    // SERVFAIL, never a guessed upstream (issue #974).
+    // Bind `provider_dns_cell` upfront so `type: dns` leaves SERVFAIL until DNS populates it.
     *provider_dns_cell.write() = Some(Arc::clone(&resolver_slot));
 
     let mut res = rebuild_from_raw_impl_async(
@@ -10724,11 +8126,7 @@ async fn build_config_inner(
     let sub_rules = res.sub_rules;
     let rule_providers = res.rule_providers;
 
-    // DNS — pass the explicit mmdb path so fallback-filter GeoIP uses the
-    // same path as the rule engine, plus the proxy registry and loaded
-    // rule-providers so `#PROXY` nameservers and `rule-set:` policies bind the
-    // exact objects `Config` returns. Weak targets avoid a
-    // resolver -> DIRECT -> resolver ownership cycle.
+    // `dns_proxies` uses weak targets to avoid a `resolver -> DIRECT -> resolver` cycle.
     let dns_proxies = dns_proxy::registry(&proxies, &dialer_registry);
     let mut dns_config = dns_parser::parse_dns(
         &raw,
@@ -10740,19 +8138,12 @@ async fn build_config_inner(
         None,
     )
     .await?;
-    // Populate the shared slot already held by DIRECT, COMPATIBLE, user
-    // `type: direct`, and `type: dns` leaves, and return that exact slot on
-    // `Config.dns.resolver_slot` so the tunnel and every adapter share one
-    // generation handle.
     *resolver_slot.write() = meow_dns::ResolverGen {
         resolver: Arc::clone(&dns_config.resolver),
         enabled: dns_config.enabled,
     };
     dns_config.resolver_slot = resolver_slot;
 
-    // Listener config — `named_listeners`, `tcp_keepalive` and `lan_acl`
-    // resolved in the local-gates block above, before the ECH/provider
-    // network passes (issue #974).
     let listeners = ListenerConfig {
         mixed_port: raw.mixed_port,
         socks_port: raw.socks_port,
@@ -10760,10 +8151,7 @@ async fn build_config_inner(
         bind_address: bind_addr,
         tproxy_port: raw.tproxy_port,
         tproxy_sni: global_tproxy_sni,
-        // `Some(0)` means "unset" like `None` (`set_routing_mark` stores 0
-        // for both) — normalize here so no downstream consumer can read a
-        // literal mark-0 as "exempt unmarked traffic" (see
-        // `FirewallGuard::setup`, which filters again defensively).
+        // Normalize `0` to `None` so mark-0 cannot act as an exempt wildcard.
         routing_mark: raw.routing_mark.filter(|m| *m != 0),
         tcp_keepalive,
         lan_acl_slot: meow_common::new_lan_acl_slot(Arc::clone(&lan_acl)),
@@ -10771,7 +8159,6 @@ async fn build_config_inner(
         named: named_listeners,
     };
 
-    // API config
     validate_external_ui_name(raw.external_ui_name.as_deref())?;
     let external_ui_name = normalize_external_ui_name(raw.external_ui_name.as_deref());
     let external_ui = raw
@@ -10779,21 +8166,12 @@ async fn build_config_inner(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|base| resolve_external_ui_dir(base, cache_dir));
-    // `external-controller-{tls,unix,pipe}` keep their strings: `-t` must
-    // validate shape only, and each is resolved at endpoint bind (like
-    // upstream, which never parses them into SockAddrs). `""` disables.
     let external_controller_tls = raw
         .external_controller_tls
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(String::from);
-    // `tls.certificate`/`tls.private-key` are the HTTPS listener's
-    // identity. Like upstream, build validates *shape only*: a one-sided
-    // pair, malformed inline PEM, and unreadable file paths all defer to
-    // endpoint bind, where the failure logs and skips just that endpoint
-    // (issue #974). Deferring keeps a broken identity from killing the
-    // whole config — `-t` accepts the same documents upstream's does —
-    // and no PEM material or file I/O is touched here.
+    // Shape-only validation here; PEM parsing and missing files defer to endpoint bind so broken TLS doesn't kill boot.
     let tls_certificate = raw
         .tls
         .as_ref()
@@ -10849,10 +8227,7 @@ async fn build_config_inner(
         rules.len()
     );
 
-    // Startup's route commit for the selection epoch: writers this build
-    // attached priced the pending enable transition, so publishing the
-    // resolved flag here is what un-fences them. A `-t` validation runs
-    // the same no-op on a throwaway backing — memory only, no fs.
+    // Publish `store_selected` to un-fence attached `SelectionBacking` writers.
     selection_backing.commit(resolved_profile.store_selected);
 
     Ok(Config {
@@ -10881,23 +8256,12 @@ async fn build_config_inner(
     })
 }
 
-/// `fallback` / `url-test` / `load-balance` proxy groups get periodic
-/// health checks (load-balance since issue #485) —
-/// extract their probe specs from the raw group list (issue #514). Last
-/// duplicate name wins — production paths reject duplicate group names
-/// before construction (issue #561), but this function takes raw
-/// declarations (including `?force=true` commits whose candidate failed
-/// the build but was persisted), so it keeps the last-wins resolution
-/// defensively:
-/// a checkable declaration followed by a same-named non-checkable one
-/// must NOT emit a spec.
+/// Extracts health-check specs using last-wins on duplicate group names (even if a non-checkable group supersedes a checkable one).
 pub fn extract_health_check_specs(
     raw_groups: &[raw::RawProxyGroup],
 ) -> Vec<meow_common::HealthCheckSpec> {
     const DEFAULT_URL: &str = meow_common::DEFAULT_HEALTH_CHECK_URL;
     const DEFAULT_INTERVAL_SECS: u64 = 300;
-    // First pass: resolve duplicate names against every declaration
-    // (last declaration wins on the name regardless of type).
     let mut last: Vec<&raw::RawProxyGroup> = Vec::new();
     for g in raw_groups {
         match last.iter_mut().find(|prev| prev.name == g.name) {
@@ -10913,10 +8277,7 @@ pub fn extract_health_check_specs(
             )
         })
         .filter_map(|g| {
-            // Upstream `HealthCheck.auto()` is `interval != 0`: an explicit
-            // `interval: 0` DISABLES periodic checks (manual/on-demand
-            // probes still work). Emitting no spec here also makes
-            // reconcile remove a previously-running task.
+            // `interval: 0` disables periodic checks (and makes reconcile remove any running task).
             let interval_secs = match g.interval {
                 Some(0) => return None,
                 Some(i) => i,
@@ -10927,12 +8288,7 @@ pub fn extract_health_check_specs(
                 url: g.url.as_deref().unwrap_or(DEFAULT_URL).to_string(),
                 chain_url: g.chain_url.clone(),
                 interval_secs,
-                // Upstream defaults `lazy: true`
-                // (`GroupCommonOption{Lazy: true}`, parser.go) — groups
-                // probe only after first use.  We default `false`: eager
-                // probing matches this port's historical behaviour and
-                // flipping it silently would change idle traffic for
-                // every existing config (Class B, ADR-0002; #555).
+                // Deliberate divergence from mihomo (`lazy: true`): default `false` for eager probing.
                 lazy: g.lazy.unwrap_or(false),
             })
         })

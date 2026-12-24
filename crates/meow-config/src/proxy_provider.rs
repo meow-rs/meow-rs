@@ -15,45 +15,26 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
-/// First retry delay for a provider whose background fetch failed (proxy-
-/// and rule-providers share the policy).
 #[cfg(not(test))]
 pub(crate) const BACKGROUND_RETRY_MIN: Duration = Duration::from_secs(5);
 #[cfg(test)]
 pub(crate) const BACKGROUND_RETRY_MIN: Duration = Duration::from_millis(20);
-/// Backoff ceiling for those retries — a provider with nothing loaded keeps
-/// retrying at this pace until a fetch lands.
 #[cfg(not(test))]
 pub(crate) const BACKGROUND_RETRY_MAX: Duration = Duration::from_secs(300);
 #[cfg(test)]
 pub(crate) const BACKGROUND_RETRY_MAX: Duration = Duration::from_millis(80);
-/// Failed revalidations of a cache-loaded provider before the background
-/// task leaves it to the `interval` loop. Spans the first ~75 s at the
-/// production backoff — long enough to outlast a mobile VPN that has no
-/// network until its tunnel is up.
+/// Caps cache revalidation retries (~75 s in prod to outlast VPN startup) before falling back to interval.
 pub(crate) const MAX_REVALIDATION_ATTEMPTS: u32 = 5;
-/// Appended to an HTTP provider's cache path to name the file that keeps
-/// the plan usage its server reported (see
-/// [`ProxyProvider::subscription_userinfo`]).
 const USERINFO_SUFFIX: &str = ".subscription-userinfo";
 
 pub struct HealthCheckConfig {
-    /// mihomo `healthCheckSchema.URL`, stored trimmed (upstream
-    /// `strings.TrimSpace`s it in `execute()`/`registerHealthCheckTask`)
-    /// — empty means "no probe URL configured": upstream zeroes the
-    /// interval (`NewHealthCheck`), so no periodic sweep runs and both
-    /// the scheduled loop and the manual healthcheck endpoint skip
-    /// probing.
+    /// Trimmed; empty disables periodic and manual probing.
     pub url: String,
-    /// mihomo `healthCheckSchema.Enable` — gates only the periodic
-    /// sweep; the block still feeds the manual healthcheck endpoint and
-    /// the `testUrl`/`expectedStatus` API echo when false (upstream
-    /// builds `HealthCheck` unconditionally).
+    /// Gates only periodic probing; manual healthcheck and API echo ignore this.
     pub enable: bool,
     pub interval: u64,
     pub timeout: u64,
     pub expected_status: String,
-    /// Skip periodic ticks without real group traffic in the last interval.
     pub lazy: bool,
 }
 
@@ -68,120 +49,50 @@ pub struct ProxyProvider {
     exclude_type: Vec<String>,
     pub health_check: Option<HealthCheckConfig>,
     updated_at: AtomicU,
-    /// Flattened custom request headers (name-sorted; one entry per value,
-    /// so multi-value headers repeat the name — RFC 9110 §5.2).
+    /// Name-sorted, repeating name per value (RFC 9110 §5.2).
     header: Vec<(String, String)>,
     ipv6: bool,
-    /// Whether `plugin:` on provider-sourced nodes may name an external
-    /// SIP003 executable. Provider content is remote-controlled; without the
-    /// opt-in such nodes are rejected before reaching `Command::new`.
+    /// Always false for remote HTTP providers so feeds cannot spawn local binaries.
     allow_external_plugin: bool,
-    /// Top-level `strict: true` (issue #533): an unparseable node in the
-    /// payload fails the parse instead of being warn-skipped — at load time
-    /// that rejects the whole config; on refresh it keeps the last-good set.
-    /// Atomic so a committed `strict`-flip (`PUT /configs`) reaches provider
-    /// objects that were reused across the rebuild.
+    /// Atomic so live reused providers observe `strict` flips across `PUT /configs`.
     strict: AtomicBool,
-    /// Normalized `global-client-fingerprint` committed for the config
-    /// generation this provider was built under (issue #974). Nodes
-    /// inherit it at parse, so a changed global must fail `matches_def`
-    /// and rebuild the provider rather than reuse stale adapters.
+    /// Baked into parsed nodes; changes force a rebuild in `matches_def`.
     global_client_fingerprint: Option<String>,
-    /// Registry every provider node's `dialer-proxy` resolves against
-    /// (issue #489). Unlike the per-build registry handed to static proxies,
-    /// this handle is republished on every routing install, so provider
-    /// nodes — which outlive individual config builds — always resolve the
-    /// *current* route map, matching mihomo's by-name-at-dial-time model.
+    /// Republished live registry so long-lived nodes resolve current routes.
     dialer_registry: ProxyRegistry,
-    /// `proxy:` — the name this provider's HTTP fetches resolve against the
-    /// same republished cell at fetch time (upstream resolves the vehicle's
-    /// proxy per request). `None` = direct (`proxy:` absent, empty, or
-    /// `DIRECT`) (issue #625).
     download_proxy: Option<smol_str::SmolStr>,
-    /// The config's live-resolver indirection `type: dns` nodes bind
-    /// (issue #974). Like `dialer_registry`, this provider outlives the
-    /// config generation that built it — the cell is republished by the
-    /// tunnel on every DNS install, so a node parsed on any later refresh
-    /// resolves the current slot rather than a captured snapshot.
+    /// Republished live DNS cell so refreshed nodes resolve the current resolver.
     dns_cell: meow_dns::DnsOutboundCell,
     direct_policy: Option<meow_common::DirectPolicyCell>,
-    /// Set when a fetch found `download_proxy` unresolvable — the startup
-    /// build loads providers *before* the first route map is published, so
-    /// the post-publish kick ([`spawn_deferred_initial_fetches`]) fetches
-    /// those still flagged (issue #625). Cleared once the name resolves
-    /// again.
+    /// Set when `download_proxy` could not resolve at startup; retried post-publish.
     deferred_initial: AtomicBool,
-    /// Set by the startup load for a provider whose remote payload has not
-    /// landed yet — it started from its on-disk cache (to be revalidated),
-    /// or its fetch failed or outlived the
-    /// [`crate::set_provider_fetch_deadline`] budget. Consumed with
-    /// `deferred_initial` by [`Self::take_deferred_initial`]. A separate
-    /// flag because `fetch_source` clears `deferred_initial` as soon as the
-    /// `proxy:` name resolves, which would race a straggling fetch.
+    /// Separate from `deferred_initial` to avoid racing `fetch_source` clearing it.
     background_pending: AtomicBool,
-    /// A remote payload has been committed (or matched the committed one)
-    /// at least once — lets a queued background attempt skip the fetch a
-    /// straggling startup fetch just completed.
+    /// Prevents a queued background attempt from duplicating a straggling startup fetch.
     fetched_remote: AtomicBool,
-    /// Signalled by [`Self::commit`] whenever the member set is replaced —
-    /// the health-check sweep sleeps on it between interval ticks so a
-    /// payload landing mid-interval is probed on arrival, the way
-    /// mihomo's `setProxies` fires `go hc.check()` on every commit.
-    /// `notify_one` leaves a stored permit when nobody is waiting, so a
-    /// commit made before the sweep's first wait still wakes it.
+    /// Wakes health-check sweep on commit (`notify_one` stores a permit before first wait).
     members_changed: tokio::sync::Notify,
-    /// The committed payload was parsed without its ECH DNS preresolve —
-    /// the config-mutation lane's check-only load must not look anything
-    /// up, so the detached post-commit fetch owes the slot one off-lane
-    /// re-parse under the full preresolve before `fetched_remote` can
-    /// settle (issue #533 review).
+    /// True when committed on-lane with deferred ECH DNS; detached fetch must re-parse once.
     ech_pending: AtomicBool,
-    /// `dialer-proxy` names declared by the currently loaded nodes —
-    /// repopulated on every [`refresh`](Self::refresh) so a config build can
-    /// warn about references the registry will never resolve.
     declared_dialers: RwLock<Vec<String>>,
-    /// Provider-level `dialer-proxy` — upstream writes it into every
-    /// node's mapping unconditionally, so it overrides node-level fields
-    /// (issue #489).
     provider_dialer: Option<String>,
-    /// `override.dialer-proxy` (mihomo `OverrideSchema`) — applied to
-    /// every node unconditionally; the strongest of the three levels
-    /// (override > provider > node) (issue #489).
+    /// Precedence: `override.dialer-proxy` > provider `dialer-proxy` > node `dialer-proxy`.
     override_dialer: Option<String>,
-    /// The rest of mihomo's `override:` block: provider-level node
-    /// defaults plus the name affixes, written into every member's mapping
-    /// after filtering and before parsing (`OverrideSchema.Apply`).
     node_override: NodeOverride,
-    /// Serializes `refresh` so `slot`, `declared_dialers`, and `derived`
-    /// can never be populated from different payload generations — the
-    /// provider-refresh API endpoint is not serialized by the config
-    /// mutation lane (issue #489 review).
+    /// Serializes refreshes so `slot`, `declared_dialers`, and `derived` stay from one generation.
     refresh_lock: tokio::sync::Mutex<()>,
-    /// Group-level filtered views of `slot` (issue #358), re-populated on
-    /// every refresh. Weak: each view is kept alive by the group built from
-    /// it, so views belonging to dropped or rebuilt groups get pruned here.
+    /// Weak filtered group views; dead views are pruned on refresh and commit.
     derived: RwLock<Vec<(GroupFilter, WeakSlot)>>,
-    /// The declaration this provider was built from (plus the effective
-    /// `ipv6` it was parsed under — not part of `def`), normalized by
-    /// [`Self::def_identity`]. Runtime rebuilds reuse a live provider only
-    /// when the candidate def matches; a changed `url`/`path`/`filter`/
-    /// `health-check`/`allow-external-plugin` must produce a fresh
-    /// provider, not silently keep fetching the old one (issue #533
-    /// review).
+    /// Normalized by `def_identity` so declaration changes force a rebuild.
     def: RawProxyProvider,
     content_hash: Mutex<Option<(u64, bool)>>,
     last_payload: Mutex<Option<String>>,
     subscription_userinfo: Mutex<Option<SubscriptionUserinfo>>,
 }
 
-/// Weak counterpart of [`ProviderSlot`].
 type WeakSlot = std::sync::Weak<RwLock<Vec<Arc<dyn Proxy>>>>;
 
-/// Compiled group-level member filter (issue #358): the `filter`,
-/// `exclude-filter`, and `exclude-type` fields declared on a proxy-group
-/// apply to the proxies that group pulls from providers (`use:` /
-/// `include-all`), mirroring mihomo. Static `proxies:` members bypass the
-/// filter, also matching upstream (compatible providers are not filtered).
+/// Group-level filter applied only to provider members (`use:` / `include-all`), never static `proxies:`.
 #[derive(Clone, Debug)]
 pub struct GroupFilter {
     filter: Option<fancy_regex::Regex>,
@@ -190,8 +101,6 @@ pub struct GroupFilter {
 }
 
 impl GroupFilter {
-    /// Compile the filter fields of a raw proxy-group. Returns `Ok(None)`
-    /// when the group declares no filtering at all.
     pub fn from_raw_group(raw: &crate::raw::RawProxyGroup) -> Result<Option<Self>, String> {
         let filter = compile_opt_regex(&raw.filter, "filter")?;
         let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
@@ -225,9 +134,6 @@ impl GroupFilter {
     }
 }
 
-/// Match an `exclude-type` token against a parsed adapter's type. Accepts
-/// both the adapter display name ("Shadowsocks") and the config-file alias
-/// ("ss") so either spelling works, case-insensitively.
 fn adapter_type_matches(token: &str, adapter_type: meow_common::AdapterType) -> bool {
     if token.eq_ignore_ascii_case(&adapter_type.to_string()) {
         return true;
@@ -236,8 +142,6 @@ fn adapter_type_matches(token: &str, adapter_type: meow_common::AdapterType) -> 
         && token.eq_ignore_ascii_case("ss")
 }
 
-/// `exclude-type` accepts a YAML list or a mihomo-style `|`-separated string
-/// ("ss|http"); flatten both into lowercase tokens.
 fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
     raw.unwrap_or(&[])
         .iter()
@@ -251,26 +155,16 @@ enum Vehicle {
     File(PathBuf),
     Http {
         url: String,
-        /// `None` = fetch to memory only (no containment root available for
-        /// an on-disk cache; issue #429).
+        /// `None` fetches to memory only when no cache containment root exists.
         cache_path: Option<PathBuf>,
     },
-    /// Operator-authored proxy list embedded directly in the config document
-    /// (`type: inline`, `payload: [...]`). Already parsed on the config parse
-    /// thread (including `<<:` merge-key expansion), so `ingest` feeds these
-    /// maps straight into node parsing without re-invoking the YAML parser.
-    /// `hash` is a deterministic same-process digest of the maps for
-    /// `content_hash` dedup.
+    /// Pre-parsed inline proxy maps; `hash` is a deterministic digest for dedup.
     Inline {
         maps: Arc<[HashMap<String, serde_json::Value>]>,
         hash: u64,
     },
 }
 
-/// Payload handed from source acquisition into [`ProxyProvider::ingest`].
-/// `File` and `Http` acquire raw text (YAML or share links) that still needs
-/// parsing; `Inline` carries the maps `parse_raw_yaml` already decoded, plus
-/// their precomputed deterministic digest.
 enum FetchedPayload {
     Text(String),
     Inline {
@@ -288,17 +182,7 @@ impl FetchedPayload {
     }
 }
 
-/// mihomo's `override:` block on a proxy-provider (`OverrideSchema`),
-/// minus `dialer-proxy` (that one feeds the dialer chain and lives in
-/// [`ProxyProvider::override_dialer`]).
-///
-/// Upstream applies it in `OverrideSchema.Apply`, which writes each field
-/// into the node's mapping unconditionally — a provider-level default that
-/// remote payloads cannot escape. The affixes are name rewrites, applied
-/// after the map fields and in the same order mihomo uses (prefix, then
-/// suffix). `proxy-name` and `override-expr` need upstream's regexp2 and
-/// expression evaluator; they warn at build instead of being silently
-/// ignored.
+/// mihomo `override:` node defaults and name affixes, excluding `dialer-proxy`.
 #[derive(Default, Debug, Clone)]
 struct NodeOverride {
     fields: Vec<(&'static str, serde_json::Value)>,
@@ -307,7 +191,6 @@ struct NodeOverride {
 }
 
 impl NodeOverride {
-    /// Fields mihomo writes, with the node-level key each one lands on.
     const BOOL_FIELDS: [(&'static str, &'static str); 4] = [
         ("tfo", "tfo"),
         ("mptcp", "mptcp"),
@@ -322,14 +205,10 @@ impl NodeOverride {
         ("ip-version", "ip-version"),
     ];
 
-    /// Parse the block. Unknown keys, and the two constructs that need
-    /// machinery meow does not carry, warn; a wrongly-typed value is a
-    /// build error (upstream's YAML unmarshal rejects it too).
     fn from_raw(provider: &str, raw: &HashMap<String, serde_json::Value>) -> Result<Self, String> {
         let mut out = Self::default();
         for (key, value) in raw {
             match key.as_str() {
-                // Handled by the caller (dialer chain).
                 "dialer-proxy" => {}
                 "additional-prefix" => {
                     out.prefix = Some(expect_string(provider, key, value)?.to_string());
@@ -386,8 +265,6 @@ impl NodeOverride {
         self.fields.is_empty() && self.prefix.is_none() && self.suffix.is_none()
     }
 
-    /// Write the defaults into `map` and rewrite its name. Returns the
-    /// effective node name.
     fn apply(&self, map: &mut HashMap<String, serde_json::Value>) -> String {
         for (key, value) in &self.fields {
             map.insert((*key).to_string(), value.clone());
@@ -439,11 +316,6 @@ impl ProxyProvider {
         )
     }
 
-    /// [`ProxyProvider::new`] under the config's top-level
-    /// `global-client-fingerprint` (issue #974): provider nodes that omit
-    /// `client-fingerprint` inherit it at parse time. `dns_cell` is the
-    /// config's live-resolver indirection `type: dns` nodes bind —
-    /// `None` leaves them unbound (SERVFAIL) for callers that have none.
     #[allow(
         clippy::too_many_arguments,
         reason = "each argument is an independent provider-build input; bundling \
@@ -459,11 +331,7 @@ impl ProxyProvider {
         global_client_fingerprint: Option<&str>,
         dns_cell: Option<meow_dns::DnsOutboundCell>,
     ) -> Result<Self, String> {
-        // Any on-disk location (read or write) must stay inside `cache_dir`
-        // (issue #429): `path:` — and the provider *name* feeding the implicit
-        // cache location — are attacker-influenced when the config document
-        // does not come from a trusted on-disk file. Without a `cache_dir`
-        // there is no containment root, so no caller-named path is honoured.
+        // All on-disk paths must remain contained inside `cache_dir`.
         let (vehicle, vehicle_type) = match raw.provider_type.as_str() {
             "file" => {
                 let path_str = raw
@@ -486,10 +354,7 @@ impl ProxyProvider {
                     .as_deref()
                     .ok_or("http proxy-provider requires 'url'")?
                     .to_string();
-                // An unparseable `url:` is a permanent defect, not a
-                // transient fetch failure — under strict surface it at
-                // load instead of registering an empty provider that
-                // retries forever (issue #533 review).
+                // Reject unparseable URLs upfront under strict mode instead of registering an empty provider.
                 if strict && url::Url::parse(&url).is_err() {
                     return Err(format!(
                         "proxy-provider '{name}': invalid url '{url}' (strict mode)"
@@ -561,7 +426,6 @@ impl ProxyProvider {
         let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
 
-        // Probed every `interval` by `ProxyProviderRefreshSupervisor`.
         let health_check = build_health_check_config(name, raw.health_check.as_ref())
             .map_err(|e| format!("proxy-provider '{name}': health-check {e}"))?;
         let header = raw
@@ -570,13 +434,7 @@ impl ProxyProvider {
             .map(crate::raw::flatten_header_map)
             .unwrap_or_default();
 
-        // `proxy:` routes this provider's fetches through a named proxy or
-        // group, resolved against `dialer_registry` at fetch time so the
-        // binding follows every republished route map (issue #625). Absent,
-        // empty, or `DIRECT` fetches direct; whitespace-only is not a usable
-        // name — reject rather than silently fetch direct (same posture as
-        // `dialer-proxy` below). On a `file` provider there is no fetch to
-        // chain — the field is a mistaken expectation there.
+        // Reject whitespace-only `proxy:` rather than silently fetching direct.
         let download_proxy = match raw.proxy.as_deref() {
             Some(s) if !s.trim().is_empty() => {
                 let name = s.trim();
@@ -586,7 +444,6 @@ impl ProxyProvider {
                     Some(smol_str::SmolStr::from(name))
                 }
             }
-            // `""` = unset (upstream's `len > 0` check); `None` = absent.
             Some("") | None => None,
             Some(_) => {
                 return Err(format!(
@@ -605,13 +462,9 @@ impl ProxyProvider {
             );
         }
 
-        // mihomo `dialer-proxy:` — chain every node through the named front
-        // hop. Upstream applies it unconditionally (overriding node-level
-        // fields). `""` = unset (upstream's `len > 0` check); whitespace-only
-        // is not a usable name — reject rather than silently dial direct.
+        // Reject whitespace-only `dialer-proxy:` rather than silently dialing direct.
         let provider_dialer = match raw.dialer_proxy.as_deref() {
             Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            // `""` = unset (upstream's `len > 0` check); `None` = absent.
             Some("") | None => None,
             Some(_) => {
                 return Err(format!(
@@ -621,34 +474,20 @@ impl ProxyProvider {
             }
         };
 
-        // mihomo `override:` — provider-level node defaults. `dialer-proxy`
-        // feeds the dialer chain below; the scalar fields and the name
-        // affixes are collected into `node_override` and written into each
-        // node's mapping at parse time (`OverrideSchema.Apply`).
-        // `override.Apply` writes unconditionally — it outranks both the
-        // provider-level field and node-level `dialer-proxy`.
         let mut override_dialer = None;
         let mut node_override = NodeOverride::default();
         if let Some(over) = raw.override_.as_ref() {
             node_override = NodeOverride::from_raw(name, over)?;
             match over.get("dialer-proxy") {
-                // `""` is the upstream "clear the chain" knob:
-                // `OverrideSchema.Apply` writes the string unconditionally,
-                // so an empty override strips node- and provider-level
-                // `dialer-proxy` and the node dials direct.
+                // Empty string explicitly clears node- and provider-level `dialer-proxy`.
                 Some(serde_json::Value::String(s)) if s.is_empty() => {
                     override_dialer = Some(String::new());
                 }
                 Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                     override_dialer = Some(s.trim().to_string());
                 }
-                // `null` unmarshals to a nil `*string` upstream — no write
-                // happens, so the provider/node levels still apply.
+                // `null` leaves provider/node levels intact; non-string or whitespace fails the build.
                 Some(serde_json::Value::Null) | None => {}
-                // A malformed override must not silently drop the operator's
-                // enforced chain — fail the provider build. Whitespace-only
-                // lands here too: almost surely a typo rather than a
-                // deliberate clear, same treatment as the other two levels.
                 Some(_) => {
                     return Err(format!(
                         "proxy-provider '{name}': malformed override.dialer-proxy — \
@@ -707,24 +546,14 @@ impl ProxyProvider {
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
-            content_hash: Mutex::new(None), // see field docs
-            last_payload: Mutex::new(None), // see field docs
+            content_hash: Mutex::new(None),
+            last_payload: Mutex::new(None),
             subscription_userinfo: Mutex::new(None),
         })
     }
 
-    /// The fields of a declaration that determine provider identity.
-    /// `interval` is excluded: it configures the refresh *schedule*, not
-    /// the payload source — the supervisor consumes the committed
-    /// declarations directly
-    /// ([`crate::proxy_provider_refresh::ProxyProviderRefreshSupervisor`]),
-    /// so an interval-only change respawns the task without rebuilding the
-    /// provider or refetching its payload (issue #625).
+    /// Excludes `interval` (except non-zero on `inline`) so interval-only changes avoid rebuilding.
     fn def_identity(raw: &RawProxyProvider) -> RawProxyProvider {
-        // Inline providers reject `interval > 0`, so preserve any non-zero
-        // interval on inline declarations so a `PUT /configs` that adds
-        // `interval > 0` to a live inline provider fails `matches_def` and
-        // is rejected instead of silently reusing the old instance.
         let interval = if raw.provider_type == "inline" {
             raw.interval.filter(|&i| i > 0)
         } else {
@@ -741,20 +570,10 @@ impl ProxyProvider {
         self
     }
 
-    /// Update the strict flag after a committed config rebuild — providers
-    /// reused across a `PUT /configs` must follow the new generation's
-    /// strictness (issue #533 review).
     pub fn set_strict(&self, strict: bool) {
         self.strict.store(strict, Ordering::Relaxed);
     }
 
-    /// `true` when this provider was built from `def` under the same
-    /// effective `ipv6` and `global-client-fingerprint` — the identity
-    /// check `use:`/`include-all` rebuilds apply before deciding to reuse
-    /// the live object. A changed declaration rebuilds the provider
-    /// instead of silently fetching the old source forever (issue #533
-    /// review); a changed global fingerprint rebuilds it because the
-    /// adapters it parses bake that profile in (issue #974).
     pub fn matches_def(
         &self,
         def: &RawProxyProvider,
@@ -768,27 +587,15 @@ impl ProxyProvider {
             && self.def == Self::def_identity(def)
     }
 
-    /// [`matches_def`](Self::matches_def) minus the
-    /// `global-client-fingerprint` leg — `true` on a candidate whose
-    /// `matches_def` differs *only* in the fingerprint the adapters were
-    /// parsed under. That rebuild inherits the predecessor's last
-    /// committed payload (`retained_payload`) instead of serving
-    /// an empty slot until the post-commit fetch lands (issue #974
-    /// review).
+    /// Like `matches_def` ignoring fingerprint so fingerprint-only rebuilds can inherit `retained_payload`.
     pub fn matches_def_modulo_fingerprint(&self, def: &RawProxyProvider, ipv6: bool) -> bool {
         self.ipv6 == ipv6 && self.def == Self::def_identity(def)
     }
 
-    /// Bytes of the last committed payload — `None` until one parses
-    /// ([`Self::last_payload`]). A fingerprint-only rebuild hands them to
-    /// [`ProxyProvider::adopt_transferred_payload`] on the fresh provider.
     pub(crate) fn retained_payload(&self) -> Option<String> {
         self.last_payload.lock().clone()
     }
 
-    /// Create a live filtered view of this provider's proxies for one group
-    /// (issue #358). The view is seeded from the current slot contents and
-    /// re-populated on every [`refresh`](Self::refresh).
     pub fn derived_slot(&self, filter: &GroupFilter) -> ProviderSlot {
         let seeded: Vec<Arc<dyn Proxy>> = self
             .slot
@@ -819,25 +626,14 @@ impl ProxyProvider {
         });
     }
 
-    /// Drop derived slots whose owning group is gone. Candidate builds
-    /// register views on *live* reused providers before validation finishes,
-    /// so a failed build leaves dead `Weak`s behind — pruning at commit
-    /// keeps that bounded instead of waiting for the next refresh
-    /// (issue #533 review).
+    /// Prunes dead weak views left by rejected candidate builds.
     pub fn prune_dead_derived(&self) {
         self.derived
             .write()
             .retain(|(_, weak)| weak.upgrade().is_some());
     }
 
-    /// Fetch the payload from its source — file read or HTTP GET. No
-    /// on-disk cache write and no fallback: the cache is persisted only
-    /// for content that *parses* ([`Self::ingest`]), matching upstream's
-    /// `loadBuf` order (`vehicle.Write` runs after `parser` succeeds), so
-    /// a 200-OK garbage body can't durably poison the fallback cache.
-    ///
-    /// An HTTP fetch also returns the plan usage the response reported in
-    /// its `subscription-userinfo` header.
+    /// Fetches raw payload without writing cache; cache is persisted only after parse in `ingest`.
     async fn fetch_source(&self) -> Result<(FetchedPayload, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
@@ -860,12 +656,7 @@ impl ProxyProvider {
                         p
                     }
                     Err(e) => {
-                        // The startup load fetches before the first route
-                        // map is published — flag the deferred post-publish
-                        // retry (issue #625). Afterwards an unresolvable
-                        // name means a rebuild removed the proxy: fail the
-                        // fetch rather than leak a direct request past a
-                        // chain the config declared.
+                        // Flag deferred retry (for pre-publish startup) and fail rather than leaking direct.
                         self.deferred_initial.store(true, Ordering::Relaxed);
                         return Err(format!("proxy-provider '{}': {e:#}", self.name));
                     }
@@ -894,18 +685,7 @@ impl ProxyProvider {
         }
     }
 
-    /// Initial-load acquisition: [`Self::fetch_source`] with an on-disk
-    /// cache fallback for HTTP providers — the offline bootstrap path.
-    /// The returned [`Source`] says whether the payload came from the cache
-    /// (no point rewriting it). Deliberately NOT used by refresh ticks:
-    /// a failed refresh keeps the in-memory last-good set (upstream
-    /// `Update` semantics) instead of rewinding the slot to whatever
-    /// generation the disk happens to hold.
-    ///
-    /// `record_failure` suppresses the logbook write for a candidate that
-    /// may still be rejected (see [`Self::initial_load_blocking`]) — the
-    /// rejection itself is already reported, and the provider might never
-    /// be committed under this name.
+    /// Startup acquisition with HTTP cache fallback (unlike `refresh`, which keeps in-memory state on error).
     async fn fetch_content(
         &self,
         record_failure: bool,
@@ -914,8 +694,7 @@ impl ProxyProvider {
             Ok((payload, userinfo)) => return Ok((payload, Source::Fetched(userinfo))),
             Err(e) => e,
         };
-        // Before the first route map is published a `proxy:` name cannot
-        // resolve yet; that fetch is retried, not failed.
+        // Skip logbook failure while `deferred_initial` awaits route publish.
         if record_failure && !self.deferred_initial.load(Ordering::Relaxed) {
             self.logbook_failed(&e);
         }
@@ -1071,10 +850,6 @@ impl ProxyProvider {
         Ok(true)
     }
 
-    /// Logbook: a fetch from the source parsed. Recorded when it replaced a
-    /// payload or ends a failure the logbook shows: a first load belongs to
-    /// the start or config change that declared the provider, and an
-    /// unchanged refetch is routine.
     fn logbook_updated(&self, payload: Payload) {
         let name = &self.name;
         let recovered = || logbook::failing(logbook::kind::PROXY_PROVIDER_UPDATE, name);
@@ -1097,27 +872,15 @@ impl ProxyProvider {
             .record();
     }
 
-    /// Logbook: fetching or parsing the payload failed. Repeats fold while
-    /// the provider keeps failing.
     fn logbook_failed(&self, error: &str) {
         record_failure(&self.name, error);
     }
 
-    /// Whether any payload generation has been committed — from the remote
-    /// or from the on-disk cache.
     fn has_content(&self) -> bool {
         self.content_hash.lock().is_some()
     }
 
-    /// Cache-first load into an empty provider: commit the on-disk copy of
-    /// an HTTP payload without touching the network, the way mihomo's
-    /// fetcher reads its local file before anything else. `false` when there
-    /// is no cache, it cannot be read, it no longer parses, or the provider
-    /// already holds a payload — the caller then fetches.
-    ///
-    /// The cached set is served at once and revalidated in the background
-    /// ([`Self::spawn_initial_fetch`]), so a restart neither waits on the
-    /// feed nor keeps a stale generation past that first refetch.
+    /// Serves HTTP on-disk cache immediately without network; revalidated asynchronously later.
     async fn load_from_cache(&self) -> bool {
         let Vehicle::Http {
             cache_path: Some(path),
@@ -1157,65 +920,26 @@ impl ProxyProvider {
         true
     }
 
-    /// `true` when this provider's payload is operator-authored local content
-    /// (`file:` or `inline:`) — the vehicles whose payloads are validated
-    /// synchronously during materialize and stay fail-closed under `strict`.
     pub(crate) fn is_local_vehicle(&self) -> bool {
         matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline { .. })
     }
 
-    /// `true` when this provider embeds its proxy list inline in the config
-    /// document (`type: inline`).
     pub(crate) fn is_inline_vehicle(&self) -> bool {
         matches!(self.vehicle, Vehicle::Inline { .. })
     }
 
-    /// `true` when the live payload was ingested under `strict: true`.
-    ///
-    /// Used during `PUT /configs` reload reuse: escalating top-level
-    /// `strict: false` -> `strict: true` must not reuse a local (`inline` /
-    /// `file`) provider that previously warn-skipped malformed nodes in
-    /// lenient mode.
+    /// False if a local provider previously warn-skipped nodes in lenient mode; prevents unsafe reuse on `strict: true` reload.
     pub(crate) fn is_strictly_validated(&self) -> bool {
         matches!(*self.content_hash.lock(), Some((_, true)))
     }
 
-    /// The startup fetch for a provider without a usable cache. `Err` only
-    /// for a strict-mode rejection of a *local* (`file:`) payload, which
-    /// fails the config load; `Ok(false)` when nothing could be acquired
-    /// (already logged).
-    ///
-    /// Strict gates the *parse*, and its consequence is gated by the
-    /// payload's origin: a `file:` payload is operator-authored local
-    /// content, so a strict parse defect stays fail-closed. Remote bytes —
-    /// an HTTP response or the on-disk cache it left behind — are a
-    /// third-party feed the operator cannot fix by editing the config, so
-    /// a strict parse defect there degrades to the acquisition shape
-    /// (`Ok(false)`: registered empty, retried in the background) instead
-    /// of handing the feed's operator a daemon-wide kill switch. The
-    /// verdict therefore no longer depends on whether the fetch landed
-    /// before or after the provider deadline.
-    ///
-    /// A transient download/read failure is likewise not a payload defect:
-    /// the provider starts empty until a background retry, a scheduled
-    /// tick or a manual refresh succeeds. Lenient keeps the payload's
-    /// usable nodes and binds the rest to unavailable placeholders, so
-    /// only a defect that stops the *whole* payload from parsing fails it.
+    /// Startup load without cache: `Err` only for strict defects on local payloads; remote defects degrade to empty + retry.
     async fn initial_load(&self, strict: bool) -> anyhow::Result<bool> {
         self.initial_load_impl(strict, true, EchResolution::Resolve)
             .await
     }
 
-    /// [`initial_load`] minus the logbook record — for a candidate that
-    /// may still be rejected (`PUT /configs`'s 400 already lands in
-    /// `CONFIG_RELOAD` via `reload_rejected`), where the verdict must be
-    /// carried by the return value alone: no failure entry, and no
-    /// "Updated" success entry for a provider that was never committed.
-    /// Minus the ECH DNS preresolve too: the caller holds the
-    /// config-mutation lane, so the parse runs [`EchResolution::Defer`] —
-    /// the same strict verdict, no network I/O — and a committed
-    /// provider's detached first fetch owes the deferred pass (see
-    /// [`ProxyProvider::ech_pending`]).
+    /// Candidate load without logbook entries or ECH DNS I/O (`EchResolution::Defer`) to keep the mutation lane non-blocking.
     async fn initial_load_unrecorded(&self, strict: bool) -> anyhow::Result<bool> {
         self.initial_load_impl(strict, false, EchResolution::Defer)
             .await
@@ -1241,10 +965,6 @@ impl ProxyProvider {
                 if record {
                     self.logbook_failed(&e.to_string());
                 }
-                // `file:` and `inline:` payloads are operator-authored: strict
-                // stays fail-closed on them. Remote bytes degrade to the
-                // acquisition shape — the feed's owner cannot veto this
-                // daemon's config by serving malformed content.
                 if strict && self.is_local_vehicle() {
                     return Err(anyhow::anyhow!("proxy-provider '{}': {e}", self.name));
                 }
@@ -1254,32 +974,7 @@ impl ProxyProvider {
         }
     }
 
-    /// [`initial_load`] for a synchronous caller — the
-    /// candidate-materialize path, which runs inside
-    /// `rebuild_from_raw_impl` on a `spawn_blocking` worker (and on plain
-    /// threads in tests). Runs the load on a short-lived thread with a
-    /// `current_thread` runtime — the same shape as
-    /// [`crate::rule_provider::fetch_http_blocking`] — so it works whether
-    /// or not the caller already sits inside a Tokio runtime.
-    ///
-    /// Only ever called on [`Vehicle::File`] providers: remote payloads
-    /// keep their detached-fetch contract and never block the caller —
-    /// asserted below so a future caller on an `http:` vehicle cannot
-    /// reintroduce a lane-blocking `fetch_response` by mistake. The
-    /// load stays network-free — `fetch_source` reads only the file and
-    /// the parse runs [`EchResolution::Defer`], so no ECH DNS lookup can
-    /// serialize the mutation lane; a committed provider's detached
-    /// `spawn_initial_fetch` re-parses under the full preresolve, leaving
-    /// the nodes it serves identical to a boot load.
-    ///
-    /// Two failure-shape notes: the file read is deliberately unbounded —
-    /// boot reads the same path inline, so a size cap here would only
-    /// fork the verdicts (operator-controlled local content, same
-    /// exposure class as the config file itself). And a panic inside the
-    /// load surfaces as `Err` via the join below, rejecting the candidate
-    /// — where the same panic in a detached fetch task used to end only
-    /// that task, here it fails the PUT loudly, which is the safer
-    /// direction for a parse bug.
+    /// Runs `initial_load_unrecorded` on a scoped thread; restricted to local vehicles so the mutation lane never blocks on network.
     pub(crate) fn initial_load_blocking(&self, strict: bool) -> anyhow::Result<bool> {
         debug_assert!(
             self.is_local_vehicle(),
@@ -1287,10 +982,7 @@ impl ProxyProvider {
              would run a real network fetch on the caller's lane"
         );
         let name = self.name.clone();
-        // The scoped thread sees no caller context — carry the scoped
-        // dispatcher so warns inside the load reach the subscriber in
-        // effect here (same propagation
-        // `spawn_blocking_with_current_dispatcher` applies).
+        // Propagate caller tracing dispatcher to the scoped thread.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -1313,26 +1005,7 @@ impl ProxyProvider {
         })
     }
 
-    /// [`initial_load_unrecorded`](Self::initial_load_unrecorded) minus the
-    /// acquisition: re-parse `content` — the payload a
-    /// fingerprint-only-rebuild predecessor last committed
-    /// (`retained_payload`) — into this fresh provider under its
-    /// own `global-client-fingerprint`, so a `--config-string`/no-cache
-    /// rebuild serves the inherited nodes until the detached post-commit
-    /// fetch lands instead of an empty slot (issue #974 review).
-    ///
-    /// `Source::Cache` keeps `ingest` honest about the bytes' origin:
-    /// they were inherited, not fetched — nothing is written back, the
-    /// persisted plan usage stays whatever the predecessor committed, and
-    /// `fetched_remote` stays clear so the commit's `spawn_initial_fetch`
-    /// still revalidates against the live source (finishing the ECH
-    /// preresolve [`EchResolution::Defer`] owes, like the `file:` load).
-    ///
-    /// Returns `Err` on a parse defect — remote bytes degrade rather than
-    /// reject (the `initial_load` origin split), so the caller warns and
-    /// leaves the provider to the commit's detached fetch. Runs on a
-    /// scoped thread + `current_thread` runtime for the same reason
-    /// [`Self::initial_load_blocking`] does.
+    /// Re-parses `retained_payload` as `Source::Cache` + `EchResolution::Defer` for fingerprint-only rebuilds.
     pub(crate) fn adopt_transferred_payload(&self, content: String) -> anyhow::Result<()> {
         let name = self.name.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -1367,11 +1040,7 @@ impl ProxyProvider {
         })
     }
 
-    /// One attempt of the background fetch — `refresh` semantics: no cache
-    /// fallback (the task already served the cache), and a failure keeps
-    /// whatever the provider holds. Holds `refresh_lock`, so it queues
-    /// behind a straggling startup fetch and sees its outcome rather than
-    /// duplicating it.
+    /// Single retry without cache fallback; serialized behind `refresh_lock` to avoid duplicating a straggling startup fetch.
     async fn background_attempt(&self) -> Result<(), String> {
         let _generation = self.refresh_lock.lock().await;
         if self.fetched_remote.load(Ordering::Relaxed) {
@@ -1396,57 +1065,17 @@ impl ProxyProvider {
         result
     }
 
-    /// Acquire this provider's remote payload on a detached task: an empty
-    /// provider first serves its on-disk cache, then the remote fetch
-    /// retries with backoff while it fails — indefinitely (capped at
-    /// `BACKGROUND_RETRY_MAX` between attempts) while the provider has
-    /// nothing loaded, and up to `MAX_REVALIDATION_ATTEMPTS` times while it
-    /// serves a cached set, after which the `interval` loop takes over. Ends
-    /// early once any fetch — a tick or a manual refresh included — commits
-    /// a remote payload.
-    ///
-    /// The task holds only a `Weak` between attempts, so a provider dropped
-    /// by a config commit — or an embedder shutting down — ends it.
+    /// Spawns detached cache-first load + backoff retry; holds `Weak` so dropped providers stop retrying.
     pub fn spawn_initial_fetch(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(background_fetch_loop(Arc::downgrade(self)))
     }
 
-    /// Parse a fetched provider payload into proxies.
-    ///
-    /// Document-level defects (malformed YAML, depth limit, merge-key
-    /// failure, non-list document) are `Err` in BOTH modes — upstream
-    /// `loadBuf` treats a parser failure as a failed update, so the caller
-    /// keeps the last-good slot instead of committing an empty one. This
-    /// matters now that refreshes are timer-driven: a 200-OK captive-portal
-    /// page must not wipe the provider every tick. `strict` still gates
-    /// ordinary *per-node* failures. TT transport/policy errors always
-    /// reject the payload so a removed TT node cannot select a fallback.
-    ///
-    /// `declared_dialers` is rewritten only on the success path that will
-    /// be committed: an `Err` keeps the last-good slot running, so it must
-    /// keep that generation's declarations too (issue #489 review).
-    ///
-    /// Returns the parsed nodes plus `true` when their ECH configs are
-    /// fully resolved — `false` under [`EchResolution::Defer`] when the
-    /// payload still owes the DNS lookup the caller may not run.
+    /// Document-level defects fail in both modes so bad responses never wipe the last-good slot; `declared_dialers` updates only on commit.
     async fn parse_proxies(
         &self,
         content: &str,
         ech: EchResolution,
     ) -> Result<(Vec<Arc<dyn Proxy>>, bool), anyhow::Error> {
-        // `<<:` merge keys expand under `MergeKeyPolicy::Merge` (the
-        // shared ingest-options default) — remote payloads legitimately
-        // carry anchors, and an unexpanded merge would silently drop the
-        // merged `dialer-proxy` into a literal `<<` key (the one field
-        // whose loss converts to a silent direct dial). Same treatment as
-        // the main config and subscription parsers: a failed merge is a
-        // parse failure, so the whole payload is dropped rather than
-        // risking nodes losing their chained front hop.
-        //
-        // A body that is not a proxy list is retried as a share-link list:
-        // airports answer a `mihomo` User-Agent with base64-encoded
-        // `ss://`/`vmess://`/... links instead of YAML, and mihomo's
-        // provider parser has the same fallback (`convert.ConvertsV2Ray`).
         let proxy_maps = parse_payload_maps(content)?;
         self.parse_proxy_maps(proxy_maps, ech).await
     }
@@ -1458,23 +1087,13 @@ impl ProxyProvider {
     ) -> Result<(Vec<Arc<dyn Proxy>>, bool), anyhow::Error> {
         let strict = self.strict.load(Ordering::Relaxed);
 
-        // Pre-resolve any DNS-sourced ECH configs into inline base64 — keeps
-        // `parse_proxy` itself sync. An `ech-opts.enable: true` node with no
-        // query source at all is a defect — strict turns it into an error.
-        // `Defer` runs the same defect gate but no lookup: the caller holds
-        // the config-mutation lane, where a DNS answer can only serialize
-        // other commits (issue #533 review). `ech_pending` then owes the
-        // deferred pass to the detached post-commit fetch.
+        // `Defer` checks ECH defects without DNS I/O to avoid blocking the mutation lane.
         let ech_resolved = match ech {
             EchResolution::Resolve => {
                 crate::ech_dns::preresolve_ech(&mut proxy_maps, strict)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e} (strict mode)"))?;
-                // `-t` skips the lookups entirely (`preresolve_ech`
-                // short-circuits under `is_offline_validate`): report the
-                // resolve as still owed rather than claiming one that
-                // never ran — harmless under `-t` itself, which exits, and
-                // truthful for any provider kept past validation.
+                // `-t` skips lookups; report unresolved if ECH DNS is still needed.
                 !crate::is_offline_validate() || !crate::ech_dns::needs_ech_dns(&proxy_maps)
             }
             EchResolution::Defer => {
@@ -1488,7 +1107,6 @@ impl ProxyProvider {
         let mut declared = Vec::new();
         let mut result = Vec::new();
         for (idx, raw_map) in proxy_maps.iter().enumerate() {
-            // Get raw name/type before parsing so we can filter cheaply.
             let raw_name = raw_map.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let raw_type = raw_map
                 .get("type")
@@ -1523,11 +1141,12 @@ impl ProxyProvider {
                 );
                 continue;
             }
+            if is_remote_http && proxy_parser::node_has_plugin_cert_path(raw_map) {
+                warn_dropped_plugin_cert_path(&self.name, idx, raw_name);
+                continue;
+            }
 
-            // mihomo applies `override:` after the name filters and before
-            // parsing (`provider.go`: filter, then `OverrideSchema.Apply`,
-            // then `ParseProxy`), so a provider that prefixes names is still
-            // filtered on the names its feed published.
+            // Apply `override:` after name filters so feeds are filtered on published names.
             let overridden = if self.node_override.is_empty() {
                 None
             } else {
@@ -1560,6 +1179,13 @@ impl ProxyProvider {
                 );
                 continue;
             }
+            if is_remote_http
+                && overridden.is_some()
+                && proxy_parser::node_has_plugin_cert_path(node_map)
+            {
+                warn_dropped_plugin_cert_path(&self.name, idx, node_name);
+                continue;
+            }
 
             match self.parse_node(node_map, node_name, &mut declared) {
                 Ok(proxy) => result.push(proxy),
@@ -1568,17 +1194,7 @@ impl ProxyProvider {
                         "node '{node_name}' failed to parse (strict mode): {e}"
                     ));
                 }
-                // Keep the slot entry as a dead placeholder instead of
-                // dropping it: a `select` group, an explicit `MATCH` target
-                // or a `dialer-proxy` chain that names this node fails the
-                // dial rather than shifting the traffic to a sibling member
-                // or DIRECT (liveness-checked groups skip it like any
-                // unavailable member). Scoped to the node on purpose: this
-                // payload is third-party and refetched on a timer, so
-                // rejecting the whole feed would let its operator empty the
-                // registry on every refresh — and, for a protocol or
-                // built-in plugin transport missing from this build, stop
-                // the daemon from starting at all.
+                // Keep failed remote nodes as dead placeholders so select/MATCH/dialer-proxy fail closed.
                 Err(e) => {
                     if let Some(declared) = proxy_parser::placeholder_adapter_type(node_map) {
                         let label = if node_name.is_empty() {
@@ -1612,60 +1228,22 @@ impl ProxyProvider {
         self.members_changed.notify_one();
     }
 
-    /// Waitable signalled on every [`commit`](Self::commit) — the
-    /// health-check sweep uses it to probe a landed payload without
-    /// waiting out the rest of the current interval.
     pub(crate) fn members_changed(&self) -> &tokio::sync::Notify {
         &self.members_changed
     }
 
-    /// Parse one provider node, honouring a declared `dialer-proxy` chain
-    /// (issue #489).
-    ///
-    /// The chain binds *late* — a [`meow_proxy::dialer::NamedProxyDialer`]
-    /// holds only the name plus this provider's registry handle and resolves
-    /// on every dial, so refresh ordering and forward references to groups
-    /// need no special handling here. Targets are top-level `proxies:` /
-    /// `proxy-groups:` entries only — provider-sourced node names are not
-    /// registry entries (mihomo resolves the same restricted namespace).
-    ///
-    /// Upstream precedence (`provider.go` then `OverrideSchema.Apply`):
-    /// `override.dialer-proxy` > provider-level `dialer-proxy` > node-level —
-    /// the stronger levels overwrite unconditionally, so `override` is an
-    /// enforcement knob remote nodes cannot escape.
-    ///
-    /// A node whose adapter type cannot carry an injected dialer
-    /// (`direct`, an `ss` node with an external SIP003 plugin) falls back to
-    /// the relay-based [`meow_proxy::DialerProxyAdapter`] — the same
-    /// treatment the static `proxies:` builder gives its entries,
-    /// except that provider payloads keep the fallback under `strict` too:
-    /// the remote-declared chain still holds, where erroring would drop
-    /// every sibling node with it.
-    /// A malformed `dialer-proxy` value or a self-reference rejects the node
-    /// outright: warn-skipping just the edge would leave the node dialling
-    /// direct, a silent misroute on remote-controlled content (ADR-0002
-    /// Class A).
+    /// Precedence: `override.dialer-proxy` > provider `dialer-proxy` > node `dialer-proxy`; invalid or self-referential values reject the node.
     fn parse_node(
         &self,
         raw_map: &HashMap<String, serde_json::Value>,
         raw_name: &str,
         declared: &mut Vec<String>,
     ) -> Result<Arc<dyn Proxy>, proxy_parser::StaticProxyError> {
-        // Unknown-node-key warn (issue #974) — once per node load, before
-        // any early return, with the provider named for context.
         crate::validation::warn_unknown_node_keys(raw_map, Some(&self.name));
         let direct: Arc<dyn meow_proxy::dialer::TcpDialer> =
             Arc::new(meow_proxy::dialer::DirectDialer);
-        // A `type: dns` node reads no transport fields at all — including
-        // `dialer-proxy` in any shape, even malformed. Parse the leaf bare;
-        // `parse_dns_node` emits the ignored-key warnings (issue #974).
         if raw_map.get("type").and_then(|v| v.as_str()) == Some("dns") {
-            // The node-level key's warning comes from `parse_dns_node`,
-            // but the two stronger dialer sources — provider-level
-            // `dialer-proxy:` and `override.dialer-proxy:` — are not node
-            // keys and would apply silently without one (issue #974
-            // review). `override.dialer-proxy: ""` is the "clear the
-            // chain" knob, not a declared front — nothing to warn on.
+            // Warn on provider/override `dialer-proxy` here since `parse_dns_node` only sees node keys.
             let enforced = self
                 .override_dialer
                 .as_deref()
@@ -1692,15 +1270,7 @@ impl ProxyProvider {
         let node_dialer = match raw_map.get("dialer-proxy") {
             Some(value) => match value.as_str() {
                 Some(s) if !s.trim().is_empty() => Some(s.trim()),
-                // An explicit-but-empty or null `dialer-proxy:` counts as
-                // unset — the provider-level `override` still applies
-                // (mihomo's `len > 0` check treats `""` as unset). A
-                // whitespace-only value is remote-controlled garbage, not a
-                // usable name — reject the node rather than dial direct.
-                // `type: rematch`/`type: dns` are the exceptions:
-                // `check_rematch_node` treats blank-or-null as absent, and
-                // mihomo reads no `dialer-proxy` off a dns leaf — neither
-                // owns a transport to chain (issue #974).
+                // Treat `""`/`null` (and whitespace on `rematch`/`dns`) as unset; reject other whitespace to avoid silent direct dial.
                 Some("") => None,
                 None if value.is_null() => None,
                 Some(s)
@@ -1720,10 +1290,6 @@ impl ProxyProvider {
             },
             None => None,
         };
-        // Upstream precedence (provider.go / OverrideSchema.Apply):
-        // `override.dialer-proxy` > provider `dialer-proxy` > node-level —
-        // the stronger levels overwrite unconditionally, so `override` is
-        // an enforcement knob remote nodes cannot escape.
         let Some(dialer_name) = self
             .override_dialer
             .as_deref()
@@ -1740,9 +1306,6 @@ impl ProxyProvider {
                 self.direct_policy.as_ref(),
             );
         };
-        // `override.dialer-proxy: ""` is the upstream "clear the chain"
-        // knob — the override wrote over both lower levels, so the node
-        // dials direct by operator intent, not by a missing field.
         if dialer_name.is_empty() {
             return proxy_parser::parse_proxy_provider_node_with_fp_typed(
                 raw_map,
@@ -1754,12 +1317,7 @@ impl ProxyProvider {
                 self.direct_policy.as_ref(),
             );
         }
-        // A `dialer-proxy` chain is a transport knob a `type: rematch` or
-        // `type: dns` node cannot carry — parse the control/resolver leaf
-        // bare rather than wrap it in `DialerProxyAdapter`, which neither
-        // reports the rematch action nor would ever dial anyway (issue
-        // #974). A non-blank `dialer-proxy` on a rematch node itself
-        // still fails in `check_rematch_node` below.
+        // Parse `rematch`/`dns` bare rather than wrapping in `DialerProxyAdapter`, which hides rematch actions.
         let node_type = raw_map.get("type").and_then(|v| v.as_str());
         if matches!(node_type, Some("rematch") | Some("dns")) {
             warn!(
@@ -1797,13 +1355,9 @@ impl ProxyProvider {
             Some(&self.dns_cell),
             self.direct_policy.as_ref(),
         ) {
-            // `WrappedProxy::dialing_through` records `chained = true`, which
-            // pins the #969 fail-closed verdict directly on the injected leaf.
             Ok(proxy) => proxy,
             Err(e) => {
-                // The adapter type cannot carry an injected dialer — or the
-                // node is unparseable, in which case the direct re-parse
-                // surfaces the real error.
+                // Adapter doesn't support dialer injection (or failed); re-parse direct and wrap in `DialerProxyAdapter`.
                 let inner = proxy_parser::parse_proxy_provider_node_with_fp_typed(
                     raw_map,
                     self.ipv6,
@@ -1823,31 +1377,19 @@ impl ProxyProvider {
                 Arc::new(meow_proxy::DialerProxyAdapter::new(inner, target)) as Arc<dyn Proxy>
             }
         };
-        // Declare only for nodes that actually loaded, deduplicated — a
-        // name pushed for a node later dropped would warn about a reference
-        // nothing makes (issue #489 review).
+        // Record only for loaded nodes so filtered/dropped nodes don't emit false unresolved-dialer warnings.
         if !declared.iter().any(|d| d == dialer_name) {
             declared.push(dialer_name.to_string());
         }
         Ok(proxy)
     }
 
-    /// `dialer-proxy` names declared by the nodes currently loaded in this
-    /// provider — used by the config build to warn about references that
-    /// will never resolve (issue #489).
     pub fn declared_dialer_names(&self) -> Vec<String> {
         self.declared_dialers.read().clone()
     }
 
-    /// Periodic/manual refresh — upstream `Update` semantics: fetch the
-    /// source, and on ANY failure (transport or document-level parse)
-    /// return `Err` and keep the in-memory last-good set. There is no
-    /// on-disk cache fallback here — rewinding the slot to a stale cache
-    /// generation would be a silent regression (issue #625 review).
+    /// Fetches fresh payload without cache fallback; keeps last-good slot on any error.
     pub async fn refresh(&self) -> Result<(), String> {
-        // Hold the generation across fetch+parse+swap: two overlapping
-        // refreshes could otherwise interleave slot/derived/declared_dialers
-        // from different payloads.
         let _generation = self.refresh_lock.lock().await;
         if self.is_inline_vehicle()
             && self.has_content()
@@ -1868,8 +1410,6 @@ impl ProxyProvider {
                 {
                     Ok(_) => Ok(()),
                     Err(e) => {
-                        // A torn payload keeps the last-good set instead of
-                        // replacing it with nothing.
                         warn!(provider = %self.name, error = %e, "proxy-provider refresh failed");
                         self.logbook_failed(&e.to_string());
                         Err(e.to_string())
@@ -1884,11 +1424,6 @@ impl ProxyProvider {
         }
     }
 
-    /// Initial acquisition, with HTTP cache fallback.
-    ///
-    /// Holds `refresh_lock` across fetch+parse+swap: two overlapping
-    /// acquisitions could otherwise interleave `slot` / derived views /
-    /// `declared_dialers` from different payloads.
     pub async fn acquire_initial(&self) -> anyhow::Result<()> {
         let _generation = self.refresh_lock.lock().await;
         let (content, source) = self.fetch_content(true).await.map_err(anyhow::Error::msg)?;
@@ -1898,19 +1433,7 @@ impl ProxyProvider {
             .inspect_err(|e| self.logbook_failed(&e.to_string()))
     }
 
-    /// Consumes the deferred-initial-fetch flags: `true` once per provider
-    /// whose startup load still owes a remote fetch — its `proxy:` name
-    /// could not resolve before the route map was published (issue #625),
-    /// it started from its on-disk cache, its fetch failed or outlived
-    /// [`crate::set_provider_fetch_deadline`], or the payload it fetched
-    /// was rejected by the parse (a remote-payload defect degrades to the
-    /// same deferred shape in either mode). The caller fetches it now
-    /// that the route map is published; [`spawn_deferred_initial_fetches`]
-    /// does exactly that, with retries. `meow-app` runs it once after the
-    /// first `update_routing`; embedders that drive `load_config` plus a
-    /// `Tunnel` directly must do the same after their first routing
-    /// install, or such a provider stays on its cache (or empty) until an
-    /// interval or manual refresh.
+    /// Consumes both deferred-fetch flags to trigger post-publish initial fetches.
     pub fn take_deferred_initial(&self) -> bool {
         // `|`, not `||`: both flags must be consumed.
         self.deferred_initial.swap(false, Ordering::Relaxed)
@@ -1926,11 +1449,6 @@ impl ProxyProvider {
         self.derived.read().len()
     }
 
-    /// The plan usage the subscription server reported with the payload
-    /// this provider serves, from the `subscription-userinfo` response
-    /// header; persisted next to the on-disk cache, so a restart serving
-    /// the cache reports it too. `None` when the server reported none, and
-    /// always for a `file` provider.
     pub fn subscription_userinfo(&self) -> Option<SubscriptionUserinfo> {
         *self.subscription_userinfo.lock()
     }
@@ -1944,32 +1462,18 @@ impl ProxyProvider {
     }
 }
 
-/// Validate every proxy-provider's on-disk path up front, so a path escaping
-/// the provider cache directory fails the whole (re)build loudly — matching
-/// `rule_provider::validate_paths` — instead of the provider being silently
-/// warn-skipped and every group referencing it degrading (PR #444 review
-/// follow-up).
-///
-/// Scope is containment only: paths that resolve outside `cache_dir`
-/// (explicit `path:` or the implicit name-derived cache location). Other
-/// per-provider problems (missing fields, unknown type, fetch failures) keep
-/// their historical warn-and-skip semantics in [`ProxyProvider::new`] /
-/// [`load_proxy_providers`]. Must stay in sync with the path resolution in
-/// [`ProxyProvider::new`].
+/// Rejects any provider path resolving outside `cache_dir` upfront.
 pub(crate) fn validate_paths(
     raw_map: &HashMap<String, RawProxyProvider>,
     cache_dir: Option<&Path>,
 ) -> Result<(), String> {
-    // No containment root: no on-disk path is honoured at all, so there is
-    // nothing to contain (`ProxyProvider::new` errors/warns per provider).
     let Some(dir) = cache_dir else {
         return Ok(());
     };
     for (name, raw) in raw_map {
         let requested = match (raw.provider_type.as_str(), raw.path.as_deref()) {
             ("file" | "http", Some(p)) => PathBuf::from(p),
-            // The implicit http cache location is derived from the provider
-            // *name* (a YAML map key, also attacker-influenced).
+            // Implicit HTTP cache path uses the YAML map key `name`, which must also be contained.
             ("http", None) => PathBuf::from(format!("provider_{name}.yaml")),
             _ => continue,
         };
@@ -1979,22 +1483,6 @@ pub(crate) fn validate_paths(
     Ok(())
 }
 
-/// Build and load every declared proxy-provider for a startup config.
-///
-/// HTTP providers with a parseable on-disk cache start from it without
-/// touching the network and are flagged for a background refetch. The rest
-/// fetch concurrently, waited on for at most
-/// [`crate::provider_fetch_deadline`]; one that fails, or is still in
-/// flight at the deadline, starts empty (populating its groups if it lands
-/// later) and is flagged for a background retry. The caller runs
-/// [`spawn_deferred_initial_fetches`] after its first routing install to
-/// serve both flags. `file` providers load inline — they are local reads.
-///
-/// A remote payload that fails parsing degrades to the same
-/// registered-empty-and-retry shape as a fetch failure — even under
-/// `strict`, which reserves its fatal verdict for operator-authored
-/// content: the `file:` payloads, provider definitions and the config
-/// document itself.
 pub async fn load_proxy_providers(
     raw_map: &HashMap<String, RawProxyProvider>,
     cache_dir: Option<&Path>,
@@ -2016,14 +1504,6 @@ pub async fn load_proxy_providers(
     .await
 }
 
-/// [`load_proxy_providers`] with an explicit fetch deadline instead of the
-/// process-wide [`crate::provider_fetch_deadline`]. Providers left out
-/// leniently go into `dropped`, for the commit to record.
-/// `global_client_fingerprint` is the committed top-level
-/// `global-client-fingerprint` (issue #974) the providers' nodes inherit.
-/// `dns_cell` is the config's live-resolver indirection provider `type: dns`
-/// leaves bind — `None` leaves them unbound (SERVFAIL) for callers that
-/// have none (issue #974).
 #[allow(
     clippy::too_many_arguments,
     reason = "each argument is an independent config-build input; bundling \
@@ -2098,19 +1578,10 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
             }
         };
         if provider.is_local_vehicle() {
-            // `file:` and `inline:` payloads are local, operator-authored
-            // content — they must load identically under `-t` and at boot, so
-            // they run before the offline short-circuit below (mirroring the
-            // rule-provider `file:`/`inline:` loads, which already run
-            // offline). Their strict verdict therefore cannot differ between
-            // validation and a real start.
+            // Run local vehicles before offline validation check so `-t` and startup apply the same strict rules.
             provider.initial_load(strict).await?;
         } else if crate::is_offline_validate() {
-            // Offline validation (`meow -t`): the provider parsed and its
-            // path/filters are structurally valid — that is what a config
-            // test checks. Skip the network fetch so a slow or unreachable
-            // subscription can't hang validation (the provider registers
-            // empty, exactly as a transient fetch failure would leave it).
+            // Offline validation (`-t`) skips HTTP fetches so unreachable feeds don't hang config checks.
         } else if provider.load_from_cache().await {
             provider.background_pending.store(true, Ordering::Relaxed);
         } else {
@@ -2124,8 +1595,6 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
         result.insert(name.clone(), provider);
     }
 
-    // Concurrent, so startup waits for the slowest feed rather than the sum
-    // of them. Every wait shares one absolute deadline.
     let deadline_at = deadline.map(|d| tokio::time::Instant::now() + d);
     for (name, provider, mut fetch) in fetches {
         let outcome = match deadline_at {
@@ -2135,23 +1604,13 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
         match outcome {
             Some(Ok(Ok(true))) => {}
             Some(Ok(Ok(false))) => provider.background_pending.store(true, Ordering::Relaxed),
-            // Defensive arm: `fetches` only holds remote providers, whose
-            // payload defects `initial_load` degrades to `Ok(false)` —
-            // only the `file:` vehicle stays strict-fatal, and it runs
-            // synchronously above, so no remote byte can veto this load
-            // by landing before the deadline while the same bytes in
-            // flight could not.
             Some(Ok(Err(e))) => return Err(e),
             Some(Err(e)) => {
                 warn!(provider = %name, error = %e, "proxy-provider initial fetch task failed");
                 provider.background_pending.store(true, Ordering::Relaxed);
             }
             None => {
-                // Left running: it populates the provider's groups if it
-                // lands, and the background retry queues behind it. A
-                // remote payload defect degrades to `Ok(false)` on the
-                // same rules as a pre-deadline one, so the strict verdict
-                // never depends on the fetch's timing.
+                // Leave timed-out task running so late payloads still populate the slot.
                 warn!(provider = %name,
                     "proxy-provider still fetching at the startup deadline; \
                      starting empty and finishing in the background");
@@ -2167,11 +1626,6 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
     Ok(result)
 }
 
-/// Post-publish kick for the providers [`load_proxy_providers`] left owing
-/// a remote fetch (see [`ProxyProvider::take_deferred_initial`]): spawns
-/// [`ProxyProvider::spawn_initial_fetch`] for each. Run once after the
-/// first routing install, so `proxy:` names resolve against the published
-/// route map.
 pub fn spawn_deferred_initial_fetches(registry: &DashMap<String, Arc<ProxyProvider>>) {
     for entry in registry {
         if entry.take_deferred_initial() {
@@ -2180,10 +1634,7 @@ pub fn spawn_deferred_initial_fetches(registry: &DashMap<String, Arc<ProxyProvid
     }
 }
 
-/// Logbook: creating, fetching or parsing proxy provider `name` failed.
-/// Repeats fold while it keeps failing.
 pub(crate) fn record_failure(name: &str, error: &str) {
-    // The errors name the provider already.
     let error = error
         .strip_prefix(&format!("proxy-provider '{name}': "))
         .unwrap_or(error);
@@ -2198,53 +1649,40 @@ pub(crate) fn record_failure(name: &str, error: &str) {
     .record();
 }
 
-/// How [`ProxyProvider::ingest`] treats DNS-sourced ECH configs while
-/// parsing a payload.
+#[inline(never)]
+fn warn_dropped_plugin_cert_path(provider: &str, idx: usize, name: &str) {
+    let label = if name.is_empty() { "?" } else { name };
+    warn!(
+        provider = %provider,
+        "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
+        provider,
+        idx,
+        label
+    );
+}
+
+/// How `ingest` handles DNS-sourced ECH configs; `Defer` skips DNS I/O on the mutation lane and sets `ech_pending`.
 #[derive(Clone, Copy)]
 enum EchResolution {
-    /// [`preresolve_ech`](crate::ech_dns::preresolve_ech): run the
-    /// HTTPS-record lookups and inline the results — every off-lane load
-    /// (boot, background fetch, refresh, cache read).
     Resolve,
-    /// [`check_ech_defects`](crate::ech_dns::check_ech_defects) only —
-    /// the same strict verdict with no network I/O, for the
-    /// config-mutation lane's pre-commit load, where a lookup would
-    /// serialize every other commit behind one name's DNS answer (the
-    /// same reason `apply_raw_to_tunnel` checks instead of preresolving,
-    /// issue #533 review). A commit that still owes lookups sets
-    /// [`ProxyProvider::ech_pending`], and the detached post-commit fetch
-    /// re-parses under [`Resolve`](Self::Resolve) so the committed nodes
-    /// match a boot load.
     Defer,
 }
 
-/// Where a payload handed to [`ProxyProvider::ingest`] came from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// Read from the provider's source, with the plan usage an HTTP
-    /// response reported.
     Fetched(Option<SubscriptionUserinfo>),
-    /// The on-disk cache of an HTTP provider.
     Cache,
 }
 
-/// What a parsed fetch did to the provider's payload, for the logbook.
 #[derive(Clone, Copy)]
 enum Payload {
-    /// The provider held nothing yet.
     First,
-    /// Replaced a payload of this many nodes.
     Replaced(usize),
-    /// Matched the committed payload byte for byte.
     Unchanged,
 }
 
 async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
-    // A provider a config commit just created starts empty; a startup-loaded
-    // one already tried its cache (this re-check is then a no-op).
-    // An inline payload is immutable in memory — `spawn_initial_fetch` only
-    // ever owes work when `materialize_proxy_providers` deferred ECH DNS
-    // pre-resolution (`ech_pending == true`). Exit immediately otherwise.
+    // Inline payloads only need background work when `ech_pending` is set.
     if let Some(p) = provider.upgrade() {
         if p.is_inline_vehicle() && !p.ech_pending.load(Ordering::Relaxed) {
             return;
@@ -2261,15 +1699,12 @@ async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
             return;
         };
         if p.is_inline_vehicle() {
-            // Inline payloads are immutable in memory; never sleep and retry
-            // a failed inline attempt with backoff.
             warn!(provider = %p.name, error = %e,
                 "inline proxy-provider background resolve failed; not retrying");
             return;
         }
         if p.deferred_initial.load(Ordering::Relaxed) {
-            // Unresolvable against the *published* map: a config defect,
-            // not an outage. The next commit retries a flagged provider.
+            // Unresolvable `proxy:` is a config defect, not transient; next commit will retry.
             warn!(provider = %p.name, error = %e,
                 "proxy-provider fetch skipped: its `proxy:` does not resolve");
             return;
@@ -2289,19 +1724,12 @@ async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
     }
 }
 
-/// Warn for an initial-load failure, distinguishing a not-yet-resolvable
-/// `proxy:` — retried once the route map is published (issue #625) — from
-/// real fetch failures, so `-t` and startup logs don't read like a hard
-/// error. The flag is set inside `fetch_source`, so it must be read after
-/// the fetch attempt, not before.
 fn warn_initial_load_failure(provider: &ProxyProvider, error: &str) {
     if provider.deferred_initial.load(Ordering::Relaxed) {
         warn!(provider = %provider.name, error = %error,
             "initial provider load failed (proxy not resolvable yet); \
              starting empty — will retry once the route map is published");
     } else if provider.is_local_vehicle() {
-        // Local (`file:`/`inline:`) load failures owe no startup background
-        // fetch — `background_pending` is only set for remote vehicles.
         warn!(provider = %provider.name, error = %error,
             "initial provider load failed; starting empty until a refresh succeeds");
     } else {
@@ -2310,23 +1738,7 @@ fn warn_initial_load_failure(provider: &ProxyProvider, error: &str) {
     }
 }
 
-/// Provider payload → node maps, with the share-link fallback.
-///
-/// YAML is the primary format: a `proxies:` wrapper or a bare sequence. A
-/// `Value::Null` document is an empty or comments-only file — an empty
-/// provider rather than a parse defect, so an editor or external tool
-/// mid-rewrite does not hard-fail strict mode (parity with the missing-file
-/// acquisition path, issue #533).
-///
-/// A body that is already a YAML proxy document keeps its YAML error:
-/// falling through to the share-link scanner would harvest incidental
-/// `ss://` lines out of a `preview:` block (or similar) and drop fields
-/// such as `dialer-proxy`. Share-link fallback runs only when the decoded
-/// payload is a share-link list: every non-empty non-comment line contains
-/// `://` (plain or base64 `scheme://` links, the shape airports serve to a
-/// `mihomo` User-Agent via `convert.ConvertsV2Ray`). When both paths fail
-/// the YAML diagnosis is the one reported — it is the format the feed most
-/// likely meant to serve.
+/// Parses YAML (`proxies:` or bare list), falling back to share-link lists only when content looks like `scheme://` links.
 fn parse_payload_maps(
     content: &str,
 ) -> Result<Vec<HashMap<String, serde_json::Value>>, anyhow::Error> {
@@ -2382,15 +1794,7 @@ fn compile_opt_regex(
     }
 }
 
-/// Evaluate a `filter`/`exclude-filter` fancy-regex against a node name.
-///
-/// fancy-regex compiles look-around assertions the way mihomo's Go regex
-/// engine does, but its backtracking VM can still fail at *evaluation*
-/// time (e.g. a pathological pattern overflows the backtrack limit). A
-/// failure is logged and treated as a non-match: the node is kept by
-/// `exclude-filter` semantics and dropped by `filter` semantics — the
-/// same default `regex::Regex::is_match` gave for plain patterns, with
-/// the failed case visible in the log instead of silently swallowed.
+/// Treats fancy-regex runtime errors (e.g. backtrack limit) as non-match.
 fn regex_matches(re: &fancy_regex::Regex, name: &str) -> bool {
     match re.is_match(name) {
         Ok(matched) => matched,
@@ -2401,9 +1805,7 @@ fn regex_matches(re: &fancy_regex::Regex, name: &str) -> bool {
     }
 }
 
-/// Content hash for the unchanged-payload dedup — `DefaultHasher`
-/// (SipHash) is fine here; this is a same-process dedup, not a checksum
-/// persisted or compared across trust boundaries.
+/// Process-local dedup digest only (SipHash); never persisted.
 fn content_hash(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2411,9 +1813,7 @@ fn content_hash(content: &str) -> u64 {
     h.finish()
 }
 
-/// Deterministic same-process digest for pre-parsed `type: inline` node maps.
-/// Sorts map keys at every level so `HashMap` iteration order cannot perturb
-/// the hash.
+/// Deterministic same-process digest sorting object keys so `HashMap` order doesn't defeat dedup.
 fn inline_maps_hash(maps: &[HashMap<String, serde_json::Value>]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2482,17 +1882,11 @@ fn build_health_check_config(
     raw: Option<&RawHealthCheck>,
 ) -> Result<Option<HealthCheckConfig>, String> {
     let Some(hc) = raw else { return Ok(None) };
-    // mihomo's `NewUnsignedRanges` runs before `Enable` is even read —
-    // a malformed spec fails the provider build whether or not the
-    // block ever probes.
+    // Validate `expected-status` even when `enable: false` (mihomo parity).
     if let Some(spec) = hc.expected_status.as_deref() {
         meow_proxy::health::validate_expected_status(spec)?;
     }
     let enable = hc.enable.unwrap_or(false);
-    // mihomo's `Enable` has no schema default: a bare block does not
-    // probe. The disable is surfaced rather than silent — a
-    // health-check block whose probes never run is almost always a
-    // config mistake.
     if !enable {
         warn!(
             provider = %name,
@@ -2500,13 +1894,7 @@ fn build_health_check_config(
              members will not be probed periodically"
         );
     }
-    // mihomo keeps no gstatic default and zeroes the interval when the
-    // url is empty (`NewHealthCheck`): an undeclared url must mean "no
-    // probes", and the manual endpoint skips it too. Upstream also
-    // `strings.TrimSpace`s the url in `execute()`/`registerHealthCheckTask`
-    // before the empty check and the probe, so store it trimmed: a
-    // whitespace-only value degrades to the empty-url path instead of a
-    // sweep whose every probe fails URL parsing (all members marked dead).
+    // Store trimmed; empty URL disables probing (no default URL).
     let url = hc.url.as_deref().unwrap_or_default().trim().to_string();
     if enable && url.is_empty() {
         warn!(
@@ -2518,23 +1906,16 @@ fn build_health_check_config(
     Ok(Some(HealthCheckConfig {
         url,
         enable,
-        // mihomo maps an explicit 0 to the default, never to "every tick".
         interval: match hc.interval {
             None | Some(0) => 300,
             Some(v) => v,
         },
-        // `timeout` is milliseconds consumed by `tokio::time::timeout`
-        // (provider healthcheck API) — mihomo's `NewHealthCheck` maps an
-        // explicit 0 to 5000 like an absent one, and the value is clamped
-        // to the shared duration ceiling so an absurd value degrades to
-        // "probe never fires" instead of wrapping Instant arithmetic
-        // (issue #648 review).
+        // Map 0 to 5000 ms and clamp to prevent `Instant` overflow.
         timeout: match hc.timeout {
             None | Some(0) => 5000,
             Some(v) => v.min(meow_common::MAX_DURATION_SECS.saturating_mul(1000)),
         },
         expected_status: hc.expected_status.clone().unwrap_or_default(),
-        // Keep the eager default for existing configurations (ADR-0002).
         lazy: hc.lazy.unwrap_or(false),
     }))
 }
@@ -2645,9 +2026,6 @@ mod tests {
         assert!(err.contains("escapes"), "unexpected: {err}");
     }
 
-    // PR #444 review follow-up: a proxy-provider path escaping the cache dir
-    // must fail the whole rebuild loudly (rule-provider parity), not just
-    // warn-skip the provider and silently degrade the groups using it.
     #[test]
     fn validate_paths_rejects_escaping_provider_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -2671,7 +2049,7 @@ mod tests {
             RawProxyProvider {
                 provider_type: "http".to_string(),
                 url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
-                path: None, // implicit cache location from the name
+                path: None,
                 interval: None,
                 filter: None,
                 exclude_filter: None,
@@ -2687,7 +2065,6 @@ mod tests {
             },
         );
         validate_paths(&map, Some(dir.path())).expect("contained paths must validate");
-        // Rootless context: nothing on disk is honoured, nothing to contain.
         validate_paths(&map, None).expect("no cache dir means nothing to validate");
     }
 
@@ -2724,7 +2101,6 @@ mod tests {
 
     #[test]
     fn http_provider_new_with_multi_value_headers() {
-        // mihomo's canonical list form: one name, several values.
         let mut headers = HashMap::new();
         headers.insert(
             "User-Agent".to_string(),
@@ -2755,8 +2131,6 @@ mod tests {
             extra: Default::default(),
         };
         let p = ProxyProvider::new("airport", &raw, None, true, false, Default::default()).unwrap();
-        // Multi-value entries repeat the name (one field line per value),
-        // sorted by name like Go net/http.
         assert_eq!(
             p.header,
             vec![
@@ -2766,8 +2140,6 @@ mod tests {
             ]
         );
     }
-
-    // -- health-check block parsing (mihomo `healthCheckSchema` parity) --
 
     fn hc(
         enable: Option<bool>,
@@ -2788,8 +2160,6 @@ mod tests {
         }
     }
 
-    /// No `health-check:` block at all → no config (the `None` early
-    /// return the rest of the build depends on).
     #[test]
     fn health_check_absent_block_is_none() {
         assert!(build_health_check_config("p", None)
@@ -2797,9 +2167,6 @@ mod tests {
             .is_none());
     }
 
-    /// mihomo builds `HealthCheck` unconditionally — `Enable` only zeroes
-    /// the ticker interval — so an `enable: false` (or absent) block must
-    /// still materialise for the manual endpoint and the `testUrl` echo.
     #[test]
     fn health_check_disabled_block_still_builds() {
         for enable in [None, Some(false)] {
@@ -2821,8 +2188,6 @@ mod tests {
         }
     }
 
-    /// `interval`/`timeout` share mihomo's `== 0 → default` mapping —
-    /// an explicit 0 never means "every tick"/"no wait".
     #[test]
     fn health_check_zero_values_map_to_defaults() {
         let cfg = build_health_check_config(
@@ -2857,9 +2222,6 @@ mod tests {
         assert_eq!(cfg.timeout, 250);
     }
 
-    /// The url is stored trimmed — no gstatic fallback: mihomo zeroes
-    /// the interval on an empty url, so "not declared" must mean "no
-    /// probes" rather than "probe the default".
     #[test]
     fn health_check_url_keeps_empty() {
         for url in [None, Some("")] {
@@ -2871,12 +2233,6 @@ mod tests {
         }
     }
 
-    /// Upstream `strings.TrimSpace`s the url in `execute()`/
-    /// `registerHealthCheckTask` — the build stores it already trimmed
-    /// so surrounding padding cannot reach the probe, and a
-    /// whitespace-only value folds into the empty-url path (no sweep,
-    /// manual endpoint 204s) instead of spawning a sweep whose every
-    /// probe fails URL parsing and dead-marks every member.
     #[test]
     fn health_check_url_is_trimmed() {
         let cfg = build_health_check_config(
@@ -2906,9 +2262,6 @@ mod tests {
         }
     }
 
-    /// `expected-status` validates like upstream's `NewUnsignedRanges`,
-    /// which runs before `Enable` is even read — a bad spec fails the
-    /// provider build on an `enable: false` block too.
     #[test]
     fn health_check_expected_status_validates_even_when_disabled() {
         for enable in [None, Some(false), Some(true)] {
@@ -2927,7 +2280,6 @@ mod tests {
             };
             assert!(err.contains("expected"), "unexpected: {err}");
         }
-        // …and a good spec is echoed verbatim for the probe path.
         let cfg = build_health_check_config(
             "p",
             Some(&hc(None, None, None, None, Some("200-299"), None)),
@@ -2962,7 +2314,6 @@ header:
 
     #[test]
     fn raw_proxy_provider_deserializes_list_header() {
-        // The mihomo wiki form: sequence values under `header:`.
         let yaml = r#"
 type: http
 url: "https://example.com/proxies.yaml"
@@ -3051,16 +2402,7 @@ header:
         p
     }
 
-    /// A payload that is not YAML is retried as a base64 share-link list —
-    /// the shape airports serve to a `mihomo` User-Agent (mihomo reaches the
-    /// same nodes through `convert.ConvertsV2Ray`).
-    ///
-    /// Both links are `ss://` on purpose: the `ss`-only CI leg compiles no
-    /// other scheme's adapter, and a node whose type is not in the build is
-    /// dropped with a warning instead of parsed, so a mixed list would make
-    /// this test's expected names depend on the feature set. Per-scheme
-    /// mapping is covered by `provider_payload`'s own tests, which build no
-    /// adapter and therefore run under every feature set.
+    /// Both links are `ss://` so `ss`-only feature builds can run this test.
     #[tokio::test]
     async fn provider_payload_accepts_base64_share_links() {
         use base64::Engine as _;
@@ -3076,8 +2418,6 @@ header:
         assert_eq!(slot_names(&provider.slot), ["A", "B"]);
     }
 
-    /// A YAML provider document that fails to parse (unresolved merge) must
-    /// not fall back to harvesting `ss://` lines out of a `preview:` block.
     #[test]
     fn yaml_merge_error_does_not_harvest_preview_share_link() {
         let yaml = "proxies:\n\
@@ -3107,9 +2447,6 @@ header:
         );
     }
 
-    /// Successful ingest already accepts a bare YAML sequence (`doc.is_array()`).
-    /// A malformed one (unresolved merge, no `proxies:` wrapper) must keep
-    /// the YAML error instead of harvesting `ss://` out of a `preview:` block.
     #[test]
     fn yaml_bare_sequence_merge_error_does_not_harvest_preview_share_link() {
         let yaml = "- name: real\n\
@@ -3138,7 +2475,6 @@ header:
         );
     }
 
-    /// Same shape on refresh: last-good survives, the preview link is not imported.
     #[tokio::test]
     async fn yaml_merge_preview_refresh_keeps_last_good() {
         let dir = tempfile::tempdir().unwrap();
@@ -3182,7 +2518,6 @@ header:
         );
     }
 
-    /// Bare-sequence sibling of `yaml_merge_preview_refresh_keeps_last_good`.
     #[tokio::test]
     async fn yaml_bare_sequence_preview_refresh_keeps_last_good() {
         let dir = tempfile::tempdir().unwrap();
@@ -3225,9 +2560,6 @@ header:
         );
     }
 
-    /// Quoted `'proxies':` plus an anchored item (`- &node`) is still YAML.
-    /// An unresolved merge must not fall through to harvesting the preview
-    /// `ss://` line (which would drop `dialer-proxy`).
     #[test]
     fn yaml_quoted_proxies_anchor_does_not_harvest_preview_share_link() {
         let yaml = "'proxies':\n\
@@ -3258,8 +2590,6 @@ header:
         );
     }
 
-    /// Last-good node A keeps `dialer-proxy: front`; a quoted-key YAML
-    /// refresh with a preview `ss://#A` must not replace it with a hop-less A.
     #[tokio::test]
     async fn yaml_quoted_proxies_preview_refresh_keeps_last_good_dialer() {
         let dir = tempfile::tempdir().unwrap();
@@ -3312,8 +2642,6 @@ header:
         );
     }
 
-    /// One broken SS share-link in a mixed feed must not empty a strict
-    /// provider — the valid sibling is kept.
     #[tokio::test]
     async fn strict_refresh_skips_malformed_ss_share_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -3340,8 +2668,6 @@ header:
         assert_eq!(slot_names(&p.slot), ["A"]);
     }
 
-    /// Empty-password trojan in a mixed share-link feed is skipped; the
-    /// valid SS sibling is kept even in strict mode.
     #[tokio::test]
     async fn strict_refresh_skips_empty_trojan_share_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -3406,9 +2732,6 @@ header:
         assert_eq!(slot_names(&provider.slot), ["[Car] US 1 ✈", "[Car] US 2 ✈"]);
     }
 
-    /// Upstream order: the name filters run on the names the feed published,
-    /// then `override` rewrites them. Filtering after the affixes would drop
-    /// every node of a provider that prefixes its names.
     #[tokio::test]
     async fn provider_override_filters_on_the_original_name() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3422,8 +2745,6 @@ header:
         assert_eq!(slot_names(&provider.slot), ["[X] Car 01"]);
     }
 
-    /// A wrongly-typed override is a build error, not a silent skip —
-    /// upstream's YAML unmarshal rejects it before any fetch happens.
     #[test]
     fn provider_override_rejects_wrong_type() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3457,7 +2778,6 @@ header:
         let f = group_filter(Some("(?i)us"), Some("2"), None);
         let derived = provider.derived_slot(&f);
         assert_eq!(slot_names(&derived), ["US 1"]);
-        // The provider's own slot stays unfiltered.
         assert_eq!(provider.proxies().len(), 3);
     }
 
@@ -3479,10 +2799,7 @@ header:
         assert_eq!(slot_names(&derived), ["US 1", "US 9"]);
 
         drop(derived);
-        // The dedup short-circuit skips commit on byte-identical
-        // payloads — a dead view is pruned on the next *changed* payload
-        // (or at commit-time `prune_dead_derived`), so the refresh that
-        // observes the drop must carry new content.
+        // Payload must change to bypass dedup and trigger pruning.
         write_provider_file(tmp.path(), &[("US 1", "ss"), ("HK 3", "ss")]);
         provider.refresh().await.unwrap();
         assert_eq!(provider.derived_len(), 0);
@@ -3494,14 +2811,13 @@ header:
         write_provider_file(tmp.path(), &[("US ss", "ss"), ("US direct", "direct")]);
         let provider = file_provider(tmp.path()).await;
 
-        // Note: parse_direct keeps DirectAdapter's hardcoded "DIRECT" name.
+        // `parse_direct` forces `DirectAdapter`'s name to `"DIRECT"`.
         let by_alias = provider.derived_slot(&group_filter(None, None, Some(&["ss"])));
         assert_eq!(slot_names(&by_alias), ["DIRECT"]);
 
         let by_display = provider.derived_slot(&group_filter(None, None, Some(&["Shadowsocks"])));
         assert_eq!(slot_names(&by_display), ["DIRECT"]);
 
-        // mihomo-style `|`-separated string form.
         let piped = provider.derived_slot(&group_filter(None, None, Some(&["ss|direct"])));
         assert!(slot_names(&piped).is_empty());
     }
@@ -3529,7 +2845,6 @@ header:
         );
         let provider = file_provider(tmp.path()).await;
 
-        // The exact mihomo idiom airport configs use to drop info nodes.
         let f = group_filter(Some("^(?!.*(流量|到期))"), None, None);
         let derived = provider.derived_slot(&f);
         assert_eq!(slot_names(&derived), ["US 1"]);
@@ -3562,11 +2877,6 @@ header:
         assert_eq!(slot_names(&p.slot), ["US 1"]);
     }
 
-    // ─── issue #489: provider-sourced nodes honour `dialer-proxy` ─────────
-
-    /// Front-hop mock: records the metadata of every `dial_tcp` and refuses
-    /// the connection. A chained node's adapter dials its *server* through
-    /// this front hop, so observing the dial proves the chain was applied.
     struct RecordingFront {
         seen: std::sync::Mutex<Vec<meow_common::Metadata>>,
     }
@@ -3624,16 +2934,12 @@ header:
         }
     }
 
-    /// A provider node carrying `dialer-proxy: front` must dial its server
-    /// through `front`, resolved by name against the registry at dial time.
     #[tokio::test]
     async fn provider_node_dialer_proxy_chains_through_registry() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("nodes.yaml"),
-            // Loopback + port 1: if the chain is ever dropped the direct
-            // dial refuses instantly instead of hanging on a connect
-            // timeout to an unreachable TEST-NET address.
+            // Loopback + port 1 fails fast if the chain is dropped.
             "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, \
              port: 1, dialer-proxy: front}\n",
         )
@@ -3653,8 +2959,6 @@ header:
         let node = p.proxies().into_iter().next().expect("node must parse");
         assert_eq!(p.declared_dialer_names(), ["front"]);
 
-        // Publishing the front hop makes the chain resolvable; the dial
-        // fails at the refusing front, but only after reaching it.
         let front = Arc::new(RecordingFront {
             seen: std::sync::Mutex::new(Vec::new()),
         });
@@ -3673,16 +2977,11 @@ header:
         let [dial] = seen.as_slice() else {
             panic!("the chained dial must reach the front hop: {seen:?}")
         };
-        // The socks5 adapter dials its server through the chain — the front
-        // sees the *server* as the target, not the user destination.
         assert_eq!(dial.dst_ip, Some("127.0.0.1".parse().unwrap()));
         assert_eq!(dial.dst_port, 1);
         assert_eq!(dial.conn_type, meow_common::ConnType::Inner);
     }
 
-    /// Malformed or self-referencing `dialer-proxy` values reject the node
-    /// outright — warn-skipping just the edge would leave it dialling
-    /// direct, a silent misroute on remote-controlled content.
     #[tokio::test]
     async fn provider_node_bad_dialer_proxy_rejects_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -3713,9 +3012,6 @@ header:
         assert!(p.declared_dialer_names().is_empty());
     }
 
-    /// A node whose dialer name is absent from the registry keeps building
-    /// (the name may arrive with a later config) but fails loudly at dial
-    /// time rather than falling back to a direct dial.
     #[tokio::test]
     async fn provider_node_unresolvable_dialer_fails_loudly() {
         let dir = tempfile::tempdir().unwrap();
@@ -3725,7 +3021,6 @@ header:
              port: 1081, dialer-proxy: ghost}\n",
         )
         .unwrap();
-        // Default registry — never published, resolves nothing.
         let raw = raw_file_provider("nodes.yaml");
         let p = ProxyProvider::new(
             "test",
@@ -3751,10 +3046,6 @@ header:
         );
     }
 
-    /// A node whose adapter type cannot carry an injected dialer falls back
-    /// to `DialerProxyAdapter`: the front hop dials the *final destination*
-    /// (relay skips the address-less `direct` hop) — observably different
-    /// from the injected path, where the front sees the node server.
     #[tokio::test]
     async fn provider_node_unthreadable_type_uses_relay_wrapper() {
         let dir = tempfile::tempdir().unwrap();
@@ -3798,8 +3089,6 @@ header:
         assert_eq!(dial.dst_port, 443);
     }
 
-    /// `dialer-proxy` may name a group — the group's selection is the front
-    /// hop (mihomo's documented shape).
     #[tokio::test]
     async fn provider_node_dialer_proxy_resolves_a_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -3847,8 +3136,6 @@ header:
         assert_eq!(dial.dst_ip, Some("127.0.0.1".parse().unwrap()));
     }
 
-    /// `override.dialer-proxy` applies unconditionally — it outranks even a
-    /// node-level declaration (mihomo OverrideSchema.Apply precedence).
     #[tokio::test]
     async fn provider_override_dialer_proxy_applies_to_all_nodes() {
         let dir = tempfile::tempdir().unwrap();
@@ -3884,9 +3171,6 @@ header:
         assert_eq!(slot_names(&p.slot).len(), 2);
     }
 
-    /// Provider-level `dialer-proxy` outranks node-level fields but is
-    /// itself overridden by `override.dialer-proxy` (upstream `provider.go`
-    /// writes it into every mapping before `Apply` runs).
     #[tokio::test]
     async fn provider_level_dialer_proxy_overrides_node_level() {
         let dir = tempfile::tempdir().unwrap();
@@ -3916,9 +3200,6 @@ header:
         );
     }
 
-    /// The top of the precedence stack: `override.dialer-proxy` must beat a
-    /// provider-level `dialer-proxy` too — `OverrideSchema.Apply` writes
-    /// last upstream, and swapping the `or` arms would silently invert it.
     #[tokio::test]
     async fn provider_override_dialer_proxy_beats_provider_level() {
         let dir = tempfile::tempdir().unwrap();
@@ -3950,8 +3231,6 @@ header:
             "override must outrank the provider-level field"
         );
 
-        // Observable dial: only the o-hop front is published, so reaching
-        // it proves the winner propagates to the node's injected dialer.
         let front = Arc::new(RecordingFront {
             seen: std::sync::Mutex::new(Vec::new()),
         });
@@ -3972,10 +3251,6 @@ header:
         );
     }
 
-    /// `override.dialer-proxy: ""` is upstream's "clear the chain" knob:
-    /// `Apply` writes the empty string unconditionally, stripping both the
-    /// provider-level field and the node's own — the node must dial
-    /// *direct*, not chain to either lower-level name.
     #[tokio::test]
     async fn provider_override_empty_dialer_proxy_clears_chain() {
         let dir = tempfile::tempdir().unwrap();
@@ -4007,8 +3282,6 @@ header:
             "a cleared chain declares no dialer names"
         );
 
-        // The dial must go direct: refusal from 127.0.0.1:1, not a
-        // registry miss naming either lower-level hop.
         let node = p.proxies().into_iter().next().expect("node must parse");
         let meta = meow_common::Metadata {
             host: "example.com".into(),
@@ -4026,10 +3299,6 @@ header:
         );
     }
 
-    /// A whitespace-only `dialer-proxy` is remote garbage, not an unset
-    /// marker — treat it as malformed (reject the node) rather than
-    /// silently dialling direct. `""` and `~` stay unset (upstream's
-    /// `len > 0` check).
     #[tokio::test]
     async fn provider_node_whitespace_dialer_proxy_rejects_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -4059,11 +3328,6 @@ header:
         );
     }
 
-    /// A `type: rematch` node can never carry the chain — a provider-
-    /// or override-level `dialer-proxy` parses it bare instead of
-    /// wrapping it in `DialerProxyAdapter` (which hides the rematch
-    /// action), and a blank node-level `dialer-proxy` is unset like
-    /// `check_rematch_node` says, not malformed (issue #974).
     #[tokio::test]
     async fn provider_dialer_never_wraps_rematch_nodes() {
         let dir = tempfile::tempdir().unwrap();
@@ -4088,9 +3352,6 @@ header:
         .unwrap();
         p.refresh().await.unwrap();
         let members = p.proxies();
-        // `bad` (a non-blank node-level `dialer-proxy`) drops on
-        // `check_rematch_node`; the kept leaves report their action —
-        // the provider-level chain must not have wrapped them.
         let mut names: Vec<String> = members.iter().map(|n| n.name().to_string()).collect();
         names.sort();
         assert_eq!(names, ["blank", "inspect"]);
@@ -4103,8 +3364,6 @@ header:
         }
     }
 
-    /// A hosts-only resolver answering `host` → `ip` locally — the dns
-    /// leaf's local fast path needs no upstream.
     fn hosts_resolver(host: &str, ip: std::net::IpAddr) -> meow_dns::resolver::Resolver {
         let mut hosts = meow_trie::DomainTrie::new();
         hosts.insert(host, meow_dns::HostEntry::Addresses(vec![ip]));
@@ -4118,12 +3377,6 @@ header:
         )
     }
 
-    /// A `type: dns` provider node reads no transport fields at all:
-    /// node-level `dialer-proxy` — of any shape, even ill-typed — the
-    /// provider's own `dialer-proxy:` and `override.dialer-proxy` are all
-    /// peeled before the leaf parses, so the members land as bare
-    /// `AdapterType::Dns` leaves bound to the provider's dns cell
-    /// (issue #974).
     #[tokio::test]
     async fn provider_dns_nodes_parse_bare_and_bind_the_provider_cell() {
         let dir = tempfile::tempdir().unwrap();
@@ -4158,8 +3411,6 @@ header:
         let members = p.proxies();
         let mut names: Vec<String> = members.iter().map(|n| n.name().to_string()).collect();
         names.sort();
-        // Every node survives — unlike rematch, dns tolerates even a
-        // malformed `dialer-proxy`, which mihomo never reads.
         assert_eq!(names, ["chained", "endpointish", "malformed", "plain"]);
         for member in &members {
             assert_eq!(member.adapter_type(), meow_common::AdapterType::Dns);
@@ -4172,10 +3423,6 @@ header:
             );
         }
 
-        // The provider's cell is the live indirection: populating it
-        // after the parse reaches the already-built leaf — a provider
-        // node parsed before DNS exists still serves the generation the
-        // commit installs (issue #974).
         let leaf = members
             .iter()
             .find(|m| m.name() == "plain")
@@ -4215,9 +3462,6 @@ header:
         assert!(body.windows(4).any(|w| w == [10, 9, 9, 9]));
     }
 
-    /// The same shape through `parse_node` directly — the leaf the
-    /// provider slot materializes. This is the parity the static
-    /// `proxies:` lane's `dns_leaf_unbound_cell_fails_closed` pins.
     #[tokio::test]
     async fn provider_dns_node_unbound_cell_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4238,8 +3482,6 @@ header:
         p.refresh().await.unwrap();
         let leaf = &p.proxies()[0];
         assert_eq!(leaf.adapter_type(), meow_common::AdapterType::Dns);
-        // `ProxyProvider::new` passes no cell — an embedder without the
-        // config lane gets an unbound leaf, which fails closed.
         let metadata = meow_common::Metadata::default();
         let conn = leaf.dial_udp(&metadata).await.expect("udp dial succeeds");
         let dst = "9.9.9.9:53".parse().unwrap();
@@ -4260,11 +3502,6 @@ header:
         assert_eq!(buf[3] & 0x0f, 2);
     }
 
-    /// `dialer-proxy` reaching a `type: dns` member from either stronger
-    /// level — the provider's own `dialer-proxy:` or `override.dialer-proxy`
-    /// — must warn rather than apply silently: an enforcement knob the
-    /// operator believes chains the node is being dropped (issue #974
-    /// review). The node-level key already warns inside `parse_dns_node`.
     #[tokio::test]
     async fn provider_dns_node_dialer_levels_warn() {
         crate::test_support::install_global_discard_subscriber();
@@ -4276,7 +3513,6 @@ header:
         .unwrap();
         let dns_cell = meow_dns::new_dns_outbound_cell();
 
-        // Provider-level only — the warning names the provider's front.
         let mut raw = raw_file_provider("nodes.yaml");
         raw.dialer_proxy = Some("front".to_string());
         let p = ProxyProvider::new_with_client_fingerprint(
@@ -4302,9 +3538,6 @@ header:
             "the node-level key must warn: {warns}"
         );
 
-        // `override` beats the provider level — the warning names the
-        // enforcement that actually reaches the node, and 'front' never
-        // surfaces.
         let mut raw = raw_file_provider("nodes.yaml");
         raw.dialer_proxy = Some("front".to_string());
         raw.override_ = Some(HashMap::from([(
@@ -4334,9 +3567,6 @@ header:
             "the overridden provider front must not warn: {warns}"
         );
 
-        // `override.dialer-proxy: ""` is the explicit clear — it overwrites
-        // the provider level too, so no front reaches the node and nothing
-        // warns.
         let mut raw = raw_file_provider("nodes.yaml");
         raw.dialer_proxy = Some("front".to_string());
         raw.override_ = Some(HashMap::from([(
@@ -4363,8 +3593,6 @@ header:
         );
     }
 
-    /// A refresh that *changes* the `dialer-proxy` name must retarget the
-    /// chain — not just re-apply or drop it.
     #[tokio::test]
     async fn provider_refresh_dialer_name_change_retargets() {
         let dir = tempfile::tempdir().unwrap();
@@ -4402,7 +3630,6 @@ header:
             "refresh must retarget the chain to the new name"
         );
 
-        // The dial must resolve the NEW name — `first` stays unresolvable.
         let front = Arc::new(RecordingFront {
             seen: std::sync::Mutex::new(Vec::new()),
         });
@@ -4419,9 +3646,6 @@ header:
         assert_eq!(front.seen.lock().unwrap().len(), 1);
     }
 
-    /// Under `strict` a malformed `dialer-proxy` fails the refresh — and the
-    /// last-good generation (slot *and* declared names) must stay live,
-    /// not clear to nothing.
     #[tokio::test]
     async fn provider_strict_refresh_keeps_last_good_on_bad_dialer() {
         let dir = tempfile::tempdir().unwrap();
@@ -4466,8 +3690,6 @@ header:
         );
     }
 
-    /// A malformed `override.dialer-proxy` must fail the provider build —
-    /// warn-skipping it would silently drop the operator's enforced chain.
     #[tokio::test]
     async fn malformed_override_dialer_proxy_rejects_provider() {
         let dir = tempfile::tempdir().unwrap();
@@ -4492,9 +3714,6 @@ header:
         );
     }
 
-    /// A `dialer-proxy` arriving via a YAML merge key must be honoured —
-    /// without merge-key expansion the merged field lands on a literal `<<`
-    /// key and the node silently dials direct.
     #[tokio::test]
     async fn provider_node_merge_key_dialer_proxy_is_honoured() {
         let dir = tempfile::tempdir().unwrap();
@@ -4540,9 +3759,6 @@ header:
         );
     }
 
-    /// Refresh re-applies `dialer-proxy` per payload generation: a refreshed
-    /// payload without the field reverts the node to direct dialling, and a
-    /// payload that fails to parse leaves no stale declarations.
     #[tokio::test]
     async fn provider_refresh_reapplies_dialer_proxy() {
         let dir = tempfile::tempdir().unwrap();
@@ -4583,8 +3799,6 @@ header:
         assert!(node.dial_tcp(&meta).await.is_err());
         assert_eq!(front.seen.lock().unwrap().len(), 1);
 
-        // Generation 2 drops the field — the rebuilt node dials its server
-        // directly (127.0.0.1:1 refuses fast) and the declaration clears.
         std::fs::write(
             &path,
             "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, port: 1}\n",
@@ -4600,10 +3814,6 @@ header:
             "a node without dialer-proxy must not touch the front hop"
         );
 
-        // Generation 3 is malformed — a document-level defect fails the
-        // refresh in both modes and keeps the last-good slot (upstream
-        // `loadBuf`: a parser error is a failed update, not an empty
-        // commit — critical now that interval ticks make this unattended).
         std::fs::write(&path, "proxies: [unclosed\n").unwrap();
         p.refresh()
             .await
@@ -4672,9 +3882,6 @@ header:
         assert!(!Arc::ptr_eq(&p.proxies()[0], &first[0]));
     }
 
-    /// A `dialer-proxy`-carrying node dropped by the provider's own filters
-    /// must not leave a declaration behind — otherwise the config build
-    /// warns about a reference nothing makes (issue #489 review).
     #[tokio::test]
     async fn provider_filtered_dialer_node_declares_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -4703,12 +3910,6 @@ header:
         );
     }
 
-    /// A chained provider node whose named front cannot be resolved must
-    /// fail closed on UDP: `supports_udp()` snapshots `false` for the
-    /// unresolvable front so `support_udp()` reports false, and `dial_udp`
-    /// refuses rather than binding a raw socket on the real source path
-    /// (enforced inside the adapter because the tunnel's UDP dispatch does
-    /// not consult `support_udp`).
     #[tokio::test]
     async fn provider_chained_node_udp_fails_closed_with_missing_front() {
         let dir = tempfile::tempdir().unwrap();
@@ -4743,12 +3944,6 @@ header:
         );
     }
 
-    /// The #969 marker on the provider path: an injected `dialer-proxy`
-    /// leaf carries no `DialerProxyAdapter` to report the configured
-    /// chain, so `parse_node` marks it `ChainedProxy` — the same verdict
-    /// `insert_parsed_leaves`' `parse_dialered_leaf` pins on static
-    /// `proxies:` entries. Without it a group whose pick lands on this
-    /// node would let a matched UDP flow slide to a later rule's target.
     #[tokio::test]
     async fn provider_injected_leaf_marked_via_chainedproxy() {
         let dir = tempfile::tempdir().unwrap();
@@ -4795,9 +3990,6 @@ header:
         );
     }
 
-    /// `Proxy` that records each `dial_tcp` target and dials the real
-    /// destination — proves a provider fetch actually transits the named
-    /// hop instead of going direct (issue #625).
     struct PassthroughProxy {
         seen: std::sync::Mutex<Vec<(String, u16)>>,
         health: meow_common::ProxyHealth,
@@ -4859,7 +4051,6 @@ header:
         }
     }
 
-    /// Serves `body` as `proxies.yaml` on a loop, returning the URL.
     async fn spawn_payload_server(body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4909,16 +4100,9 @@ header:
         registry
     }
 
-    /// A node this build cannot parse costs exactly that node: the rest of
-    /// the payload still loads, and the bad entry stays in the slot as a
-    /// dead placeholder so a `use:` group can neither quietly shrink nor,
-    /// once it is the only member left, degrade to a direct dial. Rejecting
-    /// the payload instead would let the feed's operator empty the registry
-    /// on every refresh tick.
     #[tokio::test]
     async fn unparseable_node_becomes_a_dead_placeholder_not_a_payload_rejection() {
-        // `bad` lacks `username`, so every feature set rejects it (a
-        // `quic: true` node alone would parse under `trusttunnel-h3`).
+        // `bad` omits `username` so every feature set rejects it.
         let url = spawn_payload_server(
             "proxies:\n  - {name: good, type: direct}\n  - {name: bad, type: trusttunnel, server: vpn.example.test, port: 443, password: test-only}\n",
         )
@@ -4951,8 +4135,6 @@ header:
                 .is_err(),
             "a placeholder must fail the dial instead of leaking it direct"
         );
-        // The credential fields of the rejected node must not reach the
-        // diagnostic the placeholder renders into every dial error.
         let error = bad
             .dial_tcp(&meow_common::Metadata::default())
             .await
@@ -4963,11 +4145,6 @@ header:
         assert!(!error.contains("test-only"), "{error}");
     }
 
-    /// Same contract as the trusttunnel placeholder above, for an `ss` node
-    /// whose reserved built-in plugin's cargo feature is compiled out: the
-    /// payload still loads, the node keeps its slot bound dead as
-    /// `Shadowsocks`, and its dial reason is the "not compiled into this
-    /// build" error — no warn-drop, no feed rejection.
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[tokio::test]
     async fn missing_plugin_node_becomes_a_dead_ss_placeholder_not_a_payload_rejection() {
@@ -5015,10 +4192,6 @@ header:
         );
     }
 
-    /// The placeholder is not a one-shot of the initial load: a `refresh`
-    /// re-parses the same payload through the same arm, so the dead node
-    /// must still be bound dead after the second ingest — never dropped on
-    /// the refresh path (which would let a `use:` group quietly shrink).
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[tokio::test]
     async fn missing_plugin_placeholder_survives_a_second_ingest() {
@@ -5063,8 +4236,6 @@ header:
         );
     }
 
-    /// `proxy: <name>` routes the provider fetch through that registry
-    /// entry — the dial lands on the named hop, not on a direct socket.
     #[tokio::test]
     async fn http_provider_proxy_fetches_through_named_hop() {
         let front = Arc::new(PassthroughProxy {
@@ -5094,9 +4265,6 @@ header:
         );
     }
 
-    /// At startup providers load before the route map is published: an
-    /// unresolvable `proxy:` fails the fetch AND flags the provider so the
-    /// post-publish kick retries `acquire_initial` (issue #625).
     #[tokio::test]
     async fn http_provider_unresolvable_proxy_defers_then_retries() {
         let registry = meow_proxy::dialer::ProxyRegistry::default();
@@ -5117,9 +4285,6 @@ header:
             .acquire_initial()
             .await
             .expect_err("unresolvable proxy must fail the fetch");
-        // `fetch_content`'s cache fallback surfaces the cache error when no
-        // cache exists — the resolution failure itself still flagged the
-        // deferred retry inside `fetch_source`.
         assert!(
             err.to_string().contains("cache") || err.to_string().contains("'front'"),
             "unexpected: {err}"
@@ -5131,8 +4296,6 @@ header:
         );
         assert!(!p.take_deferred_initial(), "the flag is consumed once");
 
-        // Simulate the startup publish: `acquire_initial` then succeeds
-        // through the named hop.
         let front = Arc::new(PassthroughProxy {
             seen: std::sync::Mutex::new(Vec::new()),
             health: meow_common::ProxyHealth::new(),
@@ -5149,8 +4312,6 @@ header:
         );
     }
 
-    /// `proxy: DIRECT` and `proxy:` on a `file` provider keep their
-    /// meanings: explicit direct fetch, and warn-but-load respectively.
     #[tokio::test]
     async fn provider_proxy_direct_and_file_variants() {
         let dir = tempfile::tempdir().unwrap();
@@ -5169,7 +4330,6 @@ header:
         assert_eq!(p.proxies().len(), 1);
         assert!(!p.take_deferred_initial(), "a direct fetch never defers");
 
-        // `proxy:` on a file provider warns but does not break the load.
         std::fs::write(
             dir.path().join("nodes.yaml"),
             "proxies:\n  - {name: n1, type: direct}\n",
@@ -5190,9 +4350,6 @@ header:
         assert_eq!(p.proxies().len(), 1);
     }
 
-    /// A whitespace-only `proxy:` or `dialer-proxy:` is a typo, not a
-    /// clear — build rejects it rather than silently fetching/dialing
-    /// direct (issue #625 review). `""` and absent still mean unset.
     #[test]
     fn provider_new_rejects_whitespace_proxy_names() {
         let mut raw = raw_http_provider("http://127.0.0.1:1/x", Some("   "));
@@ -5252,10 +4409,6 @@ header:
             .collect()
     }
 
-    /// A cached provider starts from its cache with zero requests — a
-    /// subscription that is blocked or slow can no longer hold startup —
-    /// and the post-publish kick then replaces the cached generation with
-    /// the remote one.
     #[tokio::test]
     async fn startup_serves_cache_without_network_then_revalidates() {
         let origin = Origin::spawn(Some(TWO_NODES), true).await;
@@ -5283,9 +4436,6 @@ header:
         assert!(!p.take_deferred_initial(), "the kick consumed the flag");
     }
 
-    /// No cache and a failing feed: startup goes on with the provider empty,
-    /// and the background task keeps retrying until the feed recovers —
-    /// instead of leaving its groups empty until `interval` (or forever).
     #[tokio::test]
     async fn startup_fetch_failure_starts_empty_and_retries_until_it_lands() {
         let origin = Origin::spawn(None, true).await;
@@ -5303,9 +4453,6 @@ header:
         eventually("the retry that lands", || p.proxies().len() == 1).await;
     }
 
-    /// Uncached providers fetch concurrently: a gated origin sees both
-    /// requests before it answers either. A sequential loader would hold
-    /// the second request behind the first and never get there.
     #[tokio::test]
     async fn startup_fetches_uncached_providers_concurrently() {
         let origin = Origin::spawn(Some(ONE_NODE), false).await;
@@ -5332,9 +4479,6 @@ header:
         );
     }
 
-    /// With an embedder deadline, startup returns while a fetch is still in
-    /// flight; the straggler populates the provider when it lands, and the
-    /// queued background attempt does not fetch it a second time.
     #[tokio::test]
     async fn startup_deadline_returns_before_a_stalled_fetch() {
         let origin = Origin::spawn(Some(ONE_NODE), false).await;
@@ -5364,9 +4508,6 @@ header:
         );
     }
 
-    /// A provider a config commit creates (empty) serves its cache first;
-    /// while the feed stays down the revalidation gives up after
-    /// `MAX_REVALIDATION_ATTEMPTS`, keeping the cached nodes.
     #[tokio::test]
     async fn spawn_initial_fetch_serves_cache_and_bounds_revalidation() {
         let origin = Origin::spawn(None, true).await;
@@ -5397,8 +4538,6 @@ header:
         assert_eq!(origin.hits(), MAX_REVALIDATION_ATTEMPTS as usize);
     }
 
-    /// The task holds only a `Weak` between attempts: dropping the provider
-    /// (a commit removed it) ends an otherwise endless retry loop.
     #[tokio::test]
     async fn spawn_initial_fetch_ends_when_the_provider_is_dropped() {
         let origin = Origin::spawn(None, true).await;
@@ -5563,16 +4702,10 @@ header:
         assert_eq!(reloaded["p"].updated_at_secs(), refreshed_secs);
     }
 
-    /// A fetched payload is persisted together with its usage: a usage
-    /// file left from an earlier payload never outlives a cache write it
-    /// did not come with, and a cache-backed provider without one reports
-    /// no usage.
     #[tokio::test]
     async fn a_cache_write_replaces_the_usage_left_by_an_earlier_payload() {
         let origin = Origin::spawn(Some(ONE_NODE), true).await;
         let dir = tempfile::tempdir().unwrap();
-        // An unparseable cache is skipped, so startup fetches; the usage
-        // file next to it is not read.
         std::fs::write(dir.path().join("provider_p.yaml"), "proxies: [").unwrap();
         let sidecar = dir.path().join("provider_p.yaml.subscription-userinfo");
         std::fs::write(&sidecar, "upload=1; total=2").unwrap();
@@ -5593,7 +4726,6 @@ header:
             "upload=3; download=0; total=4; expire=0"
         );
 
-        // Without an on-disk cache the usage lives in memory only.
         let raw = raw_http_provider(&origin.url, None);
         let memory = ProxyProvider::new("m", &raw, None, false, false, Default::default()).unwrap();
         memory.refresh().await.unwrap();
@@ -5602,11 +4734,6 @@ header:
 
     const BAD_NODE: &str = "proxies:\n  - {name: bad, type: nosuchtype}\n";
 
-    /// Under `strict`, a remote payload defect used to abort the load —
-    /// the feed's operator could kill the daemon by serving one bad node.
-    /// It now degrades to the acquisition shape: `Ok(false)` → registered
-    /// empty + `background_pending` → the retry loop fetches until the
-    /// publisher fixes the payload (or the provider is dropped).
     #[tokio::test]
     async fn strict_remote_payload_degrades() {
         let origin = Origin::spawn(Some(BAD_NODE), true).await;
@@ -5636,8 +4763,6 @@ header:
             "the degraded load owes a background fetch"
         );
 
-        // The retry keeps fetching — a parse failure gets the same
-        // acquisition-failure retry contract as a transport error.
         let task = p.spawn_initial_fetch();
         eventually("retried fetches", || origin.hits() >= 2).await;
         drop(p);
@@ -5647,8 +4772,6 @@ header:
             .unwrap();
     }
 
-    /// A rejected remote payload never reaches the on-disk cache — the
-    /// cache write runs only after a successful ingest.
     #[tokio::test]
     async fn strict_rejected_remote_bytes_never_write_the_cache() {
         let origin = Origin::spawn(Some(BAD_NODE), true).await;
@@ -5674,9 +4797,6 @@ header:
         );
     }
 
-    /// The `file:` vehicle is operator-authored local content — strict
-    /// stays fail-closed on its payload defects, identically under `-t`
-    /// and at boot (the load runs before the offline short-circuit).
     #[tokio::test]
     async fn strict_file_payload_stays_fatal() {
         let dir = tempfile::tempdir().unwrap();
@@ -5699,9 +4819,6 @@ header:
         assert!(err.to_string().contains("nosuchtype"), "{err}");
     }
 
-    /// A missing `file:` is an *acquisition* failure, not a payload
-    /// defect — it stays lenient under strict: registered empty, healed
-    /// by the interval/background retry.
     #[tokio::test]
     async fn strict_missing_file_stays_lenient() {
         let dir = tempfile::tempdir().unwrap();
@@ -5722,9 +4839,6 @@ header:
         assert!(providers["f"].proxies().is_empty());
     }
 
-    /// `initial_load_blocking` runs the same load on a throwaway thread —
-    /// callable from a plain (non-runtime) thread, which is what the
-    /// candidate-materialize path needs.
     #[test]
     fn initial_load_blocking_runs_off_runtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -5760,10 +4874,6 @@ header:
         );
     }
 
-    /// Issue #974: a provider node omitting `client-fingerprint` inherits
-    /// the global the provider was built under — and a changed global
-    /// fails `matches_def`, so a `PUT /configs` fingerprint flip rebuilds
-    /// the provider instead of reusing adapters baked under the old one.
     #[cfg(feature = "vless")]
     #[test]
     fn global_client_fingerprint_reaches_provider_nodes_and_identity() {
@@ -5772,7 +4882,6 @@ header:
         std::fs::write(dir.path().join("nodes.yaml"), REALITY_NODE).unwrap();
         let def = raw_file_provider("nodes.yaml");
 
-        // No global: the uTLS-less REALITY node stays refused (warn-drop).
         let p = ProxyProvider::new(
             "p",
             &def,
@@ -5788,7 +4897,6 @@ header:
             "without a global fingerprint the REALITY node must drop"
         );
 
-        // With a global: the same payload parses through inheritance.
         let p = ProxyProvider::new_with_client_fingerprint(
             "p",
             &def,
@@ -5807,7 +4915,6 @@ header:
             "the node must inherit the global fingerprint"
         );
 
-        // Identity: only a normalized-equal global still matches.
         assert!(p.matches_def(&def, false, Some(" Chrome ")));
         assert!(p.matches_def(&def, false, Some("chrome")));
         assert!(
@@ -5820,17 +4927,9 @@ header:
         );
     }
 
-    /// A parseable node that still owes an ECH DNS lookup — `ech-opts.
-    /// enable: true`, no inline `config:`, a `server:` to query. `type:
-    /// direct` keeps it feature-independent; the defect/lookup gates
-    /// read the raw map, not the adapter.
     const ECH_NODE: &str =
         "proxies:\n  - {name: n1, type: direct, server: ech.invalid, ech-opts: {enable: true}}\n";
 
-    /// The candidate-materialize load performs no DNS I/O: the strict
-    /// ECH gate still fires (`check_ech_defects` — same verdict as
-    /// `preresolve_ech`), but the lookup is deferred so it cannot
-    /// serialize the mutation lane (`ech_pending` owes it).
     #[test]
     fn initial_load_blocking_defers_ech_dns() {
         let _serial = crate::test_support::ech_dns_serial().blocking_lock();
@@ -5862,10 +4961,6 @@ header:
         );
     }
 
-    /// The deferred preresolve completes off-lane: a byte-identical
-    /// refetch still re-parses (dedup knows the resolve half is owed),
-    /// the lookup runs on the detached path the commit kicks off, and
-    /// ordinary dedup resumes once the slot is fully resolved.
     #[tokio::test]
     async fn deferred_ech_resolve_completes_off_lane() {
         let _serial = crate::test_support::ech_dns_serial().lock().await;
@@ -5884,10 +4979,6 @@ header:
         assert!(p.initial_load_blocking(true).unwrap());
         assert!(p.ech_pending.load(Ordering::Relaxed));
 
-        // `refresh` runs the same `Resolve` ingest as the detached
-        // post-commit fetch — identical bytes must still re-parse, and
-        // the lookup the lane skipped lands here. A bounded wait: the
-        // DNS miss itself can stretch to the per-nameserver timeouts.
         tokio::time::timeout(Duration::from_secs(60), p.refresh())
             .await
             .expect("the deferred pass must not hang")
@@ -5904,18 +4995,10 @@ header:
         );
         assert_eq!(p.proxies().len(), 1);
 
-        // Resolved now — a second identical refetch dedups like always.
         p.refresh().await.expect("the resolved payload dedups");
         assert_eq!(crate::ech_dns::ECH_LOOKUPS.load(Ordering::Relaxed), 1);
     }
 
-    /// The deferred resolve's production path is not `refresh` but the
-    /// detached task `commit_proxy_providers` spawns for a new provider:
-    /// `spawn_initial_fetch` → `background_attempt`. While `ech_pending`
-    /// is owed, `fetched_remote` must not be treated as settled —
-    /// otherwise the attempt's early-return would retire the loop having
-    /// served only unresolved nodes, and a provider without `interval:`
-    /// would stay that way permanently.
     #[tokio::test]
     async fn spawn_initial_fetch_completes_the_deferred_ech_resolve() {
         let _serial = crate::test_support::ech_dns_serial().lock().await;
@@ -5940,8 +5023,6 @@ header:
             "a payload still owing its ECH lookup is not fetched"
         );
 
-        // The detached loop must run the owed re-parse (identical bytes
-        // under `Resolve`, so the lookup fires) and only then retire.
         tokio::time::timeout(Duration::from_secs(60), p.spawn_initial_fetch())
             .await
             .expect("the detached fetch retires once the resolve lands")
@@ -5955,11 +5036,6 @@ header:
         assert!(p.fetched_remote.load(Ordering::Relaxed));
     }
 
-    /// A candidate load may still be rejected by the rebuild, so it must
-    /// write no logbook entry at all — including the "Updated" success
-    /// entry an ordinary load records when a prior same-name failure
-    /// stands: a rejected PUT would otherwise falsely clear the failing
-    /// state for a provider that was never committed.
     #[tokio::test]
     async fn unrecorded_candidate_load_writes_no_logbook_entry() {
         let book = TestLogbook::install();
@@ -5985,19 +5061,12 @@ header:
         assert_eq!(entries[0].level, Level::Error, "{entries:?}");
     }
 
-    /// A remote payload defect degrades AND records the failure — spec
-    /// §9.7: every remote degrade must warn and write a logbook entry
-    /// (`initial_load`'s record path, not the candidate-only
-    /// `initial_load_unrecorded`).
     #[tokio::test]
     async fn strict_remote_payload_degrade_records_logbook() {
         let book = TestLogbook::install();
         let origin = Origin::spawn(Some(BAD_NODE), true).await;
         let dir = tempfile::tempdir().unwrap();
-        // The subject must be unique in this binary: `TestLogbook` is
-        // process-global and parallel tests keep recording into it — the
-        // generic "p" is shared with rule-provider tests, whose entries
-        // would pollute this assertion.
+        // Subject must be unique because `TestLogbook` is process-global across parallel tests.
         let raw = HashMap::from([(
             "strict-degrade-pp".to_string(),
             raw_http_provider(&origin.url, None),
@@ -6033,11 +5102,6 @@ header:
         );
     }
 
-    /// Whether a bad remote payload lands before or after the fetch
-    /// deadline, the strict verdict is the same: registered empty +
-    /// background retry. Before the origin split, a pre-deadline defect
-    /// was boot-fatal while the same bytes in flight were only warned —
-    /// the verdict depended on timing, not on the defect.
     #[tokio::test]
     async fn strict_deadline_race_gone() {
         let bad = Origin::spawn(Some(BAD_NODE), true).await;
@@ -6134,7 +5198,6 @@ header:
         let names: Vec<String> = p.proxies().iter().map(|n| n.name().to_string()).collect();
         assert_eq!(names, vec!["node-a", "node-b"]);
 
-        // Manual refresh on an already-loaded inline provider is a clean no-op.
         let before_ts = p.updated_at_secs();
         p.refresh().await.expect("inline refresh must be a no-op");
         assert_eq!(p.updated_at_secs(), before_ts);
@@ -6163,7 +5226,6 @@ header:
         .expect("inline provider with interval > 0 must hard-error");
         assert!(err.contains("inline providers cannot refresh"), "{err}");
 
-        // `interval: 0` is explicitly disabled and accepted.
         let mut zero_interval = raw_inline_provider(Some(vec![]));
         zero_interval.interval = Some(0);
         let p = ProxyProvider::new(
@@ -6177,8 +5239,6 @@ header:
         .expect("interval: 0 on inline must succeed");
         assert_eq!(p.vehicle_type, "Inline");
 
-        // Adding interval > 0 on reload must fail `matches_def` so the live
-        // inline provider is not silently reused past the rejection gate.
         assert!(!p.matches_def(&with_interval, false, None));
     }
 
@@ -6203,7 +5263,6 @@ header:
 
     #[tokio::test]
     async fn inline_provider_strict_vs_lenient_and_filters_override() {
-        // Strict mode fails closed on a malformed node in operator-authored inline payload.
         let bad = raw_inline_provider(Some(vec![
             node_map(serde_json::json!({
                 "name": "ok-node",
@@ -6226,7 +5285,6 @@ header:
             .expect("strict mode must reject malformed inline node");
         assert!(err.to_string().contains("bad"), "{err}");
 
-        // Lenient mode skips the broken node and keeps the valid sibling.
         let loaded = load_proxy_providers(&map, None, false, false, &Default::default())
             .await
             .expect("lenient mode must tolerate malformed inline node");
@@ -6237,7 +5295,6 @@ header:
             .collect();
         assert_eq!(names, vec!["ok-node"]);
 
-        // Filters and overrides apply to inline payloads identically to file/http.
         let mut filtered = raw_inline_provider(Some(vec![
             node_map(serde_json::json!({
                 "name": "keep-me",
@@ -6311,7 +5368,6 @@ rules:
 
     #[tokio::test]
     async fn inline_provider_background_fetch_exits_without_retrying() {
-        // 1. Already loaded with `!ech_pending` -> exits immediately.
         let ok_raw = raw_inline_provider(Some(vec![node_map(serde_json::json!({
             "name": "n1",
             "type": "http",
@@ -6328,7 +5384,6 @@ rules:
             .expect("loaded inline provider with !ech_pending must exit immediately")
             .unwrap();
 
-        // 2. Unloaded with `!ech_pending` -> exits immediately without looping.
         let unloaded = Arc::new(
             ProxyProvider::new("unloaded", &ok_raw, None, false, false, Default::default())
                 .unwrap(),
@@ -6338,9 +5393,6 @@ rules:
             .expect("unloaded inline provider with !ech_pending must exit immediately")
             .unwrap();
 
-        // 3. Deferred ECH (`ech_pending == true`) whose background re-parse fails
-        //    under strict mode must run at most once and exit immediately rather
-        //    than sleeping in the retry backoff loop.
         let _serial = crate::test_support::ech_dns_serial().lock().await;
         crate::ech_dns::ECH_LOOKUPS.store(0, Ordering::Relaxed);
         let failing_ech = raw_inline_provider(Some(vec![
@@ -6371,7 +5423,6 @@ rules:
         );
         assert!(p.initial_load_blocking(false).unwrap());
         assert!(p.ech_pending.load(Ordering::Relaxed));
-        // Flip to strict so the background resolve fails parsing deterministically.
         p.set_strict(true);
         tokio::time::timeout(Duration::from_secs(2), p.spawn_initial_fetch())
             .await
