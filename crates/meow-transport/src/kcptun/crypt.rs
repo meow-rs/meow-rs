@@ -1,68 +1,35 @@
-//! kcptun packet encryption — a wire-faithful port of kcp-go's `crypt.go`
-//! (metacubex fork, used by mihomo's `transport/kcptun`).
-//!
-//! Two envelope layouts share the wire:
-//!
-//! * CFB ciphers (`aes*`, `tea`, `xtea`, `blowfish`, `cast5`, `3des`,
-//!   `twofish`, `none`, `xor`, `salsa20`):
-//!   `nonce(16B random) ‖ crc32le(payload) ‖ payload`, the whole thing fed
-//!   through the cipher transform. `none` leaves the envelope in plaintext,
-//!   `xor` XORs it with a PBKDF2-expanded table, `salsa20` leaves the first
-//!   8 nonce bytes in the clear (they are the stream nonce) and XORs the rest.
-//! * AEAD (`aes-128-gcm`): `nonce(12B) ‖ AES-128-GCM.Seal(payload)` — the
-//!   GCM tag replaces the CRC32, so the envelope is nonce-only.
-//!
-//! `null` selects no crypt layer at all: the KCP datagram goes out raw.
-//!
-//! The block-cipher transform is textbook full-block CFB seeded with the
-//! fixed `INITIAL_VECTOR` — kcp-go hand-rolls the loop for performance, but
-//! `tbl = E(IV)` followed by `ct = pt ^ tbl; tbl = E(ct)` is exactly CFB
-//! with that IV, so we keep the same tiny loop over `BlockCipherEncrypt`.
-
 use std::io;
 
 use cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit};
 
-/// Fixed IV from kcp-go's `crypt.go` (`initialVector`). Only the first
-/// `block_size` bytes are used per cipher.
+/// Fixed kcp-go CFB IV (first `block_size` bytes used per cipher).
 const INITIAL_VECTOR: [u8; 16] = [
     167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107,
 ];
 
-/// Salt for the `xor` crypt's PBKDF2 key expansion (`saltxor` upstream).
 const SALT_XOR: &[u8] = b"sH3CIVoF#rWLtJo6";
 
-/// Salt for the session key derivation (`SALT` in upstream `common.go`).
 pub(crate) const KDF_SALT: &[u8] = b"kcp-go";
 
-/// PBKDF2 rounds for both derivations.
 const KDF_ROUNDS: u32 = 4096;
 
-/// `nonceSize` upstream: 16-byte random nonce prefix per CFB packet.
 pub(crate) const NONCE_SIZE: usize = 16;
 
-/// CRC32 field size inside the CFB envelope.
 pub(crate) const CRC_SIZE: usize = 4;
 
-/// `cryptHeaderSize` upstream: nonce + crc32.
 pub(crate) const CRYPT_HEADER_SIZE: usize = NONCE_SIZE + CRC_SIZE;
 
-/// `aes-128-gcm` nonce size (standard 96-bit GCM nonce).
 const GCM_NONCE_SIZE: usize = 12;
 
-/// `mtuLimit` upstream: caps the XOR key table and FEC shard buffers.
 pub(crate) const MTU_LIMIT: usize = 1500;
 
-/// Derive the session key: `pbkdf2(key, "kcp-go", 4096, 32, sha1)`.
 fn session_key(key: &[u8]) -> [u8; 32] {
     let mut pass = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<sha1::Sha1>(key, KDF_SALT, KDF_ROUNDS, &mut pass);
     pass
 }
 
-/// A cipher-0.5 block cipher erasure — enough to drive the CFB loop. CFB
-/// decryption never calls the block *decrypt* direction (the keystream is
-/// `E(ct)` either way), so only `encrypt_block` is needed.
+/// CFB only ever calls `encrypt_block` (decryption keystream is still `E(ct)`).
 pub(crate) trait BlockCipher: Send + Sync {
     fn block_size(&self) -> usize;
     fn encrypt_block(&self, block: &mut [u8]);
@@ -82,10 +49,7 @@ where
     }
 }
 
-/// Full-block CFB, ciphertext feedback (kcp-go's `encrypt`/`decrypt` —
-/// the unrolled loops there are equivalent to this straight loop).
-/// Stack `tbl`/`ct` only: every cipher in the suite has `bs <= 16`, so the
-/// per-packet hot path allocates nothing.
+/// kcp-go full-block CFB (all supported ciphers have `block_size <= 16`).
 fn cfb(c: &dyn BlockCipher, buf: &mut [u8], decrypt: bool) {
     let bs = c.block_size();
     debug_assert!(bs <= INITIAL_VECTOR.len());
@@ -96,7 +60,6 @@ fn cfb(c: &dyn BlockCipher, buf: &mut [u8], decrypt: bool) {
     while off + bs <= buf.len() {
         let block = &mut buf[off..off + bs];
         if decrypt {
-            // Save ciphertext before whitening — it feeds the next keystream.
             let mut ct = [0u8; 16];
             ct[..bs].copy_from_slice(block);
             for (b, t) in block.iter_mut().zip(&tbl[..bs]) {
@@ -113,24 +76,19 @@ fn cfb(c: &dyn BlockCipher, buf: &mut [u8], decrypt: bool) {
         }
         off += bs;
     }
-    // Partial tail block: whitening only, no feedback update needed.
     for (b, t) in buf[off..].iter_mut().zip(&tbl[..bs]) {
         *b ^= *t;
     }
 }
 
-/// TEA with 16 rounds — the parameterisation kcp-go uses
-/// (`tea.NewCipherWithRounds(key, 16)`); RustCrypto ships no TEA crate,
-/// so the eight lines of Feistel live here instead of pulling a crate.
+/// 16-round TEA (no RustCrypto crate).
 struct Tea16 {
     k: [u32; 4],
 }
 
 impl Tea16 {
     const DELTA: u32 = 0x9E37_79B9;
-    /// Upstream `tea.NewCipherWithRounds(key, 16)` — x/crypto counts
-    /// *half*-rounds and loops `rounds/2` pairs, so the wire count is 8
-    /// v0+v1 pairs, not 16.
+    /// x/crypto counts half-rounds, so 16 rounds = 8 Feistel pairs.
     const PAIRS: u32 = 8;
 
     fn new(key: &[u8; 16]) -> Self {
@@ -176,17 +134,13 @@ impl BlockCipher for Tea16 {
     }
 }
 
-/// XTEA — 64 half-rounds (32 pairs), x/crypto's wire form. The RustCrypto
-/// `xtea` crate reads keys and blocks *little*-endian, which is a different
-/// cipher on the wire; kcp-go goes through `xtea.NewCipher`, which is
-/// big-endian throughout, so like TEA the eleven lines live here.
+/// Big-endian XTEA (64 half-rounds); RustCrypto's `xtea` is little-endian.
 struct Xtea {
     k: [u32; 4],
 }
 
 impl Xtea {
     const DELTA: u32 = 0x9E37_79B9;
-    /// x/crypto `numRounds = 64` half-rounds = 32 v0+v1 pairs.
     const PAIRS: u32 = 32;
 
     fn new(key: &[u8; 16]) -> Self {
@@ -202,8 +156,6 @@ impl Xtea {
         }
     }
 
-    /// `encryptBlock` — Go precalculates `sum + k[…]` into `table[i]`;
-    /// expanding it inline keeps the same arithmetic without the table.
     fn encrypt(&self, block: &mut [u8; 8]) {
         let (mut v0, mut v1) = (
             u32::from_be_bytes(block[..4].try_into().unwrap()),
@@ -235,38 +187,27 @@ impl BlockCipher for Xtea {
     }
 }
 
-/// Packet crypt transform — kcp-go's `BlockCrypt` plus the envelope duties
-/// (`nonce ‖ crc32 ‖ payload`) that upstream keeps in `sess.go`.
 pub(crate) enum Crypt {
-    /// `crypt: null` — raw KCP datagrams, no envelope, no integrity tag.
+    /// Raw KCP datagrams, no envelope or integrity tag.
     Null,
-    /// `crypt: none` — envelope but the transform is a copy.
+    /// Nonce + CRC32 envelope with no cipher transform.
     None,
-    /// `crypt: xor` — whole envelope XOR'd with the PBKDF2 key table.
     Xor(Vec<u8>),
-    /// `crypt: salsa20` — bytes 8.. XOR'd with Salsa20 keyed by bytes 0..8.
+    /// Bytes 0..8 are the Salsa20 nonce in the clear; bytes 8.. are XORed.
     Salsa20(Box<cipher::Key<salsa20::Salsa20>>),
-    /// CFB block ciphers — `aes`/`aes-256`, `aes-128`, `aes-192`, `tea`,
-    /// `xtea`, `blowfish`, `cast5`, `3des`, `twofish`.
     Cfb(Box<dyn BlockCipher>),
-    /// `crypt: aes-128-gcm` — `nonce(12) ‖ AES-128-GCM.Seal(payload)`.
+    /// `nonce(12) || AES-128-GCM(payload)` (GCM tag replaces CRC32).
     AesGcm(Box<aes_gcm11::Aes128Gcm>),
 }
 
 impl Crypt {
-    /// `Config.NewBlock` — crypt name → transform. `pass` slicing is done
-    /// per name exactly as upstream; unknown names map to AES-256-CFB.
-    /// `sm4` is the one *known* upstream crypt we cannot honor — erroring
-    /// beats silently dialing a session that can never authenticate.
     pub(crate) fn new(name: &str, key: &[u8]) -> io::Result<Self> {
         let pass = session_key(key);
         Ok(match name {
             "null" => Self::Null,
             "tea" => Self::Cfb(Box::new(Tea16::new(pass[..16].try_into().unwrap()))),
             "xor" => {
-                // Upstream `NewSimpleXORBlockCrypt(pass)` re-derives the
-                // table from the *session* key, not the raw key — a second
-                // PBKDF2 with the `sH3CIVoF#rWLtJo6` salt.
+                // Re-derive XOR table from the session key (not raw key) per upstream.
                 let mut tbl = vec![0u8; MTU_LIMIT];
                 pbkdf2::pbkdf2_hmac::<sha1::Sha1>(&pass, SALT_XOR, 32, &mut tbl);
                 Self::Xor(tbl)
@@ -296,26 +237,20 @@ impl Crypt {
             "aes-128-gcm" => Self::AesGcm(Box::new(
                 aes_gcm11::Aes128Gcm::new_from_slice(&pass[..16]).expect("aes-128-gcm key"),
             )),
-            // `sm4` is a real upstream crypt (tjfoc/gmsm) with no stable
-            // Rust crate — refuse loudly rather than negotiate AES-256
-            // with a server that expects SM4.
+            // Refuse `sm4` rather than silently falling back to AES-256.
             "sm4" => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "kcptun: crypt=sm4 is not supported by this build",
                 ));
             }
-            // `aes`, `aes-256` and every unknown name land here — upstream
-            // maps `default:` to AES-256-CFB rather than erroring.
+            // Upstream maps unknown crypt names to AES-256-CFB.
             _ => Self::Cfb(Box::new(Blk(
                 aes::Aes256::new_from_slice(&pass).expect("aes-256 key")
             ))),
         })
     }
 
-    /// Bytes reserved at the head of every outgoing packet — upstream's
-    /// `sess.headerSize` crypt component (16 nonce + 4 crc, or the 12-byte
-    /// GCM nonce, or 0 for `null`).
     pub(crate) fn header_size(&self) -> usize {
         match self {
             Self::Null => 0,
@@ -324,9 +259,7 @@ impl Crypt {
         }
     }
 
-    /// AEAD tag bytes appended by `seal` — upstream `aead.Overhead()`. The
-    /// tag rides the wire packet but is not part of the `header_size()`
-    /// scratch prefix, so MTU math must subtract it separately.
+    /// AEAD tag tail appended by `seal` (excluded from `header_size()`).
     pub(crate) fn aead_overhead(&self) -> usize {
         match self {
             Self::AesGcm(_) => 16,
@@ -334,10 +267,7 @@ impl Crypt {
         }
     }
 
-    /// Encrypt one datagram in place. `buf` must start with `header_size()`
-    /// scratch bytes followed by the payload; the head is filled with the
-    /// nonce (+crc32 for the CFB family), then the transform is applied.
-    /// AEAD output is `payload.len() + overhead` longer than the input.
+    /// Seals in place; `buf` must start with `header_size()` scratch bytes.
     pub(crate) fn seal(&self, buf: &mut Vec<u8>) {
         match self {
             Self::Null => {}
@@ -368,9 +298,6 @@ impl Crypt {
         }
     }
 
-    /// Decrypt one datagram in place without allocating or shifting; on
-    /// success returns the byte range of the bare payload inside `buf`.
-    /// Bad CRC32/GCM tag → `Err`, the packet is dropped (tamper or garbage).
     pub(crate) fn open_in_place(&self, buf: &mut [u8]) -> io::Result<std::ops::Range<usize>> {
         match self {
             Self::Null => Ok(0..buf.len()),
@@ -421,8 +348,6 @@ impl Crypt {
         }
     }
 
-    /// Decrypt one datagram; on success `buf` shrinks to the bare payload.
-    /// Bad CRC32/GCM tag → `Err`, the packet is dropped (tamper or garbage).
     #[cfg(test)]
     pub(crate) fn open(&self, buf: &mut Vec<u8>) -> io::Result<()> {
         let range = self.open_in_place(buf)?;
@@ -432,15 +357,11 @@ impl Crypt {
         Ok(())
     }
 
-    /// The per-cipher transform over the whole envelope (CFB, XOR, salsa20
-    /// or copy) — kcp-go's `BlockCrypt.Encrypt/Decrypt`.
     fn transform(&self, buf: &mut [u8], decrypt: bool) {
         match self {
             Self::Null | Self::None => {}
             Self::Xor(tbl) => {
-                // Upstream `subtle.XORBytes` stops at the table length —
-                // the tail of an oversized packet passes through
-                // untouched (and fails CRC either way).
+                // Upstream stops XOR at MTU_LIMIT; oversized tail stays untouched (fails CRC).
                 for (b, t) in buf.iter_mut().take(MTU_LIMIT).zip(tbl.iter()) {
                     *b ^= *t;
                 }
@@ -474,9 +395,6 @@ mod tests {
             .open(&mut buf)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(buf, payload, "cipher {name} left {buf:?}");
-        // `null` is a no-op; every other crypt fills a fresh random nonce
-        // per packet (the envelope exists even for `none`), so two seals
-        // of the same payload must differ on the wire.
         if name != "null" {
             let mut again = vec![0u8; crypt.header_size()];
             again.extend_from_slice(payload);
@@ -507,9 +425,7 @@ mod tests {
             "unknown-name-maps-to-aes-256",
         ] {
             roundtrip(name, b"it's a secrect", payload);
-            // Empty payload must round-trip too (KCP keepalive segments).
             roundtrip(name, b"it's a secrect", b"");
-            // An odd-length payload exercises the CFB partial tail block.
             roundtrip(name, b"it's a secrect", b"odd!");
         }
     }
@@ -528,7 +444,6 @@ mod tests {
                 "{name} accepted tampered packet"
             );
         }
-        // `null` has no integrity tag — tampering is undetectable by design.
         let crypt = Crypt::new("null", b"key").unwrap();
         let mut buf = b"payload".to_vec();
         crypt.seal(&mut buf);
@@ -544,10 +459,7 @@ mod tests {
         }
     }
 
-    /// x/crypto-generated vectors — a self-consistent roundtrip cannot
-    /// catch a symmetric misimplementation, so the in-tree ciphers are
-    /// pinned byte-exact here (and again end-to-end by the Go e2e).
-    /// `tea.NewCipherWithRounds(key, 16)` / `xtea.NewCipher(key)`.
+    /// Byte-exact x/crypto test vectors for in-tree TEA/XTEA.
     #[test]
     fn in_tree_ciphers_match_go_vectors() {
         let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -569,10 +481,6 @@ mod tests {
         assert_eq!(blk2, [0x2f, 0x53, 0x4f, 0x95, 0x6f, 0xd1, 0x2a, 0x7a]);
     }
 
-    /// `NewSimpleXORBlockCrypt(pass)` derives its table via a second
-    /// PBKDF2 over the *session* key — pin the head, tail, and length so
-    /// an off-by-one in `take(MTU_LIMIT)` or a salt/rounds typo fails
-    /// locally instead of only under the Go e2e.
     #[test]
     fn xor_table_matches_go_pbkdf2() {
         let Crypt::Xor(tbl) = Crypt::new("xor", b"it's a secrect").unwrap() else {
@@ -598,8 +506,6 @@ mod tests {
         );
     }
 
-    /// `crypt=sm4` has no stable Rust implementation — the build refuses
-    /// loudly at crypt-construction, not just at `plugin-opts` parsing.
     #[test]
     fn sm4_hard_errors() {
         match Crypt::new("sm4", b"key") {
@@ -608,10 +514,6 @@ mod tests {
         }
     }
 
-    /// The envelope must catch a wrong session key: for every crypt that
-    /// carries integrity (CRC or GCM tag), opening a packet sealed under
-    /// a different key fails. `none`/`null` carry no key-dependent check
-    /// — by design, like upstream.
     #[test]
     fn wrong_key_fails_envelope() {
         for name in [
