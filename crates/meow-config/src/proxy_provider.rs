@@ -1356,6 +1356,7 @@ impl ProxyProvider {
             self.direct_policy.as_ref(),
         ) {
             Ok(proxy) => proxy,
+            Err(e) if e.no_relay_fallback() => return Err(e),
             Err(e) => {
                 // Adapter doesn't support dialer injection (or failed); re-parse direct and wrap in `DialerProxyAdapter`.
                 let inner = proxy_parser::parse_proxy_provider_node_with_fp_typed(

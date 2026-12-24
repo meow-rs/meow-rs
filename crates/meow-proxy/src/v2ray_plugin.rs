@@ -277,12 +277,11 @@ pub async fn handshake_over(
     }
 
     debug!(
-        "{PLUGIN}: dialing {}:{} tls={} host={} path={} mux={}",
+        "{PLUGIN}: dialing {}:{} tls={} host={} mux={}",
         server_host,
         server_port,
         cfg.tls,
         effective_host(cfg, server_host),
-        cfg.path,
         cfg.mux
     );
 

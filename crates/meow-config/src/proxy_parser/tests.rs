@@ -4252,3 +4252,122 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
         }
     }
 }
+
+#[cfg(feature = "ss")]
+#[test]
+fn plugin_cert_path_bypasses_are_blocked() {
+    // Whitespace-padded keys must be caught by both remote-feed filter and confinement.
+    let padded: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": {
+            "mode": "websocket",
+            "tls": true,
+            " certificate ": "/etc/ssl/certs/fake.pem",
+            " private-key ": "/etc/ssl/private/fake.key"
+        }
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&padded));
+    assert!(serialize_and_confine_plugin_opts(&padded["plugin-opts"]).is_err());
+
+    // Array and bare-string cert values must also be caught.
+    let arr: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": {
+            "mode": "websocket",
+            "tls": true,
+            "certificate": ["server.crt"]
+        }
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&arr));
+    let bare: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": "mode=websocket;tls=true;certificate"
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&bare));
+
+    // Escaped-key smuggling in string plugin-opts must be re-escaped on serialization.
+    let smuggled = serde_json::json!(
+        "mode=websocket;tls=true;certificate=ok.pem;x\\;certificate=/etc/ssl/evil.pem"
+    );
+    let confined = serialize_and_confine_plugin_opts(&smuggled)
+        .expect("ok.pem inside home resolves")
+        .expect("non-empty opts");
+    assert!(
+        confined.contains(r"x\;certificate="),
+        "escaped semicolon in key must remain escaped: {confined}"
+    );
+
+    // Trailing backslash in YAML object key must be dropped rather than escaping `=`.
+    let trailing_bs = serde_json::json!({ "foo\\": "bar", "mode": "websocket" });
+    let ser = serialize_plugin_opts(&trailing_bs).unwrap();
+    assert_eq!(ser, "mode=websocket");
+}
+
+#[cfg(feature = "vmess")]
+#[test]
+fn parse_vmess_ws_rejects_authority_smuggling_and_reserved_headers() {
+    let mut base: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "v",
+        "type": "vmess",
+        "server": "127.0.0.1",
+        "port": 443,
+        "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "cipher": "auto",
+        "network": "ws",
+        "ws-opts": { "path": "@evil.com/ws" }
+    }))
+    .unwrap();
+    assert!(parse_proxy(&base).is_err(), "non-origin path must error");
+
+    base.insert(
+        "ws-opts".into(),
+        serde_json::json!({
+            "path": "/ws",
+            "headers": { "Content-Length": "42" }
+        }),
+    );
+    assert!(
+        parse_proxy(&base).is_err(),
+        "reserved framing header must error"
+    );
+}
+
+#[cfg(feature = "ss")]
+#[test]
+fn external_plugin_with_dialer_proxy_never_falls_back_to_relay_wrapper() {
+    let raw = crate::raw::RawConfig {
+        proxies: Some(vec![serde_json::from_value(serde_json::json!({
+            "name": "ext-chained",
+            "type": "ss",
+            "server": "127.0.0.1",
+            "port": 8388,
+            "cipher": "aes-128-gcm",
+            "password": "pw",
+            "plugin": "nonexistent-external-sip003-bin",
+            "dialer-proxy": "DIRECT"
+        }))
+        .unwrap()]),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    };
+    let built = crate::rebuild_from_raw(&raw).expect("lenient rebuild succeeds");
+    let node = built.proxies.get("ext-chained").expect("placeholder bound");
+    assert_eq!(
+        node.adapter_type(),
+        AdapterType::Shadowsocks,
+        "unavailable placeholder preserves declared type without spawning DialerProxyAdapter"
+    );
+    assert!(
+        node.addr().is_empty(),
+        "must be an unavailable placeholder, not a live DialerProxyAdapter"
+    );
+}

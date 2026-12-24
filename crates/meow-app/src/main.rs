@@ -482,6 +482,10 @@ const NOFILE_REMEDY: &str =
 #[cfg(unix)]
 fn raise_nofile_limit() {
     // 64K covers ~32K proxied conns without excessive fd-leak runway.
+    #[inline(never)]
+    fn warn_nofile(args: std::fmt::Arguments<'_>) {
+        warn!("{args}; {NOFILE_REMEDY}");
+    }
     const TARGET: libc::rlim_t = 65_536;
     const COMFORTABLE: libc::rlim_t = 4096;
     unsafe {
@@ -490,19 +494,19 @@ fn raise_nofile_limit() {
             rlim_max: 0,
         };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
-            warn!(
-                "getrlimit(RLIMIT_NOFILE) failed ({}) — conn-heavy traffic may hit the inherited cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "getrlimit(RLIMIT_NOFILE) failed ({}) — conn-heavy traffic may hit the inherited cap",
                 std::io::Error::last_os_error()
-            );
+            ));
             return;
         }
         let target = lim.rlim_max.min(TARGET);
         if lim.rlim_cur >= target {
             if lim.rlim_cur < COMFORTABLE {
-                warn!(
-                    "RLIMIT_NOFILE capped at {} by the hard limit — conn-heavy traffic may hit the cap; {NOFILE_REMEDY}",
+                warn_nofile(format_args!(
+                    "RLIMIT_NOFILE capped at {} by the hard limit — conn-heavy traffic may hit the cap",
                     lim.rlim_cur
-                );
+                ));
             } else {
                 tracing::debug!(
                     soft = lim.rlim_cur,
@@ -514,10 +518,10 @@ fn raise_nofile_limit() {
         let previous = lim.rlim_cur;
         lim.rlim_cur = target;
         if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
-            warn!(
-                "setrlimit(RLIMIT_NOFILE, {target}) failed ({}) — conn-heavy traffic may hit the low cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "setrlimit(RLIMIT_NOFILE, {target}) failed ({}) — conn-heavy traffic may hit the low cap",
                 std::io::Error::last_os_error()
-            );
+            ));
             return;
         }
         // Re-read after setrlimit because macOS XNU can silently clamp to kern.maxfilesperproc.
@@ -531,10 +535,10 @@ fn raise_nofile_limit() {
                 std::io::Error::last_os_error()
             );
         } else if after.rlim_cur < COMFORTABLE {
-            warn!(
-                "RLIMIT_NOFILE only reached {} (wanted {target}, hard {}) — conn-heavy traffic may hit the low cap; {NOFILE_REMEDY}",
+            warn_nofile(format_args!(
+                "RLIMIT_NOFILE only reached {} (wanted {target}, hard {}) — conn-heavy traffic may hit the low cap",
                 after.rlim_cur, lim.rlim_max
-            );
+            ));
         } else if after.rlim_cur < target {
             info!(
                 "RLIMIT_NOFILE clamped to {} by the OS ceiling (wanted {target}) — still comfortably above the default 256",
@@ -1279,8 +1283,30 @@ async fn run(
     // Bind eagerly so port: 0 resolves before GET /listeners snapshots named_listeners.
     use meow_config::ListenerSpec;
 
-    let mut named_listeners = config.listeners.named.clone();
-    for nl in &mut named_listeners {
+    #[cfg(not(all(
+        feature = "listener-tun",
+        feature = "listener-mixed",
+        feature = "listener-tproxy",
+        feature = "listener-shadowsocks",
+        feature = "listener-wireguard"
+    )))]
+    #[inline(never)]
+    fn warn_listener_feature(name: &str, kind: &str, feature: &str) {
+        tracing::warn!("listener '{name}': {kind} requires feature '{feature}'");
+    }
+
+    #[cfg(not(all(feature = "listener-anytls", feature = "listener-vless")))]
+    #[inline(never)]
+    fn fail_listener_feature(name: &str, kind: &str, feature: &str) -> anyhow::Error {
+        let msg = format!("{kind} requires feature '{feature}'");
+        listener_failed(name, &msg);
+        anyhow::anyhow!("listener '{name}': {msg}")
+    }
+
+    let mut named_listeners = Vec::with_capacity(config.listeners.named.len());
+    for nl in config.listeners.named.clone() {
+        #[allow(unused_mut)]
+        let mut nl = nl;
         // Named TUN owns no socket; startup failure is fatal (no PUT rollback exists).
         if let ListenerSpec::Tun(cfg) = &nl.spec {
             #[cfg(feature = "listener-tun")]
@@ -1305,12 +1331,14 @@ async fn run(
             #[cfg(not(feature = "listener-tun"))]
             {
                 let _ = cfg;
-                tracing::warn!(
-                    "listener '{}': type tun requires feature 'listener-tun'",
-                    nl.name
-                );
+                warn_listener_feature(&nl.name, "type tun", "listener-tun");
+                continue;
             }
-            continue;
+            #[cfg(feature = "listener-tun")]
+            {
+                named_listeners.push(nl);
+                continue;
+            }
         }
         let addr = bind_socket_addr(&nl.listen, nl.port)
             .map_err(|e| anyhow::anyhow!("listener '{}': {e}", nl.name))?;
@@ -1348,11 +1376,10 @@ async fn run(
                     });
                 }
                 #[cfg(not(feature = "listener-mixed"))]
-                tracing::warn!(
-                    "listener '{}': type {:?} requires feature 'listener-mixed'",
-                    nl.name,
-                    nl.spec
-                );
+                {
+                    warn_listener_feature(&nl.name, "mixed/http/socks", "listener-mixed");
+                    continue;
+                }
             }
             ListenerSpec::TProxy {
                 sni,
@@ -1408,10 +1435,8 @@ async fn run(
                 #[cfg(not(feature = "listener-tproxy"))]
                 {
                     let _ = (sni, firewall, udp, udp_timeout, transparent);
-                    tracing::warn!(
-                        "listener '{}': TProxy requires feature 'listener-tproxy'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "TProxy", "listener-tproxy");
+                    continue;
                 }
             }
             ListenerSpec::Shadowsocks(cfg) => {
@@ -1473,10 +1498,8 @@ async fn run(
                 #[cfg(not(feature = "listener-shadowsocks"))]
                 {
                     let _ = cfg;
-                    tracing::warn!(
-                        "listener '{}': shadowsocks requires feature 'listener-shadowsocks'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "shadowsocks", "listener-shadowsocks");
+                    continue;
                 }
             }
             ListenerSpec::WireGuard(cfg) => {
@@ -1524,16 +1547,15 @@ async fn run(
                         }
                         Err(e) => {
                             listener_failed(&nl.name, &format!("spawn failed: {e}"));
+                            continue;
                         }
                     }
                 }
                 #[cfg(not(feature = "listener-wireguard"))]
                 {
                     let _ = cfg;
-                    tracing::warn!(
-                        "listener '{}': wireguard requires feature 'listener-wireguard'",
-                        nl.name
-                    );
+                    warn_listener_feature(&nl.name, "wireguard", "listener-wireguard");
+                    continue;
                 }
             }
             ListenerSpec::Anytls(cfg) => {
@@ -1596,11 +1618,7 @@ async fn run(
                 #[cfg(not(feature = "listener-anytls"))]
                 {
                     let _ = cfg;
-                    listener_failed(&nl.name, "anytls requires feature 'listener-anytls'");
-                    return Err(anyhow::anyhow!(
-                        "listener '{}': anytls requires feature 'listener-anytls'",
-                        nl.name
-                    ));
+                    return Err(fail_listener_feature(&nl.name, "anytls", "listener-anytls"));
                 }
             }
             ListenerSpec::Vless(cfg) => {
@@ -1679,15 +1697,12 @@ async fn run(
                 #[cfg(not(feature = "listener-vless"))]
                 {
                     let _ = cfg;
-                    listener_failed(&nl.name, "vless requires feature 'listener-vless'");
-                    return Err(anyhow::anyhow!(
-                        "listener '{}': vless requires feature 'listener-vless'",
-                        nl.name
-                    ));
+                    return Err(fail_listener_feature(&nl.name, "vless", "listener-vless"));
                 }
             }
             ListenerSpec::Tun(_) => {}
         }
+        named_listeners.push(nl);
     }
 
     let mut controller_file = None;

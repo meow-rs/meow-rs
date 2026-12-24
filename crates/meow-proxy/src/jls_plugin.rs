@@ -19,7 +19,7 @@ impl std::fmt::Debug for JlsPluginConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JlsPluginConfig")
             .field("host", &self.host)
-            .field("username", &self.username)
+            .field("username", &"[redacted]")
             .field("password", &"[redacted]")
             .field("alpn", &self.alpn)
             .finish()
@@ -112,8 +112,8 @@ pub async fn dial(
     internal: bool,
 ) -> Result<Box<dyn Stream>> {
     debug!(
-        "{PLUGIN}: dialing {}:{} via host={} username={}",
-        server_host, server_port, cfg.host, cfg.username
+        "{PLUGIN}: dialing {}:{} via host={}",
+        server_host, server_port, cfg.host
     );
     let tcp = dialer
         .dial(server_host, server_port, internal)
@@ -134,6 +134,14 @@ pub async fn dial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_username_and_password() {
+        let cfg = parse_opts("host=example.com;username=secret-user;password=secret-pw").unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-user"), "username leaked: {dbg}");
+        assert!(!dbg.contains("secret-pw"), "password leaked: {dbg}");
+    }
 
     #[test]
     fn parse_opts_cases() {

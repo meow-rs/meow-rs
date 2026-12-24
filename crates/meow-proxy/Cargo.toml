@@ -15,7 +15,7 @@ default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision"
 # is in the app `full` profile and kept out of `minimal` (ADR-0007
 # binary-size caps), where the key falls back to the last two labels.
 public-suffix = ["dep:psl"]
-ss = ["dep:shadowsocks"]
+ss = ["dep:shadowsocks", "shadowsocks/security-replay-attack-detect"]
 # Built-in SIP003 plugin transports on the `ss` adapter — each an opt-in
 # feature implying `ss`; all are re-bundled into `default`/`full` so
 # release binaries are unchanged, while `minimal` carries `ss-obfs` only
