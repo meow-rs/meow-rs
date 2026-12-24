@@ -7667,18 +7667,26 @@ fn build_named_listeners(
                 );
             }
         }
-        if raw_l.firewall.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].firewall: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            );
+        #[inline(never)]
+        fn warn_fields_only_on(name: &str, only_on: &str, fields: &[(&str, bool)]) {
+            for &(key, set) in fields {
+                if set {
+                    warn!(
+                        "listeners[{name}].{key}: only meaningful on {only_on}, ignored; \
+                         remove it to suppress this warning"
+                    );
+                }
+            }
         }
-        if raw_l.tproxy_sni.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].tproxy-sni: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(spec, ListenerSpec::TProxy { .. }) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`",
+                &[
+                    ("firewall", raw_l.firewall.is_some()),
+                    ("tproxy-sni", raw_l.tproxy_sni.is_some()),
+                    ("transparent", raw_l.transparent.is_some()),
+                ],
             );
         }
         if !is_redir
@@ -7690,24 +7698,20 @@ fn build_named_listeners(
                     | ListenerSpec::TProxy { .. }
             )
         {
-            for (key, set) in [
-                ("cipher", raw_l.cipher.is_some()),
-                ("password", raw_l.password.is_some()),
-                ("simple-obfs", raw_l.simple_obfs.is_some()),
-                ("shadow-tls", raw_l.shadow_tls.is_some()),
-                ("res-tls", raw_l.res_tls.is_some()),
-                ("jls-config", raw_l.jls_config.is_some()),
-                ("kcp-tun", raw_l.kcp_tun.is_some()),
-                ("mux-option", raw_l.mux_option.is_some()),
-            ] {
-                if set {
-                    warn!(
-                        "listeners[{}].{key}: only meaningful on `type: shadowsocks`, ignored; \
-                         remove it to suppress this warning",
-                        raw_l.name
-                    );
-                }
-            }
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: shadowsocks`",
+                &[
+                    ("cipher", raw_l.cipher.is_some()),
+                    ("password", raw_l.password.is_some()),
+                    ("simple-obfs", raw_l.simple_obfs.is_some()),
+                    ("shadow-tls", raw_l.shadow_tls.is_some()),
+                    ("res-tls", raw_l.res_tls.is_some()),
+                    ("jls-config", raw_l.jls_config.is_some()),
+                    ("kcp-tun", raw_l.kcp_tun.is_some()),
+                    ("mux-option", raw_l.mux_option.is_some()),
+                ],
+            );
         }
         match (&spec, raw_l.udp_timeout) {
             (ListenerSpec::TProxy { udp: true, .. }, _)
@@ -7719,140 +7723,117 @@ fn build_named_listeners(
                  remove it to suppress this warning",
                 raw_l.name
             ),
-            (_, Some(_)) => warn!(
-                "listeners[{}].udp-timeout: only meaningful on `type: tproxy`/`wireguard`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            ),
-        }
-        if raw_l.udp.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::TProxy { .. }
-                    | ListenerSpec::Shadowsocks(_)
-                    | ListenerSpec::WireGuard(_)
-                    | ListenerSpec::Anytls(_)
-                    | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].udp: only meaningful on `type: tproxy`/`shadowsocks`/`wireguard`/`vless`, \
-                 ignored; remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        if raw_l.private_key.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].private-key: only meaningful on `type: wireguard`/`anytls`/`vless`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        for (key, set) in [
-            ("mtu", raw_l.mtu.is_some()),
-            ("peers", raw_l.peers.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::WireGuard(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: wireguard`/`tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
+            (_, Some(_)) => {
+                warn_fields_only_on(
+                    &raw_l.name,
+                    "`type: tproxy`/`wireguard`",
+                    &[("udp-timeout", true)],
                 );
             }
         }
-        for (key, set) in [
-            ("users", raw_l.users.is_some()),
-            ("certificate", raw_l.certificate.is_some()),
-            ("client-auth-type", raw_l.client_auth_type.is_some()),
-            ("client-auth-cert", raw_l.client_auth_cert.is_some()),
-            ("ech-key", raw_l.ech_key.is_some()),
-            ("allow-insecure", raw_l.allow_insecure.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`/`vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::TProxy { .. }
+                | ListenerSpec::Shadowsocks(_)
+                | ListenerSpec::WireGuard(_)
+                | ListenerSpec::Anytls(_)
+                | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`/`shadowsocks`/`wireguard`/`vless`",
+                &[("udp", raw_l.udp.is_some())],
             );
         }
-        for (key, set) in [
-            ("decryption", raw_l.decryption.is_some()),
-            ("alpn", raw_l.alpn.is_some()),
-            ("reality-config", raw_l.reality_config.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        if raw_l.enable.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].enable: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`anytls`/`vless`",
+                &[("private-key", raw_l.private_key.is_some())],
             );
         }
-        for (key, set) in [
-            ("device", raw_l.device.is_some()),
-            ("stack", raw_l.stack.is_some()),
-            ("dns-hijack", raw_l.dns_hijack.is_some()),
-            ("auto-route", raw_l.auto_route.is_some()),
-            ("outbound-interface", raw_l.outbound_interface.is_some()),
-            ("inet4-address", raw_l.inet4_address.is_some()),
-            ("inet6-address", raw_l.inet6_address.is_some()),
-            ("dns-mode", raw_l.dns_mode.is_some()),
-            ("strict-route", raw_l.strict_route.is_some()),
-            (
-                "auto-detect-interface",
-                raw_l.auto_detect_interface.is_some(),
-            ),
-            ("auto-redirect", raw_l.auto_redirect.is_some()),
-            (
-                "endpoint-independent-nat",
-                raw_l.endpoint_independent_nat.is_some(),
-            ),
-            ("mtu-v6", raw_l.mtu_v6.is_some()),
-            ("route-address", raw_l.route_address.is_some()),
-            (
-                "route-exclude-address",
-                raw_l.route_exclude_address.is_some(),
-            ),
-            ("include-uid", raw_l.include_uid.is_some()),
-            ("exclude-uid", raw_l.exclude_uid.is_some()),
-            ("gso", raw_l.gso.is_some()),
-            ("file-descriptor", raw_l.file_descriptor.is_some()),
-        ] {
-            if set {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        if raw_l.transparent.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].transparent: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(spec, ListenerSpec::WireGuard(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`tun`",
+                &[
+                    ("mtu", raw_l.mtu.is_some()),
+                    ("peers", raw_l.peers.is_some()),
+                ],
             );
         }
+        if !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`/`vless`",
+                &[
+                    ("users", raw_l.users.is_some()),
+                    ("certificate", raw_l.certificate.is_some()),
+                    ("client-auth-type", raw_l.client_auth_type.is_some()),
+                    ("client-auth-cert", raw_l.client_auth_cert.is_some()),
+                    ("ech-key", raw_l.ech_key.is_some()),
+                    ("allow-insecure", raw_l.allow_insecure.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`",
+                &[
+                    ("padding-scheme", raw_l.padding_scheme.is_some()),
+                    ("enable", raw_l.enable.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: vless`",
+                &[
+                    ("decryption", raw_l.decryption.is_some()),
+                    ("alpn", raw_l.alpn.is_some()),
+                    ("reality-config", raw_l.reality_config.is_some()),
+                ],
+            );
+        }
+        warn_fields_only_on(
+            &raw_l.name,
+            "`type: tun`",
+            &[
+                ("device", raw_l.device.is_some()),
+                ("stack", raw_l.stack.is_some()),
+                ("dns-hijack", raw_l.dns_hijack.is_some()),
+                ("auto-route", raw_l.auto_route.is_some()),
+                ("outbound-interface", raw_l.outbound_interface.is_some()),
+                ("inet4-address", raw_l.inet4_address.is_some()),
+                ("inet6-address", raw_l.inet6_address.is_some()),
+                ("dns-mode", raw_l.dns_mode.is_some()),
+                ("strict-route", raw_l.strict_route.is_some()),
+                (
+                    "auto-detect-interface",
+                    raw_l.auto_detect_interface.is_some(),
+                ),
+                ("auto-redirect", raw_l.auto_redirect.is_some()),
+                (
+                    "endpoint-independent-nat",
+                    raw_l.endpoint_independent_nat.is_some(),
+                ),
+                ("mtu-v6", raw_l.mtu_v6.is_some()),
+                ("route-address", raw_l.route_address.is_some()),
+                (
+                    "route-exclude-address",
+                    raw_l.route_exclude_address.is_some(),
+                ),
+                ("include-uid", raw_l.include_uid.is_some()),
+                ("exclude-uid", raw_l.exclude_uid.is_some()),
+                ("gso", raw_l.gso.is_some()),
+                ("file-descriptor", raw_l.file_descriptor.is_some()),
+            ],
+        );
         let listen_raw = raw_l.listen.as_deref().unwrap_or_else(|| {
             // `redir` and `transparent: true` see PREROUTING traffic on interface IPs, so default to `default_bind`; other tproxy defaults to `127.0.0.1`.
             let gateway_facing = is_redir
