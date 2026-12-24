@@ -349,12 +349,32 @@ impl MemberDial {
     }
 }
 
+/// Resolve the automatic group carrying `dialer-proxy` chain health behind
+/// `front`: `front` itself when it keeps chain verdicts, or the active member
+/// behind manual wrappers (`SelectorGroup`) walked via `unwrap_proxy` without
+/// allocating a `member_proxies()` list.
+pub fn active_chain_front(mut front: Arc<dyn Proxy>) -> Option<Arc<dyn Proxy>> {
+    let peek = Metadata::default();
+    for _ in 0..crate::dialer::MAX_DIALER_CHAIN_DEPTH {
+        if front.chain_health().is_some() {
+            return Some(front);
+        }
+        let next = front.unwrap_proxy(&peek, false)?;
+        if Arc::ptr_eq(&front, &next) {
+            return None;
+        }
+        front = next;
+    }
+    None
+}
+
 /// A `dialer-proxy` front hop on the current member dial resolved to
-/// `front`. An automatic group is noted, so a group that takes the chained
-/// outbound down for its dial failures can say through which member.
+/// `front`. An automatic group — directly or behind a manual selector — is
+/// noted, so a group that takes the chained outbound down for its dial
+/// failures can say through which member.
 pub(crate) fn dialled_through(front: &Arc<dyn Proxy>) {
-    if front.chain_health().is_some() {
-        let _ = MEMBER_DIAL.try_with(|dial| dial.front.replace(Some(Arc::clone(front))));
+    if let Some(auto) = active_chain_front(Arc::clone(front)) {
+        let _ = MEMBER_DIAL.try_with(|dial| dial.front.replace(Some(auto)));
     }
 }
 
@@ -486,23 +506,19 @@ async fn scope_fresh_udp_front_lease<T>(
     state: RefCell<UdpFrontLeaseState>,
     future: impl Future<Output = T>,
 ) -> (T, RefCell<UdpFrontLeaseState>) {
-    if dns_pick_outside_payload_lease() {
-        let scoped = UDP_FRONT_LEASE.scope(state, DNS_UDP_SELECTION.scope((), future));
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        let state = scoped
-            .take_value()
-            .expect("UDP dial scope retains its lease");
-        (result, state)
-    } else {
-        let scoped = UDP_FRONT_LEASE.scope(state, future);
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        let state = scoped
-            .take_value()
-            .expect("UDP dial scope retains its lease");
-        (result, state)
-    }
+    let scoped = UDP_FRONT_LEASE.scope(state, async {
+        if dns_pick_outside_payload_lease() {
+            DNS_UDP_SELECTION.scope((), future).await
+        } else {
+            future.await
+        }
+    });
+    tokio::pin!(scoped);
+    let result = scoped.as_mut().await;
+    let state = scoped
+        .take_value()
+        .expect("UDP dial scope retains its lease");
+    (result, state)
 }
 
 #[derive(Default)]
@@ -518,6 +534,9 @@ struct UdpFrontLeaseState {
     /// Live `ProxyDialer` frames, innermost last. A frame boundary is what
     /// lets nested protocol associations in one task account separately.
     frames: Vec<UdpDialFrame>,
+    /// Monotonic frame identifier so `Drop` / `commit` always operate on
+    /// their own frame rather than blindly popping the top of the stack.
+    next_frame_id: u64,
 }
 
 /// Keeps the group members picked by one UDP association across dial attempts.
@@ -566,6 +585,9 @@ impl UdpSelectionLease {
                 let mut lease = lease.borrow_mut();
                 if lease.events.len() >= mark {
                     lease.events.truncate(mark);
+                    for frame in &mut lease.frames {
+                        frame.nested_roots.retain(|&idx| idx < mark);
+                    }
                 }
             });
             return;
@@ -573,11 +595,15 @@ impl UdpSelectionLease {
         let mut state = self.0.borrow_mut();
         if state.events.len() >= mark {
             state.events.truncate(mark);
+            for frame in &mut state.frames {
+                frame.nested_roots.retain(|&idx| idx < mark);
+            }
         }
     }
 }
 
 struct UdpDialFrame {
+    id: u64,
     root: Arc<dyn Proxy>,
     /// Index in `events` at which this frame's root was appended.
     start: usize,
@@ -619,15 +645,19 @@ impl UdpFrontLeasePath {
 /// committed, popping the frame also discards every path event the attempt
 /// added (while leaving the fixed group-pick table intact for convergence).
 pub(crate) fn enter_udp_front_dial(root: &Arc<dyn Proxy>) -> UdpFrontDialGuard {
+    let mut frame_id = 0;
     let active = UDP_FRONT_LEASE
         .try_with(|lease| {
             let mut lease = lease.borrow_mut();
+            lease.next_frame_id = lease.next_frame_id.wrapping_add(1);
+            frame_id = lease.next_frame_id;
             let start = lease.events.len();
             lease.events.push(Arc::clone(root));
             if let Some(parent) = lease.frames.last_mut() {
                 parent.nested_roots.push(start);
             }
             lease.frames.push(UdpDialFrame {
+                id: frame_id,
                 root: Arc::clone(root),
                 start,
                 nested_roots: Vec::new(),
@@ -638,12 +668,14 @@ pub(crate) fn enter_udp_front_dial(root: &Arc<dyn Proxy>) -> UdpFrontDialGuard {
         })
         .is_ok();
     UdpFrontDialGuard {
+        id: frame_id,
         active,
         committed: false,
     }
 }
 
 pub(crate) struct UdpFrontDialGuard {
+    id: u64,
     active: bool,
     committed: bool,
 }
@@ -657,9 +689,11 @@ impl UdpFrontDialGuard {
         if !self.active {
             return None;
         }
+        let id = self.id;
         let facts = UDP_FRONT_LEASE.try_with(|lease| {
             let mut lease = lease.borrow_mut();
-            let frame = lease.frames.pop()?;
+            let pos = lease.frames.iter().rposition(|f| f.id == id)?;
+            let frame = lease.frames.remove(pos);
             let len = lease.events.len();
             let own_end = frame
                 .nested_roots
@@ -701,11 +735,26 @@ impl Drop for UdpFrontDialGuard {
         if !self.active || self.committed {
             return;
         }
+        let id = self.id;
         let _ = UDP_FRONT_LEASE.try_with(|lease| {
             let mut lease = lease.borrow_mut();
-            if let Some(frame) = lease.frames.pop() {
+            let Some(pos) = lease.frames.iter().rposition(|f| f.id == id) else {
+                return;
+            };
+            let is_tail = pos + 1 == lease.frames.len();
+            let frame = lease.frames.remove(pos);
+            if is_tail {
                 lease.events.truncate(frame.start);
+                for parent in &mut lease.frames {
+                    parent.nested_roots.retain(|&idx| idx < frame.start);
+                }
             }
+            // When `!is_tail` (non-LIFO drop of an earlier frame while a later
+            // sibling frame is still active), `lease.events` cannot be
+            // truncated without clobbering the sibling's events; keeping
+            // `frame.start` in any ancestor's `nested_roots` ensures the
+            // ancestor's `own_end` still stops before this frame's abandoned
+            // events and the later sibling's events.
         });
     }
 }
@@ -729,17 +778,7 @@ pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec
 /// The scope is what turns group selection into dispatch evidence; without
 /// it callers would have to re-read mutable round-robin state afterwards.
 pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
-    if dns_pick_outside_payload_lease() {
-        // DNS-via-proxy is independent housekeeping traffic. Give its own
-        // chained-UDP preparation a fresh lease even when the query happens
-        // inside another association's name→literal retry dial; otherwise a
-        // consistent-hashing group would replay the payload member rather
-        // than hashing the nameserver destination itself.
-        return scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
-            .await
-            .0;
-    }
-    if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
+    if use_active_outer_udp_lease() {
         f.await
     } else {
         scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
@@ -987,23 +1026,35 @@ impl<'a> DialAttempt<'a> {
             })
             .await;
         self.deadline = None;
-        match &result {
-            Ok(_) => self.tracker.on_success(),
-            Err(err) if front_failed => debug!(
-                "proxy-group '{}': not counting a failed dial of '{}' against it: its \
-                 dialer-proxy front hop failed ({err})",
-                self.group_name,
-                self.member.name()
-            ),
-            Err(err) => record_dial_failure(
-                self.group_name,
-                self.tracker,
-                self.member,
-                err,
-                chain.as_ref(),
-            ),
-        }
+        settle_dial_attempt(
+            self.group_name,
+            self.tracker,
+            self.member,
+            result.as_ref().err(),
+            front_failed,
+            chain.as_ref(),
+        );
         result
+    }
+}
+
+#[inline(never)]
+fn settle_dial_attempt(
+    group_name: &str,
+    tracker: &DialFailureTracker,
+    member: &Arc<dyn Proxy>,
+    err: Option<&MeowError>,
+    front_failed: bool,
+    chain: Option<&ChainedDial>,
+) {
+    match err {
+        None => tracker.on_success(),
+        Some(err) if front_failed => debug!(
+            "proxy-group '{group_name}': not counting a failed dial of '{}' against it: its \
+             dialer-proxy front hop failed ({err})",
+            member.name()
+        ),
+        Some(err) => record_dial_failure(group_name, tracker, member, err, chain),
     }
 }
 
@@ -1058,43 +1109,9 @@ pub(super) fn note_front_hop_reroute(
     );
 }
 
-/// The member an ordered front-hop group (fallback) uses for `target`: `pick`,
-/// the group's own, unless it is blocked for `target`; then the first of
-/// `members` that `usable` accepts and that is not blocked. `members` comes
-/// in the group's preference order. With every usable member blocked the
-/// target itself is the likelier fault, so the group's own pick stands
-/// rather than a dial with nowhere to go, and a failure through it counts
-/// against the chained outbound ([`note_front_hop_member`]). A dial
-/// (`dial`) notes a member other than `pick` on the connection.
-pub(super) fn front_hop_pick(
-    group: &str,
-    health: &ChainHealth,
-    target: &ChainTarget,
-    pick: Arc<dyn Proxy>,
-    members: impl FnOnce() -> Vec<Arc<dyn Proxy>>,
-    usable: impl Fn(&Arc<dyn Proxy>) -> bool,
-    dial: bool,
-) -> Arc<dyn Proxy> {
-    health.with_blocked_check(target, |is_blocked| {
-        if !is_blocked(pick.name()) {
-            return pick;
-        }
-        let Some(alternative) = members()
-            .into_iter()
-            .find(|p| usable(p) && !is_blocked(p.name()))
-        else {
-            return pick;
-        };
-        if dial {
-            note_front_hop_reroute(group, target, &pick, &alternative);
-        }
-        alternative
-    })
-}
-
 /// Note on the front hop in flight whether `member`, the member a group is
 /// about to dial for it, is blocked for `target`. A group takes a blocked
-/// member only with every usable one blocked ([`front_hop_pick`]), and then
+/// member only with every usable one blocked, and then
 /// the target is the likelier fault: a failure through the member counts
 /// against the chained outbound, on a dial error and on a chain closed
 /// before any reply alike, and strikes no member. Without this, a group
@@ -1110,11 +1127,81 @@ pub(super) fn note_front_hop_member(
     crate::dialer::note_last_resort(health.is_blocked(target, member.name()));
 }
 
+/// Record a synchronous `dial_tcp` failure on a front-hop member against
+/// `health` so fronts that refuse a specific destination during handshake
+/// (e.g. HTTP 403, SOCKS5 ruleset denied, non-refused timeout) accumulate
+/// passive strikes for `target` without having to fail enough times to get
+/// globally dead-marked.
+#[inline(never)]
+fn record_front_hop_dial_failure(
+    group_name: &str,
+    health: &ChainHealth,
+    target: &ChainTarget,
+    member: &Arc<dyn Proxy>,
+    err: &MeowError,
+) {
+    if member.chain_health().is_some() || err.is_capability_error() || err.is_local_resource_error()
+    {
+        return;
+    }
+    let member_name = member.name();
+    let reason = failure_reason(&err.to_string());
+    let blame = health.blame(target, member_name);
+    if blame == Blame::Target || crate::dialer::front_hop_last_resort() {
+        debug!(
+            "proxy-group '{group_name}': dialer-proxy chain to {target} failed to dial \
+             through '{member_name}' ({reason}), the likelier fault of that server"
+        );
+        return;
+    }
+    if let Some(length) = health.record_failed(target, member_name, ChainVerdict::Passive, reason) {
+        info!(
+            "proxy-group '{group_name}': member '{member_name}' failed to dial \
+             dialer-proxy chains to {target} ({reason}); skipping it for that target \
+             for {}s",
+            length.as_secs()
+        );
+    }
+}
+
+/// Shared TCP member dial path for automatic groups (`FallbackGroup`,
+/// `UrlTestGroup`, `LoadBalanceGroup`): records last-resort status for
+/// `front_hop`, tracks dial failure escalation, records passive chain-health
+/// strikes on active front-hop dial errors, and wraps successful front-hop
+/// streams in [`FrontHopConn`].
+#[inline(never)]
+pub(super) async fn dial_group_member_tcp(
+    group_name: &str,
+    tracker: &DialFailureTracker,
+    chain_health: &Arc<ChainHealth>,
+    proxy: &Arc<dyn Proxy>,
+    front_hop: Option<ChainTarget>,
+    metadata: &Metadata,
+) -> meow_common::Result<Box<dyn ProxyConn>> {
+    if let Some(target) = &front_hop {
+        note_front_hop_member(chain_health, target, proxy);
+    }
+    let attempt = DialAttempt::new(group_name, tracker, proxy);
+    let conn = match attempt.run(proxy.dial_tcp(metadata)).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            if let Some(target) = &front_hop {
+                record_front_hop_dial_failure(group_name, chain_health, target, proxy, &err);
+            }
+            return Err(err);
+        }
+    };
+    Ok(match front_hop {
+        Some(target) => watch_front_hop(conn, group_name, chain_health, target, proxy),
+        None => conn,
+    })
+}
+
 /// Judge `conn`, a front hop to `target` through `member`, on its first
 /// read (see [`meow_common::chain_health`]). A member that is an automatic
 /// group itself judges its own pick, so it is not wrapped again.
 pub(super) fn watch_front_hop(
-    conn: Box<dyn ProxyConn>,
+    mut conn: Box<dyn ProxyConn>,
     group: &str,
     health: &Arc<ChainHealth>,
     target: ChainTarget,
@@ -1124,8 +1211,13 @@ pub(super) fn watch_front_hop(
         return conn;
     }
     let carrier = health.carrier(&target).as_deref() == Some(member.name());
+    let (wb_headroom, wb_recycles) = conn.write_bytes().map_or((None, false), |wb| {
+        (Some(wb.want_write_headroom()), wb.recycles_write_bufs())
+    });
     Box::new(FrontHopConn {
         conn,
+        wb_headroom,
+        wb_recycles,
         pending: FrontHopVerdict(Some(PendingVerdict {
             group: SmolStr::new(group),
             health: Arc::clone(health),
@@ -1182,6 +1274,8 @@ pub(crate) fn carrier_changed(
 /// ([`note_front_hop_member`]).
 struct FrontHopConn {
     conn: Box<dyn ProxyConn>,
+    wb_headroom: Option<usize>,
+    wb_recycles: bool,
     /// `None` once the verdict is in. Held in a separate `Drop` guard so
     /// [`ProxyConn::into_split`] can move `conn` out once settled.
     pending: FrontHopVerdict,
@@ -1347,9 +1441,67 @@ impl AsyncWrite for FrontHopConn {
     }
 }
 
+impl meow_common::WriteBytes for FrontHopConn {
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<bytes::BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(wb) = this.conn.write_bytes() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "front hop inner lost WriteBytes path",
+            )));
+        };
+        let headroom = this.wb_headroom.unwrap_or(0);
+        let before = bytes
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_sub(headroom));
+        let poll = Pin::new(wb).poll_write_bytes(cx, bytes);
+        if let Some(verdict) = this.pending.0.as_mut() {
+            match &poll {
+                Poll::Ready(Ok(())) | Poll::Pending => {
+                    let after = bytes
+                        .as_ref()
+                        .map_or(0, |b| b.len().saturating_sub(headroom));
+                    if before.saturating_sub(after) > 0 {
+                        verdict.wrote = true;
+                    }
+                }
+                Poll::Ready(Err(e)) => this.settle(Some(failure_reason(&e.to_string()))),
+            }
+        }
+        poll
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.wb_headroom.unwrap_or(0)
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<bytes::BytesMut> {
+        self.conn
+            .write_bytes()
+            .and_then(|wb| wb.take_write_buf(min_cap))
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        self.wb_recycles
+    }
+}
+
 impl ProxyConn for FrontHopConn {
     fn remote_destination(&self) -> String {
         self.conn.remote_destination()
+    }
+
+    fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+        self.wb_headroom
+            .map(|_| self as &mut dyn meow_common::WriteBytes)
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        self.conn.preferred_bulk_write_size()
     }
 
     fn can_split(&self) -> bool {
@@ -1647,6 +1799,87 @@ mod tests {
             assert!(!tracker.on_failure(&proxy_err("dial timed out")));
         }
         assert!(tracker.on_failure(&proxy_err("dial timed out")));
+    }
+
+    /// Regression: rolling back a nested `ProxyDialer` frame (via `Drop` or
+    /// `discard_dispatch_since`) must prune stale indices from the parent
+    /// frame's `nested_roots` so a subsequent pick recorded by the parent is
+    /// not truncated out of `own_carrier`; and a non-LIFO drop of an earlier
+    /// frame must not clobber a later sibling frame's events.
+    #[tokio::test]
+    async fn udp_front_dial_guard_prunes_stale_nested_roots_on_drop_and_discard() {
+        use super::test_support::MockProxy;
+
+        let outer_root: Arc<dyn Proxy> = MockProxy::new("outer-root");
+        let nested_root: Arc<dyn Proxy> = MockProxy::new("nested-root");
+        let later_pick: Arc<dyn Proxy> = MockProxy::new("later-pick");
+        let sibling_root: Arc<dyn Proxy> = MockProxy::new("sibling-root");
+
+        let mut lease = UdpSelectionLease::default();
+        lease
+            .dial(async {
+                let outer_guard = enter_udp_front_dial(&outer_root);
+                // Simulate a nested dial that enters and rolls back on drop.
+                {
+                    let _failed_nested = enter_udp_front_dial(&nested_root);
+                }
+                // Parent now records its own committed pick at index 1.
+                UDP_FRONT_LEASE.with(|l| l.borrow_mut().events.push(Arc::clone(&later_pick)));
+                let facts = outer_guard.commit().expect("outer commits");
+                assert!(
+                    Arc::ptr_eq(&facts.carrier, &later_pick),
+                    "stale nested_roots must not truncate own_carrier back to outer_root (got {})",
+                    facts.carrier.name()
+                );
+            })
+            .await;
+
+        // `discard_dispatch_since` must also prune `nested_roots`.
+        let mut lease2 = UdpSelectionLease::default();
+        let mark = lease2.dispatch_mark();
+        let outer_guard = lease2
+            .dial(async {
+                let g = enter_udp_front_dial(&outer_root);
+                let inner_mark = UDP_FRONT_LEASE.with(|l| l.borrow().events.len());
+                {
+                    let nested_guard = enter_udp_front_dial(&nested_root);
+                    let _ = nested_guard.commit();
+                }
+                // Discard the committed nested attempt and replace with a new pick.
+                let mut inner_lease = UdpSelectionLease::default();
+                inner_lease.discard_dispatch_since(inner_mark);
+                UDP_FRONT_LEASE.with(|l| l.borrow_mut().events.push(Arc::clone(&later_pick)));
+                let facts = g.commit().expect("outer commits after discard");
+                assert!(
+                    Arc::ptr_eq(&facts.carrier, &later_pick),
+                    "discard_dispatch_since must prune nested_roots (got {})",
+                    facts.carrier.name()
+                );
+            })
+            .await;
+        let _ = (mark, outer_guard);
+
+        // Non-LIFO drop: dropping an earlier frame must not truncate a later
+        // sibling frame's events, AND must keep an enclosing ancestor's
+        // boundary intact so the ancestor does not sweep up the dropped
+        // frame's abandoned events or the later sibling's events.
+        let mut lease3 = UdpSelectionLease::default();
+        lease3
+            .dial(async {
+                let ancestor = enter_udp_front_dial(&outer_root);
+                let first = enter_udp_front_dial(&nested_root);
+                let second = enter_udp_front_dial(&sibling_root);
+                drop(first);
+                let sibling_facts = second.commit().expect("second sibling still commits");
+                assert!(Arc::ptr_eq(&sibling_facts.carrier, &sibling_root));
+                let ancestor_facts = ancestor.commit().expect("ancestor still commits");
+                assert!(
+                    Arc::ptr_eq(&ancestor_facts.carrier, &outer_root),
+                    "ancestor must not sweep up non-LIFO dropped/sibling events (got {})",
+                    ancestor_facts.carrier.name()
+                );
+            })
+            .await;
     }
 }
 

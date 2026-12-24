@@ -52,7 +52,7 @@
 
 use super::dialer_proxy::DialerProxyAdapter;
 use async_trait::async_trait;
-use meow_common::traffic::ProxyTraffic;
+use meow_common::traffic::ProxyTrafficSource;
 use meow_common::{
     AdapterType, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
@@ -137,7 +137,11 @@ fn is_transparent_hop(proxy: &Arc<dyn Proxy>) -> bool {
 /// the `support_udp` peek, which must not advance round-robin counters or
 /// record usage.
 fn resolve_proxy(mut proxy: Arc<dyn Proxy>, metadata: &Metadata, touch: bool) -> Arc<dyn Proxy> {
-    while let Some(selected) = proxy.unwrap_proxy(metadata, touch) {
+    const MAX_UNWRAP_HOPS: usize = 64;
+    for _ in 0..MAX_UNWRAP_HOPS {
+        let Some(selected) = proxy.unwrap_proxy(metadata, touch) else {
+            break;
+        };
         if Arc::ptr_eq(&proxy, &selected) {
             break;
         }
@@ -328,12 +332,26 @@ fn metadata_for_next_hop(
 /// `proxies` must have length ≥ 2 (validated at parse time; `debug_assert`
 /// guards against test-harness mistakes).
 ///
-/// `first_hop_traffic` counts the first hop's stream, which carries every
-/// byte of the chain: a `dialer-proxy` front passes its member's totals.
+/// `first_hop_traffic` counts the first hop's stream into the totals of the
+/// member that `flatten_hops` actually committed at hop 0, avoiding pre-dial
+/// peek races on round-robin fronts.
 pub(crate) async fn relay_tcp(
     proxies: &[Arc<dyn Proxy>],
     final_target: &Metadata,
-    first_hop_traffic: Option<Arc<ProxyTraffic>>,
+    first_hop_traffic: Option<&dyn ProxyTrafficSource>,
+) -> Result<Box<dyn ProxyConn>> {
+    relay_tcp_with_final_hop_flag(proxies, final_target, first_hop_traffic, None).await
+}
+
+/// Like [`relay_tcp`], optionally recording into `final_hop_unsupported` when
+/// the final hop's `connect_over` itself refuses with a capability error —
+/// never attributing hop-0 or intermediate-hop capability errors to the owner.
+#[inline(never)]
+pub(crate) async fn relay_tcp_with_final_hop_flag(
+    proxies: &[Arc<dyn Proxy>],
+    final_target: &Metadata,
+    first_hop_traffic: Option<&dyn ProxyTrafficSource>,
+    final_hop_unsupported: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Box<dyn ProxyConn>> {
     debug_assert!(
         proxies.len() >= 2,
@@ -365,7 +383,8 @@ pub(crate) async fn relay_tcp(
                 hop: 0,
                 source: Box::new(e),
             })?;
-    conn = crate::dialer::count_hop(conn, first_hop_traffic);
+    let hop_counters = crate::dialer::hop_traffic_counters(&proxies[0], first_hop_traffic);
+    conn = crate::dialer::count_hop(conn, hop_counters);
 
     // proxy[1..N-2]: connect_over through the previous hop's stream.
     for i in 1..proxies.len() - 1 {
@@ -397,9 +416,16 @@ pub(crate) async fn relay_tcp(
     conn = proxies[last]
         .connect_over(conn, final_target)
         .await
-        .map_err(|e| MeowError::RelayHopFailed {
-            hop: last,
-            source: Box::new(e),
+        .map_err(|e| {
+            if let Some(flag) = final_hop_unsupported {
+                if e.is_capability_error() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            MeowError::RelayHopFailed {
+                hop: last,
+                source: Box::new(e),
+            }
         })?;
 
     Ok(conn)
@@ -626,18 +652,11 @@ impl ProxyAdapter for RelayGroup {
                         metadata,
                     );
                 }
-                // MASQUE belongs to the local-resolution class exactly as
-                // the leaf trait default classifies it: its tunnel prefers
-                // `dst_ip`, parses IP-literal hosts directly and resolves
-                // real domains in-process — nothing is ever delegated to an
-                // upstream resolver view.
-                matches!(
-                    exit.adapter_type(),
-                    AdapterType::Direct
-                        | AdapterType::Compatible
-                        | AdapterType::WireGuard
-                        | AdapterType::Masque
-                )
+                // Delegate to the exit's own classification: `Direct`,
+                // `Compatible`, and `Masque` keep the trait default (`true`),
+                // while `WireGuard` overrides it to `false` when in-tunnel
+                // `dns` is configured so the hostname survives for tunnel DNS.
+                exit.terminal_is_local_resolution(metadata)
             }
             _ => {
                 if hops.is_empty() || !hops.iter().all(is_transparent_hop) {
@@ -2343,6 +2362,166 @@ mod tests {
             group.terminal_is_local_resolution(&meta),
             "a relay whose UDP exit is MASQUE must classify local-resolution"
         );
+    }
+
+    /// Regression: `RelayGroup::terminal_is_local_resolution` on UDP must
+    /// delegate to `exit.terminal_is_local_resolution(metadata)` instead of
+    /// hardcoding `AdapterType::WireGuard => true`, so a WireGuard exit with
+    /// in-tunnel DNS keeps `metadata.host` intact.
+    #[test]
+    fn relay_udp_exit_wireguard_honors_tunnel_dns_override() {
+        struct WgStub {
+            local_resolution: bool,
+            health: ProxyHealth,
+        }
+        #[async_trait]
+        impl ProxyAdapter for WgStub {
+            fn name(&self) -> &str {
+                "wg"
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::WireGuard
+            }
+            fn addr(&self) -> &str {
+                "198.51.100.1:51820"
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            fn terminal_is_local_resolution(&self, _metadata: &Metadata) -> bool {
+                self.local_resolution
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                unreachable!()
+            }
+            async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+        impl Proxy for WgStub {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "internal.corp".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        let with_dns: Arc<dyn Proxy> = Arc::new(WgStub {
+            local_resolution: false,
+            health: ProxyHealth::new(),
+        });
+        let chain_with_dns = RelayGroup::new("wg-dns-chain", vec![MockProxy::direct(), with_dns]);
+        assert!(
+            !chain_with_dns.terminal_is_local_resolution(&meta),
+            "WireGuard exit with tunnel DNS must preserve host"
+        );
+
+        let without_dns: Arc<dyn Proxy> = Arc::new(WgStub {
+            local_resolution: true,
+            health: ProxyHealth::new(),
+        });
+        let chain_without_dns =
+            RelayGroup::new("wg-nodns-chain", vec![MockProxy::direct(), without_dns]);
+        assert!(
+            chain_without_dns.terminal_is_local_resolution(&meta),
+            "WireGuard exit without tunnel DNS stays local-resolution"
+        );
+    }
+
+    /// Regression: `resolve_proxy` must terminate cleanly even on a hand-built
+    /// multi-node group cycle (`A -> B -> A`).
+    #[test]
+    fn resolve_proxy_terminates_on_two_node_cycle() {
+        struct CycleGroup {
+            name: &'static str,
+            next: std::sync::Mutex<Option<Arc<dyn Proxy>>>,
+            health: ProxyHealth,
+        }
+        #[async_trait]
+        impl ProxyAdapter for CycleGroup {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Selector
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                unreachable!()
+            }
+            async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn unwrap_proxy(&self, _m: &Metadata, _t: bool) -> Option<Arc<dyn Proxy>> {
+                self.next.lock().unwrap().clone()
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+        impl Proxy for CycleGroup {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let a = Arc::new(CycleGroup {
+            name: "A",
+            next: std::sync::Mutex::new(None),
+            health: ProxyHealth::new(),
+        });
+        let b = Arc::new(CycleGroup {
+            name: "B",
+            next: std::sync::Mutex::new(Some(Arc::clone(&a) as Arc<dyn Proxy>)),
+            health: ProxyHealth::new(),
+        });
+        *a.next.lock().unwrap() = Some(Arc::clone(&b) as Arc<dyn Proxy>);
+
+        let resolved = resolve_proxy(
+            Arc::clone(&a) as Arc<dyn Proxy>,
+            &Metadata::default(),
+            false,
+        );
+        assert!(matches!(resolved.name(), "A" | "B"));
+
+        // Break cycle so test doesn't leak.
+        a.next.lock().unwrap().take();
     }
 
     // ─── D. Error handling — RelayHopFailed ───────────────────────────────

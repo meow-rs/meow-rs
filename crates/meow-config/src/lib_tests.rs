@@ -376,6 +376,10 @@ mod dialer_proxy_tests {
             "name".to_string(),
             serde_json::Value::String(name.to_string()),
         );
+        m.insert(
+            "type".to_string(),
+            serde_json::Value::String("direct".to_string()),
+        );
         if let Some(d) = dialer {
             m.insert(
                 "dialer-proxy".to_string(),
@@ -1335,15 +1339,15 @@ mod dialer_proxy_tests {
         apply_chains(&mut proxies, &[empty, null, ws])
             .expect("lenient tolerates empty/null and poisons whitespace");
         assert!(
-            !was_wrapped(&before, &proxies, "A"),
+            !proxies["A"].has_configured_dialer(),
             "`dialer-proxy: \"\"` unsets the chain"
         );
         assert!(
-            !was_wrapped(&before, &proxies, "B"),
+            !proxies["B"].has_configured_dialer(),
             "`dialer-proxy: ~` unsets the chain"
         );
         assert!(
-            was_wrapped(&before, &proxies, "C"),
+            proxies["C"].has_configured_dialer() && was_wrapped(&before, &proxies, "C"),
             "a whitespace-only value binds the fail-at-dial sentinel"
         );
     }
@@ -1690,32 +1694,42 @@ mod dialer_proxy_tests {
         );
     }
 
+    #[cfg(feature = "ss")]
     #[test]
-    fn fallback_wraps_when_re_parse_fails() {
-        // A raw proxy with no `type` field cannot be re-parsed — the fallback
-        // DialerProxyAdapter wrapper should be used instead. We verify this
-        // by checking that support_udp is false: the wrapper only advertises
-        // UDP for a *transparent* (direct-class) inner, and a socks5 inner
-        // is not one.
-        let mut proxies = registry(&["A", "front"]);
-        // Give "A" a real socks5 adapter so the fallback has something to wrap.
-        let parsed_a = proxy_parser::parse_proxy(&raw_socks5_proxy("A", None, true), true)
-            .expect("parse socks5");
-        proxies.insert(SmolStr::from("A"), parsed_a);
-        let before = proxies.clone();
+    fn fallback_wraps_when_injection_is_rejected() {
+        // An adapter type that rejects dialer injection (an `ss` node with an
+        // external SIP003 plugin) falls back to the relay-based
+        // `DialerProxyAdapter` wrapper over a direct parse — which disables
+        // UDP because the inner is non-transparent.
+        let _dry_run = proxy_parser::plugin_spawn_dry_run();
+        let mut proxies = registry(&["front"]);
+        let raw_ss: HashMap<String, serde_json::Value> = serde_saphyr::from_str(
+            "name: A\n\
+             type: ss\n\
+             server: 192.0.2.1\n\
+             port: 8388\n\
+             cipher: aes-128-gcm\n\
+             password: pw\n\
+             udp: true\n\
+             plugin: custom-external-plugin\n\
+             dialer-proxy: front\n",
+        )
+        .unwrap();
 
-        // raw_proxy has no `type` → parse_proxy_with_dialer fails → fallback.
-        apply_chains(&mut proxies, &[raw_proxy("A", Some("front"))])
-            .expect("valid chain applies via the wrapper fallback");
+        apply_chains(&mut proxies, &[raw_ss])
+            .expect("uninjectable adapter applies via the DialerProxyAdapter fallback");
 
-        assert!(
-            was_wrapped(&before, &proxies, "A"),
-            "A should be wrapped via fallback"
-        );
         let rebuilt = proxies.get("A").expect("present after");
         assert!(
+            rebuilt
+                .as_any()
+                .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
+            "A should be wrapped in DialerProxyAdapter via fallback"
+        );
+        assert!(rebuilt.has_configured_dialer());
+        assert!(
             !rebuilt.support_udp(),
-            "DialerProxyAdapter fallback should disable UDP even if inner supports it"
+            "DialerProxyAdapter fallback should disable UDP on a non-transparent inner"
         );
     }
 
@@ -7965,5 +7979,104 @@ rules:
         }
         assert!(cfg.proxies.contains_key("DIRECT"));
         assert!(cfg.proxies.contains_key("p1"));
+    }
+
+    /// Regression (Bug #2A): in lenient mode, if an earlier duplicate `proxies:`
+    /// block is valid and declares `dialer-proxy: front`, and a later same-name
+    /// block has NO `dialer-proxy` and fails to parse, the surviving earlier
+    /// binding MUST retain its `dialer-proxy` (never silently strip it to direct).
+    #[test]
+    fn lenient_broken_duplicate_does_not_strip_earlier_dialer_proxy() {
+        let yaml = r#"
+proxies:
+  - { name: front, type: socks5, server: 127.0.0.1, port: 1080 }
+  - { name: nodeA, type: socks5, server: 192.0.2.1, port: 1081, dialer-proxy: front }
+  - { name: nodeA, type: socks5, server: 192.0.2.2 }
+rules:
+  - MATCH,nodeA
+"#;
+        let raw: raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let res = rebuild_from_raw(&raw).expect("lenient build must succeed");
+        let node = res.proxies.get("nodeA").expect("nodeA bound");
+        assert_eq!(node.addr(), "192.0.2.1:1081");
+        assert!(
+            node.has_configured_dialer(),
+            "surviving earlier duplicate must keep its declared dialer-proxy"
+        );
+        assert_eq!(
+            node.dialer_front().map(|p| p.name().to_string()).as_deref(),
+            Some("front")
+        );
+    }
+
+    /// Regression (Bug #2B): in lenient mode, if an earlier duplicate is valid
+    /// WITHOUT `dialer-proxy` and a later same-name block declares `dialer-proxy`
+    /// but fails to parse, the surviving earlier binding must NOT be wrapped in
+    /// `DialerProxyAdapter` with the broken block's dialer.
+    #[test]
+    fn lenient_broken_dialered_duplicate_does_not_wrap_earlier_unchained_node() {
+        let yaml = r#"
+proxies:
+  - { name: front, type: socks5, server: 127.0.0.1, port: 1080 }
+  - { name: nodeA, type: socks5, server: 192.0.2.1, port: 1081, udp: true }
+  - { name: nodeA, type: socks5, server: 192.0.2.2, dialer-proxy: front }
+rules:
+  - MATCH,nodeA
+"#;
+        let raw: raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let res = rebuild_from_raw(&raw).expect("lenient build must succeed");
+        let node = res.proxies.get("nodeA").expect("nodeA bound");
+        assert_eq!(node.addr(), "192.0.2.1:1081");
+        assert!(
+            !node.has_configured_dialer(),
+            "unparseable later duplicate must not graft dialer-proxy onto earlier node"
+        );
+        assert!(node.support_udp());
+    }
+
+    /// Regression (Bug #6): a `type: hysteria2` node using an integer `ports:`
+    /// scalar without `port:` must still record `DialerHop` via `adapter.addr()`,
+    /// so `has_configured_dialer`, `dialer_front`, and `dialer_hop` all work.
+    #[cfg(feature = "hysteria2")]
+    #[test]
+    fn hysteria2_integer_ports_only_records_dialer_hop() {
+        let yaml = r#"
+proxies:
+  - { name: front, type: socks5, server: 127.0.0.1, port: 1080, udp: true }
+  - { name: hy2, type: hysteria2, server: 192.0.2.9, ports: 443, password: pw, dialer-proxy: front }
+rules:
+  - MATCH,hy2
+"#;
+        let raw: raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let res = rebuild_from_raw(&raw).expect("hysteria2 integer ports parses");
+        let hy2 = res.proxies.get("hy2").expect("hy2 bound");
+        assert!(hy2.has_configured_dialer());
+        assert_eq!(
+            hy2.dialer_front().map(|p| p.name().to_string()).as_deref(),
+            Some("front")
+        );
+        assert_eq!(
+            hy2.dialer_hop(&meow_common::Metadata::default())
+                .map(|p| p.name().to_string())
+                .as_deref(),
+            Some("front")
+        );
+    }
+
+    /// Regression (Bug #9): `reaches_dialer_chain` must inspect the last-wins
+    /// duplicate static leaf, not the first shadowed entry.
+    #[test]
+    fn reaches_dialer_chain_uses_last_wins_duplicate() {
+        let yaml = r#"
+proxies:
+  - { name: front, type: socks5, server: 127.0.0.1, port: 1080 }
+  - { name: dup, type: socks5, server: 192.0.2.1, port: 1081 }
+  - { name: dup, type: socks5, server: 192.0.2.2, port: 1082, dialer-proxy: front }
+"#;
+        let raw: raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert!(
+            reaches_dialer_chain(&raw, "dup", &Default::default()),
+            "last-wins duplicate declaring dialer-proxy must report chained"
+        );
     }
 }

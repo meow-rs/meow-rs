@@ -82,7 +82,10 @@ fn required_port(
 /// Wraps a ProxyAdapter to implement the full Proxy trait
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
-    /// The `dialer-proxy` the adapter dials its server through.
+    /// The injected `dialer-proxy` this leaf dials through (`dialer.is_proxy()`).
+    /// Single source of truth for `has_configured_dialer`, `dialer_front`,
+    /// `dialer_hop`, and the issue #969 `is_dialer_proxy_non_transparent`
+    /// UDP fail-closed verdict.
     hop: Option<DialerHop>,
     /// The `proxies:` entry's per-node dialer fields (issue #974):
     /// `routing-mark`, `interface-name`, `ip-version`, `tfo`, `mptcp`.
@@ -94,12 +97,11 @@ pub struct WrappedProxy {
     node_opts: meow_common::NodeDialerOpts,
 }
 
-/// An outbound's injected `dialer-proxy` dialer, and the server it dials
-/// through it.
+/// An outbound's injected `dialer-proxy` dialer, and the server endpoint it
+/// dials through it (when parseable from `adapter.addr()`).
 struct DialerHop {
     dialer: Arc<dyn meow_proxy::dialer::TcpDialer>,
-    host: SmolStr,
-    port: u16,
+    endpoint: Option<(SmolStr, u16)>,
 }
 
 impl WrappedProxy {
@@ -127,39 +129,50 @@ impl WrappedProxy {
         meow_common::DialerOpts::resolve(&self.node_opts, &meow_common::global_dialer_opts())
     }
 
-    /// `self`, whose adapter the block `config` built with `dialer`
-    /// injected, so [`ProxyAdapter::dialer_hop`] can name the member a
-    /// `dialer-proxy` front takes.
-    fn dialing_through(
-        mut self,
-        config: &HashMap<String, serde_json::Value>,
-        dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
-    ) -> Self {
-        let host = config.get("server").and_then(serde_json::Value::as_str);
-        let port = config
-            .get("port")
-            .and_then(|value| parse_endpoint_port(value, "proxy").ok())
-            .filter(|&port| port > 0)
-            .or_else(|| {
-                // A `ports`-only node (hysteria2's hopping range, which may
-                // carry `port: 0` or none at all) still dials one concrete
-                // endpoint: the range's first port, same as the adapter.
-                config
-                    .get("ports")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|ports| ports.split([',', '-']).next())
-                    .and_then(|first| first.trim().parse::<u16>().ok())
-                    .filter(|&port| port > 0)
-            });
-        if let (true, Some(host), Some(port)) = (dialer.is_proxy(), host, port) {
-            self.hop = Some(DialerHop {
-                dialer: Arc::clone(dialer),
-                host: host.into(),
-                port,
-            });
+    /// Mark `self` as dialing its server through an injected `dialer-proxy`.
+    ///
+    /// Reads `(host, port)` straight from `self.adapter.addr()` — the
+    /// canonical endpoint the protocol parser already validated (including
+    /// protocol-specific forms like hysteria2's integer or range `ports:`),
+    /// avoiding duplicate raw-YAML parsing that can drift from the adapter.
+    fn dialing_through(mut self, dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>) -> Self {
+        if !dialer.is_proxy() {
+            return self;
         }
+        let endpoint = self
+            .adapter
+            .addr()
+            .rsplit_once(':')
+            .and_then(|(raw_host, raw_port)| {
+                let port = raw_port.parse::<u16>().ok().filter(|&p| p > 0)?;
+                let host = raw_host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw_host);
+                (!host.is_empty()).then(|| (SmolStr::from(host), port))
+            });
+        self.hop = Some(DialerHop {
+            dialer: Arc::clone(dialer),
+            endpoint,
+        });
         self
     }
+}
+
+/// Outlined constructor shared by every parsed leaf arm in
+/// `parse_proxy_with_dialer_and_fp_typed` so `WrappedProxy` setup and
+/// `Arc<dyn Proxy>` coercion are compiled once instead of per protocol.
+#[inline(never)]
+fn wrap_leaf(
+    adapter: Box<dyn ProxyAdapter>,
+    node_opts: meow_common::NodeDialerOpts,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> Arc<dyn Proxy> {
+    Arc::new(
+        WrappedProxy::new(adapter)
+            .with_node_dialer_opts(node_opts)
+            .dialing_through(dialer),
+    )
 }
 
 #[async_trait]
@@ -218,11 +231,14 @@ impl ProxyAdapter for WrappedProxy {
     /// over the network the adapter takes there for this flow.
     fn dialer_hop(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
         match &self.hop {
-            Some(hop) => hop.dialer.front_hop(
-                &hop.host,
-                hop.port,
-                self.adapter.dialer_hop_network(metadata.network),
-            ),
+            Some(hop) => {
+                let (host, port) = hop.endpoint.as_ref()?;
+                hop.dialer.front_hop(
+                    host,
+                    *port,
+                    self.adapter.dialer_hop_network(metadata.network),
+                )
+            }
             None => self.adapter.dialer_hop(metadata),
         }
     }
@@ -230,6 +246,10 @@ impl ProxyAdapter for WrappedProxy {
     /// Configured dependency, independent of the front group's current pick.
     fn has_configured_dialer(&self) -> bool {
         self.hop.is_some()
+    }
+
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        self.adapter.prime_udp_selection_shape(metadata)
     }
 
     fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
@@ -291,200 +311,13 @@ impl Proxy for WrappedProxy {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()
     }
-}
 
-/// Marks a `proxies:` leaf whose `dialer-proxy` was applied by *injection* —
-/// its adapter threads every dial through the chained front hop itself, so
-/// no `DialerProxyAdapter` wrapper exists to carry the chain signal the UDP
-/// probe reads (issue #969).
-///
-/// Every `Proxy` / `ProxyAdapter` method delegates to `inner` verbatim — the
-/// marker is observational only: `support_udp` still propagates the inner
-/// advertisement (an `http` node reports `false`; a `ss`/`socks5` node folds
-/// the front's live capability), `as_any` still resolves the inner concrete
-/// type so existing downcasts land exactly as they did on the bare entry,
-/// and the health/delay/member views are untouched.
-///
-/// The one override is `is_dialer_proxy_non_transparent` →
-/// `!inner.support_udp()`: the #969 fail-closed verdict is exactly the
-/// `support_udp` condition, matching `DialerProxyAdapter`'s
-/// `!transparent`. An injected leaf whose chained transport carries UDP
-/// — hysteria2 over the front's UDP association, WireGuard, or anytls
-/// `udp: true` (UoT rides the chained TCP session) — is *not*
-/// non-transparent: its UDP flow rides the declared chain, so there is
-/// nothing to fail closed on. `type: direct` rejects the injected dialer
-/// inside [`parse_proxy_with_dialer`] (`reject_unthreaded_dialer`), and
-/// `ss` with an external SIP003 plugin bails on its own inline check —
-/// either way the leaf lands in the relay-based
-/// `DialerProxyAdapter` fallback instead, which computes its own
-/// transparency — so reaching this wrapper already proves the inner owns a
-/// server transport. A UDP flow matched to a rule targeting a
-/// UDP-incapable chained node then fails closed on the match instead of
-/// sliding to a later rule the way a plain `udp: false` node does.
-pub struct ChainedProxy {
-    inner: Arc<dyn Proxy>,
-}
-
-impl ChainedProxy {
-    pub fn new(inner: Arc<dyn Proxy>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl ProxyAdapter for ChainedProxy {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn adapter_type(&self) -> AdapterType {
-        self.inner.adapter_type()
-    }
-    fn addr(&self) -> &str {
-        self.inner.addr()
-    }
-    fn support_udp(&self) -> bool {
-        self.inner.support_udp()
-    }
-    async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.inner.dial_tcp(metadata).await
-    }
-    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.inner.dial_udp(metadata).await
-    }
-    async fn connect_over(
-        &self,
-        stream: Box<dyn ProxyConn>,
-        metadata: &Metadata,
-    ) -> Result<Box<dyn ProxyConn>> {
-        self.inner.connect_over(stream, metadata).await
-    }
-
-    /// Forward the peek/commit walk like `WrappedProxy` — a chained entry
-    /// whose inner resolved (theoretical today: injected entries are leaves)
-    /// must not hide PASS/PASS-RULE members from the match-time probe.
-    fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
-        self.inner.unwrap_proxy(metadata, touch)
-    }
-
-    /// Transparent — a chained rematch leaf keeps reporting its action
-    /// to the match-time probe (issue #974).
-    fn rematch_action(&self) -> Option<meow_common::RematchAction<'_>> {
-        self.inner.rematch_action()
-    }
-
-    /// The injected leaf answers the front hop itself; forward so the
-    /// answer keeps reaching the probe through this wrapper.
-    fn dialer_hop(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
-        self.inner.dialer_hop(metadata)
-    }
-
-    /// The injected leaf already reports the configured chain; forward.
-    fn has_configured_dialer(&self) -> bool {
-        self.inner.has_configured_dialer()
-    }
-
-    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
-        self.inner.dialer_front()
-    }
-
-    fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
-        self.inner.dialer_hop_network(flow)
-    }
-
-    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
-        self.inner.terminal_is_local_resolution(metadata)
-    }
-
-    /// Forward the session flush (issue #695) — a marker that hid it would
-    /// strand the inner adapter's pooled transport sessions.
-    fn reset_sessions(&self) {
-        self.inner.reset_sessions();
-    }
-
-    fn health(&self) -> &ProxyHealth {
-        self.inner.health()
-    }
-
-    /// Transparent marker — the baked fingerprint is the leaf's.
-    fn client_fingerprint(&self) -> Option<&str> {
-        self.inner.client_fingerprint()
-    }
-}
-
-impl Proxy for ChainedProxy {
-    fn alive(&self) -> bool {
-        self.inner.alive()
-    }
-    fn alive_for_url(&self, url: &str) -> bool {
-        self.inner.alive_for_url(url)
-    }
-    fn last_delay(&self) -> u16 {
-        self.inner.last_delay()
-    }
-    fn last_delay_for_url(&self, url: &str) -> u16 {
-        self.inner.last_delay_for_url(url)
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.inner.delay_history()
-    }
-
-    /// Transparent to concrete-type downcasts: callers still reach the
-    /// injected leaf (`WrappedProxy`, the group types) — the registry entry
-    /// answers `as_any` exactly as the bare inner did before marking.
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        self.inner.as_any()
-    }
-
-    /// The marker's single verdict (issue #969): an injected leaf is the
-    /// non-transparent chain shape only when the chain cannot carry UDP
-    /// — `!inner.support_udp()`, the same condition
-    /// `DialerProxyAdapter` answers with `!transparent` and the only case
-    /// the route probe consults this marker for. A leaf whose chained
-    /// transport does carry UDP (injected hysteria2/WireGuard, anytls
-    /// `udp: true`) answers `false` so a group pick forwarding this
-    /// verdict stays truthful.
+    /// Issue #969 fail-closed verdict for an injected `dialer-proxy` leaf:
+    /// non-transparent whenever the chained leaf cannot carry UDP
+    /// (`!adapter.support_udp()`), matching `DialerProxyAdapter`'s
+    /// `!transparent` without needing a separate marker wrapper.
     fn is_dialer_proxy_non_transparent(&self) -> bool {
-        !self.inner.support_udp()
-    }
-
-    fn members(&self) -> Option<Vec<String>> {
-        self.inner.members()
-    }
-
-    fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
-        self.inner.member_proxies()
-    }
-
-    fn current(&self) -> Option<String> {
-        self.inner.current()
-    }
-
-    fn selection(&self) -> Option<&dyn meow_common::ProxySelection> {
-        self.inner.selection()
-    }
-
-    fn test_url(&self) -> Option<&str> {
-        self.inner.test_url()
-    }
-
-    fn chain_url(&self) -> Option<&str> {
-        self.inner.chain_url()
-    }
-
-    fn expected_status(&self) -> Option<&str> {
-        self.inner.expected_status()
-    }
-
-    fn group_display(&self) -> Option<&GroupDisplay> {
-        self.inner.group_display()
-    }
-
-    fn usage_generation(&self) -> u64 {
-        self.inner.usage_generation()
-    }
-
-    fn chain_health(&self) -> Option<&Arc<meow_common::chain_health::ChainHealth>> {
-        self.inner.chain_health()
+        self.hop.is_some() && !self.adapter.support_udp()
     }
 }
 
@@ -1136,11 +969,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "trojan")]
         "trojan" => {
@@ -1225,36 +1054,20 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vless")]
         "vless" => {
             let adapter = parse_vless(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "http" => {
             let adapter = parse_http(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "socks5" => {
             let adapter = parse_socks5(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
@@ -1279,11 +1092,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "hysteria2")]
         "hysteria2" => {
@@ -1296,29 +1105,17 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             // fails `dial_udp_conn` at runtime, closed like any other
             // endpoint bind error.
             let adapter = parse_hysteria2(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(feature = "snell")]
         "snell" => {
             let adapter = parse_snell(name, config, dialer)?;
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         // WireGuard accepts the mihomo spellings "wireguard" and
         // "WireGuard" (docs/wireguard.md field table).
@@ -1339,11 +1136,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "trusttunnel"))]
         "trusttunnel" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1390,11 +1183,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             } else {
                 adapter
             };
-            Ok(Arc::new(
-                WrappedProxy::new(Box::new(adapter))
-                    .with_node_dialer_opts(node_opts)
-                    .dialing_through(config, dialer),
-            ))
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
         #[cfg(not(feature = "masque"))]
         "masque" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -2377,11 +2166,7 @@ fn parse_trusttunnel(
         Arc::clone(dialer),
     )
     .map_err(|error| error.to_string())?;
-    Ok(Arc::new(
-        WrappedProxy::new(Box::new(adapter))
-            .with_node_dialer_opts(node_opts)
-            .dialing_through(config, dialer),
-    ))
+    Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
 }
 
 /// Parse a `type: anytls` proxy block into an [`AnytlsAdapter`].

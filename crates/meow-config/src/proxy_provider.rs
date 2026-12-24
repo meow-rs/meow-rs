@@ -1797,13 +1797,9 @@ impl ProxyProvider {
             Some(&self.dns_cell),
             self.direct_policy.as_ref(),
         ) {
-            // The `ChainedProxy` marker pins the #969 fail-closed verdict
-            // on injected entries, identical to the static `proxies:`
-            // build's `parse_dialered_leaf`: an injected leaf carries no
-            // `DialerProxyAdapter` to report the configured chain, so the
-            // UDP probe would otherwise read it as a plain `udp: false`
-            // node and slide a matched flow to a later rule.
-            Ok(proxy) => Arc::new(proxy_parser::ChainedProxy::new(proxy)) as Arc<dyn Proxy>,
+            // `WrappedProxy::dialing_through` records `chained = true`, which
+            // pins the #969 fail-closed verdict directly on the injected leaf.
+            Ok(proxy) => proxy,
             Err(e) => {
                 // The adapter type cannot carry an injected dialer — or the
                 // node is unparseable, in which case the direct re-parse

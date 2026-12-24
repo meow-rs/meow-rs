@@ -207,6 +207,25 @@ impl FallbackGroup {
         fallback
     }
 
+    /// First alive member not rejected by `is_blocked`, scanning statics then
+    /// provider slots in place without allocating a unified `Vec`.
+    fn first_alive_unblocked(&self, is_blocked: &dyn Fn(&str) -> bool) -> Option<Arc<dyn Proxy>> {
+        for p in &self.static_proxies {
+            if p.alive() && !is_blocked(p.name()) {
+                return Some(Arc::clone(p));
+            }
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
+                if p.alive() && !is_blocked(p.name()) {
+                    return Some(Arc::clone(p));
+                }
+            }
+        }
+        None
+    }
+
     /// [`Self::first_alive`], or for a `dialer-proxy` front hop the first
     /// alive member not blocked for its target. The group's order holds for
     /// front hops too: a front hop returns to an earlier member once it is no
@@ -223,15 +242,18 @@ impl FallbackGroup {
         let Some(target) = super::front_hop_target(&self.chain_health, metadata, dial) else {
             return Some((pick, None));
         };
-        let pick = super::front_hop_pick(
-            &self.name,
-            &self.chain_health,
-            &target,
-            pick,
-            || self.member_proxy_list(),
-            |p| p.alive(),
-            dial,
-        );
+        let pick = self.chain_health.with_blocked_check(&target, |is_blocked| {
+            if !is_blocked(pick.name()) {
+                return pick;
+            }
+            let Some(alternative) = self.first_alive_unblocked(is_blocked) else {
+                return pick;
+            };
+            if dial {
+                super::note_front_hop_reroute(&self.name, &target, &pick, &alternative);
+            }
+            alternative
+        });
         Some((pick, Some(target)))
     }
 
@@ -287,17 +309,15 @@ impl ProxyAdapter for FallbackGroup {
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
-        if let Some(target) = &front_hop {
-            super::note_front_hop_member(&self.chain_health, target, &proxy);
-        }
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
-        Ok(match front_hop {
-            Some(target) => {
-                super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
-            }
-            None => conn,
-        })
+        super::dial_group_member_tcp(
+            &self.name,
+            &self.dial_failures,
+            &self.chain_health,
+            &proxy,
+            front_hop,
+            metadata,
+        )
+        .await
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
