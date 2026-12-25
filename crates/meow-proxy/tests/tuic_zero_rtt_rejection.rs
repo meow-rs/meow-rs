@@ -13,55 +13,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
-const CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
-MIIC/TCCAeWgAwIBAgIQQ0Rn0ZYjImv+uyNobQ6+mDANBgkqhkiG9w0BAQsFADAU
-MRIwEAYDVQQDEwkxMjcuMC4wLjEwHhcNMjYxMjIzMTI1NTUzWhcNMjcwMTIzMTM1
-NTUzWjAUMRIwEAYDVQQDEwkxMjcuMC4wLjEwggEiMA0GCSqGSIb3DQEBAQUAA4IB
-DwAwggEKAoIBAQDipW0hYA1B9I8rkL2v5p0CxNoGJRWcWncccob1SnL70Rj8gjdU
-vQyTIij56GPaOECjYw709SVILcDRNghASbBLHMO33Tunm8UQbyvxf8xiyDRWO7Cr
-5oULTkbIQrbDnDczJwtwTwGuUkyrlkaoE+EmSxE+De/HnWfjRzN/BVD9uYxj3eXs
-B9f2OLoW2e7F/TUBc2X04TLoUR/QmzqwUY/AU+RQwohwBZGm3a9gH75mSE1lBgl2
-2qFBRZ8ZWCxmy2iqPxiSKibEUBnAP754HKR9K1Lh8ZwqfujGiYq0qSzveEfW94dJ
-IgSrjbh7ngha3I5k7Cco4ooWt6CeFZbHk1jZAgMBAAGjSzBJMA4GA1UdDwEB/wQE
-AwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATAMBgNVHRMBAf8EAjAAMBQGA1UdEQQN
-MAuCCTEyNy4wLjAuMTANBgkqhkiG9w0BAQsFAAOCAQEAD0oJlgRm8PXnY1HMpio6
-hnt1fbWnJfJQe95FdZbxxMbaiZrUTAF4oP/IvMRVdwKFBCEV0lXAHhhv5EVBnyfI
-+XxN/x6YnAZQKZVhFZT8KXL9xHTwbDH5SF0DFY9UBY6hcDrxkLIyhY3Clhohca2Y
-+161G3AfRkVWMYdDujVT7a95j/5KE0cWEi+5oD8N23YoPIicIAe/JOcLPMhvvi9+
-Qarz7T482BB+mvy6L7HS/P113DmOwvpVcUKTOw7QiWVIu+lH2dGnOP/foIrksIv7
-oEfA34Hr+v85DKXieLyglbTH93GUB9y+DNNYSTm5KPtnB1EbbXpymHGyncvHofWc
-vw==
------END CERTIFICATE-----
-"#;
-const KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDipW0hYA1B9I8r
-kL2v5p0CxNoGJRWcWncccob1SnL70Rj8gjdUvQyTIij56GPaOECjYw709SVILcDR
-NghASbBLHMO33Tunm8UQbyvxf8xiyDRWO7Cr5oULTkbIQrbDnDczJwtwTwGuUkyr
-lkaoE+EmSxE+De/HnWfjRzN/BVD9uYxj3eXsB9f2OLoW2e7F/TUBc2X04TLoUR/Q
-mzqwUY/AU+RQwohwBZGm3a9gH75mSE1lBgl22qFBRZ8ZWCxmy2iqPxiSKibEUBnA
-P754HKR9K1Lh8ZwqfujGiYq0qSzveEfW94dJIgSrjbh7ngha3I5k7Cco4ooWt6Ce
-FZbHk1jZAgMBAAECggEAA43YvfO9vkfuZATM7+O1ZZqecqDSC6KHIjz3hp3IWzbA
-GUGV4/AwMMrepDozl3OKkliJnpsmuDcjdWrPMVB857vUcKv5W5tmBgGmr9uAFUwS
-nTsqMSyxvGfAIc00axfZhvKFshkP3sk8M43TnziElaJxHq1LeJb5NWEWwSPdTV7V
-pdzsNyYiSx6n8W16AJmp/nE5gsUHvvDurHIffN0StZIKVP+E2hCC3gAEn4fyQHPh
-0uirC/YOHNQwjq8F3wafXqlkI+hfbZIikDo6s1pgBq+UYgFZYywmxTVpw6F4SP78
-Af4MapUs1R7GuzFgHLBxRazRk6yrAkBTxhsZibSKkwKBgQDq3Nk1K0vZcukKEUG2
-nvqrhWOkYDADhpBNnAlo9sr0DX+todr/FOraNMfuag+BnA85Tnl/bdBLMZI4p7Mo
-Eibu/iN68/N6ZchDQ6FHM51ueRGRTK12QjoFV+B2imTc8YCT8FMU48zKMucBB/ZY
-d5gtMwz1xbp1fi6dgaOgUBrSuwKBgQD3C0XV4DVR+RLKurw08dxAeMswziyV2AGi
-HA8br5JSmg5aWEE5mSOzgc6OIfACGiz0AZoGzVsGs7uGNfcU6JWhSHpF72RZbtsa
-ebs0fP+zslg2nS364eHpDAVghzjzFhaKVPrIYJomi2Gg3bhZwf+poPKievv4EbA9
-N8crP+07ewKBgEkPaJZMoKzFPU8/bQTFUc83kHaa4XTHUG6EIr0/QIVJCbXWysxd
-Em3My4EUBzzXcjjue4czfv9VLVpoeKf3dZsU/a6K4uvpa7HZAPuoR8oM6XUcuD04
-ftoYqx/VD2lXyxq6QO4XqyYfTZMZif2dPn6ZCegOmWFhXljq8h61rJJvAoGBAKOX
-HWmhjO15aE5DFbphpp4y3yq0fKXFYl99ASwuOVDlnzeIVbjUheWqwaMxKgPaXYY/
-QUXb2rk3b6hSOAnqcptYqU+CVQs78282yRba52CRawTPVNFbnwN56F2hbb7bE5YK
-6/6gqbN4fO/PovIdGzWy1Llvg0ckP3ZqZ0Nmk6vdAoGAB5QGjENwTYF0UiirmzI4
-3wBnd2tDBLneRsIZQcINebngx9HrpAgMfZQblwMVEZWweax1cbzM8lU+THwUbnYA
-W7a7cbBh08607JhpD/Zj5okMtBDS9IKAVglNVv8+yijsKZjep+F6BUFuUsCJdoHg
-oeOPRKSLfLSmg+ajHfl8SN0=
------END PRIVATE KEY-----
-"#;
 const TICKET_KEY: [u8; 48] = [0x42; 48];
 
 fn write_cert_files() -> (TempCertDir, PathBuf, PathBuf) {
@@ -73,8 +24,11 @@ fn write_cert_files() -> (TempCertDir, PathBuf, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
-    std::fs::write(&cert, CERT_PEM).unwrap();
-    std::fs::write(&key, KEY_PEM).unwrap();
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .expect("generate self-signed test cert");
+    std::fs::write(&cert, generated.cert.pem()).unwrap();
+    std::fs::write(&key, generated.key_pair.serialize_pem()).unwrap();
     (TempCertDir(dir), cert, key)
 }
 
@@ -120,6 +74,7 @@ fn server_config(cert: &Path, key: &Path, early_data: bool) -> quiche::Config {
     cfg.set_initial_max_streams_bidi(16);
     cfg.set_initial_max_streams_uni(16);
     cfg.set_max_idle_timeout(10_000);
+    cfg.enable_dgram(true, 64, 64);
     cfg.verify_peer(false);
     if early_data {
         cfg.enable_early_data();
@@ -393,13 +348,73 @@ async fn quic_udp_queued_in_early_data_waits_after_authenticate() {
     .expect("send must not hang")
     .expect("send accepted");
     assert_eq!(sent, "early quic udp".len());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let _ = stop_tx.send(());
     let (_socket, _, client_uni) = phase2.await.expect("phase2 server task");
     let auth = client_uni
         .get(&2)
         .expect("Authenticate must own client uni stream 2");
     assert_eq!(&auth[..2], &[5, 0], "stream 2 must be Authenticate");
+    assert_eq!(auth.len(), 50);
+    let packet = client_uni
+        .get(&6)
+        .expect("UDP Packet uni stream must arrive on stream 6 after Authenticate");
+    assert_eq!(&packet[..2], &[5, 2], "stream 6 must be Packet");
+    drop(_socket);
+}
+
+#[tokio::test]
+async fn native_udp_queued_in_early_data_waits_for_authenticate() {
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let phase1 = tokio::spawn(serve_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        false,
+        stop_rx,
+    ));
+    let mut cfg = client_config(port);
+    cfg.udp_relay_mode = UdpRelayMode::Native;
+    let client = std::sync::Arc::new(TuicClient::new(cfg, 2));
+    echo_once(&client, b"warm ticket for native udp").await;
+    for _ in 0..200 {
+        if client.has_cached_session() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client.has_cached_session());
+    let _ = stop_tx.send(());
+    let (socket, _, _) = phase1.await.expect("phase1 server task");
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let phase2 = tokio::spawn(serve_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        false,
+        stop_rx,
+    ));
+    let session = client.udp_session().await.expect("udp session");
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send(
+            b"early native udp",
+            &Target::Ip("127.0.0.1:9".parse().unwrap()),
+        ),
+    )
+    .await
+    .expect("native send must complete after auth")
+    .expect("native send must not fail");
+    assert_eq!(sent, "early native udp".len());
+    let _ = stop_tx.send(());
+    let (_socket, _, client_uni) = phase2.await.expect("phase2 server task");
+    let auth = client_uni
+        .get(&2)
+        .expect("Authenticate must be sent before native UDP resolves");
+    assert_eq!(&auth[..2], &[5, 0]);
     assert_eq!(auth.len(), 50);
     drop(_socket);
 }

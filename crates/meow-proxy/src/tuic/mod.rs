@@ -8,7 +8,7 @@ mod client;
 mod config;
 mod driver;
 mod error;
-mod proto;
+pub(crate) mod proto;
 mod tcp;
 mod tls;
 

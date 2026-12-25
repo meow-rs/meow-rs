@@ -35,6 +35,9 @@ impl ServerTarget {
     fn parse(server_addr: &str) -> Result<Self> {
         let trimmed = server_addr.trim();
         if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                return Err(Error::config("TUIC port must be non-zero"));
+            }
             return Ok(Self {
                 host: addr.ip().to_string(),
                 port: addr.port(),

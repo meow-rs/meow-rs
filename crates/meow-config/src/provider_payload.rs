@@ -841,12 +841,6 @@ fn parse_tuic(rest: &str) -> Result<HashMap<String, Value>, String> {
     }
     if truthy(normalized.get("disable_sni")) {
         insert_bool(&mut map, "disable-sni", true);
-        if !truthy(normalized.get("allowinsecure"))
-            && !truthy(normalized.get("allow_insecure"))
-            && !truthy(normalized.get("insecure"))
-        {
-            // mihomo parity: disable-sni also skips verification.
-        }
     }
     if let Some(alpn) = normalized.get("alpn") {
         let values: Vec<Value> = alpn
@@ -873,7 +867,13 @@ fn parse_tuic(rest: &str) -> Result<HashMap<String, Value>, String> {
                 .to_string(),
         );
     }
-    for key in ["certificate", "private_key", "name_cert_verify"] {
+    for key in [
+        "certificate",
+        "private_key",
+        "name_cert_verify",
+        "ca",
+        "ca_str",
+    ] {
         if normalized.get(key).is_some_and(|v| !v.trim().is_empty()) {
             return Err(format!(
                 "share link requests '{key}', which this adapter cannot enforce \

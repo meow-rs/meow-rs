@@ -34,11 +34,13 @@ const MAX_REASSEMBLY_PAYLOAD: usize = 65535;
 const MAX_REASSEMBLY_ENTRIES: usize = 1024;
 const MAX_REASSEMBLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UNI_QUEUE: usize = 512;
+const MAX_NATIVE_PRE_AUTH_QUEUE: usize = 64;
 const MAX_UNI_INCOMING_STREAMS: usize = 64;
 const AUTH_STREAM_ID: u64 = 2;
 const RECV_BATCH: usize = 128;
 const CMD_BATCH: usize = 64;
 const QUIESCE_GRACE: Duration = Duration::from_millis(500);
+const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(10);
 const INCOMING_UNI_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -71,6 +73,9 @@ pub(crate) enum Cmd {
         id: u64,
         data: Vec<u8>,
         permit: OwnedSemaphorePermit,
+    },
+    Shutdown {
+        id: u64,
     },
     RegisterUdp {
         reply: oneshot::Sender<Result<UdpRegistration>>,
@@ -309,6 +314,16 @@ struct PendingUni {
     done: Option<oneshot::Sender<Result<()>>>,
 }
 
+/// Native UDP datagram queued while 0-RTT is active before `Authenticate`
+/// finishes, so pre-auth datagrams are neither dropped nor sent unauthenticated.
+struct PendingNativeUdp {
+    session_id: u16,
+    packet_id: u16,
+    target: Target,
+    data: Vec<u8>,
+    done: oneshot::Sender<Result<()>>,
+}
+
 /// One server-initiated unidirectional stream being reassembled
 /// (`udp-relay-mode: quic`).
 struct IncomingUni {
@@ -381,10 +396,12 @@ struct State {
     reassembly_bytes: usize,
     incoming_uni: HashMap<u64, IncomingUni>,
     pending_uni: VecDeque<PendingUni>,
+    pending_native_udp: VecDeque<PendingNativeUdp>,
     pending_quiesce: VecDeque<WaitingQuiesce>,
     dropped_udp: u64,
     udp_relay_mode: super::config::UdpRelayMode,
     peer: SocketAddr,
+    auth_done: bool,
     session_slot: Arc<ParkingMutex<Option<SessionTicket>>>,
     session_generation: Arc<AtomicU>,
     generation: Uint,
@@ -431,10 +448,12 @@ pub(crate) async fn spawn(
         reassembly_bytes: 0,
         incoming_uni: HashMap::new(),
         pending_uni: VecDeque::new(),
+        pending_native_udp: VecDeque::new(),
         pending_quiesce: VecDeque::new(),
         dropped_udp: 0,
         udp_relay_mode: cfg.udp_relay_mode,
-        peer,
+        peer: meow_common::canonical_socket_addr(peer),
+        auth_done: false,
         session_slot,
         session_generation,
         generation,
@@ -462,9 +481,10 @@ pub(crate) async fn spawn(
                 early_capable,
                 ready_tx,
                 flag_task,
+                Arc::clone(&closed_task),
             )
             .await;
-            closed_task.store(true, Ordering::Relaxed);
+            closed_task.store(true, Ordering::Release);
         }),
     };
 
@@ -491,6 +511,7 @@ async fn run(
     early_capable: bool,
     ready_tx: oneshot::Sender<Result<()>>,
     early_flag: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 ) {
     let mut ready_tx = Some(ready_tx);
     let mut auth_done = false;
@@ -549,15 +570,25 @@ async fn run(
             r = st.socket.recv_from(&mut buf) => {
                 match r {
                     Ok((n, from)) => {
-                        accept_packet(&mut conn, &mut buf[..n], from, st.local);
+                        accept_packet(&mut conn, &mut buf[..n], from, st.local, st.peer);
                         if auth_done {
                             let mut recv_error = None;
                             for _ in 1..RECV_BATCH {
                                 match st.socket.try_recv_from(&mut buf) {
                                     Ok(Some((n, from))) => {
-                                        accept_packet(&mut conn, &mut buf[..n], from, st.local);
+                                        accept_packet(
+                                            &mut conn,
+                                            &mut buf[..n],
+                                            from,
+                                            st.local,
+                                            st.peer,
+                                        );
                                     }
                                     Ok(None) => break,
+                                    Err(e) if crate::dialer::is_transient_udp_recv_error(&e) => {
+                                        tracing::debug!("tuic: ignoring transient UDP recv error: {e}");
+                                        break;
+                                    }
                                     Err(e) => {
                                         recv_error = Some(e);
                                         break;
@@ -569,6 +600,10 @@ async fn run(
                                 break;
                             }
                         }
+                    }
+                    Err(e) if crate::dialer::is_transient_udp_recv_error(&e) => {
+                        tracing::debug!("tuic: ignoring transient UDP recv error: {e}");
+                        continue;
                     }
                     Err(e) => {
                         exit = Error::Io(e);
@@ -683,6 +718,7 @@ async fn run(
                 match conn.stream_send(auth_state.stream_id, &[], true) {
                     Ok(_) => {
                         auth_done = true;
+                        st.auth_done = true;
                         auth = None;
                         let reason = conn.early_data_reason();
                         let accepted = reason == 2; // ssl_early_data_accepted
@@ -693,6 +729,17 @@ async fn run(
                             accepted,
                             "tuic: TLS handshake established for authentication"
                         );
+                        while let Some(pending) = st.pending_native_udp.pop_front() {
+                            send_native_udp(
+                                &mut st,
+                                &mut conn,
+                                pending.session_id,
+                                pending.packet_id,
+                                &pending.target,
+                                &pending.data,
+                                pending.done,
+                            );
+                        }
                         if let Some(tx) = ready_tx.take() {
                             let _ = tx.send(Ok(()));
                         }
@@ -744,25 +791,38 @@ async fn run(
         }
     }
 
+    closed.store(true, Ordering::Release);
+    st.cmd_rx.close();
     if !auth_done && st.zero_rtt {
         let mut slot = st.session_slot.lock();
         if st.session_generation.load(Ordering::SeqCst) == st.generation {
             *slot = None;
         }
     }
+    let io_exit = matches!(exit, Error::Io(_));
     fail(&mut ready_tx, &mut st, exit);
     st.streams.clear();
     for (_, entry) in st.udp_sessions.drain() {
         entry.close.close();
     }
+    for pending in st.pending_native_udp.drain(..) {
+        let _ = pending.done.send(Err(Error::Closed));
+    }
+    st.pending_uni.clear();
     st.reassembly.clear();
     st.reassembly_bytes = 0;
     st.incoming_uni.clear();
     for waiting in st.pending_quiesce.drain(..) {
         let _ = waiting.done.send(());
     }
-    let _ = conn.close(true, 0, b"tuic closed");
-    let _ = flush_send(&mut st, &mut conn, &mut send_buf).await;
+    if !io_exit {
+        let _ = conn.close(true, 0, b"tuic closed");
+        let _ = tokio::time::timeout(
+            TEARDOWN_FLUSH_TIMEOUT,
+            flush_send(&mut st, &mut conn, &mut send_buf),
+        )
+        .await;
+    }
 }
 
 fn close_error(err: &quiche::ConnectionError) -> String {
@@ -786,7 +846,12 @@ fn accept_packet(
     data: &mut [u8],
     from: SocketAddr,
     local: SocketAddr,
+    expected_peer: SocketAddr,
 ) {
+    if meow_common::canonical_socket_addr(from) != expected_peer {
+        tracing::debug!(%from, %expected_peer, "tuic: ignoring UDP datagram from unexpected peer");
+        return;
+    }
     let info = quiche::RecvInfo { from, to: local };
     match conn.recv(data, info) {
         Ok(_) | Err(quiche::Error::Done) => {}
@@ -794,11 +859,49 @@ fn accept_packet(
     }
 }
 
+fn send_native_udp(
+    st: &mut State,
+    conn: &mut quiche::Connection,
+    session_id: u16,
+    packet_id: u16,
+    target: &Target,
+    data: &[u8],
+    done: oneshot::Sender<Result<()>>,
+) {
+    let Some(mtu) = conn.dgram_max_writable_len().filter(|n| *n > 0) else {
+        if conn.is_established() {
+            let _ = done.send(Err(Error::NotSupported(
+                "TUIC peer did not negotiate QUIC DATAGRAM".into(),
+            )));
+        } else {
+            note_udp_drop(st, "DATAGRAM not writable before handshake");
+            let _ = done.send(Ok(()));
+        }
+        return;
+    };
+    let packets = match proto::encode_packets(session_id, packet_id, target, data, mtu) {
+        Ok(packets) => packets,
+        Err(e) => {
+            note_udp_drop(st, format_args!("encode: {e}"));
+            let _ = done.send(Ok(()));
+            return;
+        }
+    };
+    for packet in &packets {
+        if let Err(e) = conn.dgram_send(packet) {
+            note_udp_drop(st, format_args!("dgram_send: {e}"));
+            break;
+        }
+    }
+    // A native UDP datagram is unreliable by protocol design:
+    // transient queue exhaustion drops this datagram, never the
+    // whole NAT association.
+    let _ = done.send(Ok(()));
+}
+
 fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
     match cmd {
         Cmd::OpenTcp { target, reply } => {
-            let id = st.next_stream_id;
-            st.next_stream_id += 4;
             let frame = match proto::connect_frame(&target) {
                 Ok(frame) => frame,
                 Err(e) => {
@@ -806,14 +909,16 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                     return;
                 }
             };
-            let (read_tx, read_rx) = mpsc::channel(STREAM_READ_CHANNEL_CAP);
-            let (connected_tx, connected_rx) = oneshot::channel();
-            let capacity = Arc::new(Semaphore::new(WRITE_BUFFER_BYTES as usize));
-            let shutdown = Arc::new(AtomicBool::new(false));
             let Some(cmd_tx) = st.cmd_tx.upgrade() else {
                 let _ = reply.send(Err(Error::Closed));
                 return;
             };
+            let id = st.next_stream_id;
+            st.next_stream_id += 4;
+            let (read_tx, read_rx) = mpsc::channel(STREAM_READ_CHANNEL_CAP);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let capacity = Arc::new(Semaphore::new(WRITE_BUFFER_BYTES as usize));
+            let shutdown = Arc::new(AtomicBool::new(false));
             st.streams.insert(
                 id,
                 StreamState::new(
@@ -837,13 +942,18 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
         }
         Cmd::Write { id, data, permit } => {
             if let Some(s) = st.streams.get_mut(&id) {
-                if s.failure.is_none() {
+                if s.failure.is_none() && !s.out_fin_sent {
                     s.out_buf.push_back(WriteChunk {
                         data,
                         offset: 0,
                         _permit: Some(permit),
                     });
                 }
+            }
+        }
+        Cmd::Shutdown { id } => {
+            if let Some(s) = st.streams.get_mut(&id) {
+                s.shutdown.store(true, Ordering::Release);
             }
         }
         Cmd::RegisterUdp { reply, close } => {
@@ -890,37 +1000,22 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             st.next_packet_id = st.next_packet_id.wrapping_add(1);
             match st.udp_relay_mode {
                 super::config::UdpRelayMode::Native => {
-                    let Some(mtu) = conn.dgram_max_writable_len().filter(|n| *n > 0) else {
-                        if conn.is_established() {
-                            let _ = done.send(Err(Error::NotSupported(
-                                "TUIC peer did not negotiate QUIC DATAGRAM".into(),
-                            )));
-                        } else {
-                            // Pre-handshake early send: no 1-RTT DATAGRAM yet.
-                            note_udp_drop(st, "DATAGRAM not writable before handshake");
+                    if !st.auth_done {
+                        if st.pending_native_udp.len() >= MAX_NATIVE_PRE_AUTH_QUEUE {
+                            note_udp_drop(st, "pre-auth native UDP queue full");
                             let _ = done.send(Ok(()));
+                            return;
                         }
+                        st.pending_native_udp.push_back(PendingNativeUdp {
+                            session_id,
+                            packet_id,
+                            target,
+                            data,
+                            done,
+                        });
                         return;
-                    };
-                    let packets =
-                        match proto::encode_packets(session_id, packet_id, &target, &data, mtu) {
-                            Ok(packets) => packets,
-                            Err(e) => {
-                                note_udp_drop(st, format_args!("encode: {e}"));
-                                let _ = done.send(Ok(()));
-                                return;
-                            }
-                        };
-                    for packet in &packets {
-                        if let Err(e) = conn.dgram_send(packet) {
-                            note_udp_drop(st, format_args!("dgram_send: {e}"));
-                            break;
-                        }
                     }
-                    // A native UDP datagram is unreliable by protocol design:
-                    // transient queue exhaustion drops this datagram, never the
-                    // whole NAT association.
-                    let _ = done.send(Ok(()));
+                    send_native_udp(st, conn, session_id, packet_id, &target, &data, done);
                 }
                 super::config::UdpRelayMode::Quic => {
                     if st.pending_uni.len() >= MAX_UNI_QUEUE {
@@ -982,6 +1077,15 @@ fn teardown_udp_session(st: &mut State, conn: &mut quiche::Connection, session_i
     });
     st.reassembly_bytes = st.reassembly_bytes.saturating_sub(removed_bytes);
     conn.dgram_purge_outgoing(|datagram| is_packet_for_session(datagram, session_id));
+    let mut kept_native = VecDeque::with_capacity(st.pending_native_udp.len());
+    for pending in st.pending_native_udp.drain(..) {
+        if pending.session_id == session_id {
+            let _ = pending.done.send(Err(Error::Closed));
+        } else {
+            kept_native.push_back(pending);
+        }
+    }
+    st.pending_native_udp = kept_native;
     // Drop queued uni-stream packets for the closing session (their `done`
     // senders resolve as Closed) so the dissociate below is not sent ahead
     // of stale data; reset any stream that already had bytes sent.
@@ -1639,7 +1743,14 @@ async fn flush_send(
                 return Err(std::io::Error::other(format!("quiche send: {e}")));
             }
         };
-        st.socket.send_to(&out[..write], info.to).await?;
+        match st.socket.send_to(&out[..write], info.to).await {
+            Ok(_) => {}
+            Err(e) if crate::dialer::is_transient_udp_send_error(&e) => {
+                tracing::debug!("tuic: ignoring transient UDP send error: {e}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 

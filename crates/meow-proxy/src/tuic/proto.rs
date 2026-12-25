@@ -323,7 +323,9 @@ pub fn encode_packet_single(
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     if payload.len() > 65535 {
-        return Err(Error::protocol("TUIC UDP payload too large"));
+        return Err(Error::Io(meow_common::per_packet_payload_budget_error(
+            "tuic udp: payload too large",
+        )));
     }
     let mut address = Vec::with_capacity(259);
     target.encode(&mut address)?;

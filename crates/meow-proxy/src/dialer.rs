@@ -30,7 +30,12 @@ use meow_common::{
 use meow_transport::Stream;
 use smol_str::SmolStr;
 
-#[cfg(any(feature = "hysteria2", feature = "masque", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "hysteria2",
+    feature = "tuic",
+    feature = "masque",
+    feature = "trusttunnel-h3"
+))]
 pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
@@ -55,7 +60,7 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     false
 }
 
-#[cfg(feature = "hysteria2")]
+#[cfg(any(feature = "hysteria2", feature = "tuic"))]
 pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),

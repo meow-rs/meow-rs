@@ -215,6 +215,9 @@ mod enabled {
         for (extra, key) in [
             ("certificate: cert\n", "certificate"),
             ("private-key: key\n", "private-key"),
+            ("cert-fingerprint: abcd\n", "cert-fingerprint"),
+            ("ca: /tmp/ca.pem\n", "ca"),
+            ("ca-str: \"-----BEGIN CERTIFICATE-----\"\n", "ca-str"),
             ("fingerprint: abcd\n", "fingerprint"),
             ("name-cert-verify: example.com\n", "name-cert-verify"),
             ("ech-opts: {}\n", "ech-opts"),

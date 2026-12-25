@@ -1,5 +1,6 @@
 //! TUIC v5 client configuration.
 
+use std::fmt;
 use std::time::Duration;
 
 /// TUIC UDP relay mode.
@@ -15,7 +16,7 @@ pub enum UdpRelayMode {
 }
 
 /// Resolved TUIC v5 client configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// `host:port` of the TUIC server (SNI default host).
     pub server_addr: String,
@@ -45,4 +46,24 @@ pub struct Config {
     pub heartbeat_interval: Duration,
     /// Timeout for TCP open / UDP registration commands.
     pub request_timeout: Duration,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("server_addr", &self.server_addr)
+            .field("server_ip", &self.server_ip)
+            .field("server_name", &self.server_name)
+            .field("disable_sni", &self.disable_sni)
+            .field("uuid", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("insecure", &self.insecure)
+            .field("alpn", &self.alpn)
+            .field("congestion_control", &self.congestion_control)
+            .field("udp_relay_mode", &self.udp_relay_mode)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }

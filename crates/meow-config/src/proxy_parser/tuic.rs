@@ -24,7 +24,13 @@ fn reject_unsupported_tuic_security_options(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
 ) -> std::result::Result<(), String> {
-    for key in ["certificate", "private-key"] {
+    for key in [
+        "certificate",
+        "private-key",
+        "cert-fingerprint",
+        "ca",
+        "ca-str",
+    ] {
         if let Some(value) = config.get(key).filter(|v| !v.is_null()) {
             let requested = match value {
                 serde_json::Value::String(s) => !s.trim().is_empty(),
@@ -33,8 +39,7 @@ fn reject_unsupported_tuic_security_options(
             if requested {
                 return Err(format!(
                     "tuic[{name}]: '{key}' is not supported by the Rust backend \
-                     (mihomo presents the client certificate; refusing rather than dialing \
-                     without it)"
+                     (refusing rather than dialing without enforcing '{key}')"
                 ));
             }
         }

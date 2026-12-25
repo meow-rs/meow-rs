@@ -873,10 +873,11 @@ async fn wrong_password_is_rejected() {
         // as a successful echo.
         let _ = stream.write_all(b"ping").await;
         let mut buf = [0u8; 4];
-        let echoed = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        assert!(!echoed, "wrong TUIC password must not produce echoed data");
+        let res = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await;
+        assert!(
+            matches!(res, Ok(Err(_))),
+            "wrong TUIC password must close/fail the stream within timeout, got {res:?}"
+        );
     } else {
         assert_ne!(code, 0x00, "wrong TUIC password must be rejected");
     }

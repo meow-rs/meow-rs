@@ -26,8 +26,10 @@ pub(crate) struct DuplexFin {
 
 impl DuplexFin {
     pub(crate) fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.read_notify.notify_one();
+        if self.cmd_tx.try_send(Cmd::Shutdown { id: self.id }).is_err() {
+            self.shutdown.store(true, Ordering::Release);
+            self.read_notify.notify_one();
+        }
     }
 
     /// Wait until the driver has flushed this stream's send queue (the
@@ -265,10 +267,27 @@ impl AsyncWrite for DuplexStream {
         }
         std::task::ready!(this.as_mut().poll_flush(cx))?;
         let this = this.get_mut();
-        this.shutdown.store(true, Ordering::Release);
-        this.shutdown_sent = true;
-        this.read_notify.notify_one();
-        Poll::Ready(Ok(()))
+        match this.writer.poll_reserve(cx) {
+            Poll::Ready(Ok(())) => {
+                if this
+                    .writer
+                    .send_item(Cmd::Shutdown { id: this.id })
+                    .is_err()
+                {
+                    this.shutdown.store(true, Ordering::Release);
+                    this.read_notify.notify_one();
+                }
+                this.shutdown_sent = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => {
+                this.shutdown.store(true, Ordering::Release);
+                this.read_notify.notify_one();
+                this.shutdown_sent = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

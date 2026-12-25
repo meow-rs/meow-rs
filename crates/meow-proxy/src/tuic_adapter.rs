@@ -54,7 +54,7 @@ pub enum TuicUdpRelayMode {
 }
 
 /// Parsed `type: tuic` adapter options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TuicOptions {
     /// Proxy name.
     pub name: String,
@@ -86,6 +86,27 @@ pub struct TuicOptions {
     pub zero_rtt: bool,
     /// Heartbeat interval in milliseconds (mihomo default 10000).
     pub heartbeat_interval: Option<u64>,
+}
+
+impl std::fmt::Debug for TuicOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuicOptions")
+            .field("name", &self.name)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("ip", &self.ip)
+            .field("uuid", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("sni", &self.sni)
+            .field("disable_sni", &self.disable_sni)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("alpn", &self.alpn)
+            .field("congestion_controller", &self.congestion_controller)
+            .field("udp_relay_mode", &self.udp_relay_mode)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .finish()
+    }
 }
 
 impl TuicOptions {
@@ -375,10 +396,8 @@ async fn write_uot_packet<W: tokio::io::AsyncWrite + Unpin>(
 ) -> Result<usize> {
     crate::check_not_desynced(poisoned)?;
     let Ok(length) = u16::try_from(buf.len()) else {
-        return Err(MeowError::Proxy(format!(
-            "tuic uot: packet too large ({} > {})",
-            buf.len(),
-            u16::MAX
+        return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+            "tuic uot: packet too large",
         )));
     };
     let mut frame = Vec::with_capacity(21 + buf.len());
@@ -395,11 +414,12 @@ async fn write_uot_packet<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 /// Close/wake controls shared between the UoT packet conn and the stream
-/// wrapper so `close()` can unblock a parked `read_packet`.
+/// wrapper so `close()` can unblock parked `read_packet` and `write_packet` calls.
 struct UotControls {
     closed: AtomicBool,
     fin: crate::tuic::DuplexFin,
     waker: std::sync::Mutex<Option<std::task::Waker>>,
+    write_waker: std::sync::Mutex<Option<std::task::Waker>>,
 }
 
 impl UotControls {
@@ -408,6 +428,14 @@ impl UotControls {
         self.fin.request_shutdown();
         let waker = self.waker.lock().ok().and_then(|mut slot| slot.take());
         if let Some(waker) = waker {
+            waker.wake();
+        }
+        let write_waker = self
+            .write_waker
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(waker) = write_waker {
             waker.wake();
         }
     }
@@ -473,7 +501,19 @@ impl AsyncWrite for TuicUotStream {
         if this.controls.is_closed() {
             return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
-        this.inner.as_mut().poll_write(cx, buf)
+        let poll = this.inner.as_mut().poll_write(cx, buf);
+        if poll.is_pending() {
+            let Ok(mut slot) = this.controls.write_waker.lock() else {
+                return Poll::Ready(Err(poisoned()));
+            };
+            *slot = Some(cx.waker().clone());
+            if this.controls.is_closed() {
+                slot.take();
+                drop(slot);
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+        }
+        poll
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -481,7 +521,19 @@ impl AsyncWrite for TuicUotStream {
         if this.controls.is_closed() {
             return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
-        this.inner.as_mut().poll_flush(cx)
+        let poll = this.inner.as_mut().poll_flush(cx);
+        if poll.is_pending() {
+            let Ok(mut slot) = this.controls.write_waker.lock() else {
+                return Poll::Ready(Err(poisoned()));
+            };
+            *slot = Some(cx.waker().clone());
+            if this.controls.is_closed() {
+                slot.take();
+                drop(slot);
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+        }
+        poll
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -524,6 +576,7 @@ impl ProxyPacketConn for TuicUotPacketConn {
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         self.check_open()?;
         let mut writer = self.writer.lock().await;
+        self.check_open()?;
         write_uot_packet(
             &mut *writer,
             buf,
@@ -662,6 +715,7 @@ impl ProxyAdapter for TuicAdapter {
                 closed: AtomicBool::new(false),
                 fin: stream.fin_handle(),
                 waker: std::sync::Mutex::new(None),
+                write_waker: std::sync::Mutex::new(None),
             });
             let wrapped = TuicUotStream::new(stream, Arc::clone(&controls));
             let (reader, mut writer) = tokio::io::split(wrapped);
@@ -815,6 +869,7 @@ mod tests {
             closed: AtomicBool::new(false),
             fin: stream.fin_handle(),
             waker: std::sync::Mutex::new(None),
+            write_waker: std::sync::Mutex::new(None),
         });
         let wrapped = TuicUotStream::new(stream, Arc::clone(&controls));
         let (mut reader, _writer) = tokio::io::split(wrapped);
@@ -872,5 +927,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("desynced"), "{err}");
+    }
+
+    #[test]
+    fn debug_redacts_uuid_and_password() {
+        let mut opts = base_options();
+        opts.password = "super-secret-tuic-password".into();
+        let opts_dbg = format!("{opts:?}");
+        assert!(
+            !opts_dbg.contains("super-secret-tuic-password"),
+            "{opts_dbg}"
+        );
+        assert!(!opts_dbg.contains(&opts.uuid), "{opts_dbg}");
+
+        let (_, cfg) = opts.into_tuic_config().unwrap();
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("super-secret-tuic-password"), "{cfg_dbg}");
+    }
+
+    #[tokio::test]
+    async fn oversize_udp_writes_classify_as_payload_budget_error() {
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        let poisoned = AtomicBool::new(false);
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let big = vec![0u8; usize::from(u16::MAX) + 1];
+        let uot_err = write_uot_packet(&mut writer, &big, &addr, None, &poisoned)
+            .await
+            .unwrap_err();
+        assert!(
+            uot_err.is_per_packet_payload_budget(),
+            "UoT oversize must classify as payload budget error, got {uot_err:?}"
+        );
+
+        let quic_err =
+            crate::tuic::proto::encode_packet_single(1, 1, &Target::Ip(addr), &big).unwrap_err();
+        let mapped = tuic_error("udp send", quic_err);
+        assert!(
+            mapped.is_per_packet_payload_budget(),
+            "QUIC mode oversize must classify as payload budget error, got {mapped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn uot_close_wakes_a_parked_write() {
+        let (stream, _input) = crate::tuic::DuplexStream::test_stream();
+        let controls = Arc::new(UotControls {
+            closed: AtomicBool::new(false),
+            fin: stream.fin_handle(),
+            waker: std::sync::Mutex::new(None),
+            write_waker: std::sync::Mutex::new(None),
+        });
+        let wrapped = TuicUotStream::new(stream, Arc::clone(&controls));
+        let (_reader, mut writer) = tokio::io::split(wrapped);
+        let poisoned = AtomicBool::new(false);
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        // `test_stream()` has a 1024-byte write semaphore; writing 2048 B parks in poll_write.
+        let mut fut = Box::pin(write_uot_packet(
+            &mut writer,
+            &[0xcd; 2048],
+            &addr,
+            None,
+            &poisoned,
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut fut)
+            .await
+            .is_err());
+        controls.close();
+        let result = tokio::time::timeout(Duration::from_millis(500), fut)
+            .await
+            .expect("close must wake a parked write_packet");
+        assert!(result.is_err(), "closed UoT stream must fail the write");
     }
 }
