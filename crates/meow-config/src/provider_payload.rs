@@ -472,7 +472,22 @@ fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
         _ => {}
     }
 
-    if field("tls") == "tls" {
+    for pin_key in ["pinSHA256", "pinsha256", "pcs", "hpkp", "fingerprint"] {
+        if !field(pin_key).trim().is_empty() {
+            return Err(
+                "vmess link requests a certificate pin this adapter cannot enforce".to_string(),
+            );
+        }
+    }
+    let tls_val = field("tls");
+    let tls_enabled = match tls_val.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "false" | "0" => false,
+        "tls" | "true" | "1" => true,
+        other => {
+            return Err(format!("vmess link has unsupported tls mode '{other}'"));
+        }
+    };
+    if tls_enabled {
         insert_bool(&mut map, "tls", true);
         let sni = {
             let sni = field("sni");
@@ -485,11 +500,15 @@ fn parse_vmess(rest: &str) -> Result<HashMap<String, Value>, String> {
         insert_str(&mut map, "servername", &sni);
         let alpn = field("alpn");
         if !alpn.is_empty() {
-            let values = alpn
+            let values: Vec<Value> = alpn
                 .split(',')
-                .map(|item| Value::String(item.trim().to_string()))
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
                 .collect();
-            map.insert("alpn".to_string(), Value::Array(values));
+            if !values.is_empty() {
+                map.insert("alpn".to_string(), Value::Array(values));
+            }
         }
         let fingerprint = field("fp");
         insert_str(&mut map, "client-fingerprint", &fingerprint);
@@ -578,6 +597,18 @@ fn parse_trojan(rest: &str) -> Result<HashMap<String, Value>, String> {
         &server,
         port,
     );
+    let security = params.get("security").map_or("", String::as_str).trim();
+    if !security.is_empty() && !security.eq_ignore_ascii_case("tls") {
+        return Err(format!("trojan link has unsupported security '{security}'"));
+    }
+    for reality_key in ["pbk", "sid", "pqv"] {
+        if params
+            .get(reality_key)
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err("trojan link requests REALITY which is not supported".to_string());
+        }
+    }
     insert_str(&mut map, "password", &password);
     insert_bool(&mut map, "udp", true);
     apply_tls_common(&mut map, &params, false, "sni")?;
@@ -613,11 +644,15 @@ fn apply_tls_common(
         insert_bool(map, "skip-cert-verify", true);
     }
     if let Some(alpn) = params.get("alpn") {
-        let values = alpn
+        let values: Vec<Value> = alpn
             .split(',')
-            .map(|item| Value::String(item.trim().to_string()))
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| Value::String(item.to_string()))
             .collect();
-        map.insert("alpn".to_string(), Value::Array(values));
+        if !values.is_empty() {
+            map.insert("alpn".to_string(), Value::Array(values));
+        }
     }
     if let Some(fingerprint) = params.get("fp") {
         insert_str(map, "client-fingerprint", fingerprint);
@@ -1180,5 +1215,60 @@ mod tests {
             Some("cover.example.com")
         );
         assert_eq!(sopts.get("version").and_then(Value::as_str), Some("3"));
+    }
+
+    #[test]
+    fn vmess_and_trojan_share_links_fail_closed_on_downgrades_and_pins() {
+        use base64::Engine as _;
+        let make_vmess = |val: Value| {
+            let b64 =
+                base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&val).unwrap());
+            parse_vmess(&b64)
+        };
+        let bool_tls = make_vmess(serde_json::json!({
+            "add": "v.example.com",
+            "port": 443,
+            "id": "22222222-3333-4444-5555-666666666666",
+            "tls": true,
+            "alpn": "h2, ,http/1.1,"
+        }))
+        .expect("boolean tls: true must enable TLS");
+        assert_eq!(bool_tls.get("tls").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            bool_tls.get("alpn"),
+            Some(&serde_json::json!(["h2", "http/1.1"]))
+        );
+
+        let reality_err = make_vmess(serde_json::json!({
+            "add": "v.example.com",
+            "port": 443,
+            "id": "22222222-3333-4444-5555-666666666666",
+            "tls": "reality"
+        }))
+        .unwrap_err();
+        assert!(reality_err.contains("unsupported tls"), "{reality_err}");
+
+        let pin_err = make_vmess(serde_json::json!({
+            "add": "v.example.com",
+            "port": 443,
+            "id": "22222222-3333-4444-5555-666666666666",
+            "tls": "tls",
+            "pinSHA256": "aa"
+        }))
+        .unwrap_err();
+        assert!(pin_err.contains("certificate pin"), "{pin_err}");
+
+        let tr_err =
+            parse_trojan("secret@t.example.com:443?security=reality&pbk=abc#T").unwrap_err();
+        assert!(tr_err.contains("unsupported security"), "{tr_err}");
+
+        let tr_pbk = parse_trojan("secret@t.example.com:443?pbk=abc#T").unwrap_err();
+        assert!(tr_pbk.contains("REALITY"), "{tr_pbk}");
+
+        let tr_ok = parse_trojan("secret@t.example.com:443?alpn=h2,,http/1.1#T").unwrap();
+        assert_eq!(
+            tr_ok.get("alpn"),
+            Some(&serde_json::json!(["h2", "http/1.1"]))
+        );
     }
 }

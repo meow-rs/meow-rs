@@ -134,7 +134,27 @@ pub fn update_schedule(raw: &RawConfig) -> (bool, u32) {
 /// (`geodata.url.*` > `geox-url.*` > baked-in for the URLs).
 /// `geox-url.geoip` is accepted and ignored with a warning — mihomo
 /// points it at `geoip.dat` and meow-rs has no geoip.dat consumer.
+fn resolve_geodata_path(
+    field: &str,
+    raw_path: Option<&str>,
+    base: &Path,
+) -> Result<Option<PathBuf>, anyhow::Error> {
+    let Some(p) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    crate::safe_path::resolve_contained(base, Path::new(p))
+        .map(Some)
+        .map_err(|e| anyhow!("{field}: {e}"))
+}
+
 pub fn parse_geodata(raw: &RawConfig) -> Result<GeoDataConfig, anyhow::Error> {
+    parse_geodata_with_base(raw, None)
+}
+
+pub fn parse_geodata_with_base(
+    raw: &RawConfig,
+    base_dir: Option<&Path>,
+) -> Result<GeoDataConfig, anyhow::Error> {
     if raw
         .geox_url
         .as_ref()
@@ -148,11 +168,6 @@ pub fn parse_geodata(raw: &RawConfig) -> Result<GeoDataConfig, anyhow::Error> {
         );
     }
 
-    // The winning interval validates even when auto-update is off:
-    // upstream refuses to schedule a non-positive value rather than
-    // reading `0` as "use the default". A valid nested interval shadows
-    // a semantically invalid flat `0`; a wrong YAML type never reaches
-    // here (serde rejects it).
     let (interval, key) = effective_interval(raw);
     if interval == 0 {
         return Err(anyhow!("{key} must be at least 1 hour (got 0)"));
@@ -161,7 +176,25 @@ pub fn parse_geodata(raw: &RawConfig) -> Result<GeoDataConfig, anyhow::Error> {
         warn!("{key} {interval}h exceeds the {MAX_AUTO_UPDATE_INTERVAL_HOURS}h ceiling; clamped");
     }
 
-    Ok(resolve_fields(raw))
+    let mut cfg = resolve_fields(raw);
+    let base = base_dir.map_or_else(meow_common::resolved_home_dir, Path::to_path_buf);
+    let r = raw.geodata.as_ref();
+    cfg.mmdb_path = resolve_geodata_path(
+        "geodata.mmdb-path",
+        r.and_then(|g| g.mmdb_path.as_deref()),
+        &base,
+    )?;
+    cfg.asn_path = resolve_geodata_path(
+        "geodata.asn-path",
+        r.and_then(|g| g.asn_path.as_deref()),
+        &base,
+    )?;
+    cfg.geosite_path = resolve_geodata_path(
+        "geodata.geosite-path",
+        r.and_then(|g| g.geosite_path.as_deref()),
+        &base,
+    )?;
+    Ok(cfg)
 }
 
 /// Emit the geo-selector compatibility warnings for one validation pass.
@@ -418,22 +451,40 @@ mod tests {
 
     #[test]
     fn explicit_paths_override_discovery() {
-        let raw = RawGeoDataConfig {
-            mmdb_path: Some("/custom/Country.mmdb".to_string()),
-            asn_path: Some("/custom/ASN.mmdb".to_string()),
-            geosite_path: Some("/custom/geosite.mrs".to_string()),
-            ..raw_defaults()
+        let base = tempfile::tempdir().unwrap();
+        let raw = RawConfig {
+            geodata: Some(RawGeoDataConfig {
+                mmdb_path: Some("custom/Country.mmdb".to_string()),
+                asn_path: Some("custom/ASN.mmdb".to_string()),
+                geosite_path: Some("custom/geosite.mrs".to_string()),
+                ..raw_defaults()
+            }),
+            ..Default::default()
         };
-        let cfg = parse(Some(&raw)).unwrap();
-        assert_eq!(
-            cfg.mmdb_path.unwrap().to_str().unwrap(),
-            "/custom/Country.mmdb"
-        );
-        assert_eq!(cfg.asn_path.unwrap().to_str().unwrap(), "/custom/ASN.mmdb");
-        assert_eq!(
-            cfg.geosite_path.unwrap().to_str().unwrap(),
-            "/custom/geosite.mrs"
-        );
+        let cfg = parse_geodata_with_base(&raw, Some(base.path())).unwrap();
+        assert!(cfg.mmdb_path.unwrap().ends_with("custom/Country.mmdb"));
+        assert!(cfg.asn_path.unwrap().ends_with("custom/ASN.mmdb"));
+        assert!(cfg.geosite_path.unwrap().ends_with("custom/geosite.mrs"));
+    }
+
+    #[test]
+    fn geodata_paths_reject_escape_and_traversal() {
+        let base = tempfile::tempdir().unwrap();
+        for bad in ["/etc/passwd", "../outside.mmdb", "sub/../../escape.mmdb"] {
+            let raw = RawConfig {
+                geodata: Some(RawGeoDataConfig {
+                    mmdb_path: Some(bad.to_string()),
+                    ..raw_defaults()
+                }),
+                ..Default::default()
+            };
+            let err = parse_geodata_with_base(&raw, Some(base.path()))
+                .expect_err("escaping geodata path must be rejected");
+            assert!(
+                err.to_string().contains("escapes the provider directory"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -650,7 +701,7 @@ mod tests {
     fn empty_null_and_unrelated_nested_do_not_shadow() {
         for geodata_block in [
             "geodata: {}\n",
-            "geodata:\n  mmdb-path: /x/y.mmdb\n",
+            "geodata:\n  mmdb-path: y.mmdb\n",
             "geodata:\n  auto-update: ~\n",
         ] {
             let cfg = parse_yaml(&format!(

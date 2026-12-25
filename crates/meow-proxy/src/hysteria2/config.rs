@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Config {
     pub server_addr: String,
     pub server_name: String,
@@ -17,6 +17,25 @@ pub struct Config {
     pub windows: ReceiveWindows,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server_addr", &self.server_addr)
+            .field("server_name", &self.server_name)
+            .field("auth", &"<redacted>")
+            .field("insecure", &self.insecure)
+            .field("rx_bps", &self.rx_bps)
+            .field("obfs", &self.obfs)
+            .field("hop_ports", &self.hop_ports)
+            .field("hop_interval_min_secs", &self.hop_interval_min_secs)
+            .field("hop_interval_max_secs", &self.hop_interval_max_secs)
+            .field("pin_sha256", &self.pin_sha256)
+            .field("fast_open", &self.fast_open)
+            .field("windows", &self.windows)
+            .finish()
+    }
+}
+
 /// mihomo's `initial-/max-stream-receive-window` and
 /// `initial-/max-connection-receive-window`, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,7 +47,7 @@ pub struct ReceiveWindows {
 }
 
 /// UDP datagram obfuscation below QUIC (`obfs:`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ObfsConfig {
     Salamander {
         password: String,
@@ -40,4 +59,25 @@ pub enum ObfsConfig {
         min_packet_size: u16,
         max_packet_size: u16,
     },
+}
+
+impl std::fmt::Debug for ObfsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Salamander { .. } => f
+                .debug_struct("Salamander")
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Gecko {
+                min_packet_size,
+                max_packet_size,
+                ..
+            } => f
+                .debug_struct("Gecko")
+                .field("password", &"<redacted>")
+                .field("min_packet_size", min_packet_size)
+                .field("max_packet_size", max_packet_size)
+                .finish(),
+        }
+    }
 }

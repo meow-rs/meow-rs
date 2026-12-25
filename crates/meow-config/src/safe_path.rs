@@ -133,14 +133,21 @@ fn resolve_contained_impl(
         };
         roots.iter().any(|root| p.starts_with(root))
     };
+    let display_req = || {
+        if redact_input {
+            std::borrow::Cow::Borrowed("<redacted>")
+        } else {
+            std::borrow::Cow::Owned(format!("'{}'", requested.display()))
+        }
+    };
     if !abs_joined.starts_with(&abs_base) && !in_safe(&abs_joined, false) {
         if skip_check {
             warn_skip_active(requested, base, "", redact_input);
             return Ok(abs_joined);
         }
         return Err(format!(
-            "path '{}' escapes the provider directory '{}'",
-            requested.display(),
+            "path {} escapes the provider directory '{}'",
+            display_req(),
             base.display()
         ));
     }
@@ -172,8 +179,8 @@ fn resolve_contained_impl(
             return Ok(abs_joined);
         }
         return Err(format!(
-            "path '{}' escapes the provider directory '{}' via a symlink",
-            requested.display(),
+            "path {} escapes the provider directory '{}' via a symlink",
+            display_req(),
             base.display()
         ));
     }
@@ -612,5 +619,17 @@ mod tests {
         let loop_err = resolve_contained(base.path(), Path::new("loop-a"))
             .expect_err("symlink loop must fail closed");
         assert!(loop_err.contains("symlink"), "{loop_err}");
+    }
+
+    #[test]
+    fn resolve_home_contained_redacts_secret_input_in_error() {
+        let secret = "/nonexistent-secret-dir/SUPER_SECRET_PEM_LINE";
+        let err = resolve_home_contained(Path::new(secret))
+            .expect_err("out-of-home path must fail closed");
+        assert!(
+            !err.contains("SUPER_SECRET_PEM_LINE"),
+            "error must redact input: {err}"
+        );
+        assert!(err.contains("<redacted>"), "{err}");
     }
 }

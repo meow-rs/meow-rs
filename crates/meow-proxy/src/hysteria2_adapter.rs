@@ -39,7 +39,7 @@ pub struct Hy2HopInterval {
     pub max_secs: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Hy2Options {
     pub name: String,
     pub server: String,
@@ -57,12 +57,34 @@ pub struct Hy2Options {
     pub fingerprint: Option<String>,
     pub fast_open: bool,
     pub windows: crate::hysteria2::ReceiveWindows,
-    /// `quic-connections`: the K-way QUIC connection-pool width. `None`
-    /// resolves to [`crate::hysteria2::DEFAULT_QUIC_CONNECTIONS`]; any
-    /// value clamps to `1..=`[`crate::hysteria2::MAX_QUIC_CONNECTIONS`]
-    /// (the parser already warns past 4). Widens aggregate throughput
-    /// across flows — a single stream still rides one connection.
     pub quic_connections: Option<usize>,
+}
+
+impl std::fmt::Debug for Hy2Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hy2Options")
+            .field("name", &self.name)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .field("sni", &self.sni)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("udp", &self.udp)
+            .field("up_bps", &self.up_bps)
+            .field("down_bps", &self.down_bps)
+            .field("obfs", &self.obfs)
+            .field(
+                "obfs_password",
+                &self.obfs_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ports", &self.ports)
+            .field("hop_interval", &self.hop_interval)
+            .field("fingerprint", &self.fingerprint)
+            .field("fast_open", &self.fast_open)
+            .field("windows", &self.windows)
+            .field("quic_connections", &self.quic_connections)
+            .finish()
+    }
 }
 
 impl Hy2Options {

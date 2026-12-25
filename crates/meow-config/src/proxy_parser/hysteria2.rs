@@ -36,6 +36,8 @@ pub(super) fn parse_hysteria2(
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("hysteria2[{name}]: missing server"))?;
     let ports = parse_hy2_ports(name, config.get("ports"))?;
     if let Some(ports) = &ports {
@@ -47,14 +49,9 @@ pub(super) fn parse_hysteria2(
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("hysteria2[{name}]: missing password"))?;
     let sni = config.get("sni").and_then(|v| v.as_str());
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
+    let proto = format!("hysteria2[{name}]");
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", &proto, false)?;
+    let udp = parse_optional_bool(config, "udp", &proto, true)?;
     let up_bps = parse_hy2_bandwidth_field(name, "up", config.get("up"))?;
     let down_bps = parse_hy2_bandwidth_field(name, "down", config.get("down"))?;
 
@@ -79,10 +76,7 @@ pub(super) fn parse_hysteria2(
         hop_interval = None;
     }
     let fingerprint = parse_hy2_fingerprint(name, config.get("fingerprint"))?;
-    let fast_open = config
-        .get("fast-open")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
+    let fast_open = parse_optional_bool(config, "fast-open", &proto, true)?;
     validate_hy2_alpn(name, config.get("alpn"))?;
     reject_unsupported_hy2_options(name, config)?;
     // mihomo treats an absent or zero window as unset; a present value of
@@ -485,24 +479,34 @@ pub(super) fn parse_hy2_fingerprint(
     name: &str,
     value: Option<&serde_json::Value>,
 ) -> std::result::Result<Option<String>, String> {
-    let Some(raw) = value.and_then(serde_json::Value::as_str) else {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(format!("hysteria2[{name}]: fingerprint must be a string"));
     };
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
     }
-    let raw = raw.rsplit_once('=').map_or(raw, |(_, fp)| fp.trim());
+    let raw = ["sha256 fingerprint=", "sha256=", "sha256:"]
+        .into_iter()
+        .find_map(|prefix| {
+            raw.get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| raw[prefix.len()..].trim())
+        })
+        .unwrap_or(raw);
     let hex: String = raw
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != ':')
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
         .collect();
     if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!(
             "hysteria2[{name}]: fingerprint must be a SHA-256 hex digest"
         ));
     }
-    Ok(Some(raw.to_string()))
+    Ok(Some(hex))
 }
 
 #[cfg(feature = "hysteria2")]
@@ -541,8 +545,14 @@ pub(super) fn reject_unsupported_hy2_options(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
 ) -> std::result::Result<(), String> {
-    for key in ["certificate", "private-key"] {
-        if config.contains_key(key) {
+    for key in [
+        "certificate",
+        "private-key",
+        "cert-fingerprint",
+        "ca",
+        "ca-str",
+    ] {
+        if config.get(key).is_some_and(|v| !v.is_null()) {
             return Err(format!(
                 "hysteria2[{name}]: '{key}' is not supported by the Rust backend"
             ));

@@ -847,21 +847,37 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let server = config
                 .get("server")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or("missing server")?;
             let port = required_port(config, "trojan")?;
             let password = config
                 .get("password")
                 .and_then(|v| v.as_str())
                 .ok_or("missing password")?;
+            reject_unsupported_fields(
+                config,
+                "trojan",
+                &[
+                    "fingerprint",
+                    "cert-fingerprint",
+                    "ca",
+                    "ca-str",
+                    "certificate",
+                    "private-key",
+                    "reality-opts",
+                ],
+            )?;
             let sni = config.get("sni").and_then(|v| v.as_str()).unwrap_or("");
-            let skip_verify = config
-                .get("skip-cert-verify")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let udp = config
-                .get("udp")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            let skip_verify = parse_optional_bool(config, "skip-cert-verify", "trojan", false)?;
+            let udp = parse_optional_bool(config, "udp", "trojan", false)?;
+            let alpn = parse_optional_alpn(config, "trojan")?;
+            let client_fingerprint = resolve_node_client_fingerprint(
+                config,
+                "trojan",
+                global_client_fingerprint,
+                false,
+            )?;
             let network = match config.get("network") {
                 None => "tcp",
                 Some(serde_json::Value::String(value)) if value.is_empty() || value == "tcp" => {
@@ -880,7 +896,8 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let effective_sni = if sni.is_empty() { server } else { sni };
             let mut tls_cfg = meow_transport::tls::TlsConfig::new(effective_sni);
             tls_cfg.skip_cert_verify = skip_verify;
-            tls_cfg.alpn = default_transport_alpn(network, vec![]);
+            tls_cfg.alpn = default_transport_alpn(network, alpn);
+            tls_cfg.fingerprint = client_fingerprint;
             apply_ech_request(&mut tls_cfg, read_ech_request("trojan", config)?);
             let tls_layer = meow_transport::tls::TlsLayer::new(&tls_cfg)
                 .map_err(|e| format!("trojan: TLS layer error: {e}"))?;
@@ -1304,40 +1321,44 @@ fn parse_snell(
         }
     };
 
-    let obfs = if let Some(opts) = config.get("obfs-opts") {
-        let mode = opts
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("off")
-            .to_ascii_lowercase();
-        let host = opts
-            .get("host")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| server.to_string(), std::string::ToString::to_string);
-        match mode.as_str() {
-            "off" | "none" | "" => SnellObfs::None,
-            "http" | "tls" => {
-                // Reject injectable bytes before host lands in HTTP Host header or TLS SNI.
-                if !meow_transport::simple_obfs::client::is_valid_obfs_host(&host) {
+    let obfs = match config.get("obfs-opts") {
+        None | Some(serde_json::Value::Null) => SnellObfs::None,
+        Some(serde_json::Value::Object(opts)) => {
+            let mode = opts
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("off")
+                .to_ascii_lowercase();
+            let host = opts
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| server.to_string(), std::string::ToString::to_string);
+            match mode.as_str() {
+                "off" | "none" | "" => SnellObfs::None,
+                "http" | "tls" => {
+                    // Reject injectable bytes before host lands in HTTP Host header or TLS SNI.
+                    if !meow_transport::simple_obfs::client::is_valid_obfs_host(&host) {
+                        return Err(format!(
+                            "snell[{name}]: obfs-opts.host is empty, over 253 bytes, or contains whitespace/control bytes"
+                        ));
+                    }
+                    match mode.as_str() {
+                        "http" => SnellObfs::Http { host },
+                        _ => SnellObfs::Tls { server: host },
+                    }
+                }
+                _other => {
                     return Err(format!(
-                        "snell[{name}]: obfs-opts.host is empty, over 253 bytes, or contains whitespace/control bytes"
+                        "snell[{name}]: obfs-opts.mode invalid; expected one of off, http, tls"
                     ));
                 }
-                match mode.as_str() {
-                    "http" => SnellObfs::Http { host },
-                    _ => SnellObfs::Tls { server: host },
-                }
-            }
-            _other => {
-                return Err(format!(
-                    "snell[{name}]: obfs-opts.mode invalid; expected one of off, http, tls"
-                ));
             }
         }
-    } else {
-        SnellObfs::None
+        Some(_) => {
+            return Err(format!("snell[{name}]: obfs-opts must be a mapping"));
+        }
     };
 
     let v6 = version == SnellVersion::V6;
@@ -1387,6 +1408,65 @@ fn parse_snell(
     }
 }
 
+#[inline(never)]
+pub(super) fn parse_optional_bool(
+    config: &HashMap<String, serde_json::Value>,
+    key: &str,
+    proto: &str,
+    default: bool,
+) -> std::result::Result<bool, String> {
+    match config.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{proto}: '{key}' must be a boolean")),
+    }
+}
+
+#[inline(never)]
+pub(super) fn reject_unsupported_fields(
+    config: &HashMap<String, serde_json::Value>,
+    proto: &str,
+    fields: &[&str],
+) -> std::result::Result<(), String> {
+    for field in fields {
+        let nonempty = config.get(*field).is_some_and(|v| match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(m) => !m.is_empty(),
+            _ => true,
+        });
+        if nonempty {
+            return Err(format!(
+                "{proto}: this adapter does not implement the '{field}' policy"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "trojan")]
+#[inline(never)]
+fn parse_optional_alpn(
+    config: &HashMap<String, serde_json::Value>,
+    proto: &str,
+) -> std::result::Result<Vec<String>, String> {
+    match config.get("alpn") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{proto}: alpn entries must be non-empty strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("{proto}: alpn must be a string list")),
+    }
+}
+
 fn parse_http(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -1395,16 +1475,27 @@ fn parse_http(
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or("http: missing server")?;
     let port = required_port(config, "http")?;
-    let tls = config
-        .get("tls")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    reject_unsupported_fields(
+        config,
+        "http",
+        &[
+            "fingerprint",
+            "cert-fingerprint",
+            "ca",
+            "ca-str",
+            "certificate",
+            "private-key",
+            "reality-opts",
+            "client-fingerprint",
+            "alpn",
+        ],
+    )?;
+    let tls = parse_optional_bool(config, "tls", "http", false)?;
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", "http", false)?;
 
     let username = config.get("username").and_then(|v| v.as_str());
     let password = config.get("password").and_then(|v| v.as_str());
@@ -1451,9 +1542,16 @@ fn parse_http(
         Arc::clone(dialer),
     );
     if tls {
+        let sni = config
+            .get("sni")
+            .or_else(|| config.get("servername"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(server);
         let mut tls_cfg = meow_transport::tls::TlsConfig {
             skip_cert_verify,
-            ..meow_transport::tls::TlsConfig::new(server)
+            ..meow_transport::tls::TlsConfig::new(sni)
         };
         apply_ech_request(&mut tls_cfg, ech);
         adapter = adapter
@@ -1471,16 +1569,27 @@ fn parse_socks5(
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or("socks5: missing server")?;
     let port = required_port(config, "socks5")?;
-    let tls = config
-        .get("tls")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    reject_unsupported_fields(
+        config,
+        "socks5",
+        &[
+            "fingerprint",
+            "cert-fingerprint",
+            "ca",
+            "ca-str",
+            "certificate",
+            "private-key",
+            "reality-opts",
+            "client-fingerprint",
+            "alpn",
+        ],
+    )?;
+    let tls = parse_optional_bool(config, "tls", "socks5", false)?;
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", "socks5", false)?;
 
     let username = config.get("username").and_then(|v| v.as_str());
     let password = config.get("password").and_then(|v| v.as_str());
@@ -1494,10 +1603,7 @@ fn parse_socks5(
         }
     };
 
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let udp = parse_optional_bool(config, "udp", "socks5", false)?;
 
     let ech = read_ech_request("socks5", config)?;
     if ech.required && !tls {
@@ -1517,9 +1623,16 @@ fn parse_socks5(
     )
     .with_udp(udp);
     if tls {
+        let sni = config
+            .get("sni")
+            .or_else(|| config.get("servername"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(server);
         let mut tls_cfg = meow_transport::tls::TlsConfig {
             skip_cert_verify,
-            ..meow_transport::tls::TlsConfig::new(server)
+            ..meow_transport::tls::TlsConfig::new(sni)
         };
         apply_ech_request(&mut tls_cfg, ech);
         adapter = adapter
@@ -1823,21 +1936,19 @@ fn parse_anytls(
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("anytls[{name}]: missing server"))?;
     let port = required_port(config, &format!("anytls[{name}]"))?;
     let password = config
         .get("password")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("anytls[{name}]: missing password"))?;
     let sni = config.get("sni").and_then(|v| v.as_str());
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let proto = format!("anytls[{name}]");
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", &proto, false)?;
+    let udp = parse_optional_bool(config, "udp", &proto, false)?;
     reject_unsupported_anytls_options(name, config)?;
 
     let optional_string = |field: &str| match config.get(field) {
@@ -1878,14 +1989,22 @@ fn parse_anytls(
             }
         }
     };
+    const MAX_ANYTLS_MIN_IDLE_SESSIONS: usize = 64;
     let min_idle_sessions = match config.get("min-idle-session") {
         None | Some(serde_json::Value::Null) => defaults.min_idle_sessions,
         Some(value) => {
             let raw = value.as_u64().ok_or_else(|| {
                 format!("anytls[{name}]: min-idle-session must be a non-negative integer")
             })?;
-            usize::try_from(raw)
-                .map_err(|_| format!("anytls[{name}]: min-idle-session {raw} exceeds usize::MAX"))?
+            let parsed = usize::try_from(raw).map_err(|_| {
+                format!("anytls[{name}]: min-idle-session {raw} exceeds usize::MAX")
+            })?;
+            if parsed > MAX_ANYTLS_MIN_IDLE_SESSIONS {
+                return Err(format!(
+                    "anytls[{name}]: min-idle-session {parsed} exceeds ceiling {MAX_ANYTLS_MIN_IDLE_SESSIONS}"
+                ));
+            }
+            parsed
         }
     };
     let disable_reuse = match config.get("disable-reuse") {
@@ -2476,18 +2595,9 @@ fn parse_vless(
         .into());
     }
 
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let tls = config
-        .get("tls")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let udp = parse_optional_bool(config, "udp", "vless", false)?;
+    let tls = parse_optional_bool(config, "tls", "vless", false)?;
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", "vless", false)?;
     let servername = config
         .get("servername")
         .and_then(|v| v.as_str())
@@ -3887,6 +3997,8 @@ fn parse_vmess(
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or("vmess: missing server")?;
     let port = required_port(config, "vmess")?;
     let uuid_str = config
@@ -3894,6 +4006,19 @@ fn parse_vmess(
         .and_then(|v| v.as_str())
         .ok_or("vmess: missing uuid")?;
     let uuid_bytes = parse_uuid(uuid_str).map_err(|e| format!("vmess: {e}"))?;
+    reject_unsupported_fields(
+        config,
+        "vmess",
+        &[
+            "fingerprint",
+            "cert-fingerprint",
+            "ca",
+            "ca-str",
+            "certificate",
+            "private-key",
+            "reality-opts",
+        ],
+    )?;
 
     if server.len() > 255 {
         return Err(format!(
@@ -3949,18 +4074,9 @@ fn parse_vmess(
         _other => return Err("vmess: unsupported cipher".to_string()),
     };
 
-    let udp = config
-        .get("udp")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let tls = config
-        .get("tls")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let skip_cert_verify = config
-        .get("skip-cert-verify")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let udp = parse_optional_bool(config, "udp", "vmess", false)?;
+    let tls = parse_optional_bool(config, "tls", "vmess", false)?;
+    let skip_cert_verify = parse_optional_bool(config, "skip-cert-verify", "vmess", false)?;
     let servername = config
         .get("servername")
         .and_then(|v| v.as_str())

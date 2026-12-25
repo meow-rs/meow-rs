@@ -794,7 +794,7 @@ mod dialer_proxy_tests {
             dir.path().join("absent.mmdb").display()
         ))
         .unwrap();
-        let geo = geodata::parse_geodata(&raw).unwrap();
+        let geo = geodata::parse_geodata_with_base(&raw, Some(dir.path())).unwrap();
         assert!(
             prefetch_proxy_layer_needed(&raw, &geo),
             "groups alone must not short-circuit the layer"
@@ -1076,7 +1076,7 @@ mod dialer_proxy_tests {
         // The chain dial fails (B drops the conn) and the parser-context
         // build hard-errors on the still-missing MMDB — only the dial
         // observables matter here.
-        let _ = build_config(raw, None).await;
+        let _ = build_config(raw, Some(dir.path())).await;
         assert!(
             hits(&b_hits) >= 1,
             "the geodata download must reach A's front hop B first"
@@ -3002,10 +3002,21 @@ mod geoip_context_tests {
         .unwrap();
 
         let validate = raw.clone();
-        tokio::task::spawn_blocking(move || super::rebuild_from_raw(&validate))
-            .await
-            .unwrap()
-            .unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let validate_dir = dir_path.clone();
+        tokio::task::spawn_blocking(move || {
+            super::rebuild_from_raw_with_resolver(
+                &validate,
+                None,
+                Some(&validate_dir),
+                &HashMap::new(),
+                None,
+                &meow_proxy::SelectionBacking::unpersisted(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!geosite.exists());
 
@@ -3014,7 +3025,7 @@ mod geoip_context_tests {
                 &raw,
                 None,
                 &HashMap::new(),
-                None,
+                Some(&dir_path),
                 &meow_proxy::dialer::ProxyRegistry::default(),
                 &meow_proxy::SelectionBacking::unpersisted(),
                 &meow_dns::new_dns_outbound_cell(),
@@ -6416,7 +6427,7 @@ mod dns_provider_sharing_tests {
         std::fs::write(&file, b"payload:\n  - GEOIP,CN,DIRECT\n").unwrap();
         let mut raw = dns_raw_with_file_provider(&file, "classical");
         raw.geodata =
-            Some(serde_saphyr::from_str("mmdb-path: /nonexistent-543/Country.mmdb").unwrap());
+            Some(serde_saphyr::from_str("mmdb-path: nonexistent-543/Country.mmdb").unwrap());
         let proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
 
         let mut payloads = rule_provider::PrefetchedPayloads::new();
@@ -6436,8 +6447,9 @@ mod dns_provider_sharing_tests {
         .err()
         .expect("a payload GEOIP rule must trigger the mmdb load");
         let msg = format!("{err}");
+        let expected_path = std::path::Path::new("nonexistent-543").join("Country.mmdb");
         assert!(
-            msg.contains("/nonexistent-543/Country.mmdb"),
+            msg.contains(&expected_path.display().to_string()),
             "error must name the attempted mmdb path: {msg}"
         );
         assert!(
@@ -8095,5 +8107,29 @@ proxies:
             reaches_dialer_chain(&raw, "dup", &Default::default()),
             "last-wins duplicate declaring dialer-proxy must report chained"
         );
+    }
+
+    #[test]
+    fn external_ui_path_rejects_escape_and_anytls_debug_redacts_secrets() {
+        let base = tempfile::tempdir().unwrap();
+        assert!(validate_external_ui_path(Some("ui"), Some(base.path())).is_ok());
+        assert!(validate_external_ui_path(Some("/etc"), Some(base.path())).is_err());
+        assert!(validate_external_ui_path(Some("../outside"), Some(base.path())).is_err());
+
+        let cfg = AnytlsListenerConfig {
+            users: vec![AnytlsUser {
+                name: "alice".into(),
+                password_sha256: [0xab; 32],
+            }],
+            certificate: Some("-----BEGIN CERTIFICATE-----\nCERT".into()),
+            private_key: Some("-----BEGIN PRIVATE KEY-----\nTOPSECRETKEY".into()),
+            allow_insecure: false,
+            padding_scheme: None,
+            addresses: vec![],
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("TOPSECRETKEY"), "private key leaked: {dbg}");
+        assert!(!dbg.contains("171"), "digest bytes leaked: {dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 }
