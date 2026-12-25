@@ -60,9 +60,9 @@
 #define PPP_SUPPORT 0
 #define LWIP_IPV6 1
 #define LWIP_IPV6_MLD 0
-/* meow: static point-to-point IP interface, no link router to solicit. */
+/* meow: static point-to-point IP interface, no link router or SLAAC. */
 #define LWIP_IPV6_SEND_ROUTER_SOLICIT 0
-#define LWIP_IPV6_AUTOCONFIG 1
+#define LWIP_IPV6_AUTOCONFIG 0
 
 #if defined __APPLE__
 #include <TargetConditionals.h>

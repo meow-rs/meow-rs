@@ -78,6 +78,9 @@ tokio-util = { version = "0.7", default-features = false }
 bindgen = "0.72"
 cc = "1.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+
 # Vendored fork — explicitly opt out of `[workspace.lints]` inheritance so
 # Cargo's `missing_lints_inheritance` lint stays silent without forcing
 # workspace pedantic lints onto upstream code.

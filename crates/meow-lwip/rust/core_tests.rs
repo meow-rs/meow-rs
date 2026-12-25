@@ -1908,24 +1908,71 @@ async fn sustained_ingress_does_not_postpone_or_rearm_tcp() {
     assert!(resets <= ticks + 1);
 }
 
+/// An inbound ND6 Router Advertisement whose neighbor transitions to
+/// `ND6_STALE` (and carries an autonomous prefix option with autoconfig off)
+/// must not keep the 1 s `nd6_tmr` firing forever once finite timers finish.
+#[tokio::test]
+async fn nd6_stale_neighbor_does_not_pin_idle_timer() {
+    let _serial = STACK_LOCK.lock().await;
+    let (mut stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+
+    // ICMPv6 Router Advertisement (type 134, hop limit 255, link-local source):
+    // router_lifetime = 1 s, reachable_time = 1 ms, SLLAO -> neighbor enters
+    // ND6_REACHABLE and transitions to ND6_STALE on the first 1 s nd6_tmr tick.
+    let mut ra = Vec::with_capacity(56);
+    ra.extend_from_slice(&[134, 0, 0, 0]); // type, code, checksum
+    ra.extend_from_slice(&[64, 0]); // cur hop limit, flags
+    ra.extend_from_slice(&1u16.to_be_bytes()); // router_lifetime = 1 s
+    ra.extend_from_slice(&1u32.to_be_bytes()); // reachable_time = 1 ms
+    ra.extend_from_slice(&0u32.to_be_bytes()); // retrans_timer
+    ra.extend_from_slice(&[1, 1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01]); // SLLAO
+
+    // Autonomous-only Prefix Information Option (type 3, len 4 = 32 B, flags = 0x40).
+    ra.extend_from_slice(&[3, 4, 64, 0x40]);
+    ra.extend_from_slice(&60u32.to_be_bytes()); // valid lifetime
+    ra.extend_from_slice(&30u32.to_be_bytes()); // preferred lifetime
+    ra.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    ra.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0).octets());
+
+    let mut frame = v6_frame(58, &ra);
+    frame[7] = 255; // ND6_HOPLIM
+    frame[8..24].copy_from_slice(&Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets());
+    frame[24..40].copy_from_slice(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets());
+    stack.send(frame).await.unwrap();
+
+    // Wait for the 1 s `nd6_tmr` tick to transition the neighbor to ND6_STALE
+    // and expire the 1 s default router entry, then confirm idle sleep.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let start = checks();
+    let arms = super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let count = checks() - start;
+    drop((stack, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0, "ND6_STALE entry kept nd6_tmr firing");
+    assert_eq!(
+        super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed),
+        arms
+    );
+}
+
 /// Timer deadlines must not follow wall clock steps.
 #[cfg(target_os = "linux")]
 #[test]
 fn lwip_time_follows_the_monotonic_clock() {
-    use std::os::raw::{c_int, c_long};
-    #[repr(C)]
-    struct Timespec {
-        sec: c_long,
-        nsec: c_long,
-    }
     extern "C" {
-        fn clock_gettime(clock: c_int, now: *mut Timespec) -> c_int;
         fn sys_now() -> u32;
     }
-    const CLOCK_MONOTONIC: c_int = 1;
-    let mut now = Timespec { sec: 0, nsec: 0 };
-    assert_eq!(unsafe { clock_gettime(CLOCK_MONOTONIC, &mut now) }, 0);
-    let expected = (now.sec as u64 * 1000 + now.nsec as u64 / 1_000_000) as u32;
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
+        0
+    );
+    let expected = (now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000) as u32;
     let elapsed = unsafe { sys_now() }.wrapping_sub(expected);
     assert!(elapsed < 5000, "sys_now is {elapsed} ms ahead");
 }

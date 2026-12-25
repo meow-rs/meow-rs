@@ -2625,6 +2625,7 @@ dependencies = [
  "bytes",
  "cc",
  "futures",
+ "libc",
  "log",
  "thiserror",
  "tokio",

@@ -11,7 +11,7 @@
 > sleeps until the first lwIP deadline. Keep the local timer changes in
 > `old-src/` (BSD-3-Clause, see `COPYING`) when refreshing the vendor tree.
 > Reassembly starts aging on the first queued fragment. ND6 starts on
-> incoming control traffic and stays active while its tables have entries.
+> incoming control traffic and stays active while finite countdowns remain.
 > This assumes the static loopif with direct IP output, no automatic address
 > configuration and no router solicitation. Revisit timer activation before
 > adding Ethernet resolution, tentative addresses or dynamic lifetimes.

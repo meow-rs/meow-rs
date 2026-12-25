@@ -278,15 +278,23 @@ nd6_process_autoconfig_prefix(struct netif *netif,
 }
 #endif /* LWIP_IPV6_AUTOCONFIG */
 
-/* meow: keep aging even stale entries (replacement uses their age). */
+/* meow: keep nd6_tmr active only while entries have finite countdowns or state
+ * transitions. ND6_STALE and destination_cache only increment age counters and
+ * never expire on their own, so keeping a 1 s timer for them would defeat idle
+ * sleep after any single ND6 packet. */
 int meow_nd6_pending(void)
 {
   int i;
   for (i = 0; i < LWIP_ND6_NUM_NEIGHBORS; i++) {
-    if (neighbor_cache[i].state != ND6_NO_ENTRY) return 1;
-  }
-  for (i = 0; i < LWIP_ND6_NUM_DESTINATIONS; i++) {
-    if (!ip6_addr_isany(&destination_cache[i].destination_addr)) return 1;
+    switch (neighbor_cache[i].state) {
+    case ND6_INCOMPLETE:
+    case ND6_REACHABLE:
+    case ND6_DELAY:
+    case ND6_PROBE:
+      return 1;
+    default:
+      break;
+    }
   }
   for (i = 0; i < LWIP_ND6_NUM_ROUTERS; i++) {
     if (default_router_list[i].neighbor_entry != NULL) return 1;
