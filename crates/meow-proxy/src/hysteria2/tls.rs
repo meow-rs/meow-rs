@@ -20,6 +20,8 @@ const CONN_RECEIVE_WINDOW: u64 = STREAM_RECEIVE_WINDOW * 5 / 2;
 /// quiche's auto-tuning ceilings.
 const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
 const MAX_CONN_WINDOW: u64 = 24 * 1024 * 1024;
+const MAX_CONFIGURED_STREAM_WINDOW: u64 = 32 * 1024 * 1024;
+const MAX_CONFIGURED_CONN_WINDOW: u64 = 64 * 1024 * 1024;
 /// Floor of the memory-scaled connection ceiling.
 const MIN_AUTO_CONN_WINDOW: u64 = 4 * 1024 * 1024;
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,8 +60,13 @@ fn resolve_windows(cfg: super::ReceiveWindows, mem_total: Option<u64>) -> Window
             auto_conn / (1024 * 1024)
         );
     }
-    let max_conn = cfg.max_conn.unwrap_or(auto_conn);
-    let max_stream = cfg.max_stream.unwrap_or(MAX_STREAM_WINDOW).min(max_conn);
+    let max_conn = cfg
+        .max_conn
+        .map_or(auto_conn, |v| v.min(MAX_CONFIGURED_CONN_WINDOW));
+    let max_stream = cfg
+        .max_stream
+        .map_or(MAX_STREAM_WINDOW, |v| v.min(MAX_CONFIGURED_STREAM_WINDOW))
+        .min(max_conn);
     Windows {
         initial_stream: cfg
             .initial_stream
@@ -179,7 +186,13 @@ fn build_quiche_config_inner(
     // the whole datagram at the server's defragger. quic-go (Hysteria,
     // mihomo) grows to 1452 with DPLPMTUD; do the same, probing so a
     // smaller path MTU (PPPoE + IPv6) is found rather than black-holed.
-    quic.set_max_send_udp_payload_size(MAX_SEND_UDP_PAYLOAD);
+    // Subtract Salamander's 8-byte salt when obfs is active so wire datagrams stay <= 1452 B.
+    let max_send = if config.obfs.is_some() {
+        MAX_SEND_UDP_PAYLOAD.saturating_sub(super::obfs::SALAMANDER_SALT_LEN)
+    } else {
+        MAX_SEND_UDP_PAYLOAD
+    };
+    quic.set_max_send_udp_payload_size(max_send);
     quic.discover_pmtu(true);
 
     Ok(quic)
@@ -402,6 +415,17 @@ mod tests {
         let w = resolve_windows(cfg, None);
         assert_eq!(w.max_stream, 4 * M);
         assert_eq!(w.initial_stream, 4 * M);
+
+        // Huge untrusted window values clamp to hard ceilings.
+        let huge = super::super::ReceiveWindows {
+            initial_stream: Some(u64::MAX),
+            max_stream: Some(u64::MAX),
+            initial_conn: Some(u64::MAX),
+            max_conn: Some(u64::MAX),
+        };
+        let clamped = resolve_windows(huge, Some(64 * M));
+        assert_eq!(clamped.max_conn, MAX_CONFIGURED_CONN_WINDOW);
+        assert_eq!(clamped.max_stream, MAX_CONFIGURED_STREAM_WINDOW);
     }
 
     #[test]

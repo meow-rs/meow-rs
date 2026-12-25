@@ -4507,6 +4507,15 @@ fn non_ss_parsers_fail_closed_on_tls_policies_and_non_bools() {
             parse_proxy(&hy2).is_err(),
             "cert-fingerprint must be rejected"
         );
+        hy2.remove("cert-fingerprint");
+        hy2.insert(
+            "max-connection-receive-window".into(),
+            serde_json::json!(4_000_000_000u64),
+        );
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "oversized hy2 receive window must be rejected"
+        );
     }
 
     #[cfg(feature = "snell")]

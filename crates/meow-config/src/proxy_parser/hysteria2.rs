@@ -81,20 +81,27 @@ pub(super) fn parse_hysteria2(
     reject_unsupported_hy2_options(name, config)?;
     // mihomo treats an absent or zero window as unset; a present value of
     // the wrong type is a config error, not a silent default.
-    let window = |key: &str| -> std::result::Result<Option<u64>, String> {
+    const MAX_HY2_STREAM_WINDOW: u64 = 32 * 1024 * 1024;
+    const MAX_HY2_CONN_WINDOW: u64 = 64 * 1024 * 1024;
+    let window = |key: &str, max: u64| -> std::result::Result<Option<u64>, String> {
         let Some(value) = config.get(key).filter(|v| !v.is_null()) else {
             return Ok(None);
         };
         let n = value.as_u64().ok_or_else(|| {
             format!("hysteria2[{name}]: '{key}' must be an unsigned integer (bytes)")
         })?;
+        if n > max {
+            return Err(format!(
+                "hysteria2[{name}]: '{key}' ({n} bytes) exceeds ceiling {max} bytes"
+            ));
+        }
         Ok((n > 0).then_some(n))
     };
     let windows = meow_proxy::Hy2ReceiveWindows {
-        initial_stream: window("initial-stream-receive-window")?,
-        max_stream: window("max-stream-receive-window")?,
-        initial_conn: window("initial-connection-receive-window")?,
-        max_conn: window("max-connection-receive-window")?,
+        initial_stream: window("initial-stream-receive-window", MAX_HY2_STREAM_WINDOW)?,
+        max_stream: window("max-stream-receive-window", MAX_HY2_STREAM_WINDOW)?,
+        initial_conn: window("initial-connection-receive-window", MAX_HY2_CONN_WINDOW)?,
+        max_conn: window("max-connection-receive-window", MAX_HY2_CONN_WINDOW)?,
     };
     let quic_connections = parse_hy2_quic_connections(name, config.get("quic-connections"))?;
 

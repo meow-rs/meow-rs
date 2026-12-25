@@ -30,6 +30,53 @@ use meow_common::{
 use meow_transport::Stream;
 use smol_str::SmolStr;
 
+#[cfg(any(feature = "hysteria2", feature = "masque", feature = "trusttunnel-h3"))]
+pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ECONNREFUSED) | Some(libc::ECONNRESET) | Some(libc::EINTR) | Some(libc::EAGAIN)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10054) | Some(10035)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "hysteria2")]
+pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EMSGSIZE) | Some(libc::ENOBUFS) | Some(libc::EAGAIN) | Some(libc::EINTR)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10040) | Some(10055) | Some(10035)) {
+        return true;
+    }
+    false
+}
+
 /// UDP association target for [`TcpDialer::dial_udp_conn`].
 ///
 /// `Addr` is a literal endpoint, bound by whichever side dials. `Name`

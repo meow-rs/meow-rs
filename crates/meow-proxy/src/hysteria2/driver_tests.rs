@@ -46,6 +46,7 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
         State {
             socket: DriverSocket::Raw(socket),
             local,
+            peer,
             obfs: None,
             hop: None,
             cmd_tx: cmd_tx.downgrade(),

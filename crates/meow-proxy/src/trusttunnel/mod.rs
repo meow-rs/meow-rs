@@ -237,6 +237,11 @@ impl ProxyAdapter for TrustTunnelAdapter {
         self.client.reset();
     }
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        if metadata.dst_port == 0 {
+            return Err(MeowError::Proxy(
+                "TrustTunnel: destination port must be non-zero".into(),
+            ));
+        }
         // The destination travels as an h2 `:authority`, which the endpoint
         // parses as a URI authority: `a@evil.com:443` would read as host
         // `evil.com` while the rules matched `a@evil.com` (issue #734).

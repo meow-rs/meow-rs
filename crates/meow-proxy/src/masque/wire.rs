@@ -384,8 +384,7 @@ impl CapsuleParser {
                     len,
                     received,
                 } => {
-                    let want = usize::try_from(len - received).map_err(|_| WireError::TooLarge)?;
-                    let take = want.min(input.len());
+                    let take = (len - received).min(input.len() as u64) as usize;
                     self.body.extend_from_slice(&input[..take]);
                     input = &input[take..];
                     let received = received + take as u64;
@@ -409,8 +408,7 @@ impl CapsuleParser {
                     len,
                     received,
                 } => {
-                    let want = usize::try_from(len - received).map_err(|_| WireError::TooLarge)?;
-                    let take = want.min(input.len());
+                    let take = (len - received).min(input.len() as u64) as usize;
                     input = &input[take..];
                     let received = received + take as u64;
                     if received == len {
