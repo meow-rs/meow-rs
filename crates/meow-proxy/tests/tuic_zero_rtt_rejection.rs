@@ -116,11 +116,17 @@ async fn serve_until_stop(
     mut cfg: quiche::Config,
     hold_for_zero_rtt: bool,
     mut stop: oneshot::Receiver<()>,
-) -> (UdpSocket, usize, HashMap<u64, Vec<u8>>) {
+) -> (
+    UdpSocket,
+    usize,
+    HashMap<u64, Vec<u8>>,
+    Vec<(bool, Vec<u8>)>,
+) {
     let local = socket.local_addr().unwrap();
     let mut conn: Option<quiche::Connection> = None;
     let mut zero_rtt_packets = 0usize;
     let mut client_uni: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut dgrams: Vec<(bool, Vec<u8>)> = Vec::new();
     // bidi stream id -> (received bytes, bytes echoed so far after header)
     let mut streams: HashMap<u64, (Vec<u8>, usize)> = HashMap::new();
     let mut buf = vec![0u8; 65535];
@@ -218,13 +224,18 @@ async fn serve_until_stop(
                         }
                     }
                 }
+                while let Ok(n) = conn.dgram_recv(&mut buf) {
+                    if n >= 2 && buf[..2] != [5, 4] {
+                        dgrams.push((client_uni.contains_key(&2), buf[..n].to_vec()));
+                    }
+                }
                 while let Ok((write, _send_info)) = conn.send(&mut out) {
                     let _ = socket.send_to(&out[..write], from).await;
                 }
             }
         }
     }
-    (socket, zero_rtt_packets, client_uni)
+    (socket, zero_rtt_packets, client_uni, dgrams)
 }
 
 async fn echo_once(client: &TuicClient, payload: &[u8]) {
@@ -267,7 +278,7 @@ async fn zero_rtt_rejection_falls_back_to_one_rtt() {
         "first connection must cache a TLS session ticket"
     );
     let _ = stop_tx.send(());
-    let (socket, _, _) = phase1.await.expect("phase1 server task");
+    let (socket, _, _, _) = phase1.await.expect("phase1 server task");
 
     // Phase 2: same ticket key, early data disabled -> client offers 0-RTT,
     // server rejects it, and the stream must still complete in 1-RTT.
@@ -284,7 +295,7 @@ async fn zero_rtt_rejection_falls_back_to_one_rtt() {
         "a rejected 0-RTT handshake must not report early data as accepted"
     );
     let _ = stop_tx.send(());
-    let (_socket, rejected_zero_rtt_packets, client_uni) =
+    let (_socket, rejected_zero_rtt_packets, client_uni, _) =
         phase2.await.expect("phase2 server task");
     assert!(
         rejected_zero_rtt_packets > 0,
@@ -325,7 +336,7 @@ async fn quic_udp_queued_in_early_data_waits_after_authenticate() {
     }
     assert!(client.has_cached_session());
     let _ = stop_tx.send(());
-    let (socket, _, _) = phase1.await.expect("phase1 server task");
+    let (socket, _, _, _) = phase1.await.expect("phase1 server task");
 
     // Phase 2: the next pooled connection rides 0-RTT; a quic-mode UDP send
     // queued immediately must not allocate/emit a uni stream before auth.
@@ -348,9 +359,9 @@ async fn quic_udp_queued_in_early_data_waits_after_authenticate() {
     .expect("send must not hang")
     .expect("send accepted");
     assert_eq!(sent, "early quic udp".len());
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let _ = stop_tx.send(());
-    let (_socket, _, client_uni) = phase2.await.expect("phase2 server task");
+    let (_socket, _, client_uni, _) = phase2.await.expect("phase2 server task");
     let auth = client_uni
         .get(&2)
         .expect("Authenticate must own client uni stream 2");
@@ -388,7 +399,7 @@ async fn native_udp_queued_in_early_data_waits_for_authenticate() {
     }
     assert!(client.has_cached_session());
     let _ = stop_tx.send(());
-    let (socket, _, _) = phase1.await.expect("phase1 server task");
+    let (socket, _, _, _) = phase1.await.expect("phase1 server task");
 
     let (stop_tx, stop_rx) = oneshot::channel();
     let phase2 = tokio::spawn(serve_until_stop(
@@ -409,13 +420,21 @@ async fn native_udp_queued_in_early_data_waits_for_authenticate() {
     .expect("native send must complete after auth")
     .expect("native send must not fail");
     assert_eq!(sent, "early native udp".len());
+    // Allow the driver loop to reach flush_send and deliver Authenticate + the queued datagram.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let _ = stop_tx.send(());
-    let (_socket, _, client_uni) = phase2.await.expect("phase2 server task");
+    let (_socket, _, client_uni, dgrams) = phase2.await.expect("phase2 server task");
     let auth = client_uni
         .get(&2)
         .expect("Authenticate must be sent before native UDP resolves");
     assert_eq!(&auth[..2], &[5, 0]);
     assert_eq!(auth.len(), 50);
+    assert!(
+        dgrams
+            .iter()
+            .any(|(auth_seen, pkt)| *auth_seen && pkt.starts_with(&[5, 2])),
+        "native UDP Packet must arrive after Authenticate, got {dgrams:?}"
+    );
     drop(_socket);
 }
 

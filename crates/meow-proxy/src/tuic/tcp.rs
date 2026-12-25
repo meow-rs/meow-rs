@@ -1,6 +1,3 @@
-//! `DuplexStream`: an `AsyncRead`/`AsyncWrite` view of one proxied TUIC TCP
-//! stream, bridged to the quiche driver over channels.
-
 use super::driver::{Cmd, ReadItem};
 use std::io;
 use std::pin::Pin;
@@ -51,7 +48,6 @@ impl DuplexFin {
 }
 const WRITE_CHUNK_BYTES: usize = 16 * 1024;
 
-/// Bidirectional stream to a proxied TCP target.
 pub struct DuplexStream {
     id: u64,
     read_rx: mpsc::Receiver<ReadItem>,

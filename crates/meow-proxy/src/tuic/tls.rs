@@ -1,10 +1,7 @@
-//! TUIC QUIC/TLS configuration over quiche + BoringSSL.
-
 use super::{Config, Error, Result};
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use std::net::IpAddr;
 
-/// Largest UDP payload quiche may put in one QUIC packet.
 pub(crate) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
 const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
 const CONN_RECEIVE_WINDOW: u64 = STREAM_RECEIVE_WINDOW * 5 / 2;
@@ -76,7 +73,6 @@ fn seed_roots(ssl: &mut SslContextBuilder, verify_ip: Option<IpAddr>) -> Result<
     Ok(())
 }
 
-/// Build the quiche config for a TUIC client connection.
 pub(crate) fn build_quiche_config(
     config: &Config,
     verify_ip: Option<IpAddr>,

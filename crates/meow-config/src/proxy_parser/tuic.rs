@@ -186,15 +186,7 @@ fn tuic_uot_version(
     }
 }
 
-/// Parse a `type: tuic` proxy block (TUIC v5 only).
-///
-/// Required fields: `server`, `port`, `uuid`, `password`. Optional fields:
-/// `sni`, `disable-sni`, `skip-cert-verify`, `alpn`, `udp-relay-mode`,
-/// `congestion-controller`, `heartbeat-interval` (milliseconds), `reduce-rtt`,
-/// `udp-over-stream` + `udp-over-stream-version` (v2 only). TUIC v4
-/// (`token`) is rejected with an explicit error.
-///
-/// upstream: `adapter/outbound/tuic.go`
+/// Parse a TUIC v5 proxy block; TUIC v4 (`token`) fails closed (upstream: `adapter/outbound/tuic.go`).
 pub(super) fn parse_tuic(
     name: &str,
     config: &HashMap<String, serde_json::Value>,

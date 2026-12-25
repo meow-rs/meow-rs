@@ -1,30 +1,19 @@
-//! TUIC error type.
-
-/// Errors produced by the TUIC client.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Socket / runtime I/O failure.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    /// QUIC transport failure.
     #[error("quic: {0}")]
     Quic(String),
-    /// TLS configuration or handshake failure.
     #[error("tls: {0}")]
     Tls(String),
-    /// Invalid configuration.
     #[error("config: {0}")]
     Config(String),
-    /// Server address resolution failure.
     #[error("resolve: {0}")]
     Resolve(String),
-    /// Malformed protocol frame.
     #[error("protocol: {0}")]
     Protocol(String),
-    /// Connection or stream is closed.
     #[error("closed")]
     Closed,
-    /// Feature not supported by this build/configuration.
     #[error("not supported: {0}")]
     NotSupported(String),
 }
@@ -53,5 +42,4 @@ impl From<quiche::Error> for Error {
     }
 }
 
-/// TUIC result alias.
 pub type Result<T> = std::result::Result<T, Error>;

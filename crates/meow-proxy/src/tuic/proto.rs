@@ -1,40 +1,22 @@
-//! TUIC v5 wire framing (RFC 5705 exporter auth, Connect/Packet/Dissociate/Heartbeat).
-//!
-//! Wire format follows the public TUIC v5 protocol description:
-//! version `0x05`, commands `0x00..=0x04`, big-endian address and fragment fields.
-//! The Rust reference implementations iway (MIT) and shoes (MIT) were used only
-//! to cross-check the layout; this implementation is original.
-
 use super::{Error, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// Protocol version byte.
 pub const VERSION: u8 = 0x05;
-/// Authenticate command.
 pub const CMD_AUTHENTICATE: u8 = 0x00;
-/// Connect (TCP) command.
 pub const CMD_CONNECT: u8 = 0x01;
-/// Packet (UDP) command.
 pub const CMD_PACKET: u8 = 0x02;
-/// Dissociate command.
 pub const CMD_DISSOCIATE: u8 = 0x03;
-/// Heartbeat command.
 pub const CMD_HEARTBEAT: u8 = 0x04;
 
-/// Fixed Packet header bytes before the address field.
 const PACKET_FIXED_LEN: usize = 10;
 
-/// TUIC target address carried in Connect/Packet commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// IPv4/IPv6 literal and port.
     Ip(SocketAddr),
-    /// Domain name and port; the server resolves it.
     Domain(String, u16),
 }
 
 impl Target {
-    /// Build a target from a host string (IP literal or domain) and port.
     pub fn from_host_port(host: &str, port: u16) -> Result<Self> {
         let host = host.trim();
         if host.is_empty() {
@@ -56,7 +38,6 @@ impl Target {
         Ok(Self::Domain(host.to_string(), port))
     }
 
-    /// Parse `host:port` (IPv6 brackets supported).
     pub fn parse(text: &str) -> Result<Self> {
         if let Ok(addr) = text.parse::<SocketAddr>() {
             return Ok(Self::Ip(addr));
@@ -70,7 +51,6 @@ impl Target {
         Self::from_host_port(host, port)
     }
 
-    /// Render the target as `host:port` for logs and metadata.
     pub fn authority(&self) -> String {
         match self {
             Self::Ip(addr) => addr.to_string(),
@@ -78,7 +58,6 @@ impl Target {
         }
     }
 
-    /// Encode the TUIC address field.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Ip(SocketAddr::V4(addr)) => {
@@ -105,7 +84,6 @@ impl Target {
         Ok(())
     }
 
-    /// Convert an IP target to a SocketAddr; domain targets return `None`.
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         match self {
             Self::Ip(addr) => Some(*addr),
@@ -174,7 +152,6 @@ pub(crate) fn decode_address(input: &mut &[u8]) -> Result<Option<Target>> {
     Ok(Some(target))
 }
 
-/// Build an `Authenticate` command frame.
 pub fn authenticate_frame(uuid: &[u8; 16], token: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + 16 + 32);
     out.push(VERSION);
@@ -184,7 +161,6 @@ pub fn authenticate_frame(uuid: &[u8; 16], token: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// Build a `Connect` command frame.
 pub fn connect_frame(target: &Target) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(2 + 1 + 16 + 2);
     out.push(VERSION);
@@ -193,7 +169,6 @@ pub fn connect_frame(target: &Target) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Build a `Dissociate` command frame.
 pub fn dissociate_frame(session_id: u16) -> [u8; 4] {
     [
         VERSION,
@@ -203,29 +178,21 @@ pub fn dissociate_frame(session_id: u16) -> [u8; 4] {
     ]
 }
 
-/// Build a `Heartbeat` command frame.
 pub fn heartbeat_frame() -> [u8; 2] {
     [VERSION, CMD_HEARTBEAT]
 }
 
-/// Parsed `Packet` fragment.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PacketFragment<'a> {
-    /// UDP association id.
     pub session_id: u16,
-    /// Per-association packet id.
     pub packet_id: u16,
-    /// Total fragments in this packet.
     pub frag_total: u8,
-    /// This fragment's index (`0..frag_total`).
     pub frag_id: u8,
-    /// Target/source address; present on the first fragment, `None` on later ones.
+    /// Present on fragment 0 (`frag_id == 0`), `None` (`0xff`) on subsequent fragments.
     pub target: Option<Target>,
-    /// Payload slice for this fragment.
     pub payload: &'a [u8],
 }
 
-/// Parse a `Packet` command frame from a QUIC datagram.
 pub fn decode_packet(input: &[u8]) -> Result<PacketFragment<'_>> {
     let mut rest = input;
     if take(&mut rest, 2)? != [VERSION, CMD_PACKET] {

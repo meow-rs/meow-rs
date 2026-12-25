@@ -53,38 +53,24 @@ pub enum TuicUdpRelayMode {
     UdpOverStream,
 }
 
-/// Parsed `type: tuic` adapter options.
 #[derive(Clone)]
 pub struct TuicOptions {
-    /// Proxy name.
     pub name: String,
-    /// Server hostname or IP literal.
     pub server: String,
-    /// Server UDP port.
     pub port: u16,
-    /// Optional `ip` override for the dialed server address (mihomo parity);
-    /// `server` still supplies the default TLS SNI.
+    /// Optional `ip` dial override; `server` still supplies the default TLS SNI.
     pub ip: Option<std::net::IpAddr>,
-    /// TUIC UUID (canonical hyphenated or 32 hex chars).
     pub uuid: String,
-    /// TUIC password.
     pub password: String,
-    /// TLS SNI override.
     pub sni: Option<String>,
-    /// Disable SNI on the TLS handshake (mihomo parity: also skips
-    /// certificate verification).
+    /// Mihomo parity: disabling SNI also skips certificate verification.
     pub disable_sni: bool,
-    /// Skip certificate verification.
     pub skip_cert_verify: bool,
-    /// ALPN list; `None` uses `h3`.
     pub alpn: Option<Vec<String>>,
-    /// Congestion controller.
     pub congestion_controller: TuicCongestionController,
-    /// UDP relay mode.
     pub udp_relay_mode: TuicUdpRelayMode,
-    /// Offer 0-RTT early data on reconnect.
     pub zero_rtt: bool,
-    /// Heartbeat interval in milliseconds (mihomo default 10000).
+    /// Milliseconds (mihomo default 10000).
     pub heartbeat_interval: Option<u64>,
 }
 
@@ -234,7 +220,6 @@ fn hex_value(byte: u8) -> std::result::Result<u8, String> {
     }
 }
 
-/// TUIC outbound adapter.
 pub struct TuicAdapter {
     name: SmolStr,
     addr: String,
@@ -244,7 +229,6 @@ pub struct TuicAdapter {
 }
 
 impl TuicAdapter {
-    /// Build a TUIC adapter from parsed options.
     pub fn new(
         options: TuicOptions,
         dialer: Option<Arc<dyn crate::dialer::TcpDialer>>,
@@ -609,7 +593,6 @@ impl Drop for TuicUotPacketConn {
     }
 }
 
-/// Packet connection backed by one TUIC UDP association.
 pub struct TuicPacketConn {
     session: Arc<UdpSession>,
     write_target: Option<Target>,

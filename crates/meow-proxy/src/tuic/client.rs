@@ -21,9 +21,7 @@ use tracing::{debug, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default TUIC QUIC connection pool width (fixed; mihomo exposes no key).
 pub const DEFAULT_QUIC_CONNECTIONS: usize = 2;
-/// Maximum TUIC QUIC connection pool width.
 pub const MAX_QUIC_CONNECTIONS: usize = 8;
 
 struct ServerTarget {
@@ -73,7 +71,6 @@ impl ServerTarget {
     }
 }
 
-/// How the QUIC connection reaches the server.
 enum Connect {
     Raw,
     Dialer(Arc<dyn TcpDialer>),
@@ -85,7 +82,6 @@ enum Connect {
 /// outside the lock so nested resolver-use cannot deadlock.
 type Slot = Mutex<Option<(Arc<ConnHandle>, Uint)>>;
 
-/// A pool slot's prepared connection inputs, produced lock-free.
 enum Prepared {
     Direct(Result<(ServerTarget, Vec<SocketAddr>)>),
     Dialer(Result<(ServerTarget, Arc<dyn ProxyPacketConn>, SocketAddr)>),
@@ -100,8 +96,6 @@ pub(crate) struct SessionTicket {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// A pooled TUIC v5 client multiplexing TCP streams and UDP sessions over
-/// lazily (re)connected QUIC connections.
 pub struct TuicClient {
     cfg: Arc<Config>,
     connect: Connect,
@@ -113,13 +107,10 @@ pub struct TuicClient {
 }
 
 impl TuicClient {
-    /// Create a client for a resolved TUIC configuration.
     pub fn new(cfg: Config, connections: usize) -> Self {
         Self::with_connect(cfg, Connect::Raw, connections)
     }
 
-    /// Create a client whose QUIC connections ride a `dialer-proxy` front
-    /// UDP association.
     pub fn with_dialer(cfg: Config, dialer: Arc<dyn TcpDialer>, connections: usize) -> Self {
         Self::with_connect(cfg, Connect::Dialer(dialer), connections)
     }
@@ -305,7 +296,6 @@ impl TuicClient {
         }
     }
 
-    /// Open a proxied TCP command stream to `target`.
     pub async fn tcp_connect(&self, target: &Target) -> Result<DuplexStream> {
         let handle = self.handle().await?;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -326,7 +316,6 @@ impl TuicClient {
         .map_err(|_| Error::quic("TUIC TCP connect timeout"))?
     }
 
-    /// Register a new UDP association on the connection.
     pub async fn udp_session(&self) -> Result<UdpSession> {
         let handle = self.handle().await?;
         let close = UdpCloseState::new();
@@ -599,7 +588,6 @@ async fn dial_server_association(
     }
 }
 
-/// One TUIC UDP association.
 pub struct UdpSession {
     session_id: u16,
     cmd_tx: mpsc::Sender<Cmd>,
@@ -609,7 +597,6 @@ pub struct UdpSession {
 }
 
 impl UdpSession {
-    /// Send one UDP payload to `target` (fragmented by the driver as needed).
     pub async fn send(&self, data: &[u8], target: &Target) -> Result<usize> {
         if self.close.is_closed() {
             return Err(Error::Closed);
@@ -632,12 +619,10 @@ impl UdpSession {
         Ok(data.len())
     }
 
-    /// Receive the next complete UDP datagram and its source address.
     pub(crate) async fn recv(&self) -> Option<InboundUdp> {
         self.packets.lock().await.recv().await
     }
 
-    /// Close this UDP association and send Dissociate.
     pub fn close(&self) {
         if self.close.is_closed() {
             return;

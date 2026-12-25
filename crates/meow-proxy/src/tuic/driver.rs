@@ -44,7 +44,6 @@ const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(10);
 const INCOMING_UNI_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What a `Quiesce` barrier waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuiesceTarget {
     Stream(u64),
@@ -63,7 +62,6 @@ impl QuiesceTarget {
     }
 }
 
-/// App -> driver commands.
 pub(crate) enum Cmd {
     OpenTcp {
         target: Target,
@@ -98,20 +96,17 @@ pub(crate) enum Cmd {
     },
 }
 
-/// Driver -> `DuplexStream` read items.
 pub(crate) enum ReadItem {
     Data(Vec<u8>),
     Eof,
     Err(std::io::ErrorKind),
 }
 
-/// One received UDP datagram for a TUIC association.
 pub(crate) struct InboundUdp {
     pub(crate) data: Vec<u8>,
     pub(crate) addr: SocketAddr,
 }
 
-/// Driver-side UDP close state shared with the session handle.
 #[derive(Clone, Default)]
 pub(crate) struct UdpCloseState {
     closed: Arc<AtomicBool>,
@@ -131,7 +126,6 @@ impl UdpCloseState {
     }
 }
 
-/// Registration reply transferred to the client when opening a UDP session.
 pub(crate) struct UdpRegistration {
     session_id: u16,
     packets: Option<mpsc::Receiver<InboundUdp>>,
@@ -162,7 +156,6 @@ impl Drop for UdpRegistration {
     }
 }
 
-/// Handle held by the client to talk to a live connection.
 pub(crate) struct ConnHandle {
     pub(crate) cmd_tx: mpsc::Sender<Cmd>,
     closed: Arc<AtomicBool>,
