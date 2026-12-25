@@ -67,10 +67,10 @@ pub fn parse_tcp_response(buf: &[u8]) -> Result<Option<usize>> {
         return Ok(None);
     };
     pos += n;
-    let message_len = message_len as usize;
-    if message_len > MAX_MESSAGE_LENGTH {
+    if message_len > MAX_MESSAGE_LENGTH as u64 {
         return Err(Error::protocol("invalid TCP response message length"));
     }
+    let message_len = message_len as usize;
     let msg_end = pos
         .checked_add(message_len)
         .ok_or_else(|| Error::protocol("TCP response length overflow"))?;
@@ -83,10 +83,10 @@ pub fn parse_tcp_response(buf: &[u8]) -> Result<Option<usize>> {
         return Ok(None);
     };
     pos += n;
-    let padding_len = padding_len as usize;
-    if padding_len > MAX_PADDING_LENGTH {
+    if padding_len > MAX_PADDING_LENGTH as u64 {
         return Err(Error::protocol("invalid TCP response padding length"));
     }
+    let padding_len = padding_len as usize;
     let end = pos
         .checked_add(padding_len)
         .ok_or_else(|| Error::protocol("TCP response length overflow"))?;
@@ -155,10 +155,11 @@ pub fn decode_udp_message(input: &[u8]) -> Result<UdpMessage> {
     let frag_id = input[6];
     let frag_count = input[7];
     let mut pos = 8;
-    let addr_len = read_varint(input, &mut pos)? as usize;
-    if addr_len == 0 || addr_len > MAX_ADDRESS_LENGTH {
+    let addr_len_raw = read_varint(input, &mut pos)?;
+    if addr_len_raw == 0 || addr_len_raw > MAX_ADDRESS_LENGTH as u64 {
         return Err(Error::protocol("invalid UDP address length"));
     }
+    let addr_len = addr_len_raw as usize;
     let addr_end = pos
         .checked_add(addr_len)
         .ok_or_else(|| Error::protocol("UDP address length overflow"))?;
@@ -287,5 +288,21 @@ mod tests {
         };
         let encoded = encode_udp_message(&message).unwrap();
         assert_eq!(decode_udp_message(&encoded).unwrap(), message);
+    }
+
+    #[test]
+    fn rejects_varints_above_u32_without_truncation() {
+        // 8-byte QUIC varint encoding 1u64 << 32 (would truncate to 0 on 32-bit `as usize`).
+        let mut big = Vec::new();
+        put_varint(1u64 << 32, &mut big).unwrap();
+
+        let mut tcp = vec![0u8];
+        tcp.extend_from_slice(&big);
+        assert!(parse_tcp_response(&tcp).is_err());
+
+        let mut udp = vec![0u8; 8];
+        udp[7] = 1;
+        udp.extend_from_slice(&big);
+        assert!(decode_udp_message(&udp).is_err());
     }
 }

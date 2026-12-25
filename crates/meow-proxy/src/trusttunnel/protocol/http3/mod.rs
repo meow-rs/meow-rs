@@ -53,6 +53,7 @@ pub struct QuicConnector {
     /// should repeat. `quiche::connect` needs `&mut Config` but holds no
     /// reference afterwards, so one mutex over the whole call is enough.
     config: std::sync::Mutex<quiche::Config>,
+    timeout: Duration,
 }
 
 impl QuicConnector {
@@ -88,6 +89,7 @@ impl QuicConnector {
             server_name: ip.is_none().then(|| name.to_owned()),
             dialer: None,
             config: std::sync::Mutex::new(config),
+            timeout,
         })
     }
 
@@ -246,6 +248,12 @@ impl super::Connector for QuicConnector {
             };
         }
         let peers = self.resolve_peers().await?;
+        let per_peer = if peers.len() > 1 {
+            let share = self.timeout / (peers.len().min(u32::MAX as usize) as u32);
+            share.max(Duration::from_secs(2)).min(self.timeout)
+        } else {
+            self.timeout
+        };
         let mut last = None;
         for peer in peers {
             if cancel.is_cancelled() {
@@ -259,7 +267,15 @@ impl super::Connector for QuicConnector {
             // guard also stops the driver if the caller drops this await.
             let attempt = cancel.child_token();
             let guard = attempt.clone().drop_guard();
-            match self.dial(peer, None, attempt).await {
+            let dial_res =
+                match tokio::time::timeout(per_peer, self.dial(peer, None, attempt)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TrustTunnel QUIC handshake timed out for {peer}"),
+                    )),
+                };
+            match dial_res {
                 Ok(connection) => {
                     guard.disarm();
                     return Ok(connection);

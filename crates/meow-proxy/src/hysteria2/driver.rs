@@ -422,6 +422,7 @@ struct UdpSessionEntry {
 struct State {
     socket: DriverSocket,
     local: SocketAddr,
+    peer: SocketAddr,
     obfs: Option<Obfs>,
     hop: Option<HopState>,
     cmd_tx: mpsc::WeakSender<Cmd>,
@@ -481,6 +482,7 @@ pub(crate) async fn spawn(
     let state = State {
         socket,
         local,
+        peer,
         obfs,
         hop,
         cmd_tx: cmd_tx.downgrade(),
@@ -572,6 +574,7 @@ async fn run(
     }
 
     let mut exit = Error::Closed;
+    let mut commands_done = false;
     loop {
         let deadline = conn.timeout_instant();
         if deadline != armed {
@@ -590,11 +593,17 @@ async fn run(
                         received = accept(&mut st, &mut conn, &mut buf[..n], from);
                         match recv_batch(&mut st, &mut conn, &mut buf) {
                             Ok(more) => received += more,
+                            Err(e) if crate::dialer::is_transient_udp_recv_error(&e) => {
+                                tracing::debug!("hysteria2 transient UDP recv error ignored: {e}");
+                            }
                             Err(e) => {
                                 fail(&mut ready_tx, &mut st, Error::Io(e));
                                 break;
                             }
                         }
+                    }
+                    Err(e) if crate::dialer::is_transient_udp_recv_error(&e) => {
+                        tracing::debug!("hysteria2 transient UDP recv error ignored: {e}");
                     }
                     Err(e) => {
                         fail(&mut ready_tx, &mut st, Error::Io(e));
@@ -602,7 +611,7 @@ async fn run(
                     }
                 }
             }
-            maybe = st.cmd_rx.recv() => {
+            maybe = st.cmd_rx.recv(), if !commands_done => {
                 woke_on_cmd = true;
                 match maybe {
                     Some(cmd) => {
@@ -613,7 +622,10 @@ async fn run(
                         }
                         purge_closed_udp_sessions(&mut st, &mut conn);
                     }
-                    None => { let _ = conn.close(true, 0x0, b"done"); }
+                    None => {
+                        commands_done = true;
+                        let _ = conn.close(true, 0x0, b"done");
+                    }
                 }
             }
             () = &mut timer, if armed.is_some() => {
@@ -1221,16 +1233,27 @@ async fn flush_send(
             "hysteria2 transmitting QUIC packet"
         );
         let packet = &out[..write];
+        let mut send_res = Ok(());
         match st.obfs.as_mut() {
             Some(obfs) => {
                 let wire = obfs.encode(packet);
                 for datagram in wire.datagrams() {
-                    st.socket.send_to(datagram, dest).await?;
+                    if let Err(e) = st.socket.send_to(datagram, dest).await {
+                        send_res = Err(e);
+                        break;
+                    }
                 }
             }
             None => {
-                st.socket.send_to(packet, dest).await?;
+                send_res = st.socket.send_to(packet, dest).await.map(|_| ());
             }
+        }
+        if let Err(e) = send_res {
+            if crate::dialer::is_transient_udp_send_error(&e) {
+                note_drop(&st.dropped_udp, format_args!("udp send: {e}"));
+                continue;
+            }
+            return Err(e);
         }
     }
 }
@@ -1260,6 +1283,9 @@ fn recv_batch(
 /// the datagram was rejected.
 fn accept(st: &mut State, conn: &mut quiche::Connection, pkt: &mut [u8], from: SocketAddr) -> u32 {
     let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
+    if from != st.peer {
+        return 0;
+    }
     let info = quiche::RecvInfo { from, to: st.local };
     let accepted = match st.obfs.as_mut() {
         Some(obfs) => match obfs.decode(pkt, from) {

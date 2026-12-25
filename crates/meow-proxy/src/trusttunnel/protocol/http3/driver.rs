@@ -410,8 +410,16 @@ async fn run(
                     received = accept(&st, &mut conn, &mut recv_buf[..n], from);
                     match recv_batch(&mut st, &mut conn, &mut recv_buf) {
                         Ok(more) => received += more,
+                        Err(error) if crate::dialer::is_transient_udp_recv_error(&error) => {
+                            tracing::debug!(
+                                "trusttunnel-h3 transient UDP recv error ignored: {error}"
+                            );
+                        }
                         Err(error) => break 'driver error,
                     }
+                }
+                Err(error) if crate::dialer::is_transient_udp_recv_error(&error) => {
+                    tracing::debug!("trusttunnel-h3 transient UDP recv error ignored: {error}");
                 }
                 Err(error) => break 'driver error,
             },
