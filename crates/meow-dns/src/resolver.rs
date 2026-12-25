@@ -3196,18 +3196,6 @@ impl Resolver {
         Ok(())
     }
 
-    /// Synchronously persist any pending debounced fake-IP mappings. Called
-    /// on clean shutdown because the global host-resolver hook can keep this
-    /// resolver (and its `FileStore`) alive past normal drop.
-    pub fn persist_fake_ip(&self) {
-        if let Some(p) = &self.fakeip_v4 {
-            p.persist_now();
-        }
-        if let Some(p) = &self.fakeip_v6 {
-            p.persist_now();
-        }
-    }
-
     /// Freeze fake-IP mutations and persist the final snapshots. Called after
     /// DNS intake has stopped and in-flight queries have drained; any error is
     /// returned so shutdown can report it rather than treating it as success.
@@ -3247,11 +3235,13 @@ impl Resolver {
 
     /// Retire fake-IP pools from a replaced resolver generation after `keep`
     /// has activated its own pools. Shared pools (config reloads that reuse
-    /// the live mapping table) stay alive; every other old pool is shut down:
-    /// on a different path it writes its final snapshot, on the same path the
-    /// new owner already claimed persistence so it cannot overwrite the new
-    /// generation's file.
+    /// the live mapping table) stay alive; every other old pool is frozen
+    /// synchronously (so no late mutation can land) and its dirty final flush
+    /// runs on the blocking pool under the shared per-path persist lock.
+    /// On a shared path the new owner already claimed persistence, so the old
+    /// generation's flush skips the file instead of overwriting it.
     pub fn retire_replaced_fake_ip(&self, keep: Option<&Resolver>) {
+        let mut retired = Vec::new();
         for pool in [self.fakeip_v4.as_ref(), self.fakeip_v6.as_ref()]
             .into_iter()
             .flatten()
@@ -3266,10 +3256,24 @@ impl Resolver {
                         .is_some_and(|p| Arc::ptr_eq(p, pool))
             });
             if !reused {
-                if let Err(e) = pool.shutdown() {
+                pool.freeze();
+                retired.push(Arc::clone(pool));
+            }
+        }
+        if retired.is_empty() {
+            return;
+        }
+        fn persist_retired(pools: Vec<Arc<Pool>>) {
+            for pool in pools {
+                if let Err(e) = pool.persist_final() {
                     tracing::warn!("fakeip: retiring replaced generation failed: {e}");
                 }
             }
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || persist_retired(retired));
+        } else {
+            persist_retired(retired);
         }
     }
 

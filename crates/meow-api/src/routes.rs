@@ -368,6 +368,22 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 /// subscription-owned sections (issue #514).
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
 
+/// Latched when process shutdown begins. Late reloads that were already
+/// holding `CONFIG_MUTATION` must not install a new resolver or DNS listener
+/// after shutdown has drained/stabilized state.
+static SHUTDOWN_FENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Latch the shutdown fence so queued/ongoing config mutations cannot publish
+/// a resolver or DNS listener after shutdown has started.
+pub fn begin_shutdown() {
+    SHUTDOWN_FENCE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether process shutdown has begun.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_FENCE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 impl AppState {
     pub fn has_secret(&self) -> bool {
         self.secret.as_deref().is_some_and(|s| !s.is_empty())
@@ -3277,15 +3293,16 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        warn!("ignoring resolver publish during shutdown");
+        return;
+    }
     let previous = tunnel.resolver();
     // Claim persistence for the incoming generation before retiring the old
     // one: on a shared path the old store then sees it is no longer owner and
     // cannot overwrite the new snapshot from its debounce task or Drop.
     dns.resolver.activate_fake_ip_persistence();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
-    if !Arc::ptr_eq(&previous, &dns.resolver) {
-        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
-    }
 
     // Bind the dns-outbound indirection to the tunnel's live slot
     // (issue #974): `type: dns` leaves parsed under this or any earlier
@@ -3316,6 +3333,13 @@ pub fn install_resolver_everywhere(
             resolver: Arc::clone(&dns.resolver),
             enabled: dns.enabled,
         };
+    }
+
+    // Swap every consumer (including the live DNS listener slot) before
+    // freezing/retiring the old generation so concurrent queries never see a
+    // frozen old pool while still pointing at it.
+    if !Arc::ptr_eq(&previous, &dns.resolver) {
+        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
     }
 }
 
@@ -3405,6 +3429,10 @@ pub fn install_dns_publish(
     dns: &meow_config::DnsConfig,
     plan: DnsListenPlan,
 ) {
+    if shutdown_requested() {
+        warn!("ignoring DNS listener publish during shutdown");
+        return;
+    }
     install_resolver_everywhere(tunnel, dns_server, dns);
     match plan {
         DnsListenPlan::Keep => {
@@ -3469,6 +3497,10 @@ pub async fn publish_dns(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        warn!("ignoring DNS publish during shutdown");
+        return;
+    }
     let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }

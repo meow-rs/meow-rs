@@ -1996,12 +1996,26 @@ async fn run(
 
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
+    meow_api::routes::begin_shutdown();
     ntp_supervisor.shutdown().await;
     // Serialize with config reloads, stop accepting DNS queries, and drain
-    // active query tasks before freezing fake-IP persistence. Otherwise a
-    // query completing after the snapshot could mutate the FileStore and be
-    // lost when the runtime drops, or race the final persist's rename.
-    let mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+    // active query tasks before freezing fake-IP persistence. If a reload is
+    // wedged (e.g. cold TUN startup), bound the wait and rely on the shutdown
+    // fence to prevent a late resolver/DNS publish.
+    let mutation = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        meow_api::routes::CONFIG_MUTATION.lock(),
+    )
+    .await
+    {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            warn!(
+                "shutdown: timed out waiting for config mutation lane; proceeding with DNS stop and final fake-IP persist"
+            );
+            None
+        }
+    };
     {
         let old_dns = dns_server_handle.write().take();
         if let Some(mut handle) = old_dns {
@@ -2026,18 +2040,22 @@ async fn run(
         }
     }
     // Global host-resolver hook holds an Arc to this resolver, so FileStore
-    // Drop would not run before process exit. Freeze + persist explicitly
-    // and surface write failures.
-    if let Err(e) = tunnel.resolver().shutdown_fake_ip() {
-        error!("fakeip: final shutdown persist failed: {e}");
+    // Drop would not run before process exit. Freeze + persist explicitly on
+    // the blocking pool and surface write failures.
+    let resolver = tunnel.resolver();
+    match tokio::task::spawn_blocking(move || resolver.shutdown_fake_ip()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("fakeip: final shutdown persist failed: {e}"),
+        Err(e) => error!("fakeip: final shutdown persist task failed: {e}"),
     }
     meow_common::clear_host_resolver();
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();
     drop(controller_file);
 
-    // Caller keeps this guard until the runtime itself is dropped.
-    Ok(Some(mutation))
+    // Caller keeps this guard until the runtime itself is dropped (None when
+    // the bounded lane wait timed out under the shutdown fence).
+    Ok(mutation)
 }
 
 fn publish_controller(

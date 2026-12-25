@@ -34,51 +34,96 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use tracing::{debug, warn};
 
 use ipnet::IpNet;
 use lru::LruCache;
 
-/// One active persistent writer per snapshot path. A config reload that
-/// changes the fake-IP range/cache dir may build a new store on the same
-/// `fakeip-v4.json` while the previous resolver generation is still alive
-/// (startup `Config` / pending publish); without single-writer ownership the
-/// old debounce task or `Drop` would overwrite the final new snapshot.
-/// Stores are unclaimed until activated/first mutation, so a rejected
-/// candidate never steals ownership from the live generation.
+/// Shared per-snapshot-path state for single-writer ownership and persisting.
+/// A config reload may build a new store on the same `fakeip-v4.json` while
+/// the previous resolver generation is still alive; the owner id is checked
+/// under `persist_lock` so an old generation's in-flight (or shutdown) write
+/// can never rename over the new generation's snapshot.
+struct PathState {
+    owner: AtomicU32,
+    persist_lock: Mutex<()>,
+}
+
 static NEXT_FILE_STORE_OWNER: AtomicU32 = AtomicU32::new(1);
-static FILE_STORE_OWNERS: LazyLock<Mutex<HashMap<PathBuf, u32>>> =
+static FILE_STORE_PATHS: LazyLock<Mutex<HashMap<PathBuf, Weak<PathState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn owner_path_key(path: &Path) -> PathBuf {
-    let Some(name) = path.file_name() else {
-        return path.to_path_buf();
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(component.as_os_str());
+                }
+            }
+            _ => out.push(component.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Stable identity for a persistent store path, resolved once at construction:
+/// relative paths are anchored to the current directory, the longest existing
+/// ancestor is canonicalized (following symlinks like `/tmp -> /private/tmp`),
+/// and the not-yet-existing remainder is normalized lexically. The key does not
+/// change when `create_dir_all` later creates missing parent directories.
+fn normalize_path_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent
-            .canonicalize()
-            .map_or_else(|_| path.to_path_buf(), |p| p.join(name)),
-        _ => path.to_path_buf(),
+    let normalized = lexical_normalize(&absolute);
+    let mut suffix = Vec::new();
+    let mut current = normalized.as_path();
+    loop {
+        if let Ok(mut canonical) = current.canonicalize() {
+            for part in suffix.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        current = parent;
     }
 }
 
-fn claim_file_owner(path: &Path, owner: u32) {
-    FILE_STORE_OWNERS.lock().insert(owner_path_key(path), owner);
-}
-
-fn release_file_owner(path: &Path, owner: u32) {
-    let mut owners = FILE_STORE_OWNERS.lock();
-    let key = owner_path_key(path);
-    if owners.get(&key) == Some(&owner) {
-        owners.remove(&key);
+fn path_state_for(path: &Path) -> Arc<PathState> {
+    let key = normalize_path_key(path);
+    let mut map = FILE_STORE_PATHS.lock();
+    map.retain(|_, state| state.strong_count() > 0);
+    if let Some(state) = map.get(&key).and_then(Weak::upgrade) {
+        return state;
     }
+    let state = Arc::new(PathState {
+        owner: AtomicU32::new(0),
+        persist_lock: Mutex::new(()),
+    });
+    map.insert(key, Arc::downgrade(&state));
+    state
 }
 
-fn is_file_owner(path: &Path, owner: u32) -> bool {
-    FILE_STORE_OWNERS.lock().get(&owner_path_key(path)).copied() == Some(owner)
+fn claim_path_owner(path_state: &PathState, owner_id: u32) {
+    let _write = path_state.persist_lock.lock();
+    path_state.owner.store(owner_id, Ordering::Release);
 }
 
 /// Bidirectional host↔ip store backing a [`Pool`].
@@ -93,16 +138,20 @@ pub trait Store: Send + Sync {
     fn del_by_ip(&self, ip: IpAddr);
     fn exists(&self, ip: IpAddr) -> bool;
     fn flush(&self);
-    /// Synchronously persist any pending dirty state for a persistent store.
-    /// Called on clean process shutdown before the runtime stops, where a
-    /// static resolver reference can keep the store alive past `Drop`.
-    fn persist_now(&self) {}
+    /// Freeze further mutations without blocking on disk I/O. Called on
+    /// shutdown/retirement before the final persist is scheduled.
+    fn freeze(&self) {}
+    /// Persist any pending dirty state after [`Store::freeze`]. Runs off the
+    /// async runtime when a final flush may block on fsync.
+    fn persist_final(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// Freeze further mutations and persist the final state. Called after
     /// DNS intake stopped and in-flight queries drained; errors are returned
-    /// so shutdown can surface a failed faked-IP snapshot instead of hiding it.
+    /// so shutdown can surface a failed fake-IP snapshot instead of hiding it.
     fn shutdown(&self) -> io::Result<()> {
-        self.persist_now();
-        Ok(())
+        self.freeze();
+        self.persist_final()
     }
     /// Claim the persistent backing path for this store generation. Called
     /// when a resolver generation is installed (not merely candidate-built).
@@ -252,18 +301,13 @@ struct PersistedSnapshot {
 /// doesn't lose data.
 pub struct FileStore {
     path: PathBuf,
+    path_state: Arc<PathState>,
     state: Arc<Mutex<PersistedSnapshot>>,
     /// In-memory reverse map rebuilt from `state.entries` at load time and
     /// kept in sync on mutation. Kept separate so `Store::get_by_ip` is O(1).
     reverse: Mutex<HashMap<IpAddr, SmolStr>>,
     dirty: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
-    /// Serializes `persist_to_file` between the debounce task and the
-    /// `Drop` flush — without it a still-running background persist could
-    /// rename an older snapshot over the shutdown flush (issue #621).
-    /// Under the lock writers always re-snapshot `state`, so the rename
-    /// that lands last carries the newest data.
-    persist_lock: Arc<Mutex<()>>,
     /// Handle to the background debounce-flush task, aborted on drop so the
     /// task (which parks forever on `notify.notified()` and holds `Arc` clones
     /// of `state`/`dirty`/`notify`) does not outlive the store.
@@ -273,10 +317,9 @@ pub struct FileStore {
     /// snapshots so no mutation can race past the final persist.
     lifecycle: RwLock<()>,
     closed: Arc<AtomicBool>,
-    /// Unique generation id for single-writer ownership of `path`.
+    /// Unique generation id for single-writer ownership of `path_state.owner`.
     owner_id: u32,
     activated: Arc<AtomicBool>,
-    retired: Arc<AtomicBool>,
 }
 
 impl FileStore {
@@ -327,40 +370,37 @@ impl FileStore {
         let state = Arc::new(Mutex::new(snapshot));
         let dirty = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(tokio::sync::Notify::new());
-        let persist_lock = Arc::new(Mutex::new(()));
         let closed = Arc::new(AtomicBool::new(false));
         let activated = Arc::new(AtomicBool::new(active));
-        let retired = Arc::new(AtomicBool::new(false));
         let owner_id = NEXT_FILE_STORE_OWNER.fetch_add(1, Ordering::Relaxed);
+        let path_state = path_state_for(&path);
         if active {
-            claim_file_owner(&path, owner_id);
+            claim_path_owner(path_state.as_ref(), owner_id);
         }
 
         let flush_task = Self::spawn_flush_task(
             path.clone(),
+            Arc::clone(&path_state),
             owner_id,
             Arc::clone(&state),
             Arc::clone(&dirty),
             Arc::clone(&notify),
-            Arc::clone(&persist_lock),
             Arc::clone(&closed),
             Arc::clone(&activated),
-            Arc::clone(&retired),
         );
 
         Self {
             path,
+            path_state,
             state,
             reverse: Mutex::new(reverse),
             dirty,
             notify,
-            persist_lock,
             flush_task: Some(flush_task),
             lifecycle: RwLock::new(()),
             closed,
             owner_id,
             activated,
-            retired,
         }
     }
 
@@ -370,18 +410,19 @@ impl FileStore {
     )]
     fn spawn_flush_task(
         path: PathBuf,
+        path_state: Arc<PathState>,
         owner_id: u32,
         state: Arc<Mutex<PersistedSnapshot>>,
         dirty: Arc<AtomicBool>,
         notify: Arc<tokio::sync::Notify>,
-        persist_lock: Arc<Mutex<()>>,
         closed: Arc<AtomicBool>,
         activated: Arc<AtomicBool>,
-        retired: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
         const FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+        const MAX_FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
         tokio::spawn(async move {
+            let mut failure_retry = FAILURE_RETRY;
             loop {
                 notify.notified().await;
                 // Debounce: wait for more mutations to settle.
@@ -390,26 +431,23 @@ impl FileStore {
                 while dirty.load(Ordering::Acquire)
                     && !closed.load(Ordering::Acquire)
                     && activated.load(Ordering::Acquire)
-                    && !retired.load(Ordering::Acquire)
-                    && is_file_owner(&path, owner_id)
+                    && path_state.owner.load(Ordering::Acquire) == owner_id
                 {
                     let block_path = path.clone();
                     let state = Arc::clone(&state);
                     let block_dirty = Arc::clone(&dirty);
-                    let persist_lock = Arc::clone(&persist_lock);
+                    let path_state = Arc::clone(&path_state);
                     let closed = Arc::clone(&closed);
                     let activated = Arc::clone(&activated);
-                    let retired = Arc::clone(&retired);
                     let result = tokio::task::spawn_blocking(move || -> io::Result<()> {
-                        // Snapshot and clear `dirty` *inside* the persist lock:
-                        // the rename that lands last then always carries the
-                        // newest state and shutdown can never raced past an
-                        // unpersisted write after `dirty` was cleared.
-                        let _write = persist_lock.lock();
+                        // Snapshot, owner check and clear `dirty` all happen
+                        // while holding the per-path persist lock: activation
+                        // and shutdown take the same lock, so a rename from an
+                        // old generation can never land after a new owner.
+                        let _write = path_state.persist_lock.lock();
                         if closed.load(Ordering::Acquire)
                             || !activated.load(Ordering::Acquire)
-                            || retired.load(Ordering::Acquire)
-                            || !is_file_owner(&block_path, owner_id)
+                            || path_state.owner.load(Ordering::Acquire) != owner_id
                         {
                             return Ok(());
                         }
@@ -433,17 +471,20 @@ impl FileStore {
                     .await;
                     match result {
                         Ok(Ok(())) => {
+                            failure_retry = FAILURE_RETRY;
                             if dirty.load(Ordering::Acquire) {
                                 tokio::time::sleep(DEBOUNCE).await;
                             }
                         }
                         Ok(Err(e)) => {
                             warn!("fakeip: persist {} failed: {}", path.display(), e);
-                            tokio::time::sleep(FAILURE_RETRY).await;
+                            tokio::time::sleep(failure_retry).await;
+                            failure_retry = (failure_retry * 2).min(MAX_FAILURE_RETRY);
                         }
                         Err(e) => {
                             warn!("fakeip: persist {} task failed: {}", path.display(), e);
-                            tokio::time::sleep(FAILURE_RETRY).await;
+                            tokio::time::sleep(failure_retry).await;
+                            failure_retry = (failure_retry * 2).min(MAX_FAILURE_RETRY);
                         }
                     }
                 }
@@ -452,21 +493,28 @@ impl FileStore {
     }
 
     fn claim_if_needed(&self) -> bool {
-        if self.retired.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        if !self.activated.load(Ordering::Acquire) {
-            claim_file_owner(&self.path, self.owner_id);
-            self.activated.store(true, Ordering::Release);
+        if self.activated.load(Ordering::Acquire) {
+            return self.path_state.owner.load(Ordering::Acquire) == self.owner_id;
+        }
+        let _write = self.path_state.persist_lock.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.activated.swap(true, Ordering::AcqRel) {
+            self.path_state
+                .owner
+                .store(self.owner_id, Ordering::Release);
             self.notify.notify_one();
         }
-        true
+        self.path_state.owner.load(Ordering::Acquire) == self.owner_id
     }
 
-    fn is_active_owner(&self) -> bool {
+    fn is_owner(&self) -> bool {
         self.activated.load(Ordering::Acquire)
-            && !self.retired.load(Ordering::Acquire)
-            && is_file_owner(&self.path, self.owner_id)
+            && self.path_state.owner.load(Ordering::Acquire) == self.owner_id
     }
 
     fn mark_dirty(&self) {
@@ -488,35 +536,36 @@ impl FileStore {
         }
     }
 
-    /// Persist dirty state now, serializing with the debounce task's write so
-    /// the last rename always carries the newest snapshot.
-    fn persist_pending(&self) -> io::Result<()> {
-        let _life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.is_active_owner() {
+    /// Freeze mutations and stop the debounce task without touching the disk.
+    fn freeze_inner(&self) {
+        let _life = self.lifecycle.write();
+        self.closed.store(true, Ordering::Release);
+        // Stop the debounce loop first; an already-running blocking persist
+        // is serialized with `persist_final_inner` by the shared path lock.
+        if let Some(handle) = &self.flush_task {
+            handle.abort();
+        }
+    }
+
+    /// Persist the post-freeze snapshot if this generation still owns its
+    /// path. The shared path lock orders the owner check with activation of a
+    /// replacement generation and with debounce writes.
+    fn persist_final_inner(&self) -> io::Result<()> {
+        if !self.activated.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _write = self.persist_lock.lock();
+        let _write = self.path_state.persist_lock.lock();
+        if !self.is_owner() {
+            return Ok(());
+        }
+        // A prior failed shutdown leaves dirty set; calling shutdown again
+        // (or Drop after it) retries instead of masking the failure.
         self.persist_dirty_locked()
     }
 
     fn shutdown_inner(&self) -> io::Result<()> {
-        let _life = self.lifecycle.write();
-        self.closed.store(true, Ordering::Release);
-        // Stop the debounce loop first; if it is already inside a blocking
-        // persist, `persist_lock` below waits for that write to finish.
-        if let Some(handle) = &self.flush_task {
-            handle.abort();
-        }
-        // A candidate that was never activated, or an old generation whose
-        // path has been claimed by the new resolver, must never persist over
-        // the active writer. Only the live owner writes a final snapshot.
-        if !self.is_active_owner() {
-            return Ok(());
-        }
-        let _write = self.persist_lock.lock();
-        // A prior failed shutdown leaves dirty set; calling shutdown again
-        // (or Drop after it) retries instead of masking the failure.
-        self.persist_dirty_locked()
+        self.freeze_inner();
+        self.persist_final_inner()
     }
 
     /// Claim single-writer ownership for this store's path. Called when the
@@ -525,14 +574,17 @@ impl FileStore {
         let _ = self.claim_if_needed();
     }
 
-    /// Stop background persistence and drop path ownership on destruction.
-    fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
-        self.closed.store(true, Ordering::Release);
-        if let Some(handle) = &self.flush_task {
-            handle.abort();
+    fn release_owner(&self) {
+        if !self.activated.load(Ordering::Acquire) {
+            return;
         }
-        release_file_owner(&self.path, self.owner_id);
+        let _write = self.path_state.persist_lock.lock();
+        let _ = self.path_state.owner.compare_exchange(
+            self.owner_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -551,7 +603,7 @@ impl Drop for FileStore {
         if let Some(handle) = self.flush_task.take() {
             handle.abort();
         }
-        self.retire();
+        self.release_owner();
     }
 }
 
@@ -601,7 +653,17 @@ fn persist_to_file(path: &Path, snap: &PersistedSnapshot) -> io::Result<()> {
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path)?;
-        sync_parent_dir(path)
+        // The snapshot is already atomically visible at `path`; a parent-dir
+        // fsync failure (e.g. unreadable but writable dir, or a FUSE/overlay
+        // filesystem returning EPERM for directory fsync) must not mark the
+        // store dirty and trigger an endless rewrite loop.
+        if let Err(e) = sync_parent_dir(path) {
+            warn!(
+                "fakeip: snapshot {} renamed but parent directory fsync failed: {e}",
+                path.display()
+            );
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -611,12 +673,10 @@ fn persist_to_file(path: &Path, snap: &PersistedSnapshot) -> io::Result<()> {
 
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    let Some(parent) = path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-    else {
-        return Ok(());
-    };
+        .unwrap_or_else(|| Path::new("."));
     let dir = match fs::File::open(parent) {
         Ok(dir) => dir,
         // Some filesystems (and non-directory target paths) do not support
@@ -711,13 +771,11 @@ impl Store for FileStore {
     fn exists(&self, ip: IpAddr) -> bool {
         self.reverse.lock().contains_key(&ip)
     }
-    fn persist_now(&self) {
-        if let Err(e) = self.persist_pending() {
-            warn!("fakeip: persist {} failed: {}", self.path.display(), e);
-        }
+    fn freeze(&self) {
+        self.freeze_inner();
     }
-    fn shutdown(&self) -> io::Result<()> {
-        self.shutdown_inner()
+    fn persist_final(&self) -> io::Result<()> {
+        self.persist_final_inner()
     }
     fn flush(&self) {
         let _life = self.lifecycle.read();
@@ -908,19 +966,26 @@ impl Pool {
         self.store.persistent_path()
     }
 
-    /// Synchronously flush pending persistent state (no-op for memory stores).
-    pub fn persist_now(&self) {
-        self.store.persist_now();
+    /// Freeze pool mutations and the backing store without blocking on disk
+    /// I/O. Used before scheduling a final persist off the async runtime.
+    pub(crate) fn freeze(&self) {
+        // Hold the pool mutex across the freeze so no allocation can be
+        // partway through its del_by_ip/put/put_state sequence.
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        self.store.freeze();
+    }
+
+    /// Persist the post-freeze snapshot (no-op for memory stores or for a
+    /// generation whose path is no longer owned).
+    pub(crate) fn persist_final(&self) -> std::io::Result<()> {
+        self.store.persist_final()
     }
 
     /// Freeze further store mutations and persist the final snapshot.
     pub fn shutdown(&self) -> std::io::Result<()> {
-        // Hold the pool mutex across the freeze+persist so no allocation can
-        // be partway through its del_by_ip/put/put_state sequence when the
-        // snapshot is taken.
-        let mut inner = self.inner.lock();
-        inner.closed = true;
-        self.store.shutdown()
+        self.freeze();
+        self.persist_final()
     }
 
     /// Claim persistent-path ownership for this pool's store generation.
@@ -1687,7 +1752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_store_persist_now_flushes_while_store_is_alive() {
+    async fn file_store_shutdown_flushes_while_store_is_alive() {
         let tmp = tempdir();
         let path = tmp.join("fakeip-v4.json");
         let net = IpNet::from_str("198.18.0.0/16").unwrap();
@@ -1698,7 +1763,7 @@ mod tests {
             !path.exists(),
             "lookup must only mark dirty, not write synchronously"
         );
-        pool.persist_now();
+        pool.shutdown().unwrap();
         let snap: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(snap.entries.get("shutdown.test"), Some(&ip));
         assert_eq!(snap.offset, Some(ip));
@@ -1708,6 +1773,24 @@ mod tests {
         assert!(path.exists());
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn file_store_owner_key_is_stable_before_parent_directory_exists() {
+        let tmp = tempdir();
+        // Relative path under a not-yet-created cache directory: the first
+        // claim happens before `persist_to_file` creates the directory, and
+        // later persists/shutdown must still recognize the same owner key.
+        let missing = tmp.join("fresh-cache");
+        let path = missing.join("fakeip-v4.json");
+        let store = FileStore::open_deferred_async(&path).await.unwrap();
+        store.activate();
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        store.put("first.test", ip);
+        store.shutdown().unwrap();
+        let snap: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(snap.entries.get("first.test"), Some(&ip));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

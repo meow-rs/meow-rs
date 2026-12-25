@@ -835,6 +835,9 @@ pub(super) async fn put_configs(
 
     // Hold mutation lane before ECH pre-resolution so global-route outbound binding covers candidate dials.
     let mutation = CONFIG_MUTATION.lock().await;
+    if shutdown_requested() {
+        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down");
+    }
     // Compare YAML fields so startup --secret overrides don't block reloads.
     let secret_changed = {
         let live = state.raw_config.read();
