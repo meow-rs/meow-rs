@@ -247,7 +247,6 @@ pub fn build_ws_layer(cfg: &V2rayPluginConfig, server_host: &str) -> Result<WsLa
         extra_headers,
         ..WsConfig::default()
     })
-    .map(|l| l.with_half_close_on_shutdown(!cfg.mux))
     .map_err(transport_to_proxy_err)
 }
 

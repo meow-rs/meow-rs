@@ -133,7 +133,6 @@ pub fn build_ws_layer(cfg: &EchTlsTunnelConfig) -> Result<WsLayer> {
         host_header: Some(host_header),
         ..WsConfig::default()
     })
-    .map(|l| l.with_half_close_on_shutdown(true))
     .map_err(transport_to_proxy_err)
 }
 

@@ -27,5 +27,5 @@ A follow-up deep review across untouched adjacent modules (`ws.rs`, `mux/{smux,m
 4. **Batch 4 — ECH DNS, WS/Mux Half-Close, `gost-plugin` & `ss://` Compatibility:**
    - DoH-first ECH DNS with RR validation (`NoError`, `svc_priority != 0`, owner/CNAME match), deduplicated bounded-concurrency lookup with total deadline, empty-string handling, and SS `plugin-opts.ech-opts` support.
    - `mux/muxcool.rs` stall watchdog + `KeepAlive+Data`/`End+Data`/half-close fixes and `mux/client.rs` idle session reaper.
-   - `WsStream::poll_shutdown` half-close safety (flush + `write_closed`, no destructive RFC 6455 `Close`).
+   - `WsStream::poll_shutdown` emits RFC 6455 `Close` and marks `write_closed` (rejecting post-shutdown writes with `BrokenPipe`), so unmuxed WebSocket byte-stream plugins (`v2ray-plugin`, `gost-plugin`, `ech-tls-tunnel`) do not pin tunnel relays for `RELAY_HALF_CLOSE_LINGER` (30 s) on client-initiated closes.
    - `gost-plugin` reload stamp commit only on read success + `stat_in_flight` guard + smux keepalive; strip `:port` from WS authority before TLS SNI; `ss://` share-link integer `mux=<N>` and legacy base64 `/?plugin=` preservation.
