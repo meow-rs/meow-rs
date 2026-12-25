@@ -47,6 +47,54 @@ async fn ask(stream: &mut TcpStream, octet: u8) {
 
 // RLIMIT is process-wide. Run only this test in a fresh child; a parent watchdog
 // also detects a single-thread accept busy loop (which would starve Tokio timers).
+#[tokio::test]
+async fn graceful_stop_releases_sockets_and_drains_idle_tcp_clients() {
+    let bound = DnsServer::new(cached_resolver(3), "127.0.0.1:0".parse().unwrap())
+        .bind()
+        .await
+        .unwrap();
+    let addr = bound.local_addr().unwrap();
+    let weak = bound.socket_weak();
+    let shutdown = bound.shutdown_handle();
+    let task = tokio::spawn(bound.run());
+
+    // Prove both transports serve before shutdown, and keep an idle TCP
+    // client open so drain must stop it instead of hanging for the timeout.
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(&query(), addr).await.unwrap();
+    let mut answer = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer[n - 4..n], &[10, 0, 0, 3]);
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    ask(&mut idle, 3).await;
+
+    shutdown.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("graceful shutdown must finish within the bound")
+        .expect("server task")
+        .expect("server run result");
+    assert!(
+        weak.upgrade().is_none(),
+        "graceful stop must release the UDP socket before returning"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), idle.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "idle TCP client must observe close during shutdown"
+    );
+    DnsServer::new(cached_resolver(4), addr)
+        .bind()
+        .await
+        .expect("port must be reusable after graceful stop");
+}
+
 #[cfg(unix)]
 #[test]
 fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {
@@ -59,10 +107,31 @@ fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {
             .block_on(emfile_child());
         return;
     }
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "ulimit -n 96; exec \"$1\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture", "dns-emfile"])
-        .arg(std::env::current_exe().unwrap()).env(CHILD, "1")
-        .spawn().unwrap();
+    // Under a configured Cargo target runner (for example qemu-user sets
+    // CARGO_TARGET_<TRIPLE>_RUNNER), exec the child through that exact target
+    // runner; native test runs execute current_exe directly. Empty values are
+    // ignored and Cargo's whitespace-separated runner tokens are forwarded as
+    // separate argv entries.
+    let runner_key = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        env!("MEOW_DNS_TEST_TARGET_TRIPLE")
+            .replace('-', "_")
+            .to_uppercase()
+    );
+    let runner = std::env::var_os(&runner_key).filter(|value| !value.is_empty());
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "ulimit -n 96; exec \"$@\"", "dns-emfile"]);
+    if let Some(runner) = runner {
+        cmd.args(runner.to_string_lossy().split_whitespace());
+    }
+    cmd.arg(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers",
+        "--nocapture",
+    ]);
+    cmd.env(CHILD, "1");
+    let mut child = cmd.spawn().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = child.try_wait().unwrap() {

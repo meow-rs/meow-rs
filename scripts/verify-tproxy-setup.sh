@@ -91,9 +91,15 @@ sleep 1
 BASE="$(printf 'HELLO\n' | nc -w 4 "$TEST_IP" "$ECHO_PORT" 2>/dev/null || true)"
 printf '%s' "$BASE" | grep -q ECHO_OK || { remove_alias; kill "$(cat "$ECHO_PIDF")" 2>/dev/null; die "baseline failed: echo server unreachable ('${BASE:-<none>}')"; }
 
-# 4. meow config: tproxy listener + MATCH,REJECT
+# 4. meow config: explicit managed tproxy listener + MATCH,REJECT
 cat > "$CFG" <<EOF
-tproxy-port: $TPROXY_PORT
+listeners:
+  - name: tproxy-local
+    type: tproxy
+    listen: 127.0.0.1
+    port: $TPROXY_PORT
+    firewall: true
+    transparent: false
 mode: rule
 log-level: info
 dns: { enable: true, listen: "127.0.0.1:$DNS_PORT", enhanced-mode: normal, nameserver: ["127.0.0.1"] }

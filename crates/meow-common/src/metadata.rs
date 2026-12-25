@@ -873,6 +873,16 @@ mod tests {
 
     #[test]
     fn metadata_size_stays_at_adr0011_budget() {
-        assert_eq!(std::mem::size_of::<Metadata>(), 224);
+        let size = std::mem::size_of::<Metadata>();
+        // The ADR-0011 budget is the 64-bit layout (224 bytes); 32-bit
+        // targets are smaller because pointers and usize fields halve.
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(size, 224);
+        } else {
+            assert!(
+                size <= 224,
+                "Metadata grew past the 224-byte budget: {size}"
+            );
+        }
     }
 }

@@ -4,19 +4,22 @@
 #
 # Unlike a gateway, you do NOT install firewall rules yourself: meow's built-in
 # firewall creates an `output`-chain nft REDIRECT (per-instance table
-# `inet meow_tproxy_<pid>_<seq>`) when a tproxy listener is configured, and
-# removes it on exit. This wrapper just runs meow with such a config and
-# confirms the firewall came up. To forward OTHER devices' traffic, use
-# tproxy-gateway-linux.sh instead.
+# `inet meow_tproxy_<pid>_<seq>`) for a tproxy listener with `firewall: true`
+# (the default for explicit `listeners:` entries), and removes it on exit.
+# This wrapper just runs meow with such a config and confirms the firewall came
+# up. To forward OTHER devices' traffic, use tproxy-gateway-linux.sh instead.
+# Note: the top-level `tproxy-port` shorthand on Linux is real TPROXY (rules
+# owned by the deployer), not the managed output-chain REDIRECT.
 #
 # Usage:
 #   sudo ./tproxy-local-linux.sh up [--config FILE] [--meow PATH]
 #   sudo ./tproxy-local-linux.sh down
 #   sudo ./tproxy-local-linux.sh status
 #
-# With no --config a minimal demo config (tproxy-port + MATCH,DIRECT) is used:
-# it proves interception works but does not proxy anywhere. Supply your own
-# config (with proxies + rules + a tproxy listener) for real use.
+# With no --config a minimal demo config (explicit managed tproxy listener +
+# MATCH,DIRECT) is used: it proves interception works but does not proxy
+# anywhere. Supply your own config (with proxies + rules + a tproxy listener)
+# for real use.
 set -uo pipefail
 
 STATE_DIR="/run/meow-tproxy-local"
@@ -71,8 +74,15 @@ else
   CFG="$GENCFG"
   cat > "$CFG" <<EOF
 # Demo local-tproxy config (no real proxy — MATCH,DIRECT). Replace the proxies
-# and rules with your own; keep \`tproxy-port\` to enable transparent proxy.
-tproxy-port: 7893
+# and rules with your own; an explicit tproxy listener with firewall: true lets
+# meow manage the output-chain redirect.
+listeners:
+  - name: tproxy-local
+    type: tproxy
+    listen: 127.0.0.1
+    port: 7893
+    firewall: true
+    transparent: false
 routing-mark: 9527
 mode: rule
 log-level: info
@@ -85,7 +95,7 @@ EOF
 fi
 
 "$MEOW" -f "$CFG" -t >/dev/null 2>&1 || die "config failed validation ($MEOW -f $CFG -t)"
-grep -qE "^tproxy-port:|type: *tproxy" "$CFG" || echo "warning: config has no tproxy listener; meow will not set up a redirect"
+grep -qE "type: *tproxy" "$CFG" || echo "warning: config has no explicit managed tproxy listener; meow will not set up a managed redirect (Linux top-level tproxy-port is real TPROXY with deployer-owned rules; use listeners: type: tproxy with firewall: true for managed rules)"
 
 echo "note: the output-chain redirect captures this host's own new outbound TCP;"
 echo "      existing connections (including a remote SSH session managing this)"

@@ -2700,7 +2700,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("example.com");
+        let fake_ip = pool.lookup("example.com").unwrap();
         let mut resolver =
             meow_dns::Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, true);
         resolver.set_fakeip_v4(pool);
@@ -2800,7 +2800,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("example.com");
+        let fake_ip = pool.lookup("example.com").unwrap();
         assert!(fake_ip.is_ipv6(), "fc00::/64 must allocate a v6 fake");
         let mut resolver =
             meow_dns::Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, true);

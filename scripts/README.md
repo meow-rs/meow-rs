@@ -54,9 +54,12 @@ Notes:
 - **macOS** loads the pf anchor correctly but interception is currently
   loopback-only and the handshake does not complete — it does not yet proxy
   real outbound. See the macOS-tproxy follow-up issue.
-- For real use, the only config requirement is a tproxy listener — just add
-  `tproxy-port: 7893` (and `routing-mark: 9527` for loop avoidance) to your
-  config; meow does the rest.
+- For real use, declare a tproxy listener with managed rules — an explicit
+  `listeners:` entry with `firewall: true` (the default) and
+  `routing-mark: 9527` for loop avoidance; `scripts/tproxy-local-linux.sh` and
+  `verify-tproxy-setup.sh` do this. The Linux top-level `tproxy-port` shorthand
+  is real TPROXY with deployer-owned rules; on macOS it keeps the managed pf
+  REDIRECT shorthand.
 
 ---
 
@@ -74,10 +77,11 @@ sudo ./scripts/tproxy-gateway-linux.sh up
 sudo ./scripts/tproxy-gateway-linux.sh status
 sudo ./scripts/tproxy-gateway-linux.sh down
 
-# 2. Run meow with a NON-loopback tproxy listener (the top-level `tproxy-port`
-#    binds 127.0.0.1 and won't catch forwarded traffic — declare it explicitly):
+# 2. Run meow with a NON-loopback tproxy listener and external REDIRECT rules
+#    (Linux top-level `tproxy-port` is real TPROXY, so for this REDIRECT-based
+#    gateway script declare `firewall: false` + `transparent: false`):
 #       listeners:
-#         - { name: tproxy-gw, type: tproxy, listen: '::', port: 7893 }
+#         - { name: tproxy-gw, type: tproxy, listen: '::', port: 7893, firewall: false, transparent: false }
 #       dns: { listen: 0.0.0.0:1053, ... }
 meow -f /etc/meow/config.yaml
 

@@ -197,12 +197,14 @@
         return (u32_t)(now);
     }
 #elif __linux
-    #include <sys/time.h>
+    #include <time.h>
+    /* The driver sleeps until a sys_now() deadline on Tokio's monotonic
+     * clock. A wall clock stepped back would stop every timeout. */
     u32_t sys_now(void)
     {
-        struct timeval te;
-        gettimeofday(&te, NULL);
-        return te.tv_sec*1000LL + te.tv_usec/1000;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (u32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000);
     }
 #elif __unix // all unices not caught above
     // Unix

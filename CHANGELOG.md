@@ -8,6 +8,22 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`tproxy-port` is a real TCP TPROXY inbound on Linux:** The top-level shorthand now creates a `type: tproxy` listener with `firewall: false` and `transparent: true`, bound per `bind-address`/`allow-lan` (TCP-only, rules owned by the deployer, matching mihomo). Existing Linux configs that relied on `tproxy-port` installing meow's managed output-chain REDIRECT will now start without installing nftables rules; migrate by declaring an explicit managed listener:
+
+  ```yaml
+  listeners:
+    - name: tproxy
+      type: tproxy
+      listen: 127.0.0.1
+      port: 7893
+      firewall: true
+      transparent: false
+  ```
+
+  On macOS (and other non-Linux platforms) the shorthand keeps its historical managed pf REDIRECT bound to `127.0.0.1`. UDP TPROXY still requires an explicit listener with `udp: true`. Startup logs one notice when the Linux shorthand is used, and scripts/tests/docs are migrated to the explicit managed listener where they rely on managed rules.
+
 ### Added
 
 - **Top-level `health-check-lazy` configuration option:** Adds an optional top-level boolean `health-check-lazy` (default `true`, exposed on `GET /configs` and hot-reloaded via `PUT /configs`) setting the fallback `lazy` value for checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` `health-check` blocks that omit `lazy`. Explicit per-group `lazy:` and per-provider `health-check.lazy:` continue to take precedence; setting `health-check-lazy: false` restores eager background probing globally without editing every group or provider.
@@ -16,10 +32,12 @@ the canonical, in-repo source a release is cut from.
 ### Changed
 
 - **Default health-check `lazy` to `true` (upstream mihomo parity):** Checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` (`health-check.lazy`) now default to `lazy: true` instead of `false` when `lazy` is omitted, matching upstream mihomo and preventing immediate startup probe storms across all nodes from tripping upstream subscription IP/device connection limits. Set `health-check-lazy: false` at the top level (or `lazy: false` per group/provider) to restore eager probing.
+- **OpenWrt packages use the system allocator:** OpenWrt `.ipk`/`.apk` binaries are now built with `--no-default-features --features full`, leaving out the default `alloc-mimalloc` feature; desktop/standalone Linux release binaries keep `mimalloc` by default. On 64-512 MiB routers musl `mallocng` avoids mimalloc's higher idle/steady RSS, while `alloc-mimalloc` remains available as an explicit build feature.
 
 ### Fixed
 
 - **Accelerate automatic proxy-group recovery from all-dead state and nested groups (#1266):** Added throttled on-demand probe waking (`Proxy::probe_wake`) from `DialFailureTracker` escalation, all-dead member failures, and all-dead `load-balance` `NoProxyAvailable` dials (rate-limited by a 10 s cooldown, re-bound across `PUT /configs` route swaps via `TunnelInner::proxies_epoch`), exponential all-dead retry backoff (`10 s → 20 s → 40 s → … → interval`, gated on traffic for `lazy: true` groups), immediate bottom-up parent-group waking when a child automatic group transitions `0 → >0` alive, and cold-path round-robin / unblocked member exploration in `FallbackGroup` while every member is marked dead so live traffic does not stay pinned to a dead or blocked `member[0]`.
+- **Enforce AnyTLS `idle-session-timeout` on `SessionPool` checkout (#1239):** `PoolInner::pop_idle_locked` now evicts and closes expired idle sessions instead of reusing them until the next `idle-session-check-interval` sweep tick, preventing 0-RTT streams from opening onto stale sessions past `idle-session-timeout` while preserving the `min-idle-session` newest-session retention floor and evicting surplus expired burst sessions immediately.
 - **Reclaim idle Hysteria2 and TUIC v5 QUIC connections instead of keeping them alive indefinitely:** Gated Hysteria2's 10 s ACK-eliciting keepalive and TUIC v5's `heartbeat-interval` datagrams on active work (open TCP streams, UDP sessions, or pending TUIC control/UDP commands) and added a graceful idle-close grace window (`25 s` for Hysteria2, below its 30 s QUIC `max_idle_timeout`; `30 s` for TUIC v5, below its 60 s `max_idle_timeout`, preserving cached 0-RTT session tickets). Once idle past the grace window, each driver sends an explicit `CONNECTION_CLOSE(0, "idle")` so servers can release session/device-limit slots immediately and frees its UDP socket and task, while `ReconnectableClient` and `TuicClient` transparently retry a concurrent dial that races the idle-close boundary.
 
 ## [0.33.3] - 2026-12-23

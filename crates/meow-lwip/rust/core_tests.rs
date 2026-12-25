@@ -1730,3 +1730,249 @@ async fn oversized_fragment_batch_does_not_block_a_small_queue() {
         .unwrap()
         .unwrap();
 }
+
+fn checks() -> u64 {
+    super::TIMER_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn timer_idle() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    // A previous generation can leave a final TCP or reassembly tick.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let start = checks();
+    let arms = super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let count = checks() - start;
+    drop((stack, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed),
+        arms
+    );
+}
+
+#[tokio::test]
+#[ignore = "wall clock timing including 2*MSL; run separately"]
+async fn timer_wire() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, mut listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    let (sink, egress) = stack.split();
+    let mut peer = Peer { sink, egress };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let port = 43000;
+    let t = Instant::now();
+    peer.send(port, CLIENT_ISN, 0, SYN, &[]).await;
+    let syn = peer.expect("SYN", |s| s.flags & SYN != 0).await;
+    peer.expect("retry", |s| s.flags & SYN != 0 && s.seq == syn.seq)
+        .await;
+    eprintln!("retry {:?}", t.elapsed());
+    assert!((2400..3500).contains(&t.elapsed().as_millis()));
+    let ack = syn.seq.wrapping_add(1);
+    peer.send(port, CLIENT_ISN + 1, ack, ACK, &[]).await;
+    let (mut stream, _, _) = listener.next().await.unwrap();
+    let n = checks();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    eprintln!("established {}", checks() - n);
+    assert!((7..=9).contains(&(checks() - n)));
+    let t = Instant::now();
+    peer.send(port, CLIENT_ISN + 1, ack, ACK, b"x").await;
+    peer.expect("delayed ack", |s| s.ack == CLIENT_ISN + 2)
+        .await;
+    eprintln!("ack {:?}", t.elapsed());
+    assert!(t.elapsed().as_millis() < 350);
+    stream.read_exact(&mut [0]).await.unwrap();
+    let mut zero = tcp_frame(port, CLIENT_ISN + 2, ack, ACK, b"y");
+    zero[34..36].fill(0);
+    peer.sink.send(zero).await.unwrap();
+    stream.read_exact(&mut [0]).await.unwrap();
+    let t = Instant::now();
+    stream.write_all(b"probe").await.unwrap();
+    peer.expect("persist", |s| s.len == 1).await;
+    eprintln!("persist {:?}", t.elapsed());
+    assert!((900..1900).contains(&t.elapsed().as_millis()));
+    peer.send(port, CLIENT_ISN + 3, ack, ACK, &[]).await;
+    peer.expect("data", |s| s.len == 5).await;
+    peer.send(port, CLIENT_ISN + 3, ack.wrapping_add(5), ACK, &[])
+        .await;
+    stream.shutdown().await.unwrap();
+    let fin = peer.expect("fin", |s| s.flags & FIN != 0).await;
+    peer.send(
+        port,
+        CLIENT_ISN + 3,
+        fin.seq.wrapping_add(1),
+        FIN | ACK,
+        &[],
+    )
+    .await;
+    peer.expect("closed", |s| s.ack == CLIENT_ISN + 4).await;
+    assert_eq!(listener.timewait_count().await, 1);
+    let t = Instant::now();
+    let n = checks();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    eprintln!("timewait {}", checks() - n);
+    assert!((7..=9).contains(&(checks() - n)));
+    while listener.timewait_count().await > 0 {
+        assert!(t.elapsed().as_secs() < 127);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!("expired {:?}", t.elapsed());
+    assert!(t.elapsed().as_secs() >= 119);
+    drop((stream, peer, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "wall clock fragment expiry; run separately"]
+async fn timer_fragments() {
+    let _serial = STACK_LOCK.lock().await;
+    let (mut stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    let t = Instant::now();
+    for v6 in [false, true] {
+        stack
+            .send(udp_test_fragments(v6, 1280, &[1; 2000]).remove(0))
+            .await
+            .unwrap();
+    }
+    for (version, age) in [(4, 15), (6, 60)] {
+        let f = loop {
+            let f = timeout_at(t + Duration::from_secs(65), stack.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if f[0] >> 4 == 6 && f[40] == 133 {
+                continue;
+            }
+            break f;
+        };
+        eprintln!("v{version} expiry {:?}", t.elapsed());
+        assert_eq!(f[0] >> 4, version);
+        let offset = if version == 4 { 20 } else { 40 };
+        assert_eq!(
+            &f[offset..offset + 2],
+            &[if version == 4 { 11 } else { 3 }, 1]
+        );
+        assert!((age..age + 3).contains(&t.elapsed().as_secs()));
+    }
+    let n = checks();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(checks(), n);
+    drop((stack, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sustained_ingress_does_not_postpone_or_rearm_tcp() {
+    let _serial = STACK_LOCK.lock().await;
+    let (mut stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    // Leave a SYN unacknowledged, then keep the input queue ready.
+    stack
+        .send(tcp_frame(43001, CLIENT_ISN, 0, SYN, &[]))
+        .await
+        .unwrap();
+    timeout(STEP_TIMEOUT, stack.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let start = checks();
+    let arms = super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < until {
+        stack.send(Vec::new()).await.unwrap();
+    }
+    let ticks = checks() - start;
+    let resets = super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed) - arms;
+    drop((stack, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ticks >= 2);
+    assert!(resets <= ticks + 1);
+}
+
+/// An inbound ND6 Router Advertisement whose neighbor transitions to
+/// `ND6_STALE` (and carries an autonomous prefix option with autoconfig off)
+/// must not keep the 1 s `nd6_tmr` firing forever once finite timers finish.
+#[tokio::test]
+async fn nd6_stale_neighbor_does_not_pin_idle_timer() {
+    let _serial = STACK_LOCK.lock().await;
+    let (mut stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+
+    // ICMPv6 Router Advertisement (type 134, hop limit 255, link-local source):
+    // router_lifetime = 1 s, reachable_time = 1 ms, SLLAO -> neighbor enters
+    // ND6_REACHABLE and transitions to ND6_STALE on the first 1 s nd6_tmr tick.
+    let mut ra = Vec::with_capacity(56);
+    ra.extend_from_slice(&[134, 0, 0, 0]); // type, code, checksum
+    ra.extend_from_slice(&[64, 0]); // cur hop limit, flags
+    ra.extend_from_slice(&1u16.to_be_bytes()); // router_lifetime = 1 s
+    ra.extend_from_slice(&1u32.to_be_bytes()); // reachable_time = 1 ms
+    ra.extend_from_slice(&0u32.to_be_bytes()); // retrans_timer
+    ra.extend_from_slice(&[1, 1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01]); // SLLAO
+
+    // Autonomous-only Prefix Information Option (type 3, len 4 = 32 B, flags = 0x40).
+    ra.extend_from_slice(&[3, 4, 64, 0x40]);
+    ra.extend_from_slice(&60u32.to_be_bytes()); // valid lifetime
+    ra.extend_from_slice(&30u32.to_be_bytes()); // preferred lifetime
+    ra.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    ra.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0).octets());
+
+    let mut frame = v6_frame(58, &ra);
+    frame[7] = 255; // ND6_HOPLIM
+    frame[8..24].copy_from_slice(&Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets());
+    frame[24..40].copy_from_slice(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets());
+    stack.send(frame).await.unwrap();
+
+    // Wait for the 1 s `nd6_tmr` tick to transition the neighbor to ND6_STALE
+    // and expire the 1 s default router entry, then confirm idle sleep.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let start = checks();
+    let arms = super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let count = checks() - start;
+    drop((stack, listener, udp));
+    timeout(STEP_TIMEOUT, done.wait_for(|v| *v))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0, "ND6_STALE entry kept nd6_tmr firing");
+    assert_eq!(
+        super::TIMER_ARMS.load(std::sync::atomic::Ordering::Relaxed),
+        arms
+    );
+}
+
+/// Timer deadlines must not follow wall clock steps.
+#[cfg(target_os = "linux")]
+#[test]
+fn lwip_time_follows_the_monotonic_clock() {
+    extern "C" {
+        fn sys_now() -> u32;
+    }
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
+        0
+    );
+    let expected = (now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000) as u32;
+    let elapsed = unsafe { sys_now() }.wrapping_sub(expected);
+    assert!(elapsed < 5000, "sys_now is {elapsed} ms ahead");
+}

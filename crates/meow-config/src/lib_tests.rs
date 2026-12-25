@@ -4,6 +4,30 @@
 )]
 use super::*;
 
+#[test]
+fn shorthand_tproxy_spec_models_linux_and_non_linux_semantics() {
+    assert_eq!(
+        shorthand_tproxy_spec(true, true),
+        ListenerSpec::TProxy {
+            sni: true,
+            firewall: false,
+            udp: false,
+            udp_timeout: 60,
+            transparent: true,
+        }
+    );
+    assert_eq!(
+        shorthand_tproxy_spec(false, false),
+        ListenerSpec::TProxy {
+            sni: false,
+            firewall: true,
+            udp: false,
+            udp_timeout: 60,
+            transparent: false,
+        }
+    );
+}
+
 #[cfg(test)]
 mod missing_plugin_placeholder_tests {
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]

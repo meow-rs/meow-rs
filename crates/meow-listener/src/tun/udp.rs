@@ -2010,7 +2010,7 @@ mod cleanup_tests {
         // normal lookup intentionally resolves the override instead of
         // synthesising fake-IP. TUN can still learn the same name by sniffing
         // an arbitrary destination, so the pre-scan itself remains reachable.
-        let fake = pool.lookup("pending.example");
+        let fake = pool.lookup("pending.example").unwrap();
         let mut resolver = meow_dns::Resolver::new(
             vec![upstream.local_addr().unwrap()],
             vec![],

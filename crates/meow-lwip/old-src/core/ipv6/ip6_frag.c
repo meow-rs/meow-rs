@@ -41,6 +41,7 @@
 
 #include "lwip/opt.h"
 #include "lwip/ip6_frag.h"
+#include "lwip/timeouts.h"
 #include "lwip/ip6.h"
 #include "lwip/icmp6.h"
 #include "lwip/nd6.h"
@@ -101,6 +102,12 @@ PACK_STRUCT_END
 
 /* static variables */
 static struct ip6_reassdata *reassdatagrams;
+
+/* meow: only a nonempty reassembly list needs aging. */
+int meow_ip6_reass_pending(void)
+{
+  return reassdatagrams != NULL;
+}
 static u16_t ip6_reass_pbufcount;
 
 /* Forward declarations. */
@@ -357,6 +364,9 @@ ip6_reass(struct pbuf *p)
     /* enqueue the new structure to the front of the list */
     ipr->next = reassdatagrams;
     reassdatagrams = ipr;
+    if (ipr->next == NULL) {
+      meow_timer_needed(ip6_reass_tmr);
+    }
 
     /* Use the current IPv6 header for src/dest address reference.
      * Eventually, we will replace it when we get the first fragment

@@ -6,7 +6,7 @@ meow-rs **without** any per-app proxy settings. The backend is platform-specific
 | Platform | Mechanism | Config |
 | --- | --- | --- |
 | **Windows** | [Wintun](https://www.wintun.net/) TUN adapter + userspace stack | `tun:` |
-| Linux | nftables `REDIRECT` (tproxy) or TUN | `tproxy-port` or `tun:` |
+| Linux | nftables `REDIRECT` or kernel TPROXY, or TUN | `tproxy-port`, `listeners:` tproxy, or `tun:` |
 | macOS | pf redirect (experimental) or utun | `tproxy-port` or `tun:` |
 
 On Windows there is no nftables/pf equivalent, so **Wintun is the transparent-proxy
@@ -49,27 +49,47 @@ argument are in
 
 ## Linux / macOS tproxy
 
-meow-rs implements host tproxy with a `REDIRECT` strategy plus firewall rules
-it installs and tears down automatically.
+meow-rs supports two transparent TCP modes for a `tproxy` listener:
+
+- **Managed REDIRECT** (`firewall: true`, the default for explicit `listeners:`
+  entries; the macOS `tproxy-port` shorthand keeps this): meow installs and
+  tears down output-chain rules automatically and recovers the original
+  destination via `SO_ORIGINAL_DST` (Linux) or `DIOCNATLOOK` (macOS).
+- **Real TCP TPROXY on Linux** (`transparent: true`, `firewall: false`; the
+  Linux `tproxy-port` shorthand sets this): the accepted socket's local address
+  is the original destination; the deployer owns the mangle-prerouting `tproxy`
+  rules and fwmark policy routing.
 
 ```yaml
+# Linux: real TPROXY TCP shorthand (deployer-owned rules, TCP-only)
 tproxy-port: 7893
 routing-mark: 9527     # Linux: SO_MARK for loop avoidance
+
+# Host-only managed REDIRECT (Linux or macOS; firewall defaults true)
+listeners:
+  - name: local-tproxy
+    type: tproxy
+    listen: 127.0.0.1
+    port: 7893
+    firewall: true
+    transparent: false
 ```
 
 ## How tproxy works
 
-- **REDIRECT-based; TCP only under the managed firewall.** Traffic is redirected to
-  the TProxy listener, and the original destination is recovered via
-  `SO_ORIGINAL_DST` (Linux) or a pf state-table lookup (`DIOCNATLOOK`, macOS).
-  With `firewall: false` + `udp: true`, Linux UDP TPROXY is an opt-in for
-  IPv4 and unscoped, non-link-local IPv6 listens (see below); otherwise UDP is
-  not intercepted.
+- **REDIRECT-based for managed listeners; real TPROXY for Linux transparent.**
+  Redirected TCP recovers the original destination via `SO_ORIGINAL_DST`
+  (Linux) or a pf state-table lookup (`DIOCNATLOOK`, macOS). With
+  `transparent: true` on Linux, the accepted socket's local address is the
+  original destination instead. With `firewall: false` + `udp: true`, Linux UDP
+  TPROXY is an opt-in for IPv4 and unscoped, non-link-local IPv6 listens; the
+  Linux `tproxy-port` shorthand is TCP-only.
 - **Loop avoidance.** meow-rs's own outbound (the `DIRECT` adapter) is marked so the
   firewall skips it — on Linux via `SO_MARK` (`routing-mark`), on macOS via a UID bypass.
 - **Proxy-server bypass.** The IPs of your configured upstream proxy servers are
   bypassed automatically, so the tunnel's own traffic isn't re-captured.
-- **RAII firewall.** Rules are installed when the listener starts and removed on shutdown.
+- **RAII firewall.** For managed listeners, rules are installed when the listener
+  starts and removed on shutdown. External/TPROXY listeners install nothing.
 
 ### Linux (nftables)
 
@@ -133,9 +153,12 @@ misses and connections drop after accept). Keep the `rdr` target equal to the
 for the full pf contract.
 
 Out of scope: `firewall: false` does **not** add an iptables backend or change
-the TCP path (the listener remains TCP `REDIRECT`), and takes effect at
-startup only — a config change needs a restart. The shorthand `tproxy-port`
-always keeps the managed firewall.
+the TCP path unless `transparent: true` (Linux real TPROXY), and takes effect at
+startup only — a config change needs a restart. On Linux the top-level
+`tproxy-port` shorthand is itself external/real TPROXY (`firewall: false`,
+`transparent: true`); the managed output-chain REDIRECT requires an explicit
+`listeners:` entry with `firewall: true`. On macOS `tproxy-port` keeps the
+managed pf REDIRECT.
 
 ### UDP TPROXY (`udp: true`, Linux only)
 
@@ -144,7 +167,8 @@ always keeps the managed firewall.
 UDP socket(s) on the same port, recovers each datagram's original destination
 from the per-family original-destination control message (`IP_ORIGDSTADDR` or
 `IPV6_ORIGDSTADDR`), routes it through the normal rules, and sends replies with
-the original destination as source address and port.
+the original destination as source address and port. The Linux `tproxy-port`
+shorthand is TCP-only, so UDP requires an explicit `listeners:` entry.
 
 The listen address selects the family coverage: `0.0.0.0` or a specific IPv4
 address binds IPv4 only; an unscoped, non-link-local IPv6 address binds IPv6
@@ -169,8 +193,11 @@ outbound traffic. It is **not** a forwarding gateway on its own.
 
 To proxy *other devices'* traffic you must:
 
-1. Declare the TProxy listener with a **non-loopback** `listen` (the shorthand
-   `tproxy-port` hard-binds `127.0.0.1` and won't work as a gateway):
+1. Declare the TProxy listener with a **non-loopback** `listen` (an explicit
+   listener defaults `firewall: true`; set `firewall: false` and
+   `transparent: false` for external REDIRECT rules). On Linux the top-level
+   `tproxy-port` shorthand is a real TPROXY inbound bound per
+   `bind-address`/`allow-lan`, TCP-only, and installs no rules:
 
    ```yaml
    listeners:
@@ -178,9 +205,12 @@ To proxy *other devices'* traffic you must:
        type: tproxy
        port: 7893
        listen: "0.0.0.0"
+       firewall: false
+       transparent: false
    ```
 
-2. Add **prerouting** firewall rules to redirect forwarded LAN traffic (not auto-managed).
+2. Add **prerouting** firewall rules to redirect forwarded LAN traffic (or
+   mangle `tproxy` rules for `transparent: true`; not auto-managed).
 3. Hijack DNS (DNAT port 53 to meow's resolver), and pick a DNS mode — FakeIP vs
    redir-host — depending on your topology.
 

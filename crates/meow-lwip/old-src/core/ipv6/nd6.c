@@ -46,6 +46,7 @@
 #if LWIP_IPV6  /* don't build if not configured for use in lwipopts.h */
 
 #include "lwip/nd6.h"
+#include "lwip/timeouts.h"
 #include "lwip/priv/nd6_priv.h"
 #include "lwip/prot/nd6.h"
 #include "lwip/prot/icmp6.h"
@@ -277,6 +278,33 @@ nd6_process_autoconfig_prefix(struct netif *netif,
 }
 #endif /* LWIP_IPV6_AUTOCONFIG */
 
+/* meow: keep nd6_tmr active only while entries have finite countdowns or state
+ * transitions. ND6_STALE and destination_cache only increment age counters and
+ * never expire on their own, so keeping a 1 s timer for them would defeat idle
+ * sleep after any single ND6 packet. */
+int meow_nd6_pending(void)
+{
+  int i;
+  for (i = 0; i < LWIP_ND6_NUM_NEIGHBORS; i++) {
+    switch (neighbor_cache[i].state) {
+    case ND6_INCOMPLETE:
+    case ND6_REACHABLE:
+    case ND6_DELAY:
+    case ND6_PROBE:
+      return 1;
+    default:
+      break;
+    }
+  }
+  for (i = 0; i < LWIP_ND6_NUM_ROUTERS; i++) {
+    if (default_router_list[i].neighbor_entry != NULL) return 1;
+  }
+  for (i = 0; i < LWIP_ND6_NUM_PREFIXES; i++) {
+    if (prefix_list[i].netif != NULL) return 1;
+  }
+  return 0;
+}
+
 /**
  * Process an incoming neighbor discovery message
  *
@@ -290,6 +318,9 @@ nd6_input(struct pbuf *p, struct netif *inp)
   s8_t i;
   s16_t dest_idx;
 
+  /* meow: IP output bypasses Ethernet resolution. Only inbound ND can
+   * populate these tables on our static, non-autoconfiguring loopif. */
+  meow_timer_needed(nd6_tmr);
   ND6_STATS_INC(nd6.recv);
 
   msg_type = *((u8_t *)p->payload);

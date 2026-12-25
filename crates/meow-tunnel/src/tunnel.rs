@@ -4487,8 +4487,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let bad_fake = pool.lookup("a@evil.com");
-        let good_fake = pool.lookup("good.example");
+        let bad_fake = pool.lookup("a@evil.com").unwrap();
+        let good_fake = pool.lookup("good.example").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = Tunnel::new(Arc::new(resolver));
         let inner = tunnel.inner();
@@ -6215,7 +6215,7 @@ rules:
             )
             .unwrap(),
         );
-        let pool_ip = pool.lookup("pool.test");
+        let pool_ip = pool.lookup("pool.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let cache_ip: std::net::IpAddr = "198.18.9.9".parse().unwrap();
         resolver.restore_reverse_cache([meow_dns::ReverseSnapshotEntry {
@@ -6308,7 +6308,7 @@ rules:
                     )
                     .unwrap(),
                 );
-                allocated_fake_ip = Some(pool.lookup("pool-target.example"));
+                allocated_fake_ip = Some(pool.lookup("pool-target.example").unwrap());
                 resolver.set_fakeip_v4(pool);
             }
             // Client A resolves attacker.example -> 203.0.113.10 (populates DnsCache::reverse).

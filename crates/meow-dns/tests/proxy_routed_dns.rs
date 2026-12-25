@@ -1,4 +1,6 @@
 //! Integration test for DNS-via-proxy (issue #67 phase 2, ADR-0012).
+//! TLS stubs use the BoringSSL-only little-endian dev-dependency and are
+//! gated per item; plain-TCP tests still build and run on big-endian.
 //!
 //! Sets up tiny in-process upstreams — a plain RFC-7766 TCP DNS stub, a
 //! DoT stub (boring `SslAcceptor` + `rcgen` chain) and a DoH stub —
@@ -111,7 +113,7 @@ async fn start_dns_tcp_stub() -> SocketAddr {
 /// so the leaf doubles as its own root). The hook exists only in test /
 /// debug builds, so the callers that use it are `debug_assertions`-gated
 /// too — under `cargo test --release` both sides disappear together.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 fn tls_acceptor(sans: &[&str]) -> (boring::ssl::SslAcceptor, Vec<u8>) {
     let ck = rcgen::generate_simple_self_signed(
         sans.iter()
@@ -138,7 +140,7 @@ fn tls_acceptor(sans: &[&str]) -> (boring::ssl::SslAcceptor, Vec<u8>) {
 /// cfg-splitting the enum — the `first`/`conn_index` plumbing in
 /// `serve_dot_conn` would all need gating too — the dead-code lint is
 /// allowed here with reason (review I1).
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 #[allow(
     dead_code,
     reason = "fault variants are constructed only by `debug_assertions` tests; release builds use KeepAlive alone"
@@ -176,7 +178,7 @@ enum DotBehavior {
 /// A running DoT stub: bound addr, DER root for the client's
 /// `with_tls_additional_roots`, and the TCP accept counter — the conn
 /// budget pooling exists to shrink.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 struct DotStub {
     addr: SocketAddr,
     /// Read only by `debug_assertions` tests (the
@@ -192,7 +194,7 @@ struct DotStub {
 
 /// Serve frames on one DoT conn under `behavior`; `conn_index` is the
 /// accept order of this conn.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 async fn serve_dot_conn<S>(stream: &mut S, conn_index: usize, behavior: &DotBehavior)
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -246,7 +248,7 @@ where
 
 /// Start a DoT stub under `behavior`: TLS, then the same length-prefixed
 /// exchange as the plain TCP stub, per conn.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 async fn start_dot_stub_with(behavior: DotBehavior) -> DotStub {
     let (acceptor, root) = tls_acceptor(&["dot-stub.test"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -275,7 +277,7 @@ async fn start_dot_stub_with(behavior: DotBehavior) -> DotStub {
 }
 
 /// The plain keep-alive DoT stub used by the routing tests.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 async fn start_dot_stub() -> DotStub {
     start_dot_stub_with(DotBehavior::KeepAlive).await
 }
@@ -283,7 +285,7 @@ async fn start_dot_stub() -> DotStub {
 /// How the DoH stub frames its `200` response and how long the conn
 /// lives — the pool-eligibility matrix of RFC 7230 §3.3 plus the
 /// dead-conn fault modes the pool must survive (review M4).
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[derive(Clone, Copy)]
 enum DohFraming {
     /// `Content-Length` + keep-alive → poolable.
@@ -309,7 +311,7 @@ enum DohFraming {
 }
 
 /// A running DoH stub — see [`DotStub`].
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 struct DohStub {
     addr: SocketAddr,
     root: Vec<u8>,
@@ -318,7 +320,7 @@ struct DohStub {
 
 /// Serve HTTP/1.1 POST requests on one DoH conn under `framing`:
 /// keep-alive framings loop per conn; the close framings serve once.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 async fn serve_doh_conn<S>(stream: &mut S, framing: DohFraming)
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -429,14 +431,14 @@ where
 /// Start a DoH stub under `framing`. Only the `debug_assertions`-gated
 /// DoH tests consume the DER root, so the stub is gated with it (dead
 /// code otherwise under `--release`).
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 async fn start_doh_stub_with(framing: DohFraming) -> DohStub {
     start_doh_stub_gated(framing, None).await
 }
 
 /// Optionally wait for a batch of TLS handshakes before answering any
 /// requests on those connections.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 async fn start_doh_stub_gated(framing: DohFraming, initial_batch: Option<usize>) -> DohStub {
     let (acceptor, root) = tls_acceptor(&["doh-stub.test"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -470,7 +472,7 @@ async fn start_doh_stub_gated(framing: DohFraming, initial_batch: Option<usize>)
 }
 
 /// The historical DoH stub: a `Connection: close` response, one per conn.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 async fn start_doh_stub() -> DohStub {
     start_doh_stub_with(DohFraming::CloseHeader).await
 }
@@ -609,7 +611,7 @@ async fn dns_client_routes_tcp_query_through_proxy() {
     );
 }
 
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_query_routes_through_proxy() {
     let stub = start_dot_stub().await;
@@ -641,7 +643,7 @@ async fn dot_query_routes_through_proxy() {
     );
 }
 
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_query_routes_through_proxy() {
     let stub = start_doh_stub().await;
@@ -718,7 +720,7 @@ async fn proxied_hostname_tcp_upstream_needs_no_bootstrap() {
 /// `proxy.dial_tcp`. TLS then fails — the stub cert doesn't cover the
 /// bogus SNI — but the recorded metadata proves the whole
 /// `dial_tcp → connect_typed` chain ran.
-#[cfg(feature = "encrypted")]
+#[cfg(all(feature = "encrypted", target_endian = "little"))]
 #[tokio::test]
 async fn proxied_hostname_tls_upstream_dials_domain() {
     let stub = start_dot_stub().await;
@@ -825,7 +827,7 @@ fn query_proxy_requires_encrypted_feature() {
 
 /// Two sequential DoT queries to a keep-alive upstream must ride one TCP
 /// conn + one TLS handshake: accept #2 never happens.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_reuses_one_connection_direct() {
     let stub = start_dot_stub_with(DotBehavior::KeepAlive).await;
@@ -848,7 +850,7 @@ async fn dot_pool_reuses_one_connection_direct() {
 
 /// Same for DoH: a `Content-Length` keep-alive response keeps the conn
 /// poolable, so the second query reuses it.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_reuses_one_connection_direct() {
     let stub = start_doh_stub_with(DohFraming::ContentLength).await;
@@ -871,7 +873,7 @@ async fn doh_pool_reuses_one_connection_direct() {
 
 /// The `?proxy=` arm of the same pool: reuse skips `dial_tcp` entirely —
 /// two queries, one recorded dial.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_reuses_via_proxy() {
     let stub = start_dot_stub_with(DotBehavior::KeepAlive).await;
@@ -896,7 +898,7 @@ async fn dot_pool_reuses_via_proxy() {
     assert_eq!(stub.accepts.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_reuses_via_proxy() {
     let stub = start_doh_stub_with(DohFraming::ContentLength).await;
@@ -924,7 +926,7 @@ async fn doh_pool_reuses_via_proxy() {
 /// Fault injection: the upstream answers once then closes the conn. The
 /// next query meets the liveness probe (or an exchange-time EOF) and must
 /// redial — still a correct answer, now on conn #2.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_recovers_when_server_closes_after_response() {
     let stub = start_dot_stub_with(DotBehavior::CloseAfterFirst).await;
@@ -949,7 +951,7 @@ async fn dot_pool_recovers_when_server_closes_after_response() {
 /// answering (the NAT half-close). The reuse attempt must hit its
 /// bounded deadline — `min(timeout/2, max(4×est_rtt, 250ms))` — and retry
 /// on a fresh conn well inside the query timeout.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_silent_conn_retries_within_bounded_deadline() {
     let stub = start_dot_stub_with(DotBehavior::SilentAfterFirst).await;
@@ -981,7 +983,7 @@ async fn dot_pool_silent_conn_retries_within_bounded_deadline() {
 /// keeps both halves of the query budget reachable: previously the
 /// second query burned `t/2` on a doomed reuse and the fresh dial +
 /// exchange timed out inside the remaining `t/2`.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_skips_reuse_when_proven_rtt_exceeds_half_timeout() {
     // 600 ms > `timeout / 2` of the 1 s client — while a full fresh
@@ -1014,7 +1016,7 @@ async fn dot_pool_skips_reuse_when_proven_rtt_exceeds_half_timeout() {
 /// A wrong-ID response on a reused conn is a `Protocol` error — never
 /// staleness, so the retry whitelist must NOT fire: no second dial, no
 /// re-pool. The *next* query still succeeds on a fresh conn.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_protocol_error_is_never_retried() {
     let stub = start_dot_stub_with(DotBehavior::WrongIdOnSecond).await;
@@ -1055,7 +1057,7 @@ async fn dot_pool_protocol_error_is_never_retried() {
 /// keep-alive conns are pooled (accepts==1 after 2 queries);
 /// `Connection: close` and close-delimited answers are still correct but
 /// cost a new conn each (accepts==2).
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_framing_matrix() {
     for (framing, want_accepts, label) in [
@@ -1099,7 +1101,7 @@ async fn doh_pool_framing_matrix() {
 /// separate "probe caught it" from "exchange-EOF caught it" — without
 /// the probe the query is still rescued by the `{Io, deadline}` retry
 /// and accepts==2, but the counter never moves.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_recovers_when_server_closes_after_response() {
     let stub = start_doh_stub_with(DohFraming::CloseAfterFirst).await;
@@ -1140,7 +1142,7 @@ async fn doh_pool_recovers_when_server_closes_after_response() {
 /// in the stub's accept counter and in the proxy's dial log, and the
 /// redialed exchange rides a conn carrying the same `internal`/
 /// `ConnType::Inner` metadata.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_recovers_when_server_closes_after_response_via_proxy() {
     let stub = start_doh_stub_with(DohFraming::CloseAfterFirst).await;
@@ -1199,7 +1201,7 @@ async fn doh_pool_recovers_when_server_closes_after_response_via_proxy() {
 /// classify `Io` (not `Protocol`) so the `{Io, deadline}` whitelist
 /// retries on a fresh conn. `probe_rejections == 0` pins the path: the
 /// EOF — not the probe — detected the dead conn.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_pool_retries_when_conn_half_closes_mid_response() {
     let stub = start_doh_stub_with(DohFraming::HalfCloseOnSecond).await;
@@ -1228,7 +1230,7 @@ async fn doh_pool_retries_when_conn_half_closes_mid_response() {
 /// `reset_connections` covers the TLS pool too: idle conns close and the
 /// next query redials; a conn checked out across the reset finishes its
 /// exchange but is never returned to the pool (issue #695 mirror).
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_reset_connections_redials_and_never_pools_in_flight() {
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1292,7 +1294,7 @@ async fn dot_pool_reset_connections_redials_and_never_pools_in_flight() {
 /// Eight concurrent cold queries each dial their own conn — concurrency
 /// is never capped at the pool size — and the surplus validated conns
 /// close at push, leaving at most `TLS_POOL_CAPACITY` (4) idle.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn dot_pool_burst_is_not_capped_at_pool_size() {
     let stub = start_dot_stub_with(DotBehavior::KeepAlive).await;
@@ -1333,7 +1335,7 @@ async fn dot_pool_burst_is_not_capped_at_pool_size() {
 
 /// Mutation control: with the pool disabled the same sequence pays full
 /// price — the reuse assertions above measure real pooling, not a no-op.
-#[cfg(all(feature = "encrypted", debug_assertions))]
+#[cfg(all(feature = "encrypted", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn tls_pool_disabled_pays_full_price() {
     let stub = start_dot_stub_with(DotBehavior::KeepAlive).await;
@@ -1362,7 +1364,7 @@ async fn tls_pool_disabled_pays_full_price() {
 /// and prefers `h2`, but closes every HTTP/1.1 request unanswered. The
 /// counters split accepted conns by negotiated protocol and count h2
 /// streams. [`H2StubOpts`] shapes the answers.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 struct H2DohStub {
     addr: SocketAddr,
     root: Vec<u8>,
@@ -1372,7 +1374,7 @@ struct H2DohStub {
 }
 
 /// How a [`H2DohStub`] codes its answers.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[derive(Clone, Copy, Default)]
 enum H2StubCoding {
     /// Plain `application/dns-message` bodies.
@@ -1387,7 +1389,7 @@ enum H2StubCoding {
     FirstGzip,
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[derive(Clone, Copy, Default)]
 struct H2StubOpts {
     /// Close a conn (GOAWAY) after this many answers.
@@ -1399,7 +1401,7 @@ struct H2StubOpts {
     coding: H2StubCoding,
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 async fn start_h2_doh_stub(streams_per_conn: Option<usize>) -> H2DohStub {
     start_h2_doh_stub_with(H2StubOpts {
         streams_per_conn,
@@ -1408,7 +1410,7 @@ async fn start_h2_doh_stub(streams_per_conn: Option<usize>) -> H2DohStub {
     .await
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 async fn start_h2_doh_stub_with(opts: H2StubOpts) -> H2DohStub {
     let H2StubOpts {
         streams_per_conn,
@@ -1534,7 +1536,7 @@ async fn start_h2_doh_stub_with(opts: H2StubOpts) -> H2DohStub {
     }
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 async fn query_ok(client: &DnsClient, name: &str) {
     let msg = timeout(T, client.query(name, RecordType::A))
         .await
@@ -1546,7 +1548,7 @@ async fn query_ok(client: &DnsClient, name: &str) {
 /// A server that answers only over h2 (Yandex DNS closes HTTP/1.1
 /// requests) is reached by offering `h2` in ALPN, and every query after
 /// the first, sequential or concurrent, is a stream on the same conn.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_negotiates_h2_and_shares_one_connection() {
     let stub = start_h2_doh_stub(None).await;
@@ -1573,7 +1575,7 @@ async fn doh_negotiates_h2_and_shares_one_connection() {
     assert_eq!(stub.h2_streams.load(Ordering::SeqCst), 11);
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_cold_burst_shares_one_connection_before_any_answers() {
     const BURST: usize = 16;
@@ -1598,7 +1600,7 @@ async fn doh_h2_cold_burst_shares_one_connection_before_any_answers() {
     assert_eq!(stub.h2_conns.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_http1_cold_burst_dials_before_first_answer() {
     const BURST: usize = 8;
@@ -1622,7 +1624,7 @@ async fn doh_http1_cold_burst_dials_before_first_answer() {
 }
 
 /// The same over a `?proxy=` dial: one proxied dial serves every query.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_via_proxy_dials_once() {
     let stub = start_h2_doh_stub(None).await;
@@ -1642,7 +1644,7 @@ async fn doh_h2_via_proxy_dials_once() {
 
 /// A server that ends the h2 conn after each answer (GOAWAY) costs a
 /// redial, never a failed query.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_redials_after_server_goaway() {
     let stub = start_h2_doh_stub(Some(1)).await;
@@ -1662,7 +1664,7 @@ async fn doh_h2_redials_after_server_goaway() {
 }
 
 /// `reset_connections` retires the shared h2 conn: the next query dials.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_reset_connections_redials() {
     let stub = start_h2_doh_stub(None).await;
@@ -1677,7 +1679,7 @@ async fn doh_h2_reset_connections_redials() {
 
 /// Mutation control for the sharing assertions: with the pool disabled
 /// every h2 query dials its own conn.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_pool_disabled_dials_per_query() {
     let stub = start_h2_doh_stub(None).await;
@@ -1693,7 +1695,7 @@ async fn doh_h2_pool_disabled_dials_per_query() {
 
 /// The h2 path asks for `identity` like HTTP/1.1 does: a server that
 /// would otherwise gzip the answer sends it plain.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_requests_identity_encoding() {
     let stub = start_h2_doh_stub_with(H2StubOpts {
@@ -1708,7 +1710,7 @@ async fn doh_h2_requests_identity_encoding() {
 
 /// A coded answer the client did not ask for is refused, never decoded as
 /// DNS, as on HTTP/1.1.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_refuses_a_content_coding() {
     let stub = start_h2_doh_stub_with(H2StubOpts {
@@ -1731,7 +1733,7 @@ async fn doh_h2_refuses_a_content_coding() {
     assert_eq!(stub.h2_conns.load(Ordering::SeqCst), 2);
 }
 
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_can_reuse_with_one_validated_cold_response() {
     let stub = start_h2_doh_stub_with(H2StubOpts {
@@ -1760,7 +1762,7 @@ async fn doh_h2_can_reuse_with_one_validated_cold_response() {
 /// A shared conn whose first answer was too slow to reuse (est. RTT at or
 /// above half the timeout) gives its slot up: the next fresh conn answers
 /// fast, is installed, and the query after it reuses that one.
-#[cfg(all(feature = "doh-h2", debug_assertions))]
+#[cfg(all(feature = "doh-h2", debug_assertions, target_endian = "little"))]
 #[tokio::test]
 async fn doh_h2_slow_conn_gives_its_slot_to_a_fresh_one() {
     let stub = start_h2_doh_stub_with(H2StubOpts {

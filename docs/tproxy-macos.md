@@ -21,7 +21,10 @@ is the recommended path for a fully transparent macOS setup.
 
 Configuring `tproxy-port` makes meow (which must run as root — pf requires it)
 auto-load a pf anchor `com.apple/com.meow.tproxy.<pid>.<seq>` on startup and
-flush it on exit. The anchor is unique per listener instance, and startup also
+flush it on exit. This managed-REDIRECT shorthand behavior is preserved on
+macOS; on Linux the same top-level key is a real TCP TPROXY inbound with
+deployer-owned rules (see [tproxy-gateway.md](tproxy-gateway.md)). The anchor is
+unique per listener instance, and startup also
 flushes leftover `com.meow.tproxy*` anchors whose owning pid is dead or was
 recycled by a non-meow process (plus the
 legacy shared `com.apple/com.meow.tproxy`) — a crashed instance's `rdr` would

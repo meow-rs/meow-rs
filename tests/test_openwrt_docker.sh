@@ -129,7 +129,8 @@ else
     command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 ||
         skip "no MEOW_BINARY and cargo-zigbuild/zig not available"
     echo "=== Building $RUST_TARGET meow binary ==="
-    ( cd "$ROOT_DIR" && cargo zigbuild --release --target "$RUST_TARGET" --bin meow )
+    ( cd "$ROOT_DIR" && cargo zigbuild --release --target "$RUST_TARGET" \
+        --no-default-features --features full --bin meow )
     BINARY="$ROOT_DIR/target/$RUST_TARGET/release/meow"
 fi
 [ -f "$BINARY" ] || { echo "FAIL: meow binary not found: $BINARY"; exit 1; }

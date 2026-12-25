@@ -1159,7 +1159,7 @@ jobs:
       - name: Build minimal release binary
         run: |
           cargo zigbuild --release --locked \
-            --no-default-features --features minimal \
+            --no-default-features --features minimal,alloc-mimalloc \
             --target "$TARGET" \
             --bin meow
 

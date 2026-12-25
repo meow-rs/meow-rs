@@ -97,16 +97,21 @@ windows-sys = { workspace = true, features = [
 tokio = { workspace = true, features = ["test-util"] }
 sysinfo = { workspace = true }
 hickory-proto = { workspace = true }
-# In-process TLS upstreams for the DoT/DoH-over-proxy e2e tests:
-# `boring`/`tokio-boring` serve the handshake, `rcgen` mints the
-# self-signed chain the client's `with_tls_additional_roots` hook trusts.
-boring = { workspace = true }
-tokio-boring = { workspace = true }
-rcgen = { workspace = true }
 # HTTP/2 DoH stub (`proxy_routed_dns`).
 h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
+
+# In-process TLS upstreams for the DoT/DoH-over-proxy e2e tests:
+# `boring`/`tokio-boring` serve the handshake, `rcgen` mints the
+# self-signed chain the client's `with_tls_additional_roots` hook trusts.
+# BoringSSL does not build on big-endian targets, so keep these test-only
+# dev-dependencies target-gated; production TLS backend selection is
+# unchanged (meow-transport build.rs still chooses rustls on big endian).
+[target.'cfg(target_endian = "little")'.dev-dependencies]
+boring = { workspace = true }
+tokio-boring = { workspace = true }
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

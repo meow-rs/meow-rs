@@ -343,7 +343,7 @@ mod tests {
         resolver.set_fakeip_v4(Arc::clone(&pool));
 
         // `lookup` allocates — the returned address is an active fake IP.
-        let fake = pool.lookup("faked.example");
+        let fake = pool.lookup("faked.example").unwrap();
         assert!(resolver.is_fake_ip(fake));
         assert!(pending(&resolver, "faked.example", fake, Duration::from_secs(1)).is_none());
 

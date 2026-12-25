@@ -101,6 +101,9 @@ struct sys_timeo {
 };
 
 void sys_timeouts_init(void);
+/* meow: on-demand maintenance for the single-owner IP interface. */
+void meow_timer_needed(lwip_cyclic_timer_handler handler);
+u32_t meow_timeout_deadline(void);
 
 #if LWIP_DEBUG_TIMERNAMES
 void sys_timeout_debug(u32_t msecs, sys_timeout_handler handler, void *arg, const char* handler_name);
