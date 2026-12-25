@@ -1905,7 +1905,7 @@ mod tests {
                     )
                     .unwrap(),
                 );
-                let fake_ip = pool.lookup("group.invalid");
+                let fake_ip = pool.lookup("group.invalid").unwrap();
                 let mut resolver = meow_dns::Resolver::new(
                     vec![],
                     vec![],

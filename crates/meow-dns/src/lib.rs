@@ -38,7 +38,7 @@ pub use respect_rules::{
 };
 pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
-    DnsOutboundCell, DnsServer, LocalAnswer, ResolverGen, ResolverSlot,
+    DnsOutboundCell, DnsServer, DnsServerShutdown, LocalAnswer, ResolverGen, ResolverSlot,
 };
 #[doc(hidden)]
 // Workspace-internal sharing with meow-config's ECH bootstrap parser; not
