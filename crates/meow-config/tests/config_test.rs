@@ -1493,17 +1493,13 @@ proxies:
 async fn test_unsupported_proxy_type_skipped() {
     let yaml = r#"
 proxies:
-  - name: "tuic-server"
-    type: tuic
+  - name: "ssh-server"
+    type: ssh
     server: "1.2.3.4"
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert_dead_placeholder(
-        &config,
-        "tuic-server",
-        meow_common::AdapterType::Unavailable,
-    );
+    assert_dead_placeholder(&config, "ssh-server", meow_common::AdapterType::Unavailable);
 }
 
 #[tokio::test]

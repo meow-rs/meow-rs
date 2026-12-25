@@ -387,7 +387,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <p>A full proxy kernel, not a toy — protocols, transports, a rule engine, and the plumbing to run it as a real gateway.</p>
     </div>
     <div class="cards">
-      <div class="tin rv"><div class="ic">🧭</div><h3>Proxy protocols</h3><p>Shadowsocks, Trojan, VLESS (XTLS-Vision), VMess, Hysteria2, Snell, HTTP &amp; SOCKS5 outbounds — TCP and UDP relay.</p></div>
+      <div class="tin rv"><div class="ic">🧭</div><h3>Proxy protocols</h3><p>Shadowsocks, Trojan, VLESS (XTLS-Vision), VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, HTTP &amp; SOCKS5 outbounds — TCP and UDP relay.</p></div>
       <div class="tin rv"><div class="ic">📋</div><h3>Rule engine</h3><p>Domain, IP-CIDR, GeoIP, port, process, and regex rules with AND/OR/NOT logic. First match wins.</p></div>
       <div class="tin rv"><div class="ic">🛡️</div><h3>Transparent proxy</h3><p>Kernel-level interception via nftables (Linux) or pf (macOS). SNI extraction, DNS snooping, loop-safe via <code>SO_MARK</code>.</p></div>
       <div class="tin rv"><div class="ic">🔭</div><h3>DNS &amp; snooping</h3><p>Built-in UDP resolver with caching, FakeIP, and an IP→domain reverse table to recover hostnames for transparent flows.</p></div>
@@ -496,7 +496,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
         <tr><td>meow-wireguard</td><td>Vendored <code>boringtun</code> Noise handshake and WireGuard framing</td></tr>
         <tr><td>meow-wgstack</td><td>Shared smoltcp/Tokio plumbing for WireGuard outbound &amp; inbound</td></tr>
         <tr><td>meow-transport</td><td>BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
-        <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WG, MASQUE, TrustTunnel …) &amp; groups</td></tr>
+        <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WG, MASQUE, TrustTunnel …) &amp; groups</td></tr>
         <tr><td>meow-rules</td><td>Rule matching engine &amp; parser with logic composition</td></tr>
         <tr><td>meow-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, DoH/DoT/DoQ, UDP/TCP server</td></tr>
         <tr><td>meow-tunnel</td><td>Core routing engine, TCP/UDP relay, connection statistics</td></tr>

@@ -30,7 +30,12 @@ use meow_common::{
 use meow_transport::Stream;
 use smol_str::SmolStr;
 
-#[cfg(any(feature = "hysteria2", feature = "masque", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "hysteria2",
+    feature = "tuic",
+    feature = "masque",
+    feature = "trusttunnel-h3"
+))]
 pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
@@ -55,7 +60,7 @@ pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     false
 }
 
-#[cfg(feature = "hysteria2")]
+#[cfg(any(feature = "hysteria2", feature = "tuic"))]
 pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
@@ -355,6 +360,7 @@ pub trait TcpDialer: Send + Sync {
 #[cfg(any(
     feature = "ss",
     feature = "hysteria2",
+    feature = "tuic",
     feature = "wireguard",
     feature = "trusttunnel-h3"
 ))]
@@ -385,6 +391,7 @@ pub(crate) enum UdpNameFallbackError<E> {
 #[cfg(any(
     feature = "ss",
     feature = "hysteria2",
+    feature = "tuic",
     feature = "wireguard",
     feature = "trusttunnel-h3"
 ))]
@@ -686,6 +693,7 @@ impl ProxyDialer {
 #[cfg(any(
     feature = "kcptun",
     feature = "hysteria2",
+    feature = "tuic",
     feature = "trusttunnel-h3",
     feature = "masque"
 ))]
@@ -761,7 +769,12 @@ mod packet_conn_socket {
     /// drop-or-park deadlock documented on `outbound`.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FullQueuePolicy {
-        #[cfg(any(test, feature = "hysteria2", feature = "trusttunnel-h3"))]
+        #[cfg(any(
+            test,
+            feature = "hysteria2",
+            feature = "tuic",
+            feature = "trusttunnel-h3"
+        ))]
         DropAsUdp,
         RetryableCongestion,
     }
@@ -892,7 +905,12 @@ mod packet_conn_socket {
     }
 
     impl PacketConnSocket {
-        #[cfg(any(test, feature = "hysteria2", feature = "trusttunnel-h3"))]
+        #[cfg(any(
+            test,
+            feature = "hysteria2",
+            feature = "tuic",
+            feature = "trusttunnel-h3"
+        ))]
         pub fn new(conn: Arc<dyn meow_common::ProxyPacketConn>, remote: SocketAddr) -> Self {
             Self::with_queue(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE)
         }
@@ -920,7 +938,12 @@ mod packet_conn_socket {
 
         /// `new` with explicit queue depths — tests shrink the channels
         /// to reach the drop path deterministically.
-        #[cfg(any(test, feature = "hysteria2", feature = "trusttunnel-h3"))]
+        #[cfg(any(
+            test,
+            feature = "hysteria2",
+            feature = "tuic",
+            feature = "trusttunnel-h3"
+        ))]
         pub(super) fn with_queue(
             conn: Arc<dyn meow_common::ProxyPacketConn>,
             remote: SocketAddr,
@@ -1458,6 +1481,7 @@ mod packet_conn_socket {
 #[cfg(any(
     feature = "kcptun",
     feature = "hysteria2",
+    feature = "tuic",
     feature = "trusttunnel-h3",
     feature = "masque"
 ))]
@@ -3257,6 +3281,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4107,6 +4132,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4221,6 +4247,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4277,6 +4304,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4370,6 +4398,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4435,6 +4464,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4476,6 +4506,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4527,6 +4558,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4570,6 +4602,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4609,6 +4642,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4698,6 +4732,7 @@ mod tests {
         #[cfg(any(
             feature = "kcptun",
             feature = "hysteria2",
+            feature = "tuic",
             feature = "trusttunnel-h3",
             feature = "masque"
         ))]
@@ -4794,6 +4829,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4829,6 +4865,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4901,6 +4938,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -4955,6 +4993,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -5035,6 +5074,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -5081,6 +5121,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -5177,6 +5218,7 @@ mod tests {
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
@@ -6571,6 +6613,7 @@ mod tests {
     #[cfg(any(
         feature = "ss",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "wireguard",
         feature = "trusttunnel-h3"
     ))]

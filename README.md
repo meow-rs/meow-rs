@@ -22,6 +22,7 @@ meow-rs is the engine of the meow apps:
 - **Shadowsocks** -- TCP and UDP relay, AEAD, AEAD-2022 and stream ciphers, plus built-in SIP003 plugins (`simple-obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel`)
 - **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander and Gecko obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
+- **TUIC** -- TUIC v5 outbound over QUIC on the same vendored BoringSSL (`uuid` + `password`, TLS 1.3 exporter auth, TCP, UDP in `native`/`quic`/`udp-over-stream` v2, 0-RTT, heartbeat; `tuic` feature, in `full`, not `minimal`) — see [docs/tuic.md](docs/tuic.md)
 - **VLESS** -- Plain VLESS, XTLS-Vision, REALITY, and post-quantum Encryption (`mlkem768x25519plus`); TLS, WebSocket, gRPC, H2, and HTTPUpgrade transports
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports
 - **HTTP** -- HTTP CONNECT outbound proxy with optional TLS and basic auth

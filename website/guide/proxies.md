@@ -37,7 +37,7 @@ These always exist and need no definition:
 | `dialer-proxy` | string | — | Reach this server *through* another proxy/group (chained dialing). UDP-capable transports (e.g. kcptun's KCP sessions) tunnel their datagrams over the front proxy's UDP association too. Static-config cycles are rejected at load; a cycle that only forms through dynamic provider group membership fails the dial with a named error at 16 hops. Also honoured on provider-sourced nodes and via `override.dialer-proxy` on the provider; the value must name a top-level `proxies:`/`proxy-groups:` entry — provider node names are not valid targets |
 
 Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vmess`,
-`hysteria2`, `snell`, `anytls`, `wireguard`, `masque`, plus opt-in `trusttunnel` /
+`hysteria2`, `tuic`, `snell`, `anytls`, `wireguard`, `masque`, plus opt-in `trusttunnel` /
 `trusttunnel-h3`). Default (`full`) builds enable all of them except TrustTunnel.
 
 ---
@@ -392,6 +392,39 @@ QUIC-based, with Salamander or Gecko obfuscation and port hopping.
 
 Server-side / unsupported options (`certificate`, `private-key`, `ech-opts`, `cwnd`,
 `udp-mtu`, …) are hard errors.
+
+---
+
+## TUIC — `tuic`
+
+TUIC v5 outbound over QUIC on the same vendored BoringSSL as Hysteria2
+(requires the `tuic` feature, in `full`, not `minimal`). TUIC v4 (`token`) is
+rejected with an explicit error. See
+[`docs/tuic.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/tuic.md).
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `server` | string | ✓ | — | |
+| `port` | u16 | ✓ | — | |
+| `uuid` | string | ✓ | — | TUIC v5 UUID |
+| `password` | string | ✓ | — | TUIC v5 password |
+| `ip` | string | | — | Dial address override; must be an IPv4/IPv6 literal while `server` still supplies the default SNI |
+| `sni` | string | | `server` | TLS SNI |
+| `disable-sni` | bool | | `false` | mihomo parity: also skips certificate verification |
+| `skip-cert-verify` | bool | | `false` | |
+| `alpn` | string \| list | | `[h3]` | |
+| `udp-relay-mode` | string | | `native` | `native` or `quic` |
+| `congestion-controller` | string | | `cubic` | `cubic`, `new_reno`, `bbr`, `bbr_meta_v1`, `bbr_meta_v2` |
+| `heartbeat-interval` | u64 | | `10000` | Milliseconds |
+| `reduce-rtt` | bool | | `false` | 0-RTT session resumption |
+| `udp-over-stream` | bool | | `false` | UoT v2 only; requires `udp-over-stream-version: 2` |
+| `udp-over-stream-version` | u64 | | — | Must be `2` when `udp-over-stream` is set |
+
+`udp` is accepted and ignored (mihomo always advertises TUIC UDP). Unsupported
+TLS security options (`ech-opts` enabled, `fingerprint`, `name-cert-verify`,
+`certificate`, `private-key`) hard-error; tuning keys (`fast-open`, `cwnd`,
+`max-open-streams`, `max-udp-relay-packet-size`, `bbr-profile`,
+`request-timeout`, receive-window/MTU knobs) parse and warn-ignore for now.
 
 ---
 

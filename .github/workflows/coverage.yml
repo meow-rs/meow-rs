@@ -24,7 +24,7 @@ jobs:
     env:
       # Pinned external test-peer versions — one source for download/install
       # and cache keys. Keep in sync with test.yml, cache-warmup.yml, and
-      # SINGBOX_VERSION in crates/meow-app/tests/smux_singbox_integration.rs.
+      # SINGBOX_VERSION in crates/meow-app/tests/{smux,tuic}_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
       SSSERVER_VERSION: "1.25.0"
     steps:
@@ -109,7 +109,7 @@ jobs:
       # The real-server smux E2E (smux_singbox_integration) REFUSES to
       # silently skip without this binary. The version pin lives in this
       # job's env (see above); keep it in sync with test.yml and
-      # SINGBOX_VERSION in crates/meow-app/tests/smux_singbox_integration.rs.
+      # SINGBOX_VERSION in crates/meow-app/tests/{smux,tuic}_singbox_integration.rs.
       - name: Install sing-box (real-server smux E2E)
         run: |
           set -euo pipefail

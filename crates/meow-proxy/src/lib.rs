@@ -69,6 +69,7 @@ pub(crate) fn install_capture_fallback() {
     any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     )
@@ -91,6 +92,7 @@ mod test_socket_errno {
     any(
         feature = "kcptun",
         feature = "hysteria2",
+        feature = "tuic",
         feature = "trusttunnel-h3",
         feature = "masque"
     )
@@ -161,7 +163,7 @@ pub mod shadowsocks_fast;
 #[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 
-#[cfg(any(feature = "anytls", feature = "kcptun"))]
+#[cfg(any(feature = "anytls", feature = "kcptun", feature = "tuic"))]
 mod uot;
 
 #[cfg(feature = "trojan")]
@@ -187,6 +189,12 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
+#[cfg(feature = "tuic")]
+pub mod tuic;
+#[cfg(feature = "tuic")]
+pub mod tuic_adapter;
+#[cfg(feature = "tuic")]
+pub use tuic_adapter::{TuicAdapter, TuicCongestionController, TuicOptions, TuicUdpRelayMode};
 #[cfg(feature = "masque")]
 pub mod masque;
 #[cfg(feature = "masque")]
@@ -244,6 +252,7 @@ pub use vmess::VmessAdapter;
     feature = "trojan",
     feature = "vless",
     feature = "anytls",
+    feature = "tuic",
     feature = "kcptun",
     feature = "snell",
     feature = "vmess"
@@ -257,6 +266,7 @@ pub(crate) struct PoisonOnIncomplete<'a> {
     feature = "trojan",
     feature = "vless",
     feature = "anytls",
+    feature = "tuic",
     feature = "kcptun",
     feature = "snell",
     feature = "vmess"
@@ -274,6 +284,7 @@ impl<'a> PoisonOnIncomplete<'a> {
     feature = "trojan",
     feature = "vless",
     feature = "anytls",
+    feature = "tuic",
     feature = "kcptun",
     feature = "snell",
     feature = "vmess"
@@ -291,6 +302,7 @@ impl Drop for PoisonOnIncomplete<'_> {
     feature = "trojan",
     feature = "vless",
     feature = "anytls",
+    feature = "tuic",
     feature = "kcptun",
     feature = "snell",
     feature = "vmess"
