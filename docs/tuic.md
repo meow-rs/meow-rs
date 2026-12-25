@@ -85,7 +85,11 @@ proxies:
   auth is queued. Tuning defaults are meow-side while the ignored keys above
   stay unwired. Also automatic PMTU discovery (`disable-mtu-discovery` is
   not wired), a fixed 2-connection QUIC pool, and heartbeat datagrams every
-  `heartbeat-interval` ms.
+  `heartbeat-interval` ms while at least one TCP stream or UDP session is
+  active. Idle connections with no active streams, UDP sessions, or pending
+  commands stop sending heartbeats and close gracefully
+  (`CONNECTION_CLOSE(0, "idle")`) after 30 s while preserving cached 0-RTT
+  session tickets for transparent reconnect on the next dial.
 
 ### Accepted but ignored in phase 1 (Class B)
 

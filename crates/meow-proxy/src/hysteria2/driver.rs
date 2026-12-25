@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
 /// App → driver commands.
@@ -100,6 +100,7 @@ pub(crate) struct ConnHandle {
     pub(crate) cmd_tx: mpsc::Sender<Cmd>,
     pub(crate) udp_enabled: bool,
     closed: Arc<AtomicBool>,
+    idle_closed: Arc<AtomicBool>,
     _task: DriverTask,
 }
 
@@ -190,7 +191,14 @@ impl Drop for DriverTask {
 
 impl ConnHandle {
     pub(crate) fn is_active(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && !self.cmd_tx.is_closed()
+        !self.closed.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+    }
+
+    /// `true` when the driver exited cleanly because no streams or UDP sessions
+    /// were open for the idle grace window; callers racing that boundary may
+    /// transparently dial a fresh connection once.
+    pub(crate) fn is_idle_closed(&self) -> bool {
+        self.idle_closed.load(Ordering::Acquire)
     }
 }
 
@@ -198,6 +206,16 @@ const CMD_CHANNEL_CAP: usize = 256;
 const STREAM_READ_CHANNEL_CAP: usize = 16;
 const UDP_SESSION_QUEUE: usize = 64;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Idle grace window before gracefully closing a QUIC connection that carries
+/// zero active TCP streams and zero UDP sessions. Chosen below Hysteria2's
+/// 30 s `MAX_IDLE_TIMEOUT` so the client sends an explicit `CONNECTION_CLOSE`
+/// (letting the peer release its session immediately) while keeping a 25 s
+/// warm reuse window for bursty traffic.
+pub(crate) const DEFAULT_IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(25);
+const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
+/// Park deadline for the idle close `Sleep` while active streams/UDP sessions
+/// exist, mirroring [`ACK_TIMER_PARKED`].
+const IDLE_TIMER_PARKED: Duration = Duration::from_secs(86400);
 /// Datagrams fed to quiche per socket wakeup before the driver flushes. One
 /// flush then acknowledges the whole batch, where a flush per datagram sent
 /// an ACK (and a syscall) for every packet of a download. 128 keeps a
@@ -443,6 +461,13 @@ struct State {
     /// ACK-coalescing thresholds — see [`AckCoalesce`].
     coalesce: AckCoalesce,
     closed: Arc<AtomicBool>,
+    idle_closed: Arc<AtomicBool>,
+}
+
+impl State {
+    fn is_idle(&self) -> bool {
+        self.streams.is_empty() && self.udp_sessions.is_empty()
+    }
 }
 
 struct AuthCtx {
@@ -459,10 +484,12 @@ pub(crate) async fn spawn(
     peer: SocketAddr,
     conn: quiche::Connection,
     coalesce: AckCoalesce,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let read_notify = Arc::new(Notify::new());
     let closed = Arc::new(AtomicBool::new(false));
+    let idle_closed = Arc::new(AtomicBool::new(false));
     let obfs = cfg.obfs.as_ref().map(Obfs::new);
     let hop = match &socket {
         // An injected connected endpoint is bound to one front association —
@@ -497,6 +524,7 @@ pub(crate) async fn spawn(
         dropped_udp: AtomicU64::new(0),
         coalesce,
         closed: Arc::clone(&closed),
+        idle_closed: Arc::clone(&idle_closed),
     };
 
     let (ready_tx, ready_rx) = oneshot::channel::<Result<bool>>();
@@ -507,8 +535,8 @@ pub(crate) async fn spawn(
     let closed_task = Arc::clone(&closed);
     let task = DriverTask {
         join: tokio::spawn(async move {
-            run(state, conn, auth, ready_tx).await;
-            closed_task.store(true, Ordering::Relaxed);
+            run(state, conn, auth, idle_timeout, ready_tx).await;
+            closed_task.store(true, Ordering::Release);
         }),
         lifecycle: udp_lifecycle,
     };
@@ -521,6 +549,7 @@ pub(crate) async fn spawn(
         cmd_tx,
         udp_enabled,
         closed,
+        idle_closed,
         _task: task,
     })
 }
@@ -529,6 +558,7 @@ async fn run(
     mut st: State,
     mut conn: quiche::Connection,
     auth: AuthCtx,
+    idle_timeout: Duration,
     ready_tx: oneshot::Sender<Result<bool>>,
 ) {
     let mut ready_tx = Some(ready_tx);
@@ -552,6 +582,9 @@ async fn run(
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
     let mut armed = None;
+    let idle_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(idle_timer);
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
     // ACK coalescing: datagrams received (and when the first arrived) since
     // the last flush, and its own deadline timer. The timer is load-bearing:
     // quiche keeps no delayed-ACK timer of its own — an ACK rides on whatever
@@ -575,6 +608,7 @@ async fn run(
 
     let mut exit = Error::Closed;
     let mut commands_done = false;
+    let mut graceful_idle_close = false;
     loop {
         let deadline = conn.timeout_instant();
         if deadline != armed {
@@ -582,6 +616,21 @@ async fn run(
                 timer.as_mut().reset(tokio::time::Instant::now() + after);
             }
             armed = deadline;
+        }
+        let is_idle = auth_done && !commands_done && st.is_idle();
+        match (is_idle, idle_deadline) {
+            (true, None) => {
+                let deadline = tokio::time::Instant::now() + idle_timeout;
+                idle_timer.as_mut().reset(deadline);
+                idle_deadline = Some(deadline);
+            }
+            (false, Some(_)) => {
+                idle_deadline = None;
+                idle_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + IDLE_TIMER_PARKED);
+            }
+            _ => {}
         }
         let mut received = 0u32;
         let mut woke_on_cmd = false;
@@ -632,9 +681,44 @@ async fn run(
                 armed = None;
                 conn.on_timeout();
             }
+            () = &mut idle_timer, if idle_deadline.is_some() => {
+                // Drain any command that arrived concurrently with the idle
+                // deadline so a warm connection is reused instead of forced
+                // through a reconnect.
+                if !commands_done {
+                    loop {
+                        match st.cmd_rx.try_recv() {
+                            Ok(cmd) => {
+                                woke_on_cmd = true;
+                                handle_cmd(&mut st, &mut conn, cmd);
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                commands_done = true;
+                                let _ = conn.close(true, 0x0, b"done");
+                                break;
+                            }
+                        }
+                    }
+                }
+                purge_closed_udp_sessions(&mut st, &mut conn);
+                cleanup_streams(&mut st, &mut conn);
+                if !commands_done && st.is_idle() {
+                    graceful_idle_close = true;
+                    st.idle_closed.store(true, Ordering::Release);
+                    st.closed.store(true, Ordering::Release);
+                    st.cmd_rx.close();
+                    while st.cmd_rx.try_recv().is_ok() {}
+                    break;
+                }
+                idle_deadline = None;
+                idle_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + IDLE_TIMER_PARKED);
+            }
             () = &mut ack_timer, if ack_since.is_some() => {}
             _ = st.read_notify.notified() => { woke_on_notify = true; }
-            _ = keep_alive.tick(), if auth_done => {
+            _ = keep_alive.tick(), if auth_done && !is_idle => {
                 let _ = conn.send_ack_eliciting();
             }
         }
@@ -673,6 +757,7 @@ async fn run(
         // RESET or STOP_SENDING — must not wait on the coalescing deadline.
         // (Frames quiche queues internally still can — they wait at most the
         // delay below, plus the OS timer tick.)
+        purge_closed_udp_sessions(&mut st, &mut conn);
         let mut queued = cleanup_streams(&mut st, &mut conn);
         // Payload this wakeup pulled out of quiche for the app — stream
         // bytes/FIN or a QUIC datagram — is the only receive work that may
@@ -738,10 +823,24 @@ async fn run(
             break;
         }
         if conn.is_closed() {
+            if conn.is_timed_out() && auth_done && st.is_idle() {
+                st.idle_closed.store(true, Ordering::Release);
+            }
             break;
         }
     }
 
+    st.closed.store(true, Ordering::Release);
+    st.cmd_rx.close();
+    if graceful_idle_close {
+        tracing::debug!("hysteria2: closing idle QUIC connection");
+        let _ = conn.close(true, 0x0, b"idle");
+        let _ = tokio::time::timeout(
+            TEARDOWN_FLUSH_TIMEOUT,
+            flush_send(&mut st, &mut conn, &mut send_buf),
+        )
+        .await;
+    }
     fail(&mut ready_tx, &mut st, exit);
     // Only a received QUIC FIN is a clean EOF. Closing channels here makes
     // the stream report connection failure after any already queued data.
@@ -751,7 +850,6 @@ async fn run(
         entry.close.mark_driver_done();
     }
     st.udp_lifecycle.terminate();
-    st.closed.store(true, Ordering::Relaxed);
 }
 
 fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {

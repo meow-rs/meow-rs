@@ -102,6 +102,7 @@ pub struct TuicClient {
     slots: Box<[Slot]>,
     generation: Arc<AtomicU>,
     next_slot: AtomicUsize,
+    idle_timeout: Duration,
     session: Arc<ParkingMutex<Option<SessionTicket>>>,
     last_early_data: ParkingMutex<Option<Arc<AtomicBool>>>,
 }
@@ -115,6 +116,13 @@ impl TuicClient {
         Self::with_connect(cfg, Connect::Dialer(dialer), connections)
     }
 
+    /// Override the idle QUIC close grace window (for integration tests).
+    #[doc(hidden)]
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
     fn with_connect(cfg: Config, connect: Connect, connections: usize) -> Self {
         let connections = connections.clamp(1, MAX_QUIC_CONNECTIONS);
         Self {
@@ -123,6 +131,7 @@ impl TuicClient {
             slots: (0..connections).map(|_| Mutex::new(None)).collect(),
             generation: Arc::new(AtomicU::new(0)),
             next_slot: AtomicUsize::new(0),
+            idle_timeout: driver::DEFAULT_IDLE_CLOSE_TIMEOUT,
             session: Arc::new(ParkingMutex::new(None)),
             last_early_data: ParkingMutex::new(None),
         }
@@ -272,6 +281,7 @@ impl TuicClient {
                     generation,
                     server,
                     addrs,
+                    self.idle_timeout,
                 )
                 .await
             }
@@ -288,6 +298,7 @@ impl TuicClient {
                         &server,
                         peer,
                         Some(socket),
+                        self.idle_timeout,
                     ),
                 )
                 .await
@@ -297,52 +308,78 @@ impl TuicClient {
     }
 
     pub async fn tcp_connect(&self, target: &Target) -> Result<DuplexStream> {
-        let handle = self.handle().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        timeout(self.cfg.request_timeout, async {
-            handle
-                .cmd_tx
-                .send(Cmd::OpenTcp {
-                    target: target.clone(),
-                    reply: reply_tx,
-                })
+        let max_attempts = self.slots.len() + 1;
+        for attempt in 0..max_attempts {
+            let handle = self.handle().await?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let admitted = timeout(self.cfg.request_timeout, async {
+                handle
+                    .cmd_tx
+                    .send(Cmd::OpenTcp {
+                        target: target.clone(),
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                reply_rx.await.map_err(|_| Error::Closed)?
+            })
+            .await
+            .map_err(|_| Error::quic("TUIC TCP connect timeout"))?;
+            let mut stream = match admitted {
+                Ok(stream) => stream,
+                // If a reused cached connection retired on idle right before
+                // accepting our command, reconnect transparently instead of
+                // surfacing a spurious dial failure.
+                Err(Error::Closed) if attempt + 1 < max_attempts && handle.is_idle_closed() => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            timeout(self.cfg.request_timeout, stream.wait_connected())
                 .await
-                .map_err(|_| Error::Closed)?;
-            let mut stream = reply_rx.await.map_err(|_| Error::Closed)??;
-            stream.wait_connected().await?;
-            Ok(stream)
-        })
-        .await
-        .map_err(|_| Error::quic("TUIC TCP connect timeout"))?
+                .map_err(|_| Error::quic("TUIC TCP connect timeout"))??;
+            return Ok(stream);
+        }
+        Err(Error::Closed)
     }
 
     pub async fn udp_session(&self) -> Result<UdpSession> {
-        let handle = self.handle().await?;
-        let close = UdpCloseState::new();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        timeout(self.cfg.request_timeout, async {
-            handle
-                .cmd_tx
-                .send(Cmd::RegisterUdp {
-                    reply: reply_tx,
-                    close: close.clone(),
-                })
-                .await
-                .map_err(|_| Error::Closed)?;
-            reply_rx.await.map_err(|_| Error::Closed)?
-        })
-        .await
-        .map_err(|_| Error::quic("TUIC UDP associate timeout"))?
-        .map(|registration| {
-            let (session_id, packets, close) = registration.into_parts();
-            UdpSession {
-                session_id,
-                cmd_tx: handle.cmd_tx.clone(),
-                packets: tokio::sync::Mutex::new(packets),
-                close,
-                request_timeout: self.cfg.request_timeout,
+        let max_attempts = self.slots.len() + 1;
+        for attempt in 0..max_attempts {
+            let handle = self.handle().await?;
+            let close = UdpCloseState::new();
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let registered = timeout(self.cfg.request_timeout, async {
+                handle
+                    .cmd_tx
+                    .send(Cmd::RegisterUdp {
+                        reply: reply_tx,
+                        close: close.clone(),
+                    })
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                reply_rx.await.map_err(|_| Error::Closed)?
+            })
+            .await
+            .map_err(|_| Error::quic("TUIC UDP associate timeout"))?;
+            match registered {
+                Ok(registration) => {
+                    let (session_id, packets, close) = registration.into_parts();
+                    return Ok(UdpSession {
+                        session_id,
+                        cmd_tx: handle.cmd_tx.clone(),
+                        packets: tokio::sync::Mutex::new(packets),
+                        close,
+                        request_timeout: self.cfg.request_timeout,
+                    });
+                }
+                Err(Error::Closed) if attempt + 1 < max_attempts && handle.is_idle_closed() => {
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-        })
+        }
+        Err(Error::Closed)
     }
 
     /// Whether the most recently established connection authenticated inside
@@ -399,6 +436,7 @@ fn remember(prev: Option<Error>, next: Error) -> Option<Error> {
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal TUIC dial wiring")]
 async fn connect_new(
     cfg: Arc<Config>,
     session: Arc<ParkingMutex<Option<SessionTicket>>>,
@@ -406,6 +444,7 @@ async fn connect_new(
     generation: Uint,
     server: ServerTarget,
     mut addrs: Vec<SocketAddr>,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     if addrs.is_empty() {
         return Err(Error::Resolve(format!(
@@ -429,6 +468,7 @@ async fn connect_new(
                 &server,
                 addr,
                 None,
+                idle_timeout,
             ),
         )
         .await
@@ -469,6 +509,7 @@ fn parse_ip_literal(name: &str) -> Option<IpAddr> {
     bare.parse::<IpAddr>().ok()
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal TUIC dial wiring")]
 async fn connect_addr(
     cfg: &Config,
     session: &Arc<ParkingMutex<Option<SessionTicket>>>,
@@ -477,6 +518,7 @@ async fn connect_addr(
     server: &ServerTarget,
     peer: SocketAddr,
     socket_io: Option<Box<dyn SocketIo>>,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     let peer = meow_common::canonical_socket_addr(peer);
     let (socket, local, mtu_hint) = match socket_io {
@@ -555,6 +597,7 @@ async fn connect_addr(
         Arc::clone(session_generation),
         generation,
         early_capable,
+        idle_timeout,
     )
     .await
 }
