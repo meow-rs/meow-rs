@@ -1078,7 +1078,7 @@ async fn c16_ech_self_heal_uses_retry_configs_on_next_connect() {
 
     let (addr, mut conn_rx) = support::loopback::spawn_ech_server_multi(
         support::loopback::BoringServerOptions {
-            cert_der,
+            cert_der: cert_der.clone(),
             key_der,
             server_alpn: vec![],
             require_client_cert_ca: None,
@@ -1091,8 +1091,11 @@ async fn c16_ech_self_heal_uses_retry_configs_on_next_connect() {
     )
     .await;
 
+    // ECH retry_configs are only persisted when the outer server certificate
+    // was verified (skip_cert_verify == false), so trust the loopback cert.
     let config = TlsConfig {
-        skip_cert_verify: true,
+        skip_cert_verify: false,
+        additional_roots: vec![cert_der.to_vec()],
         sni: Some("loopback.test".into()),
         ech: Some(EchOpts::Config(client_config_list)),
         ..TlsConfig::new("loopback.test")
@@ -1128,6 +1131,53 @@ async fn c16_ech_self_heal_uses_retry_configs_on_next_connect() {
     assert!(!i1.ech_accepted, "rejected attempt must not accept ECH");
     let i2 = conn_rx.recv().await.expect("attempt-2 conn info");
     assert!(i2.ech_accepted, "self-healed attempt must accept ECH");
+}
+
+#[tokio::test]
+async fn c16b_ech_retry_configs_not_persisted_under_skip_cert_verify() {
+    install_crypto_provider();
+
+    let (server_config_list, server_keys) =
+        support::loopback::EchKeyPairGenerator::generate().expect("ECH keypair A (server)");
+    let (client_config_list, _client_keys) =
+        support::loopback::EchKeyPairGenerator::generate().expect("ECH keypair B (client)");
+    let (cert_der, key_der, _, _) = gen_cert(&["loopback.test"]);
+
+    let (addr, mut conn_rx) = support::loopback::spawn_ech_server_multi(
+        support::loopback::BoringServerOptions {
+            cert_der,
+            key_der,
+            server_alpn: vec![],
+            require_client_cert_ca: None,
+            ech_config: Some(support::loopback::BoringEchConfig {
+                config_list_bytes: server_config_list,
+                keys_handle: server_keys,
+            }),
+        },
+        2,
+    )
+    .await;
+
+    let config = TlsConfig {
+        skip_cert_verify: true,
+        sni: Some("loopback.test".into()),
+        ech: Some(EchOpts::Config(client_config_list)),
+        ..TlsConfig::new("loopback.test")
+    };
+    let layer = TlsLayer::new(&config).expect("TlsLayer::new");
+
+    let tcp1 = tokio::net::TcpStream::connect(addr).await.expect("TCP 1");
+    assert!(layer.connect(Box::new(tcp1)).await.is_err());
+
+    // Without outer certificate verification, retry_configs must not persist,
+    // so the second connect still presents the original key and fails ECH.
+    let tcp2 = tokio::net::TcpStream::connect(addr).await.expect("TCP 2");
+    assert!(layer.connect(Box::new(tcp2)).await.is_err());
+
+    let i1 = conn_rx.recv().await.expect("attempt-1 conn info");
+    assert!(!i1.ech_accepted);
+    let i2 = conn_rx.recv().await.expect("attempt-2 conn info");
+    assert!(!i2.ech_accepted);
 }
 
 // ─── C17: a non-ECH mid-handshake failure must not poison the stored ECH ───

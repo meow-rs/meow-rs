@@ -17,9 +17,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const OPEN_QUEUE_CAP: usize = 128;
 
 /// tokio io bridged to the futures IO traits the yamux crate consumes
 /// (\`TokioAsyncReadCompatExt::compat\`).
@@ -32,7 +36,7 @@ struct OpenRequest {
 /// yamux session over one physical connection (client role).  The
 /// concrete IO type is erased — only the driver task owns the connection.
 pub struct Session {
-    open_tx: mpsc::UnboundedSender<OpenRequest>,
+    open_tx: mpsc::Sender<OpenRequest>,
     dead: Arc<AtomicBool>,
     _task: tokio::task::JoinHandle<()>,
 }
@@ -42,31 +46,33 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        // yamux 0.14 dropped the per-stream open/close timeout knobs;
-        // sing-mux sets both to 5 s — acceptable divergence.
         let config = yamux::Config::default();
         let io: FutIo<S> = io.compat();
         let mut connection = yamux::Connection::new(io, config, yamux::Mode::Client);
-        let (open_tx, mut open_rx) = mpsc::unbounded_channel::<OpenRequest>();
+        let (open_tx, mut open_rx) = mpsc::channel::<OpenRequest>(OPEN_QUEUE_CAP);
         let dead = Arc::new(AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
         let task = tokio::spawn(async move {
-            // Queued open requests wait here in FIFO order; every request
-            // keeps its own oneshot so none can be dropped by a newer one.
             let mut pending_opens: VecDeque<OpenRequest> = VecDeque::new();
             std::future::poll_fn(|cx| {
                 loop {
-                    // Drain queued open requests.
                     while let Poll::Ready(item) = open_rx.poll_recv(cx) {
                         match item {
-                            Some(request) => pending_opens.push_back(request),
+                            Some(request) if !request.respond.is_closed() => {
+                                pending_opens.push_back(request);
+                            }
+                            Some(_) => {}
                             // All callers gone: shut the driver down.
                             None => return Poll::Ready(()),
                         }
                     }
-                    // Serve stream opens until the connection reports
-                    // Pending; looping here keeps the queue moving without
-                    // waiting for an external wake-up.
+                    // Drop cancelled callers before consuming a stream ID.
+                    while pending_opens
+                        .front()
+                        .is_some_and(|req| req.respond.is_closed())
+                    {
+                        pending_opens.pop_front();
+                    }
                     if !pending_opens.is_empty() {
                         match connection.poll_new_outbound(cx) {
                             Poll::Ready(result) => {
@@ -77,10 +83,7 @@ impl Session {
                             Poll::Pending => {}
                         }
                     }
-                    // Drive inbound: data/FIN delivery plus connection teardown.
                     match connection.poll_next_inbound(cx) {
-                        // Server-initiated streams are not expected in proxy
-                        // mux; drop them (reset) and keep driving.
                         Poll::Ready(Some(Ok(stream))) => {
                             tracing::debug!("yamux: server-initiated stream dropped (reset)");
                             drop(stream);
@@ -104,14 +107,23 @@ impl Session {
 
     pub async fn open_stream(&self) -> io::Result<Stream> {
         let (respond, response) = oneshot::channel();
-        self.open_tx
-            .send(OpenRequest { respond })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux driver gone"))?;
-        let stream = response
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux driver dropped request"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("yamux open: {e}")))?;
-        Ok(Stream::from(stream))
+        tokio::time::timeout(OPEN_TIMEOUT, async {
+            self.open_tx
+                .send(OpenRequest { respond })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "yamux driver gone"))?;
+            let stream = response
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "yamux driver dropped request")
+                })?
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, format!("yamux open: {e}"))
+                })?;
+            Ok(Stream::from(stream))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "yamux: timed out opening stream"))?
     }
 
     pub fn is_dead(&self) -> bool {

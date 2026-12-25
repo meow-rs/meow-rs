@@ -111,11 +111,19 @@ pub struct RecvState {
 
 impl RecvState {
     pub fn new(response: h2::client::ResponseFuture) -> Self {
+        Self::with_status(response, StatusPolicy::Success, "h2")
+    }
+
+    pub fn with_status(
+        response: h2::client::ResponseFuture,
+        status: StatusPolicy,
+        label: &'static str,
+    ) -> Self {
         Self {
             inner: RecvInner::Pending(response),
             timeout: None,
-            status: StatusPolicy::Success,
-            label: "h2",
+            status,
+            label,
         }
     }
 
@@ -245,8 +253,66 @@ const REUSE_READY_TIMEOUT: Duration = Duration::from_secs(2);
 /// `H2Layer`'s and h2mux's `OPEN_TIMEOUT`. Readiness resolves instantly
 /// once the peer's SETTINGS arrive; the bound only matters for a peer
 /// holding `max_concurrent_streams` at 0.
-#[cfg(any(feature = "grpc", feature = "xhttp"))]
+#[cfg(any(feature = "h2", feature = "grpc", feature = "xhttp"))]
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Validate and normalize an HTTP/2 `:authority` (bracketing bare IPv6
+/// literals and rejecting userinfo/path/query/fragment/control injection).
+#[cfg(any(feature = "h2", feature = "grpc", feature = "xhttp"))]
+pub(crate) fn parse_h2_authority(
+    authority: &str,
+    layer: &str,
+) -> crate::Result<http::uri::Authority> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\'))
+    {
+        return Err(TransportError::Config(format!(
+            "{layer}: invalid request config: invalid authority {authority:?}"
+        )));
+    }
+    let formatted = if !authority.starts_with('[')
+        && authority.contains(':')
+        && authority.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        format!("[{authority}]")
+    } else {
+        authority.to_string()
+    };
+    formatted.parse::<http::uri::Authority>().map_err(|e| {
+        TransportError::Config(format!(
+            "{layer}: invalid request config: invalid authority {authority:?}: {e}"
+        ))
+    })
+}
+
+/// Build an HTTP/2 request URI from validated scheme, authority, and path.
+#[cfg(any(feature = "h2", feature = "grpc", feature = "xhttp"))]
+pub(crate) fn build_h2_uri(
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    layer: &str,
+) -> crate::Result<http::Uri> {
+    let auth = parse_h2_authority(authority, layer)?;
+    if !path.starts_with('/') || path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#') {
+        return Err(TransportError::Config(format!(
+            "{layer}: invalid request config: invalid path {path:?}"
+        )));
+    }
+    let pq = path.parse::<http::uri::PathAndQuery>().map_err(|e| {
+        TransportError::Config(format!(
+            "{layer}: invalid request config: invalid path {path:?}: {e}"
+        ))
+    })?;
+    http::Uri::builder()
+        .scheme(scheme)
+        .authority(auth)
+        .path_and_query(pq)
+        .build()
+        .map_err(|e| TransportError::Config(format!("{layer}: invalid request config: {e}")))
+}
 
 /// New streams stop going to a connection this old (Xray's xmux rotates
 /// connections after 30-50 min); streams already on it run to completion.

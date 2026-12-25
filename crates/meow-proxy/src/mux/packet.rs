@@ -37,10 +37,13 @@ impl MuxPacketConn {
         // head-of-line block writes — the SOCKS5 UDP relay runs the
         // server→client reader on a separate task from client→server
         // writes, and QUIC-style flows write while waiting for reads.
+        let stashes_on_pending = stream.stashes_on_pending();
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: Mutex::new(PacketReader::new(reader)),
-            writer: Mutex::new(PacketWriter::new(writer)),
+            writer: Mutex::new(
+                PacketWriter::new(writer).with_stashes_on_pending(stashes_on_pending),
+            ),
             session,
             destination,
         }
@@ -155,14 +158,19 @@ impl PacketReader {
     }
 }
 
+struct PendingFrame {
+    frame: bytes::Bytes,
+    offset: usize,
+    /// Set before the first `stream.write` poll so cancellation while an
+    /// underlying writer (e.g. `H2Stream`) stashed bytes at `offset == 0`
+    /// drains this frame instead of tripping a changed-buffer error.
+    polled: bool,
+}
+
 struct PacketWriter<W = tokio::io::WriteHalf<MuxStream>> {
     stream: W,
-    /// Cancellation-safe write state: the combined frame (length prefix
-    /// and data) and the byte offset already written. A `write_datagram`
-    /// future dropped mid-write re-enters and resumes from `offset`
-    /// instead of re-writing the length prefix and desyncing the peer
-    /// framing. Mirrors `PacketReader`'s persistent-progress pattern.
-    pending: Option<(bytes::Bytes, usize)>,
+    pending: Option<PendingFrame>,
+    stashes_on_pending: bool,
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin> PacketWriter<W> {
@@ -170,37 +178,19 @@ impl<W: tokio::io::AsyncWrite + Unpin> PacketWriter<W> {
         Self {
             stream,
             pending: None,
+            stashes_on_pending: false,
         }
     }
 
+    fn with_stashes_on_pending(mut self, stashes_on_pending: bool) -> Self {
+        self.stashes_on_pending = stashes_on_pending;
+        self
+    }
+
     async fn write_datagram(&mut self, data: &[u8]) -> std::io::Result<()> {
-        // Recovering from a cancelled write: the pending frame owns its
-        // bytes, so a leftover frame is never a caller error.
-        //
-        // - Same data: this call is a retry of the cancelled write —
-        //   resume the pending frame from its offset.
-        // - Different data, nothing on the wire yet (offset 0): nothing
-        //   is committed — discard the stale frame and send the new one.
-        // - Different data after a partial write: the length prefix is
-        //   committed, so first complete the stale frame on the wire
-        //   (preserving peer framing — the cancelled datagram is
-        //   delivered late rather than truncated), then frame and send
-        //   the new datagram.  Two wire datagrams, no error, no drop.
-        //
-        // Datagram identity is content-based: after a cancelled partial
-        // write, a *new* datagram carrying identical bytes is
-        // indistinguishable from a retry of the cancelled one and will
-        // be coalesced into a single wire datagram — acceptable under
-        // UDP's lossy delivery semantics.
-        //
-        // Errors surfaced here are always stream I/O errors (the
-        // transport died mid-frame), never caller misuse: draining a
-        // stale frame on a dead stream reports the underlying write
-        // error, and the frame is kept so the state stays consistent
-        // if the caller retries anyway.
-        if let Some((frame, offset)) = &self.pending {
-            if &frame[2..] != data {
-                if *offset == 0 {
+        if let Some(pending) = &self.pending {
+            if &pending.frame[2..] != data {
+                if pending.offset == 0 && !(self.stashes_on_pending && pending.polled) {
                     self.pending = None;
                 } else {
                     self.drain_pending().await?;
@@ -208,14 +198,15 @@ impl<W: tokio::io::AsyncWrite + Unpin> PacketWriter<W> {
             }
         }
 
-        // Prepare the combined frame on first entry (or after the
-        // previous one completed).  Owning the bytes is required because
-        // the caller's `&[u8]` may be gone after cancellation.
         if self.pending.is_none() {
             let mut frame = BytesMut::with_capacity(2 + data.len());
             frame.put_u16(data.len() as u16);
             frame.put_slice(data);
-            self.pending = Some((frame.freeze(), 0));
+            self.pending = Some(PendingFrame {
+                frame: frame.freeze(),
+                offset: 0,
+                polled: false,
+            });
         }
 
         self.drain_pending().await?;
@@ -223,29 +214,25 @@ impl<W: tokio::io::AsyncWrite + Unpin> PacketWriter<W> {
     }
 
     /// Write the pending frame to completion, resuming from the stored
-    /// offset if a previous call was cancelled mid-write.  Uses
-    /// individual `write` calls (not `write_all`) so each successful
-    /// write updates the offset before the next await point —
-    /// `write_all` loses its internal progress on cancellation, which
-    /// would duplicate already-sent bytes.  On error the frame (and its
-    /// offset) survive, so a later call can still resume it.
+    /// offset if a previous call was cancelled mid-write.
     async fn drain_pending(&mut self) -> std::io::Result<()> {
         loop {
-            let Some((frame, offset)) = self.pending.as_ref() else {
+            let Some(pending) = self.pending.as_mut() else {
                 return Ok(());
             };
-            if *offset >= frame.len() {
+            if pending.offset >= pending.frame.len() {
                 self.pending = None;
                 return Ok(());
             }
-            let n = self.stream.write(&frame[*offset..]).await?;
+            pending.polled = true;
+            let n = self.stream.write(&pending.frame[pending.offset..]).await?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "mux: zero-length write during datagram send",
                 ));
             }
-            self.pending.as_mut().unwrap().1 += n;
+            self.pending.as_mut().unwrap().offset += n;
         }
     }
 }
@@ -646,7 +633,7 @@ mod tests {
             "the write must park mid-frame for the cancellation test"
         );
         drop(fut);
-        writer.pending.as_ref().expect("frame must survive").1
+        writer.pending.as_ref().expect("frame must survive").offset
     }
 
     /// A retry with the same datagram resumes the cancelled frame: the
@@ -716,6 +703,69 @@ mod tests {
         let mut frame = [0u8; 4];
         peer.read_exact(&mut frame).await.unwrap();
         assert_eq!(&frame, b"\x00\x02BB");
+    }
+
+    /// On stashing transports (`H2Stream`), a write cancelled at `Pending`
+    /// (`offset == 0`) has already stashed its slice inside the stream; the
+    /// next datagram must drain that stashed frame first rather than tripping
+    /// the stream's changed-buffer `InvalidInput` guard.
+    #[tokio::test]
+    async fn stashing_writer_drains_polled_zero_offset_frame_before_new_data() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct StashingStream {
+            stashed: Option<Vec<u8>>,
+            ready: bool,
+            written: Vec<u8>,
+        }
+        impl tokio::io::AsyncWrite for StashingStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if let Some(prev) = &self.stashed {
+                    if prev.as_slice() != buf {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "buffer changed after Pending",
+                        )));
+                    }
+                } else {
+                    self.stashed = Some(buf.to_vec());
+                }
+                if !self.ready {
+                    return Poll::Pending;
+                }
+                let data = self.stashed.take().unwrap();
+                self.written.extend_from_slice(&data);
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = PacketWriter::new(StashingStream {
+            stashed: None,
+            ready: false,
+            written: Vec::new(),
+        })
+        .with_stashes_on_pending(true);
+        assert_eq!(cancel_one_write(&mut writer, b"AAAA"), 0);
+        writer.stream.ready = true;
+        writer.write_datagram(b"BB").await.unwrap();
+        assert_eq!(writer.stream.written, b"\x00\x04AAAA\x00\x02BB");
     }
 
     /// Live interop probe against a running sing-box VLESS mux inbound

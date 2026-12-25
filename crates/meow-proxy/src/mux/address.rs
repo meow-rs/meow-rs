@@ -34,8 +34,19 @@ pub fn encode_stream_request_with_flags(host: &str, port: u16, flags: u16) -> io
 /// of silently truncating the frame (the server would dial a wrong
 /// address).
 pub fn encode_address(host: &str, port: u16) -> io::Result<Vec<u8>> {
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mux address host must not be empty",
+        ));
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(host);
     let mut out = BytesMut::new();
-    match host.parse::<IpAddr>() {
+    match unbracketed.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
             out.put_u8(TYPE_IPV4);
             out.put_slice(&ip.octets());
@@ -126,5 +137,13 @@ mod tests {
         let bytes = encode_address("::ffff:10.0.2.2", 80).unwrap();
         assert_eq!(bytes[0], TYPE_IPV6);
         assert_eq!(bytes.len(), 1 + 16 + 2);
+    }
+
+    #[test]
+    fn bracketed_ipv6_encodes_as_ipv6_and_empty_host_is_rejected() {
+        let bytes = encode_address("[2001:db8::1]", 443).unwrap();
+        assert_eq!(bytes[0], TYPE_IPV6);
+        assert_eq!(bytes.len(), 1 + 16 + 2);
+        assert!(encode_address("", 443).is_err());
     }
 }

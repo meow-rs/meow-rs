@@ -945,3 +945,49 @@ async fn grpc_concurrent_connect_shared_dials_once() {
         "the second miss must reuse the winner's connection, not dial"
     );
 }
+
+#[tokio::test]
+async fn grpc_rejects_authority_injection_and_truncated_frame_at_eof() {
+    for bad_authority in ["user@example.com", "example.com/inject", "example.com?q=1"] {
+        let layer = GrpcLayer::new(GrpcConfig {
+            authority: bad_authority.into(),
+            ..Default::default()
+        });
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        assert!(
+            matches!(
+                layer.connect(Box::new(client_io)).await,
+                Err(TransportError::Config(_))
+            ),
+            "authority {bad_authority:?} must fail with Config error"
+        );
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder().status(200).body(()).unwrap();
+        let mut send = respond.send_response(resp, false).unwrap();
+        // Send a truncated gun frame header + partial body, then clean EOS.
+        send.send_data(
+            bytes::Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x10, 0x0A]),
+            true,
+        )
+        .unwrap();
+        while conn.accept().await.is_some() {}
+    });
+
+    let layer = GrpcLayer::new(GrpcConfig::default());
+    let mut stream = layer.connect(Box::new(client_io)).await.unwrap();
+    let mut zero = [];
+    assert_eq!(stream.read(&mut zero).await.unwrap(), 0);
+    let mut buf = [0u8; 32];
+    let err = stream
+        .read(&mut buf)
+        .await
+        .expect_err("truncated gun frame at EOF must return UnexpectedEof");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

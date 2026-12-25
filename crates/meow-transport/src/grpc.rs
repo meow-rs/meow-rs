@@ -93,12 +93,24 @@ impl GrpcLayer {
     }
 
     fn request(&self) -> Result<http::Request<()>> {
+        if self
+            .config
+            .service_name
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#'))
+        {
+            return Err(TransportError::Config(format!(
+                "grpc: invalid request config: invalid service_name {:?}",
+                self.config.service_name
+            )));
+        }
         let path = format!("/{}/Tun", self.config.service_name);
+        let uri = crate::h2_common::build_h2_uri("http", &self.config.authority, &path, "grpc")?;
         // Invalid service names or authorities are configuration errors, not
         // transport-handshake failures.
         http::Request::builder()
             .method(http::Method::POST)
-            .uri(format!("http://{}{}", self.config.authority, path))
+            .uri(uri)
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header("te", "trailers")
             .body(())
@@ -350,6 +362,17 @@ fn decode_varint(src: &[u8]) -> std::result::Result<(u64, usize), String> {
 /// connection. Mirrors the WebSocket `max_frame_size` cap in `ws.rs`.
 const MAX_GUN_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// Incremental reserve/shrink threshold for `GunStream::pending_frame`.
+const GUN_FRAME_RESERVE_STEP: usize = 64 * 1024;
+/// Per-poll payload cap matching `h2_common::WRITE_STASH_CAP` so large writes
+/// obey h2 flow-control backpressure instead of queuing unbounded frames.
+const MAX_GUN_WRITE_CHUNK: usize = 64 * 1024;
+
+struct PendingGunWrite {
+    encoded: Bytes,
+    payload_len: usize,
+}
+
 /// A bidirectional gRPC-framed stream over a single h2 request/response pair.
 struct GunStream {
     send: h2::SendStream<Bytes>,
@@ -361,15 +384,10 @@ struct GunStream {
     /// a complete gun frame (5-byte header + inner) is assembled.
     pending_frame: Vec<u8>,
     /// Pre-encoded gun frame stashed while we wait for send capacity.
-    /// Set on the first `poll_write` call for a given buf; cleared when
-    /// `send_data` succeeds.  This ensures `reserve_capacity` is called
-    /// exactly once per logical write.  A retry after `Pending` must pass
-    /// the same buffer (the `AsyncWrite` contract); `poll_write` enforces
-    /// this via [`gun_frame_matches`] and rejects a changed buffer with
-    /// `InvalidInput` instead of silently sending the stale frame.  A frame
-    /// still stashed at `poll_shutdown` (i.e. the parked write was cancelled)
-    /// is flushed together with the closing EOS frame, never discarded.
-    pending_write: Option<Bytes>,
+    /// `sent` tracks bytes already handed to `send_data` across partial
+    /// flow-control grants while `encoded` retains the full frame so
+    /// [`gun_frame_matches`] can verify retries.
+    pending_write: Option<PendingGunWrite>,
     /// h2 conn driver lease. The conn owns the inner stream's fd: dropping
     /// this stream's send/recv refs makes the driver self-terminate, but
     /// only if its closing flush can make progress — the lease keeps the
@@ -398,6 +416,9 @@ impl AsyncRead for GunStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
 
         loop {
@@ -433,6 +454,11 @@ impl AsyncRead for GunStream {
                 if this.pending_frame.len() >= frame_len {
                     // Drain exactly one frame.
                     let frame: Vec<u8> = this.pending_frame.drain(..frame_len).collect();
+                    if this.pending_frame.is_empty()
+                        && this.pending_frame.capacity() > GUN_FRAME_RESERVE_STEP
+                    {
+                        this.pending_frame = Vec::new();
+                    }
                     match decode_gun_frame(&frame) {
                         Ok(payload) => {
                             this.read_buf = Bytes::copy_from_slice(payload);
@@ -447,12 +473,10 @@ impl AsyncRead for GunStream {
                     }
                 }
 
-                // Incomplete frame, but the gun header already told us the
-                // full length: reserve it once instead of letting the
-                // extend_from_slice below regrow the Vec repeatedly for
-                // large frames (bounded by MAX_GUN_FRAME_LEN).
-                this.pending_frame
-                    .reserve(frame_len - this.pending_frame.len());
+                // Cap speculative pre-allocation so a peer declaring a 16 MiB
+                // frame cannot force an immediate 16 MiB heap commit from 5 bytes.
+                let needed = (frame_len - this.pending_frame.len()).min(GUN_FRAME_RESERVE_STEP);
+                this.pending_frame.reserve(needed);
             }
 
             // ── Need more bytes from the h2 DATA stream ───────────────────────
@@ -474,7 +498,15 @@ impl AsyncRead for GunStream {
             let recv = this.recv.stream().expect("poll_ready resolved Ok");
             match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())), // clean EOF
+                Poll::Ready(None) => {
+                    if !this.pending_frame.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "grpc: truncated gun frame at EOF",
+                        )));
+                    }
+                    return Poll::Ready(Ok(())); // clean EOF
+                }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(crate::h2_common::h2_to_io(e)));
                 }
@@ -506,18 +538,14 @@ impl AsyncWrite for GunStream {
         }
         let this = self.get_mut();
 
-        // Encode buf into a gun frame exactly once per logical write.
-        // If pending_write is already set, a previous poll returned Pending;
-        // capacity has been reserved — don't encode or reserve again.  A
-        // Pending poll must be retried with the same buffer; reject a changed
-        // buffer rather than silently sending the stale frame under the new
-        // buffer's reported length (mirrors the H2Stream guard in h2_common).
-        // Unlike H2Stream there is no offset to track: the success arm below
-        // always sends the whole stashed frame, so an exact comparison of the
-        // stashed frame's payload against `buf` is correct.
-        if let Some(encoded) = &this.pending_write {
-            if !gun_frame_matches(encoded, buf) {
+        // Encode up to MAX_GUN_WRITE_CHUNK bytes once per logical write and
+        // validate retries after Pending against the original stashed frame.
+        if let Some(pending) = &this.pending_write {
+            if buf.len() < pending.payload_len
+                || !gun_frame_matches(&pending.encoded, &buf[..pending.payload_len])
+            {
                 this.pending_write = None;
+                this.send.reserve_capacity(0);
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "grpc: write buffer changed after Pending; \
@@ -525,32 +553,42 @@ impl AsyncWrite for GunStream {
                 )));
             }
         } else {
-            let encoded = Bytes::from(encode_gun_frame(buf));
+            let chunk_len = buf.len().min(MAX_GUN_WRITE_CHUNK);
+            let encoded = Bytes::from(encode_gun_frame(&buf[..chunk_len]));
             this.send.reserve_capacity(encoded.len());
-            this.pending_write = Some(encoded);
+            this.pending_write = Some(PendingGunWrite {
+                encoded,
+                payload_len: chunk_len,
+            });
         }
 
-        // Wait for the h2 send window to open.
-        match this.send.poll_capacity(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.pending_write = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "grpc: h2 send stream closed",
-                )))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                this.pending_write = None;
-                Poll::Ready(Err(crate::h2_common::h2_to_io(e)))
-            }
-            Poll::Ready(Some(Ok(_capacity))) => {
-                // Capacity granted — send the frame.
-                let encoded = this.pending_write.take().expect("set above");
-                this.send
-                    .send_data(encoded, false)
-                    .map_err(crate::h2_common::h2_to_io)?;
-                Poll::Ready(Ok(buf.len()))
+        // Wait for h2 send-window capacity before submitting the capped frame.
+        loop {
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.pending_write = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "grpc: h2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.pending_write = None;
+                    return Poll::Ready(Err(crate::h2_common::h2_to_io(e)));
+                }
+                Poll::Ready(Some(Ok(0))) => {
+                    let pending = this.pending_write.as_ref().expect("set above");
+                    this.send.reserve_capacity(pending.encoded.len());
+                    continue;
+                }
+                Poll::Ready(Some(Ok(_capacity))) => {
+                    let pending = this.pending_write.take().expect("set above");
+                    this.send
+                        .send_data(pending.encoded, false)
+                        .map_err(crate::h2_common::h2_to_io)?;
+                    return Poll::Ready(Ok(pending.payload_len));
+                }
             }
         }
     }
@@ -563,16 +601,12 @@ impl AsyncWrite for GunStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // Flush a frame stashed by a write that was cancelled at its Pending
-        // await before signalling end-of-stream: the caller handed those
-        // bytes to `write()` and they were encoded, so discarding them here
-        // would silently truncate the stream behind an empty DATA+EOS.  Only
-        // a cancelled write can leave `pending_write` set — the
-        // changed-buffer guard clears it before returning `InvalidInput`, so
-        // shutdown never resurrects a rejected frame.  `send_data` queues
-        // beyond the granted flow-control window inside h2, so this completes
-        // in a single poll (cancellation-safe) and is bounded to one frame.
-        let frame = this.pending_write.take().unwrap_or_default();
+        // Flush any frame stashed by a cancelled write before signalling EOS.
+        let frame = this
+            .pending_write
+            .take()
+            .map(|p| p.encoded)
+            .unwrap_or_default();
         // DATA (possibly empty) + EOS signals end of the request stream.
         this.send
             .send_data(frame, true)

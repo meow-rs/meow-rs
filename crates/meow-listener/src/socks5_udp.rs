@@ -47,8 +47,40 @@ const NAT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// dropped (UDP semantics — the client retries).
 const SESSION_QUEUE: usize = 512;
 const MAX_SESSIONS: usize = 1024;
+/// Listener-wide ceiling on active SOCKS5 UDP sessions so concurrent
+/// associations cannot multiply per-session 64 KiB reply buffers without bound.
+const MAX_GLOBAL_SESSIONS: usize = 2048;
+static GLOBAL_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 const MAX_UDP_HEADER: usize = 262;
 const REPLY_BUF_SIZE: usize = 65_536;
+
+struct GlobalSessionGuard;
+
+impl GlobalSessionGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = GLOBAL_SESSIONS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_GLOBAL_SESSIONS {
+                return None;
+            }
+            match GLOBAL_SESSIONS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for GlobalSessionGuard {
+    fn drop(&mut self) {
+        GLOBAL_SESSIONS.fetch_sub(1, Ordering::Release);
+    }
+}
 #[cfg(test)]
 const UDP_FRAME_INLINE_CAP: usize = 1762;
 #[cfg(test)]
@@ -495,6 +527,14 @@ fn start_session(
     if nat.len() >= MAX_SESSIONS {
         evict_for_admission(nat);
     }
+    let global_guard = match GlobalSessionGuard::try_acquire() {
+        Some(g) => g,
+        None => {
+            nat.retain(|_, s| !s.dead.load(Ordering::Relaxed));
+            GlobalSessionGuard::try_acquire()
+                .ok_or_else(|| "global SOCKS5 UDP session limit reached".to_string())?
+        }
+    };
 
     let (tx, rx) = mpsc::channel(SESSION_QUEUE);
     tx.try_send(first)
@@ -517,6 +557,7 @@ fn start_session(
         rx,
         Arc::clone(&last_activity_ms),
         Arc::clone(&dead),
+        global_guard,
     ))
     .abort_handle();
 
@@ -575,6 +616,7 @@ async fn run_session(
     mut rx: mpsc::Receiver<QueuedPacket>,
     last_activity_ms: Arc<AtomicU>,
     dead: Arc<AtomicBool>,
+    _global_guard: GlobalSessionGuard,
 ) {
     // Guard: whatever happens below, mark the session dead on exit so the
     // read loop evicts it instead of queueing into a closed channel.

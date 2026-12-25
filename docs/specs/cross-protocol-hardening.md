@@ -49,4 +49,26 @@ Records the security and correctness contracts enforced across non-Shadowsocks p
 3. **Snell**:
    - `SnellPacketConn::close()` poisons the association and triggers best-effort shutdown of the underlying stream.
 
+## Batch 4 — Shared Transports, HTTP/SOCKS5/VMess/Trojan/Mux & Inbound Listeners
+
+1. **SOCKS5 outbound**:
+   - Validates SOCKS5 version bytes on CONNECT, RFC 1929 auth sub-negotiation, and UDP ASSOCIATE replies.
+   - Blocks direct (unchained) UDP ASSOCIATE SSRF and host DNS leaks: remote servers cannot redirect direct UDP to loopback/private/link-local addresses or `ATYP_DOMAIN` relays, and LAN servers cannot redirect direct UDP to loopback.
+2. **Shared transports (`h2`, `grpc`, `xhttp`, `httpupgrade`, `tls`)**:
+   - `h2`, `grpc`, and `xhttp` validate `:authority` and `:path` via `http::uri::Authority`/`PathAndQuery` + `Uri::builder()` (bracketing bare IPv6 and rejecting `@`/`/`/`?`/`#` injection); `H2Layer::connect` and `HttpUpgradeLayer::connect` bound their handshakes with explicit timeouts.
+   - `HttpUpgradeLayer::connect` flushes the upgrade request before reading response headers and rejects reserved/framing headers (`Host`, `Connection`, `Upgrade`, `Content-Length`, `Transfer-Encoding`) and non-HTAB ASCII CTLs.
+   - `GunStream` caps speculative `pending_frame` pre-allocation at 64 KiB, shrinks oversized buffers after drain, returns `UnexpectedEof` on truncated frames at EOF, handles zero-length reads, caps per-poll writes at 64 KiB, skips zero-capacity grants, and clears h2 reservations on `InvalidInput`.
+   - `BoringInner` isolates ECH vs. non-ECH TLS 1.3 session caches via `ConnectorKey.ech_enabled`, refuses to persist ECH `retry_configs` when `skip_cert_verify` is enabled, loads full client certificate chains (`stack_from_pem` + `add_extra_chain_cert`), and verifies cert/key match via `check_private_key`.
+3. **HTTP, VMess, Trojan & Mux outbounds**:
+   - `HttpAdapter` brackets IPv6 literals in CONNECT targets, rejects empty destinations, rejects non-HTAB ASCII CTLs and reserved/framing headers (`Host`, `Proxy-Authorization`, `Content-Length`, `Transfer-Encoding`), and `parse_http` validates headers at config load.
+   - `Vmess` treats authenticated empty AEAD chunks (`len == 16`) as clean EOF, flushes `write_header`, and re-checks `poisoned` after acquiring the writer lock in `VmessPacketConn::close()`.
+   - `Trojan` rejects empty destinations on `CMD_CONNECT` and drains oversized UDP frames in bounded 8 KiB stack chunks.
+   - `mux`: `PacketWriter` drains polled `offset == 0` frames on stashing transports (`H2Mux`), `yamux::Session` bounds open queues and open timeouts and prunes closed waiters, `h2mux` drops the fixed 5 s post-open response timeout, and `mux::address` unbrackets IPv6 literals and rejects empty hosts.
+4. **Inbound listeners & auth**:
+   - `http_proxy` flushes rewritten plain-HTTP request heads before entering the relay loop and normalizes case-insensitive URL schemes, `#fragment` stripping, and query-only request targets (`?q=/admin` → `/?q=/admin`).
+   - `socks5_udp` enforces a listener-wide active-session ceiling (`MAX_GLOBAL_SESSIONS = 2048`) to bound total 64 KiB reply buffers across associations.
+   - `sniffer_quic` coalesces adjacent CRYPTO chunks and caps disjoint chunk count (`MAX_CRYPTO_CHUNKS = 64`).
+   - `meow-common::auth::Credentials::verify` scans the full table in constant time without username-existence or password-length short-circuiting.
+
+
 

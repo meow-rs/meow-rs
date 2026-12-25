@@ -26,6 +26,9 @@ const SALT_V2: [u8; 20] = [
 ];
 /// Bound on reassembled ClientHello bytes.
 const MAX_CRYPTO: usize = 16 * 1024;
+/// Bound on disjoint CRYPTO chunks so a fragmented 1-byte-gap flood cannot
+/// drive O(n^2) sorts or excessive Vec allocations.
+const MAX_CRYPTO_CHUNKS: usize = 64;
 
 /// Long-header packets of one datagram this sniffer will walk. A real
 /// coalesced datagram carries at most three long-header packets
@@ -204,7 +207,9 @@ impl QuicSniffer {
                     // coverage the guard means to bound), and skip the
                     // frame's bytes whatever their overlap.
                     for (o, l) in self.uncovered(off, len) {
-                        self.chunks.push((o, q[o - off..o - off + l].to_vec()));
+                        if !self.insert_chunk(o, &q[o - off..o - off + l]) {
+                            return false;
+                        }
                         self.total += l;
                     }
                     debug_assert!(self.total <= MAX_CRYPTO);
@@ -217,6 +222,51 @@ impl QuicSniffer {
             }
         }
         true
+    }
+
+    /// Insert a disjoint chunk and coalesce with immediately adjacent chunks
+    /// so sequential/out-of-order segments collapse instead of fragmenting.
+    fn insert_chunk(&mut self, off: usize, bytes: &[u8]) -> bool {
+        let end = off + bytes.len();
+        let prev_idx = self.chunks.iter().position(|(o, d)| o + d.len() == off);
+        let next_idx = self.chunks.iter().position(|(o, _)| *o == end);
+        match (prev_idx, next_idx) {
+            (Some(p), Some(n)) => {
+                // Append `bytes` and the following chunk onto `p`, then remove `n`.
+                let (_, next_bytes) = if n > p {
+                    self.chunks.remove(n)
+                } else {
+                    // Remove `n` first, then `p` shifted down by 1.
+                    let removed = self.chunks.remove(n);
+                    let target = &mut self.chunks[p - 1].1;
+                    target.extend_from_slice(bytes);
+                    target.extend_from_slice(&removed.1);
+                    return true;
+                };
+                let target = &mut self.chunks[p].1;
+                target.extend_from_slice(bytes);
+                target.extend_from_slice(&next_bytes);
+                true
+            }
+            (Some(p), None) => {
+                self.chunks[p].1.extend_from_slice(bytes);
+                true
+            }
+            (None, Some(n)) => {
+                let mut merged = Vec::with_capacity(bytes.len() + self.chunks[n].1.len());
+                merged.extend_from_slice(bytes);
+                merged.extend_from_slice(&self.chunks[n].1);
+                self.chunks[n] = (off, merged);
+                true
+            }
+            (None, None) => {
+                if self.chunks.len() >= MAX_CRYPTO_CHUNKS {
+                    return false;
+                }
+                self.chunks.push((off, bytes.to_vec()));
+                true
+            }
+        }
     }
 
     /// The `(offset, len)` sub-ranges of `[off, off + len)` no stored
@@ -940,6 +990,29 @@ mod tests {
             s.contiguous(),
             b"abc",
             "the second Initial's CRYPTO went unread"
+        );
+    }
+
+    #[test]
+    fn crypto_chunks_coalesce_adjacent_segments_and_reject_fragment_flood() {
+        let mut s = QuicSniffer::default();
+        assert!(s.insert_chunk(0, b"hello "));
+        assert!(s.insert_chunk(12, b"!"));
+        assert!(s.insert_chunk(6, b"world!"));
+        assert_eq!(
+            s.chunks.len(),
+            1,
+            "bridging chunk must coalesce both neighbors"
+        );
+        assert_eq!(s.chunks[0], (0, b"hello world!!".to_vec()));
+
+        let mut flood = QuicSniffer::default();
+        for i in 0..MAX_CRYPTO_CHUNKS {
+            assert!(flood.insert_chunk(i * 2, b"x"));
+        }
+        assert!(
+            !flood.insert_chunk(MAX_CRYPTO_CHUNKS * 2, b"x"),
+            "disjoint fragment count must be bounded by MAX_CRYPTO_CHUNKS"
         );
     }
 }

@@ -11,11 +11,14 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 use crate::{Result, Stream, Transport, TransportError};
+
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -86,42 +89,44 @@ impl Transport for HttpUpgradeLayer {
         }
         request.push_str("\r\n");
 
-        inner
-            .write_all(request.as_bytes())
-            .await
-            .map_err(TransportError::Io)?;
-
-        // ── Read the HTTP/1.1 response headers in chunks ─────────────────────
-        //
-        // Read into a small stack buffer and scan for the CRLF-CRLF separator
-        // (a typical ~300-byte response previously cost ~300 one-byte reads).
-        // Any bytes received past the separator belong to the stream payload
-        // and are retained as initial buffered data on the returned stream.
         let mut header_buf: Vec<u8> = Vec::with_capacity(512);
-        let mut chunk = [0u8; 512];
-        let header_end = loop {
-            let n = inner.read(&mut chunk).await.map_err(TransportError::Io)?;
-            if n == 0 {
-                return Err(TransportError::HttpUpgrade(
-                    "connection closed before receiving HTTP response".into(),
-                ));
+        let header_end = tokio::time::timeout(UPGRADE_TIMEOUT, async {
+            inner
+                .write_all(request.as_bytes())
+                .await
+                .map_err(TransportError::Io)?;
+            inner.flush().await.map_err(TransportError::Io)?;
+
+            // Read into a small stack buffer and scan for the CRLF-CRLF separator.
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = inner.read(&mut chunk).await.map_err(TransportError::Io)?;
+                if n == 0 {
+                    return Err(TransportError::HttpUpgrade(
+                        "connection closed before receiving HTTP response".into(),
+                    ));
+                }
+                // The separator may straddle the chunk boundary: rescan from up
+                // to 3 bytes before the previously buffered end.
+                let scan_from = header_buf.len().saturating_sub(3);
+                header_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = header_buf[scan_from..]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                {
+                    return Ok(scan_from + pos + 4);
+                }
+                if header_buf.len() > 8192 {
+                    return Err(TransportError::HttpUpgrade(
+                        "HTTP response headers exceeded 8192 bytes".into(),
+                    ));
+                }
             }
-            // The separator may straddle the chunk boundary: rescan from up
-            // to 3 bytes before the previously buffered end.
-            let scan_from = header_buf.len().saturating_sub(3);
-            header_buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = header_buf[scan_from..]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
-                break scan_from + pos + 4;
-            }
-            if header_buf.len() > 8192 {
-                return Err(TransportError::HttpUpgrade(
-                    "HTTP response headers exceeded 8192 bytes".into(),
-                ));
-            }
-        };
+        })
+        .await
+        .map_err(|_| {
+            TransportError::HttpUpgrade("timed out during HTTP upgrade handshake".into())
+        })??;
 
         // ── Parse with httparse ───────────────────────────────────────────────
         let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -232,11 +237,21 @@ fn validate_header_name(name: &str) -> Result<()> {
             "httpupgrade: invalid extra header name {name:?}"
         )));
     }
+    if name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+    {
+        return Err(TransportError::Config(format!(
+            "httpupgrade: reserved or framing header {name:?} is not allowed in extra_headers"
+        )));
+    }
     Ok(())
 }
 
 fn validate_header_value(name: &str, value: &str) -> Result<()> {
-    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return Err(TransportError::Config(format!(
             "httpupgrade: invalid value for extra header {name:?}"
         )));
@@ -347,5 +362,101 @@ mod tests {
         assert!(validate_request_config(&config).is_err());
         config.extra_headers.pop();
         assert!(validate_request_config(&config).is_ok());
+    }
+
+    #[test]
+    fn rejects_reserved_headers_and_non_htab_controls() {
+        for forbidden in [
+            "Host",
+            "Connection",
+            "Upgrade",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let cfg = HttpUpgradeConfig {
+                extra_headers: vec![(forbidden.into(), "v".into())],
+                ..HttpUpgradeConfig::default()
+            };
+            assert!(
+                validate_request_config(&cfg).is_err(),
+                "{forbidden} must be rejected"
+            );
+        }
+        for bad_val in ["a\x0bb", "a\x1fb", "a\x7fb"] {
+            let cfg = HttpUpgradeConfig {
+                extra_headers: vec![("X-Custom".into(), bad_val.into())],
+                ..HttpUpgradeConfig::default()
+            };
+            assert!(validate_request_config(&cfg).is_err());
+        }
+        let htab = HttpUpgradeConfig {
+            extra_headers: vec![("X-Custom".into(), "a\tb".into())],
+            ..HttpUpgradeConfig::default()
+        };
+        assert!(validate_request_config(&htab).is_ok());
+    }
+
+    #[tokio::test]
+    async fn connect_flushes_upgrade_request_before_reading_response() {
+        struct FlushGatedStream {
+            wrote: bool,
+            flushed: bool,
+            reply: &'static [u8],
+            off: usize,
+        }
+        impl AsyncRead for FlushGatedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                assert!(
+                    self.flushed,
+                    "httpupgrade must flush request before reading"
+                );
+                let rem = &self.reply[self.off..];
+                let n = rem.len().min(buf.remaining());
+                buf.put_slice(&rem[..n]);
+                self.off += n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for FlushGatedStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.wrote = true;
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.wrote {
+                    self.flushed = true;
+                }
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let layer = HttpUpgradeLayer::new(HttpUpgradeConfig::default());
+        let inner = Box::new(FlushGatedStream {
+            wrote: false,
+            flushed: false,
+            reply: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+            off: 0,
+        });
+        layer
+            .connect(inner)
+            .await
+            .expect("flushed upgrade succeeds");
     }
 }

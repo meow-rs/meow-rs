@@ -154,15 +154,16 @@ impl XhttpLayer {
             .choose(&mut rand::rng())
             .cloned()
             .unwrap_or_else(|| "localhost".to_string());
-        let authority = format_authority(&host);
         let path_and_query = normalize_path(&self.config.path);
+        let uri =
+            crate::h2_common::build_h2_uri(&self.config.scheme, &host, &path_and_query, "xhttp")?;
+        let authority = uri
+            .authority()
+            .map_or("localhost", http::uri::Authority::as_str);
 
         let mut request_builder = http::Request::builder()
             .method(http::Method::POST)
-            .uri(format!(
-                "{}://{}{}",
-                self.config.scheme, authority, path_and_query
-            ));
+            .uri(uri.clone());
 
         let has_content_type = self
             .config
@@ -362,36 +363,22 @@ fn validate_scheme(scheme: &str) -> Result<()> {
     }
 }
 
-fn format_authority(host: &str) -> String {
-    if host.starts_with('[') || !host.contains(':') {
-        host.to_string()
-    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    }
-}
-
 fn validate_path(path: &str) -> Result<()> {
     if !path.starts_with('/') {
         return Err(TransportError::Config(
             "xhttp: path must start with '/'".into(),
         ));
     }
-    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#') {
         return Err(TransportError::Config(
-            "xhttp: path contains whitespace or control bytes".into(),
+            "xhttp: path contains whitespace, fragment, or control bytes".into(),
         ));
     }
     Ok(())
 }
 
 fn validate_host(host: &str) -> Result<()> {
-    if host.is_empty() || host.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return Err(TransportError::Config(
-            "xhttp: host contains whitespace or control bytes".into(),
-        ));
-    }
+    crate::h2_common::parse_h2_authority(host, "xhttp")?;
     Ok(())
 }
 
@@ -405,7 +392,7 @@ fn validate_header_name(name: &str) -> Result<()> {
 }
 
 fn validate_header_value(name: &str, value: &str) -> Result<()> {
-    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return Err(TransportError::Config(format!(
             "xhttp: invalid value for extra header {name:?}"
         )));
@@ -492,9 +479,26 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_config(&config).is_err());
-        assert_eq!(format_authority("2001:db8::1"), "[2001:db8::1]");
-        assert_eq!(format_authority("[2001:db8::1]"), "[2001:db8::1]");
-        assert_eq!(format_authority("example.com"), "example.com");
+        assert_eq!(
+            crate::h2_common::parse_h2_authority("2001:db8::1", "xhttp")
+                .unwrap()
+                .as_str(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            crate::h2_common::parse_h2_authority("[2001:db8::1]", "xhttp")
+                .unwrap()
+                .as_str(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            crate::h2_common::parse_h2_authority("example.com", "xhttp")
+                .unwrap()
+                .as_str(),
+            "example.com"
+        );
+        assert!(crate::h2_common::parse_h2_authority("user@example.com", "xhttp").is_err());
+        assert!(crate::h2_common::parse_h2_authority("example.com/inject", "xhttp").is_err());
     }
 
     #[test]

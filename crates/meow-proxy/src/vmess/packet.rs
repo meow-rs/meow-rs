@@ -45,7 +45,7 @@ struct Reader {
 pub(super) struct VmessPacketConn {
     reader: Mutex<Reader>,
     writer_arc: Arc<Mutex<(WriteHalf<Half>, BodyCipher)>>,
-    poisoned: AtomicBool,
+    poisoned: Arc<AtomicBool>,
     closed: AtomicBool,
     remote: SocketAddr,
     delegated: bool,
@@ -78,7 +78,7 @@ impl VmessPacketConn {
                 wr,
                 BodyCipher::new_writer(security, &sealed.req_key, &sealed.req_iv),
             ))),
-            poisoned: AtomicBool::new(false),
+            poisoned: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             remote,
             delegated,
@@ -204,9 +204,13 @@ impl ProxyPacketConn for VmessPacketConn {
             return Ok(());
         };
         let writer = Arc::clone(&self.writer_arc);
+        let poisoned = Arc::clone(&self.poisoned);
         handle.spawn(async move {
             let _ = tokio::time::timeout(CLOSE_TERMINATOR_TIMEOUT, async move {
                 let mut w = writer.lock().await;
+                if poisoned.load(Ordering::Acquire) {
+                    return;
+                }
                 let (half, _cipher) = &mut *w;
                 // Raw two-byte chunk-stream terminator — security-type agnostic.
                 use tokio::io::AsyncWriteExt as _;
