@@ -406,7 +406,8 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
@@ -422,7 +423,8 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         let lease_key = self as *const Self as usize;
         let proxy = super::udp_pick_with_lease(lease_key, || {
             let pick = self.first_alive()?;
@@ -441,7 +443,8 @@ impl ProxyAdapter for FallbackGroup {
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
         if touch {
-            self.usage.touch_user_traffic(metadata);
+            self.usage
+                .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         }
         if metadata.network == meow_common::Network::Udp && touch {
             let lease_key = self as *const Self as usize;
@@ -534,6 +537,10 @@ impl Proxy for FallbackGroup {
 
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
         Some(self.dial_failures.probe_wake())
+    }
+
+    fn set_lazy_wake(&self, armed: bool) {
+        self.usage.set_wake(armed);
     }
 }
 

@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -88,9 +88,12 @@ fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
 
 /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
 /// health-check loop remembers the last generation it probed and sleeps until
-/// another dial increments this counter.
+/// another dial increments this counter; when `wake_on_use` is armed, the next
+/// real user dial also signals the group's `probe_wake` so the loop does not
+/// wait for a full `interval` before running its initial or post-idle sweep.
 pub(super) struct UsageTracker {
     generation: AtomicU,
+    wake_on_use: AtomicBool,
     providers: Vec<Arc<ProviderUsage>>,
 }
 
@@ -98,12 +101,17 @@ impl UsageTracker {
     pub(super) fn new() -> Self {
         Self {
             generation: AtomicU::new(0),
+            wake_on_use: AtomicBool::new(false),
             providers: Vec::new(),
         }
     }
 
     pub(super) fn touch(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_wake(&self, armed: bool) {
+        self.wake_on_use.store(armed, Ordering::SeqCst);
     }
 
     /// Record a use, but only for real user traffic.
@@ -115,12 +123,16 @@ impl UsageTracker {
     /// either as uses would defeat lazy mode: a parent group's periodic
     /// probes or a background refresh would mark a lazy child as used and
     /// keep its own probe loop awake forever without any real traffic.
-    pub(super) fn touch_user_traffic(&self, metadata: &Metadata) {
+    pub(super) fn touch_user_traffic(&self, metadata: &Metadata, wake: &tokio::sync::Notify) {
         if metadata.is_internal() {
             return;
         }
         self.touch();
         touch_providers(&self.providers, metadata);
+        if self.wake_on_use.load(Ordering::SeqCst) && self.wake_on_use.swap(false, Ordering::AcqRel)
+        {
+            wake.notify_one();
+        }
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -128,7 +140,7 @@ impl UsageTracker {
             clippy::useless_conversion,
             reason = "identity on 64-bit; u32→u64 widening on targets without 64-bit atomics"
         )]
-        u64::from(self.generation.load(Ordering::Relaxed))
+        u64::from(self.generation.load(Ordering::SeqCst))
     }
 }
 
