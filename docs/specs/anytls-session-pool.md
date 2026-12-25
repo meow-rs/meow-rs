@@ -54,10 +54,13 @@ proxies:
   - No-op if `config.check_interval.is_zero()`, `Instant::now().checked_add(config.check_interval)` overflows, or `state.cleanup_task` already holds an unfinished `JoinHandle`.
   - Resolves a Tokio runtime handle via `session.runtime_handle().cloned().or_else(|| tokio::runtime::Handle::try_current().ok())` so off-runtime `PooledStream::start_close` / `return_checkout` completions also arm the reaper without panicking.
   - Increments `state.cleanup_id`, spawns the reaper loop with `tokio::time::interval_at(first_tick, check_interval)` (`MissedTickBehavior::Delay`, avoiding a redundant immediate tick at `t = 0`), and stores `(task_id, handle)`.
-- On each tick, `PoolInner::cleanup_expired_for_task(task_id)` locks `state`:
+- On each tick, `PoolInner::sweep_expired(Some(task_id))` locks `state`:
   - If `state.cleanup_task` no longer matches `task_id` (superseded by `reset()` or `stop_cleanup_task()`), returns `false` without mutating state.
-  - Sweeps expired/closed entries in `state.idle` (iterating newest-first via `.rev()` so `keep < min_idle_sessions` retains the newest sessions).
+  - Delegates to `PoolInner::evict_expired_locked` to sweep expired/closed entries in `state.idle` (iterating newest-first via `.rev()` so `keep < min_idle_sessions` retains the newest sessions).
   - If `state.idle.is_empty()` at the end of the sweep, clears `state.cleanup_task = None` inside the same lock acquisition and returns `false` so the task exits cleanly with zero race against concurrent `return_checkout` calls.
+- `PoolInner::pop_idle_locked` enforces the same `idle_timeout` / `min_idle_sessions` contract synchronously on checkout (Issue #1239) so expired idle sessions are evicted and closed instead of being handed out between `check_interval` ticks:
+  - When `min_idle_sessions == 0`, any popped idle entry with `now.duration_since(entry.idle_since) >= idle_timeout` is evicted into `stale` and closed outside the lock.
+  - When `min_idle_sessions > 0` and `state.idle.len() > min_idle_sessions`, checkout checks whether the oldest idle entry is still open and fresh (O(1) fast path); otherwise it runs `evict_expired_locked` before popping so at most `min_idle_sessions` newest idle entries survive past `idle_timeout` and surplus expired entries are closed immediately.
 - `take_all` (`reset()` and `Drop`) and `stop_cleanup_task()` take and `abort()` `state.cleanup_task` under `state` lock.
 
 ### 2. `disable-reuse: true` Semantics

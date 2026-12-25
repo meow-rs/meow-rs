@@ -36,6 +36,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- **Enforce AnyTLS `idle-session-timeout` on `SessionPool` checkout (#1239):** `PoolInner::pop_idle_locked` now evicts and closes expired idle sessions instead of reusing them until the next `idle-session-check-interval` sweep tick, preventing 0-RTT streams from opening onto stale sessions past `idle-session-timeout` while preserving the `min-idle-session` newest-session retention floor and evicting surplus expired burst sessions immediately.
 - **Reclaim idle Hysteria2 and TUIC v5 QUIC connections instead of keeping them alive indefinitely:** Gated Hysteria2's 10 s ACK-eliciting keepalive and TUIC v5's `heartbeat-interval` datagrams on active work (open TCP streams, UDP sessions, or pending TUIC control/UDP commands) and added a graceful idle-close grace window (`25 s` for Hysteria2, below its 30 s QUIC `max_idle_timeout`; `30 s` for TUIC v5, below its 60 s `max_idle_timeout`, preserving cached 0-RTT session tickets). Once idle past the grace window, each driver sends an explicit `CONNECTION_CLOSE(0, "idle")` so servers can release session/device-limit slots immediately and frees its UDP socket and task, while `ReconnectableClient` and `TuicClient` transparently retry a concurrent dial that races the idle-close boundary.
 
 ## [0.33.3] - 2026-12-23
