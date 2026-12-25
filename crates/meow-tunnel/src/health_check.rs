@@ -4,7 +4,7 @@ use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Weak};
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -16,7 +16,7 @@ const WAKE_COOLDOWN: Duration = Duration::from_secs(10);
 /// per consecutive all-dead round up to `spec.interval_secs`.
 const ALL_DEAD_RETRY_BASE_SECS: u64 = 10;
 
-type WakeMap = Arc<parking_lot::RwLock<HashMap<SmolStr, Arc<tokio::sync::Notify>>>>;
+type WakeList = Arc<parking_lot::Mutex<Vec<(String, Arc<tokio::sync::Notify>)>>>;
 
 /// Owns the set of running health-check tasks, keyed by group name.
 /// `reconcile` is called on every config commit (startup, `PUT /configs`,
@@ -35,7 +35,7 @@ pub struct HealthCheckSupervisor {
     tasks: HashMap<String, (HealthCheckSpec, tokio::task::JoinHandle<()>)>,
     /// Shared per-group wake handles used to notify dependent parent groups
     /// when a child automatic group recovers from `0/N` alive (issue #1266).
-    wakes: WakeMap,
+    wakes: WakeList,
 }
 
 impl HealthCheckSupervisor {
@@ -53,10 +53,9 @@ impl HealthCheckSupervisor {
             }
             keep
         });
-        {
-            let mut wakes = self.wakes.write();
-            wakes.retain(|name, _| self.tasks.contains_key(name.as_str()));
-        }
+        self.wakes
+            .lock()
+            .retain(|(name, _)| self.tasks.contains_key(name));
 
         // Spawn from `wanted` (last-wins), not `specs` — a caller that
         // passes conflicting duplicate names would otherwise store the
@@ -69,8 +68,8 @@ impl HealthCheckSupervisor {
             let spec = (*spec).clone();
             let parent_wake = Arc::new(tokio::sync::Notify::new());
             self.wakes
-                .write()
-                .insert(SmolStr::from(&spec.group_name), Arc::clone(&parent_wake));
+                .lock()
+                .push((spec.group_name.clone(), Arc::clone(&parent_wake)));
             let task = tokio::spawn(run_health_check_loop_with_wakes(
                 Arc::downgrade(inner),
                 spec.clone(),
@@ -90,7 +89,7 @@ impl HealthCheckSupervisor {
 
 impl Drop for HealthCheckSupervisor {
     fn drop(&mut self) {
-        self.wakes.write().clear();
+        self.wakes.lock().clear();
         for (_, (_, task)) in self.tasks.drain() {
             task.abort();
         }
@@ -152,22 +151,20 @@ fn consume_notify_permit(notify: &tokio::sync::Notify) {
 fn group_immediately_depends_on(
     candidate: &Arc<dyn Proxy>,
     child_name: &str,
-    supervised: &HashSet<SmolStr>,
+    entries: &[(String, Arc<tokio::sync::Notify>)],
 ) -> bool {
-    let mut visited: HashSet<*const ()> = HashSet::new();
-    let mut stack: Vec<Arc<dyn Proxy>> = Vec::new();
-    visited.insert(Arc::as_ptr(candidate).cast::<()>());
-    if let Some(members) = candidate.member_proxies() {
-        stack.extend(members);
-    }
+    let mut visited: Vec<*const ()> = vec![Arc::as_ptr(candidate).cast::<()>()];
+    let mut stack: Vec<Arc<dyn Proxy>> = candidate.member_proxies().unwrap_or_default();
     while let Some(proxy) = stack.pop() {
         if proxy.name() == child_name {
             return true;
         }
-        if !visited.insert(Arc::as_ptr(&proxy).cast::<()>()) {
+        let ptr = Arc::as_ptr(&proxy).cast::<()>();
+        if visited.contains(&ptr) {
             continue;
         }
-        if supervised.contains(proxy.name()) {
+        visited.push(ptr);
+        if entries.iter().any(|(name, _)| name == proxy.name()) {
             continue;
         }
         if let Some(front) = proxy.dialer_front() {
@@ -183,29 +180,22 @@ fn group_immediately_depends_on(
 fn wake_dependent_parents(
     child_name: &str,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-    wakes: &WakeMap,
+    wakes: &WakeList,
 ) {
     // Snapshot wake entries before touching any `Proxy::member_proxies()`
     // (`ProviderSlot` read lock) so `wakes` is never held across slot locks.
-    let entries: Vec<(SmolStr, Arc<tokio::sync::Notify>)> = {
-        let guard = wakes.read();
-        guard
-            .iter()
-            .map(|(name, notify)| (name.clone(), Arc::clone(notify)))
-            .collect()
-    };
+    let entries = wakes.lock().clone();
     if entries.len() <= 1 {
         return;
     }
-    let supervised: HashSet<SmolStr> = entries.iter().map(|(name, _)| name.clone()).collect();
-    for (parent_name, notify) in entries {
-        if parent_name.as_str() == child_name {
+    for (parent_name, notify) in &entries {
+        if parent_name == child_name {
             continue;
         }
         let Some(candidate) = proxies.get(parent_name.as_str()) else {
             continue;
         };
-        if group_immediately_depends_on(candidate, child_name, &supervised) {
+        if group_immediately_depends_on(candidate, child_name, &entries) {
             debug!(
                 "health-check: child '{}' recovered, waking parent '{}'",
                 child_name, parent_name
@@ -213,6 +203,48 @@ fn wake_dependent_parents(
             notify.notify_one();
         }
     }
+}
+
+enum WaitEvent {
+    Deadline,
+    ParentWake,
+    GroupWake,
+    RouteChanged,
+    TunnelDropped,
+}
+
+async fn wait_next_event(
+    deadline: tokio::time::Instant,
+    parent_wake: &tokio::sync::Notify,
+    group_wake: Option<&tokio::sync::Notify>,
+    route_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> WaitEvent {
+    let sleep = tokio::time::sleep_until(deadline);
+    let parent = parent_wake.notified();
+    let group = group_wake.map(tokio::sync::Notify::notified);
+    let route = route_rx.changed();
+    tokio::pin!(sleep, parent, group, route);
+    std::future::poll_fn(|cx| {
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(WaitEvent::Deadline);
+        }
+        if parent.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(WaitEvent::ParentWake);
+        }
+        if let Some(g) = group.as_mut().as_pin_mut() {
+            if g.poll(cx).is_ready() {
+                return Poll::Ready(WaitEvent::GroupWake);
+            }
+        }
+        if let Poll::Ready(res) = route.as_mut().poll(cx) {
+            return Poll::Ready(match res {
+                Ok(()) => WaitEvent::RouteChanged,
+                Err(_) => WaitEvent::TunnelDropped,
+            });
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -229,7 +261,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
 async fn run_health_check_loop_with_wakes(
     inner: Weak<TunnelInner>,
     spec: HealthCheckSpec,
-    wakes: WakeMap,
+    wakes: WakeList,
     parent_wake: Arc<tokio::sync::Notify>,
 ) {
     // `interval(Duration::ZERO)` panics — extract clamps 0→300, but a
@@ -285,24 +317,19 @@ async fn run_health_check_loop_with_wakes(
                     .and_then(|g| g.probe_wake().cloned())
             };
 
-            let sleep = tokio::time::sleep_until(next_deadline);
-            tokio::pin!(sleep);
-            let group_notified = async {
-                match &group_wake {
-                    Some(notify) => notify.notified().await,
-                    None => std::future::pending().await,
-                }
-            };
-
-            tokio::select! {
-                biased;
-                () = &mut sleep => break WakeReason::Scheduled,
-                () = parent_wake.notified() => break WakeReason::ChildRecovered,
-                () = group_notified => {
+            match wait_next_event(
+                next_deadline,
+                &parent_wake,
+                group_wake.as_deref(),
+                &mut route_rx,
+            )
+            .await
+            {
+                WaitEvent::Deadline => break WakeReason::Scheduled,
+                WaitEvent::ParentWake => break WakeReason::ChildRecovered,
+                WaitEvent::GroupWake => {
                     let now = tokio::time::Instant::now();
-                    match last_probe_finished
-                        .map(|t| deadline_after(t, wake_cooldown))
-                    {
+                    match last_probe_finished.map(|t| deadline_after(t, wake_cooldown)) {
                         Some(earliest) if earliest > now => {
                             if earliest < next_deadline {
                                 next_deadline = earliest;
@@ -311,14 +338,13 @@ async fn run_health_check_loop_with_wakes(
                         _ => break WakeReason::DialFailure,
                     }
                 }
-                changed = route_rx.changed() => {
-                    if changed.is_err() {
-                        debug!(
-                            "health-check: tunnel dropped, stopping '{}'",
-                            spec.group_name
-                        );
-                        return;
-                    }
+                WaitEvent::RouteChanged => {}
+                WaitEvent::TunnelDropped => {
+                    debug!(
+                        "health-check: tunnel dropped, stopping '{}'",
+                        spec.group_name
+                    );
+                    return;
                 }
             }
         };

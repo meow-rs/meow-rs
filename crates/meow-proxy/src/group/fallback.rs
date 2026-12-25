@@ -214,18 +214,18 @@ impl FallbackGroup {
         fallback
     }
 
-    /// First alive member not rejected by `is_blocked`, scanning statics then
-    /// provider slots in place without allocating a unified `Vec`.
-    fn first_alive_unblocked(&self, is_blocked: &dyn Fn(&str) -> bool) -> Option<Arc<dyn Proxy>> {
+    /// First member matching `pred`, scanning statics then provider slots in
+    /// place without allocating a unified `Vec`.
+    fn first_matching(&self, pred: &dyn Fn(&Arc<dyn Proxy>) -> bool) -> Option<Arc<dyn Proxy>> {
         for p in &self.static_proxies {
-            if p.alive() && !is_blocked(p.name()) {
+            if pred(p) {
                 return Some(Arc::clone(p));
             }
         }
         for slot in &self.provider_slots {
             let guard = slot.read();
             for p in guard.iter() {
-                if p.alive() && !is_blocked(p.name()) {
+                if pred(p) {
                     return Some(Arc::clone(p));
                 }
             }
@@ -233,43 +233,68 @@ impl FallbackGroup {
         None
     }
 
-    /// First member not rejected by `is_blocked`, regardless of `alive()`.
-    /// Used only while every member is marked dead so peeks/dials do not pin
-    /// onto a known-blocked `member[0]` when an unblocked member exists.
-    fn first_unblocked(&self, is_blocked: &dyn Fn(&str) -> bool) -> Option<Arc<dyn Proxy>> {
+    /// Zero-allocation round-robin selection over members matching `pred`.
+    /// Used only in the cold all-dead path.
+    fn nth_matching(
+        &self,
+        cursor: usize,
+        pred: &dyn Fn(&Arc<dyn Proxy>) -> bool,
+    ) -> Option<Arc<dyn Proxy>> {
+        let mut count = 0usize;
         for p in &self.static_proxies {
-            if !is_blocked(p.name()) {
-                return Some(Arc::clone(p));
+            if pred(p) {
+                count += 1;
             }
         }
         for slot in &self.provider_slots {
             let guard = slot.read();
             for p in guard.iter() {
-                if !is_blocked(p.name()) {
-                    return Some(Arc::clone(p));
+                if pred(p) {
+                    count += 1;
                 }
             }
         }
-        None
+        if count == 0 {
+            return None;
+        }
+        let target_idx = cursor % count;
+        let mut seen = 0usize;
+        let mut last: Option<Arc<dyn Proxy>> = None;
+        for p in &self.static_proxies {
+            if pred(p) {
+                if seen == target_idx {
+                    return Some(Arc::clone(p));
+                }
+                last = Some(Arc::clone(p));
+                seen += 1;
+            }
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
+                if pred(p) {
+                    if seen == target_idx {
+                        return Some(Arc::clone(p));
+                    }
+                    last = Some(Arc::clone(p));
+                    seen += 1;
+                }
+            }
+        }
+        last
     }
 
     /// Cold-path exploration when every member is marked dead: rotate across
     /// members (preferring unblocked ones for a front-hop target when any
     /// exist) instead of hammering `member[0]` on every dial.
     fn pick_all_dead(&self, is_blocked: Option<&dyn Fn(&str) -> bool>) -> Option<Arc<dyn Proxy>> {
-        let members = self.member_proxy_list();
-        if members.is_empty() {
-            return None;
-        }
         let cursor = self.all_dead_cursor.fetch_add(1, Ordering::Relaxed);
         if let Some(is_blocked) = is_blocked {
-            let unblocked: Vec<&Arc<dyn Proxy>> =
-                members.iter().filter(|p| !is_blocked(p.name())).collect();
-            if !unblocked.is_empty() {
-                return Some(Arc::clone(unblocked[cursor % unblocked.len()]));
+            if let Some(chosen) = self.nth_matching(cursor, &|p| !is_blocked(p.name())) {
+                return Some(chosen);
             }
         }
-        Some(Arc::clone(&members[cursor % members.len()]))
+        self.nth_matching(cursor, &|_| true)
     }
 
     /// [`Self::first_alive`], or for a `dialer-proxy` front hop the first
@@ -312,7 +337,7 @@ impl FallbackGroup {
                     return chosen;
                 }
                 if is_blocked(pick.name()) {
-                    if let Some(alternative) = self.first_unblocked(is_blocked) {
+                    if let Some(alternative) = self.first_matching(&|p| !is_blocked(p.name())) {
                         return alternative;
                     }
                 }
@@ -321,7 +346,8 @@ impl FallbackGroup {
             if !is_blocked(pick.name()) {
                 return pick;
             }
-            let Some(alternative) = self.first_alive_unblocked(is_blocked) else {
+            let Some(alternative) = self.first_matching(&|p| p.alive() && !is_blocked(p.name()))
+            else {
                 return pick;
             };
             if dial {
