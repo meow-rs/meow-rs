@@ -8,6 +8,7 @@ use meow_common::{
 };
 use parking_lot::RwLock;
 use smol_str::SmolStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub struct FallbackGroup {
@@ -28,6 +29,10 @@ pub struct FallbackGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    /// Round-robin cursor used only while every member is marked dead so live
+    /// dials explore other members instead of pinning 100% of attempts to
+    /// `member[0]` (issue #1266). Reset once any member is alive.
+    all_dead_cursor: AtomicUsize,
 }
 
 impl FallbackGroup {
@@ -46,6 +51,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            all_dead_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -68,6 +74,7 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            all_dead_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -207,23 +214,87 @@ impl FallbackGroup {
         fallback
     }
 
-    /// First alive member not rejected by `is_blocked`, scanning statics then
-    /// provider slots in place without allocating a unified `Vec`.
-    fn first_alive_unblocked(&self, is_blocked: &dyn Fn(&str) -> bool) -> Option<Arc<dyn Proxy>> {
+    /// First member matching `pred`, scanning statics then provider slots in
+    /// place without allocating a unified `Vec`.
+    fn first_matching(&self, pred: &dyn Fn(&Arc<dyn Proxy>) -> bool) -> Option<Arc<dyn Proxy>> {
         for p in &self.static_proxies {
-            if p.alive() && !is_blocked(p.name()) {
+            if pred(p) {
                 return Some(Arc::clone(p));
             }
         }
         for slot in &self.provider_slots {
             let guard = slot.read();
             for p in guard.iter() {
-                if p.alive() && !is_blocked(p.name()) {
+                if pred(p) {
                     return Some(Arc::clone(p));
                 }
             }
         }
         None
+    }
+
+    /// Zero-allocation round-robin selection over members matching `pred`.
+    /// Used only in the cold all-dead path.
+    fn nth_matching(
+        &self,
+        cursor: usize,
+        pred: &dyn Fn(&Arc<dyn Proxy>) -> bool,
+    ) -> Option<Arc<dyn Proxy>> {
+        let mut count = 0usize;
+        for p in &self.static_proxies {
+            if pred(p) {
+                count += 1;
+            }
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
+                if pred(p) {
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let target_idx = cursor % count;
+        let mut seen = 0usize;
+        let mut last: Option<Arc<dyn Proxy>> = None;
+        for p in &self.static_proxies {
+            if pred(p) {
+                if seen == target_idx {
+                    return Some(Arc::clone(p));
+                }
+                last = Some(Arc::clone(p));
+                seen += 1;
+            }
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
+                if pred(p) {
+                    if seen == target_idx {
+                        return Some(Arc::clone(p));
+                    }
+                    last = Some(Arc::clone(p));
+                    seen += 1;
+                }
+            }
+        }
+        last
+    }
+
+    /// Cold-path exploration when every member is marked dead: rotate across
+    /// members (preferring unblocked ones for a front-hop target when any
+    /// exist) instead of hammering `member[0]` on every dial.
+    fn pick_all_dead(&self, is_blocked: Option<&dyn Fn(&str) -> bool>) -> Option<Arc<dyn Proxy>> {
+        let cursor = self.all_dead_cursor.fetch_add(1, Ordering::Relaxed);
+        if let Some(is_blocked) = is_blocked {
+            if let Some(chosen) = self.nth_matching(cursor, &|p| !is_blocked(p.name())) {
+                return Some(chosen);
+            }
+        }
+        self.nth_matching(cursor, &|_| true)
     }
 
     /// [`Self::first_alive`], or for a `dialer-proxy` front hop the first
@@ -233,20 +304,50 @@ impl FallbackGroup {
     /// still fails blocked. The carrier the table tracks names the member
     /// whose failures count against the chained outbound (see
     /// `front_hop_failed`).
+    ///
+    /// While every member is marked dead, real dials rotate across unblocked
+    /// members (falling back to all members if all are blocked) so live
+    /// traffic can discover a recovered fallback member before the next
+    /// probe completes (issue #1266).
     fn pick_for(
         &self,
         metadata: &Metadata,
         dial: bool,
     ) -> Option<(Arc<dyn Proxy>, Option<ChainTarget>)> {
         let pick = self.first_alive()?;
+        let all_dead = !pick.alive();
+        if !all_dead && self.all_dead_cursor.load(Ordering::Relaxed) != 0 {
+            self.all_dead_cursor.store(0, Ordering::Relaxed);
+        }
         let Some(target) = super::front_hop_target(&self.chain_health, metadata, dial) else {
+            if all_dead && dial {
+                return Some((self.pick_all_dead(None).unwrap_or(pick), None));
+            }
             return Some((pick, None));
         };
-        let pick = self.chain_health.with_blocked_check(&target, |is_blocked| {
+        let chosen = self.chain_health.with_blocked_check(&target, |is_blocked| {
+            if all_dead {
+                if dial {
+                    let chosen = self
+                        .pick_all_dead(Some(is_blocked))
+                        .unwrap_or_else(|| Arc::clone(&pick));
+                    if is_blocked(pick.name()) && !is_blocked(chosen.name()) {
+                        super::note_front_hop_reroute(&self.name, &target, &pick, &chosen);
+                    }
+                    return chosen;
+                }
+                if is_blocked(pick.name()) {
+                    if let Some(alternative) = self.first_matching(&|p| !is_blocked(p.name())) {
+                        return alternative;
+                    }
+                }
+                return pick;
+            }
             if !is_blocked(pick.name()) {
                 return pick;
             }
-            let Some(alternative) = self.first_alive_unblocked(is_blocked) else {
+            let Some(alternative) = self.first_matching(&|p| p.alive() && !is_blocked(p.name()))
+            else {
                 return pick;
             };
             if dial {
@@ -254,7 +355,7 @@ impl FallbackGroup {
             }
             alternative
         });
-        Some((pick, Some(target)))
+        Some((chosen, Some(target)))
     }
 
     fn member_names(&self) -> Vec<String> {
@@ -323,8 +424,17 @@ impl ProxyAdapter for FallbackGroup {
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
         let lease_key = self as *const Self as usize;
-        let proxy = super::udp_pick_with_lease(lease_key, || self.first_alive())
-            .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
+        let proxy = super::udp_pick_with_lease(lease_key, || {
+            let pick = self.first_alive()?;
+            if !pick.alive() {
+                return self.pick_all_dead(None).or(Some(pick));
+            }
+            if self.all_dead_cursor.load(Ordering::Relaxed) != 0 {
+                self.all_dead_cursor.store(0, Ordering::Relaxed);
+            }
+            Some(pick)
+        })
+        .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
     }
@@ -420,6 +530,10 @@ impl Proxy for FallbackGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(self.dial_failures.probe_wake())
     }
 }
 
@@ -916,6 +1030,136 @@ mod tests {
             g.effective_fixed().as_deref(),
             Some("b"),
             "a pin that changed to a different value must not be suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_dead_dials_explore_members_and_reset_cursor_on_recovery() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        let c = MockProxy::new("c");
+        a.set_alive(false);
+        b.set_alive(false);
+        c.set_alive(false);
+        let a_ref = Arc::clone(&a);
+        let b_ref = Arc::clone(&b);
+        let c_ref = Arc::clone(&c);
+        let g = FallbackGroup::new("fb", vec![a, b, c]);
+
+        // Read-only last-resort selection stays deterministic on member[0].
+        assert_eq!(g.first_alive().unwrap().name(), "a");
+
+        // Consecutive live dials rotate across all members instead of pinning
+        // 100% of attempts onto dead member[0].
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        assert_eq!(a_ref.dials(), 1);
+        assert_eq!(b_ref.dials(), 1);
+        assert_eq!(c_ref.dials(), 1);
+
+        // Once any member recovers, fallback returns immediately to declaration
+        // order and resets the all-dead exploration cursor.
+        b_ref.set_alive(true);
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        assert_eq!(b_ref.dials(), 2);
+
+        b_ref.set_alive(false);
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        assert_eq!(a_ref.dials(), 2, "cursor must reset after healthy dial");
+    }
+
+    #[tokio::test]
+    async fn all_dead_front_hop_skips_blocked_member_for_unblocked_dead_member() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        a.set_alive(false);
+        b.set_alive(false);
+        let g = FallbackGroup::new("fb", vec![a, b]);
+        let target = ChainTarget::from_server_addr("198.51.100.10:443").unwrap();
+        for _ in 0..meow_common::chain_health::PASSIVE_STRIKES {
+            g.chain_health.record_failed(
+                &target,
+                "a",
+                meow_common::ChainVerdict::Passive,
+                meow_common::CLOSED_BEFORE_REPLY,
+            );
+        }
+        assert!(g.chain_health.is_blocked(&target, "a"));
+        assert!(!g.chain_health.is_blocked(&target, "b"));
+
+        let hop_meta = Metadata {
+            host: "198.51.100.10".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let (peek, _) = crate::dialer::scoped_front_hop(
+            Some(crate::dialer::FrontHop::tcp(target.clone())),
+            async { g.pick_for(&hop_meta, false).unwrap() },
+        )
+        .await;
+        assert_eq!(
+            peek.name(),
+            "b",
+            "all-dead peek must prefer unblocked member over blocked member[0]"
+        );
+
+        for _ in 0..4 {
+            let (dial_pick, _) = crate::dialer::scoped_front_hop(
+                Some(crate::dialer::FrontHop::tcp(target.clone())),
+                async { g.pick_for(&hop_meta, true).unwrap() },
+            )
+            .await;
+            assert_eq!(
+                dial_pick.name(),
+                "b",
+                "all-dead front-hop dial must skip blocked member[0]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_failure_signals_probe_wake_on_escalation_and_all_dead_single_failure() {
+        fn has_permit(notify: &tokio::sync::Notify) -> bool {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            std::future::Future::poll(fut, &mut cx).is_ready()
+        }
+
+        let a = MockProxy::new_failing("a", AdapterType::Shadowsocks, "dial timed out");
+        let a_ref = Arc::clone(&a);
+        let g = FallbackGroup::new("fb", vec![a]);
+        let wake = g.probe_wake().expect("fallback exposes probe_wake");
+
+        // Below threshold on an alive member: no premature probe wake.
+        for _ in 0..4 {
+            let _ = g.dial_tcp(&Metadata::default()).await;
+            assert!(!has_permit(wake));
+        }
+
+        // 5th failure escalates: dead-marks member AND wakes probe.
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        assert!(!a_ref.alive());
+        assert!(has_permit(wake), "escalation must signal probe_wake");
+        assert!(!has_permit(wake), "permit consumed");
+
+        // Once already dead, even a single non-exempt failure wakes probe.
+        let _ = g.dial_tcp(&Metadata::default()).await;
+        assert!(
+            has_permit(wake),
+            "single failure on already-dead member must signal probe_wake"
+        );
+
+        // Capability errors must never wake probe even on a dead member.
+        let u = MockProxy::new_udp_unsupported("u", AdapterType::Relay);
+        u.set_alive(false);
+        let g_udp = FallbackGroup::new("fb-udp", vec![u]);
+        let wake_udp = g_udp.probe_wake().unwrap();
+        let _ = g_udp.dial_udp(&Metadata::default()).await;
+        assert!(
+            !has_permit(wake_udp),
+            "UdpNotSupported must not signal probe_wake"
         );
     }
 }

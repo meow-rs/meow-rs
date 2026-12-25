@@ -254,6 +254,10 @@ pub struct TunnelInner {
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
     udp_flush: tokio::sync::watch::Sender<u64>,
+    /// Bumped whenever `route.proxies` is swapped (`update_proxies` /
+    /// `install_routing`) so sleeping health-check loops re-bind their
+    /// `probe_wake` handle to the new group `Arc` (issue #1266).
+    pub(crate) proxies_epoch: tokio::sync::watch::Sender<u64>,
     /// Record per-connection notes — see [`Tunnel::set_connection_notes`].
     connection_notes: AtomicBool,
     /// Whole-connection relay idle timeout in seconds — see
@@ -1978,6 +1982,7 @@ impl Tunnel {
                 direct_policy,
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
+                proxies_epoch: tokio::sync::watch::Sender::new(0),
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
@@ -2349,6 +2354,9 @@ impl Tunnel {
         // Same drop-outside-lock rule as `update_rules` — the old table's
         // destructors must not stall `route()` readers.
         drop(old);
+        self.inner
+            .proxies_epoch
+            .send_modify(|e| *e = e.wrapping_add(1));
         info!("Proxies updated");
     }
 
@@ -2535,12 +2543,18 @@ impl Tunnel {
         // linearly — a concurrent installer can otherwise leave the registry
         // naming proxies the live route map already dropped (issue #489
         // review), matching the partial updaters above.
-        let mut current = self.inner.route.write();
-        self.publish_dialer_registry(&route);
+        let old = {
+            let mut current = self.inner.route.write();
+            self.publish_dialer_registry(&route);
+            self.inner
+                .needs_ip_resolution
+                .store(needs_ip, Ordering::Relaxed);
+            std::mem::replace(&mut *current, route)
+        };
         self.inner
-            .needs_ip_resolution
-            .store(needs_ip, Ordering::Relaxed);
-        std::mem::replace(&mut *current, route)
+            .proxies_epoch
+            .send_modify(|e| *e = e.wrapping_add(1));
+        old
     }
 
     pub fn statistics(&self) -> &Arc<Statistics> {

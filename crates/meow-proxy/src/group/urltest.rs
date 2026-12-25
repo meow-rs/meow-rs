@@ -594,6 +594,10 @@ impl Proxy for UrlTestGroup {
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
     }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(self.dial_failures.probe_wake())
+    }
 }
 
 #[async_trait]
