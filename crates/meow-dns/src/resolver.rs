@@ -399,17 +399,21 @@ impl FallbackFilter {
         }
         if self.geoip_enabled {
             if let Some(reader) = &self.geoip_reader {
+                // Path straight to `country.iso_code`, skipping the continent /
+                // localized-names / traits sub-maps that `geoip2::Country`
+                // would deserialize (matching `meow-rules::CountryIndex`).
+                let path = [
+                    maxminddb::PathElement::Key("country"),
+                    maxminddb::PathElement::Key("iso_code"),
+                ];
                 for addr in addrs {
-                    if let Some(record) = reader
-                        .lookup(*addr)
-                        .ok()
-                        .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok())
-                        .flatten()
-                    {
-                        let code = record.country.iso_code;
-                        match code {
-                            Some(c) if c == self.geoip_code.as_str() => {}
-                            _ => return true,
+                    if let Ok(lookup) = reader.lookup(*addr) {
+                        if lookup.has_data() {
+                            match lookup.decode_path::<&str>(&path) {
+                                Ok(Some(c)) if c == self.geoip_code.as_str() => {}
+                                Ok(_) => return true,
+                                Err(_) => {}
+                            }
                         }
                     }
                 }
@@ -5623,6 +5627,133 @@ mod tests {
         let clean: IpAddr = "8.8.8.8".parse().unwrap();
         assert!(ff.ip_gated(&[bogon]), "bogon IP must be gated");
         assert!(!ff.ip_gated(&[clean]), "clean IP must not be gated");
+    }
+
+    #[test]
+    fn fallback_filter_ip_gated_geoip_decode_path() {
+        fn push_utf8(buf: &mut Vec<u8>, s: &str) {
+            assert!(s.len() < 29);
+            buf.push((2 << 5) | (s.len() as u8));
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_map(buf: &mut Vec<u8>, len: u8) {
+            assert!(len < 29);
+            buf.push((7 << 5) | len);
+        }
+        fn push_u16(buf: &mut Vec<u8>, v: u16) {
+            let bytes = v.to_be_bytes();
+            let start = usize::from(bytes[0] == 0) + usize::from(bytes[0] == 0 && bytes[1] == 0);
+            let slice = &bytes[start..];
+            buf.push((5 << 5) | (slice.len() as u8));
+            buf.extend_from_slice(slice);
+        }
+        fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            let bytes = v.to_be_bytes();
+            let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+            let slice = &bytes[start..];
+            buf.push((6 << 5) | (slice.len() as u8));
+            buf.extend_from_slice(slice);
+        }
+        fn push_u64(buf: &mut Vec<u8>, v: u64) {
+            let bytes = v.to_be_bytes();
+            let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+            let slice = &bytes[start..];
+            // Extended type 9 (u64): ctrl byte type=0, size=len, next byte = 9-7 = 2.
+            buf.push(slice.len() as u8);
+            buf.push(2);
+            buf.extend_from_slice(slice);
+        }
+        fn push_node24(buf: &mut Vec<u8>, left: u32, right: u32) {
+            buf.extend_from_slice(&left.to_be_bytes()[1..]);
+            buf.extend_from_slice(&right.to_be_bytes()[1..]);
+        }
+
+        // Data section: three records at known offsets.
+        let mut data = Vec::new();
+        let off_cn = data.len() as u32;
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "country");
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "iso_code");
+        push_utf8(&mut data, "CN");
+
+        let off_us = data.len() as u32;
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "country");
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "iso_code");
+        push_utf8(&mut data, "US");
+
+        let off_no_country = data.len() as u32;
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "continent");
+        push_map(&mut data, 1);
+        push_utf8(&mut data, "code");
+        push_utf8(&mut data, "EU");
+
+        // 3-node IPv4 search tree:
+        //   0.0.0.0/3   (1.2.3.4)   -> CN
+        //   32.0.0.0/3  (32.1.2.3)  -> record without country.iso_code
+        //   64.0.0.0/2  (64.1.2.3)  -> unmapped (not in DB)
+        //   128.0.0.0/1 (129.1.2.3) -> US
+        let node_count = 3u32;
+        let mut mmdb = Vec::new();
+        push_node24(&mut mmdb, 1, node_count + 16 + off_us);
+        push_node24(&mut mmdb, 2, node_count);
+        push_node24(
+            &mut mmdb,
+            node_count + 16 + off_cn,
+            node_count + 16 + off_no_country,
+        );
+        mmdb.extend_from_slice(&[0u8; 16]);
+        mmdb.extend_from_slice(&data);
+        mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+
+        push_map(&mut mmdb, 9);
+        push_utf8(&mut mmdb, "node_count");
+        push_u32(&mut mmdb, node_count);
+        push_utf8(&mut mmdb, "record_size");
+        push_u16(&mut mmdb, 24);
+        push_utf8(&mut mmdb, "ip_version");
+        push_u16(&mut mmdb, 4);
+        push_utf8(&mut mmdb, "binary_format_major_version");
+        push_u16(&mut mmdb, 2);
+        push_utf8(&mut mmdb, "binary_format_minor_version");
+        push_u16(&mut mmdb, 0);
+        push_utf8(&mut mmdb, "database_type");
+        push_utf8(&mut mmdb, "GeoLite2-Country");
+        push_utf8(&mut mmdb, "build_epoch");
+        push_u64(&mut mmdb, 0);
+        push_utf8(&mut mmdb, "description");
+        push_map(&mut mmdb, 0);
+        push_utf8(&mut mmdb, "languages");
+        mmdb.extend_from_slice(&[0, 4]); // extended type 11 (array), len 0
+
+        let reader = Arc::new(maxminddb::Reader::from_source(mmdb).expect("valid synthetic mmdb"));
+        let ff = FallbackFilter {
+            geoip_enabled: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec![],
+            domain: DomainTrie::new(),
+            geoip_reader: Some(reader),
+        };
+
+        assert!(
+            !ff.ip_gated(&["1.2.3.4".parse().unwrap()]),
+            "matching country.iso_code must not be gated"
+        );
+        assert!(
+            ff.ip_gated(&["129.1.2.3".parse().unwrap()]),
+            "non-matching country.iso_code must be gated"
+        );
+        assert!(
+            ff.ip_gated(&["32.1.2.3".parse().unwrap()]),
+            "data record missing country.iso_code must be gated"
+        );
+        assert!(
+            !ff.ip_gated(&["64.1.2.3".parse().unwrap()]),
+            "IP absent from DB must not be gated"
+        );
     }
 
     /// A `PolicyEntry` with `n` dummy upstream clients — `nameservers.len()`
