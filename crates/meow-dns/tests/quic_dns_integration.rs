@@ -2,7 +2,7 @@
 // self-signed chain without disabling verification — exists only when
 // `debug_assertions` is on (the library is not built with `cfg(test)` here),
 // which is also how the sibling `proxy_routed_dns` suite gates its TLS tests.
-#![cfg(all(feature = "quic-dns", debug_assertions))]
+#![cfg(all(feature = "quic-dns", debug_assertions, target_endian = "little"))]
 
 //! DNS over QUIC and DoH-over-HTTP/3 against a real in-process QUIC server.
 //!

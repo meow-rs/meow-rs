@@ -107,8 +107,13 @@ async fn doh_complete_length_and_chunked_do_not_wait_for_eof() {
             server.write_all(&framed(&answer(), kind)).await.unwrap();
             let _ = held.await;
         });
+        let budget = if std::env::var_os("MEOW_QEMU_TEST").is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(200)
+        };
         let result = tokio::time::timeout(
-            Duration::from_millis(200),
+            budget,
             doh_http_exchange(&mut client, "dns.example", "/dns-query", &answer()),
         )
         .await;
