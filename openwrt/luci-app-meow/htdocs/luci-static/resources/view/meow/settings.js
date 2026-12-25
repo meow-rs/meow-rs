@@ -90,7 +90,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('advanced', form.Flag, 'low_memory', _('Low-memory mode'),
-			_('Reclaim unused allocator pages eagerly after traffic bursts (for 128–256 MiB RAM routers; trades CPU for lower post-burst memory).'));
+			_('Reclaim unused allocator pages eagerly after traffic bursts (128–256 MiB RAM routers; trades CPU for lower post-burst memory). Only affects builds linked with mimalloc — the shipped OpenWrt packages use the system allocator.'));
 		o.rmempty = false;
 
 		s = m.section(form.NamedSection, 'tproxy', 'transparent', _('Transparent proxy'),

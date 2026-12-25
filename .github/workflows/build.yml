@@ -309,7 +309,7 @@ jobs:
         # OpenWrt routers run on 64-512 MB RAM; the system musl allocator keeps
         # idle/steady RSS lower than mimalloc there. The desktop/archive binary
         # above keeps the default `alloc-mimalloc` feature.
-        if: matrix.openwrt_archs != ''
+        if: matrix.openwrt_archs != '' && matrix.toolchain == ''
         shell: bash
         env:
           CARGO_TARGET_DIR: target/openwrt
@@ -355,7 +355,7 @@ jobs:
           CARGO_TARGET_DIR: target/minimal
         run: |
           cargo zigbuild --release --locked \
-            --no-default-features --features minimal \
+            --no-default-features --features minimal,alloc-mimalloc \
             --target ${{ matrix.target }} \
             --bin meow
 

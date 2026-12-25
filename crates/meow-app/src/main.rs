@@ -26,12 +26,7 @@ fn reclaim_mimalloc_worker() {
     unsafe { mi_collect(true) };
 }
 
-#[cfg(all(
-    not(feature = "dhat-heap"),
-    feature = "alloc-mimalloc",
-    target_os = "linux",
-    target_env = "gnu"
-))]
+#[cfg(all(not(feature = "dhat-heap"), target_os = "linux", target_env = "gnu"))]
 fn reclaim_glibc_c_heap() {
     extern "C" {
         fn malloc_trim(pad: libc::size_t) -> libc::c_int;
@@ -43,9 +38,17 @@ fn reclaim_glibc_c_heap() {
     }
 }
 
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    not(feature = "alloc-mimalloc"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+fn reclaim_noop_worker() {}
+
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "returns None on non-Linux or dhat-heap builds"
+    reason = "returns None on platforms/configs without an allocator reclaim pass"
 )]
 fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer> {
     #[cfg(all(
@@ -63,10 +66,30 @@ fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer>
             after_workers,
         ))
     }
-    #[cfg(not(all(
+    #[cfg(all(
         not(feature = "dhat-heap"),
-        feature = "alloc-mimalloc",
-        any(target_os = "linux", target_os = "android")
+        not(feature = "alloc-mimalloc"),
+        target_os = "linux",
+        target_env = "gnu"
+    ))]
+    {
+        Some(meow_app::memory_reclaim::MemoryReclaimer::new(
+            reclaim_noop_worker,
+            Some(reclaim_glibc_c_heap),
+        ))
+    }
+    #[cfg(not(any(
+        all(
+            not(feature = "dhat-heap"),
+            feature = "alloc-mimalloc",
+            any(target_os = "linux", target_os = "android")
+        ),
+        all(
+            not(feature = "dhat-heap"),
+            not(feature = "alloc-mimalloc"),
+            target_os = "linux",
+            target_env = "gnu"
+        )
     )))]
     {
         None

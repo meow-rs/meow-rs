@@ -35,9 +35,10 @@ traffic-ledger = ["meow-common/traffic-ledger"]
 # Heap profiling via dhat crate — swaps global allocator; never enable in production.
 dhat-heap = ["dhat"]
 # mimalloc global allocator — opt-in feature, enabled by the default release
-# bundle (and `minimal` below); mutually exclusive with dhat-heap in main.rs.
-# Linux builds without this feature use the system allocator (musl mallocng /
-# glibc), e.g. the OpenWrt package build in .github/workflows/build.yml.
+# bundle; orthogonal to `minimal`/`full` so a build can choose the allocator.
+# Mutual exclusion with dhat-heap is enforced in main.rs. Linux builds without
+# this feature use the system allocator (musl mallocng / glibc), e.g. the
+# OpenWrt package build in .github/workflows/build.yml.
 alloc-mimalloc = ["dep:mimalloc"]
 
 # Protocol features — forwarded to meow-proxy and meow-config
@@ -146,7 +147,7 @@ listener-anytls = ["meow-listener/listener-anytls"]
 listener-vless = ["meow-listener/listener-vless"]
 
 # Convenience bundles
-minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed", "alloc-mimalloc"]
+minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
