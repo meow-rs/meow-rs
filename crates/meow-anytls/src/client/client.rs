@@ -3125,4 +3125,61 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn create_proxy_stream_dials_fresh_after_idle_timeout_before_sweep() {
+        let stats = DialStats::new();
+        let mut client = Client::with_pool_config(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PlainTls),
+            PaddingFactory::default(),
+            SessionPoolConfig {
+                check_interval: Duration::from_secs(30),
+                idle_timeout: Duration::from_secs(10),
+                min_idle_sessions: 0,
+                disable_reuse: false,
+            },
+        );
+        client.set_transport_dialer(Arc::new(DuplexDialer {
+            stats: Arc::clone(&stats),
+        }));
+
+        let first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_session = Arc::clone(first.session());
+        let first_id = first_session.id();
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        first.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        // Within idle_timeout (5s < 10s): session is reused without dialing.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(second.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        // Past idle_timeout (11s >= 10s) and still well before the 30s
+        // background sweep tick: checkout must evict the expired session and
+        // dial a fresh one.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let third = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_ne!(third.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 2);
+        tokio::time::timeout(Duration::from_secs(1), first_session.wait_closed())
+            .await
+            .expect("expired idle session must close when evicted on checkout");
+        third.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
 }

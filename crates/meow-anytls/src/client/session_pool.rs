@@ -471,15 +471,56 @@ impl PoolInner {
         state: &mut PoolState,
         stale: &mut Vec<Arc<Session>>,
     ) -> Option<Checkout> {
+        if state.idle.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
         let generation = state.generation;
+        let timeout = self.config.idle_timeout;
+        let min_idle = self.config.min_idle_sessions;
+        if min_idle > 0 && state.idle.len() > min_idle {
+            // `return_checkout` assigns monotonic `seq` and `idle_since` under
+            // the pool mutex, so if the oldest idle entry is open and fresh,
+            // no entry in `state.idle` can be expired.
+            let oldest_fresh = state
+                .idle
+                .first_key_value()
+                .and_then(|(_, session_id)| state.live.get(session_id))
+                .is_some_and(|entry| {
+                    !entry.session.is_closed()
+                        && entry.generation == generation
+                        && now.duration_since(entry.idle_since) < timeout
+                });
+            if !oldest_fresh {
+                self.evict_expired_locked(state, now, stale);
+            }
+        }
+        let enforce_expiry_on_pop = min_idle == 0;
         loop {
             let (seq, session_id) = state.idle.iter().next_back().map(|(&s, &id)| (s, id))?;
             state.idle.remove(&seq);
-            let closed_or_stale = match state.live.get(&session_id) {
-                Some(entry) => entry.session.is_closed() || entry.generation != generation,
+            let expired_or_stale = match state.live.get(&session_id) {
+                Some(entry) => {
+                    if entry.session.is_closed() || entry.generation != generation {
+                        true
+                    } else if enforce_expiry_on_pop {
+                        let idle_for = now.duration_since(entry.idle_since);
+                        if idle_for >= timeout {
+                            tracing::debug!(
+                                "[SessionPool] Evicting expired idle session on checkout (id={session_id}, idle_for={:.1}s)",
+                                idle_for.as_secs_f64()
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
                 None => continue,
             };
-            if closed_or_stale {
+            if expired_or_stale {
                 if let Some(entry) = state.live.remove(&session_id) {
                     stale.push(entry.session);
                 }
@@ -843,10 +884,55 @@ impl PoolInner {
         self.state.lock().unwrap().live.len()
     }
 
-    fn sweep_expired(&self, task_id: Option<u64>) -> bool {
-        let now = Instant::now();
+    fn evict_expired_locked(
+        &self,
+        state: &mut PoolState,
+        now: Instant,
+        stale: &mut Vec<Arc<Session>>,
+    ) {
+        let generation = state.generation;
         let timeout = self.config.idle_timeout;
         let min_idle = self.config.min_idle_sessions;
+        let mut keep = 0usize;
+        let mut remove_seqs = Vec::new();
+        // Keep the sessions checkout will reuse, not the oldest expired ones.
+        for (&seq, &session_id) in state.idle.iter().rev() {
+            let Some(entry) = state.live.get(&session_id) else {
+                remove_seqs.push(seq);
+                continue;
+            };
+            if entry.session.is_closed() || entry.generation != generation {
+                remove_seqs.push(seq);
+                continue;
+            }
+            if now.duration_since(entry.idle_since) < timeout {
+                keep += 1;
+                continue;
+            }
+            if keep < min_idle {
+                keep += 1;
+                tracing::trace!(
+                    "[SessionPool] Keeping expired session (id={session_id}) to maintain min_idle={min_idle}"
+                );
+                continue;
+            }
+            tracing::debug!(
+                "[SessionPool] Marking session for cleanup (id={session_id}, idle_for={:.1}s)",
+                now.duration_since(entry.idle_since).as_secs_f64()
+            );
+            remove_seqs.push(seq);
+        }
+        for seq in remove_seqs {
+            if let Some(session_id) = state.idle.remove(&seq)
+                && let Some(entry) = state.live.remove(&session_id)
+            {
+                stale.push(entry.session);
+            }
+        }
+    }
+
+    fn sweep_expired(&self, task_id: Option<u64>) -> bool {
+        let now = Instant::now();
         let (to_close, keep_running) = {
             let mut state = self.state.lock().unwrap();
             if let Some(expected) = task_id
@@ -867,43 +953,8 @@ impl PoolInner {
                 removed = field::Empty,
                 remaining = field::Empty
             );
-            let mut keep = 0usize;
-            let mut remove_seqs = Vec::new();
-            // Keep the sessions checkout will reuse, not the oldest expired ones.
-            for (&seq, &session_id) in state.idle.iter().rev() {
-                let Some(entry) = state.live.get(&session_id) else {
-                    remove_seqs.push(seq);
-                    continue;
-                };
-                if entry.session.is_closed() {
-                    remove_seqs.push(seq);
-                    continue;
-                }
-                if now.duration_since(entry.idle_since) < timeout {
-                    keep += 1;
-                    continue;
-                }
-                if keep < min_idle {
-                    keep += 1;
-                    tracing::trace!(
-                        "[SessionPool] Keeping expired session (id={session_id}) to maintain min_idle={min_idle}"
-                    );
-                    continue;
-                }
-                tracing::debug!(
-                    "[SessionPool] Marking session for cleanup (id={session_id}, idle_for={:.1}s)",
-                    now.duration_since(entry.idle_since).as_secs_f64()
-                );
-                remove_seqs.push(seq);
-            }
             let mut sessions = Vec::new();
-            for seq in &remove_seqs {
-                if let Some(session_id) = state.idle.remove(seq)
-                    && let Some(entry) = state.live.remove(&session_id)
-                {
-                    sessions.push(entry.session);
-                }
-            }
+            self.evict_expired_locked(&mut state, now, &mut sessions);
             if !sessions.is_empty() {
                 tracing::debug!(
                     "[SessionPool] Cleaned up {} expired sessions ({} -> {} idle)",
@@ -1419,5 +1470,262 @@ mod tests {
         })
         .await
         .expect("aborting cleanup must still close every evicted session");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_evicts_expired_idle_sessions_before_sweep() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 0,
+            disable_reuse: false,
+        });
+        let sessions: Vec<Arc<Session>> = (0..4).map(|_| test_session()).collect();
+        for session in &sessions {
+            register_idle(&pool, Arc::clone(session));
+        }
+        assert_eq!(pool.idle_len(), 4);
+
+        // Just before idle_timeout: newest session is still fresh and reusable.
+        tokio::time::advance(Duration::from_secs(29)).await;
+        let fresh_checkout = pool.checkout().expect("session before timeout is fresh");
+        assert!(Arc::ptr_eq(&fresh_checkout.session, &sessions[3]));
+        pool.return_checkout(&fresh_checkout);
+        assert_eq!(pool.idle_len(), 4);
+
+        // Advance to exact idle_timeout boundary (30s after the newest return,
+        // still before the 60s background sweep tick): checkout must evict and
+        // close all expired idle sessions rather than handing any of them out.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            pool.checkout().is_err(),
+            "expired idle sessions must not be checked out"
+        );
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for session in &sessions {
+                session.wait_closed().await;
+            }
+        })
+        .await
+        .expect("checkout must close every expired idle session");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_with_short_idle_timeout_and_long_check_interval_evicts_promptly() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(10),
+            min_idle_sessions: 0,
+            disable_reuse: false,
+        });
+        let session = test_session();
+        register_idle(&pool, Arc::clone(&session));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(pool.checkout().is_err());
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+        tokio::time::timeout(Duration::from_secs(1), session.wait_closed())
+            .await
+            .expect("expired session must be closed on checkout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_reuses_fresh_session_then_evicts_older_expired_sessions() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 0,
+            disable_reuse: false,
+        });
+        let old1 = test_session();
+        let old2 = test_session();
+        register_idle(&pool, Arc::clone(&old1));
+        register_idle(&pool, Arc::clone(&old2));
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let fresh = test_session();
+        register_idle(&pool, Arc::clone(&fresh));
+
+        // t=35s: old1/old2 are 35s idle (expired), fresh is 15s idle (valid).
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let first = pool.checkout().expect("fresh session must be reused");
+        assert!(Arc::ptr_eq(&first.session, &fresh));
+
+        assert!(
+            pool.checkout().is_err(),
+            "older expired sessions must be evicted instead of checked out"
+        );
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            old1.wait_closed().await;
+            old2.wait_closed().await;
+        })
+        .await
+        .expect("expired sessions must be closed");
+        assert!(!fresh.is_closed());
+        drop(first);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_with_min_idle_retains_newest_and_evicts_surplus_expired() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 2,
+            disable_reuse: false,
+        });
+        let sessions: Vec<Arc<Session>> = (0..5).map(|_| test_session()).collect();
+        for session in &sessions {
+            register_idle(&pool, Arc::clone(session));
+        }
+
+        // All 5 sessions are expired, but sweep has not run yet.
+        tokio::time::advance(Duration::from_secs(35)).await;
+        let first = pool
+            .checkout()
+            .expect("newest session retained by min_idle_sessions");
+        assert!(Arc::ptr_eq(&first.session, &sessions[4]));
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.live_len(), 2);
+
+        // Surplus expired sessions (0..3) must already be evicted and closed.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for session in &sessions[..3] {
+                session.wait_closed().await;
+            }
+        })
+        .await
+        .expect("surplus expired sessions beyond min_idle_sessions must close");
+
+        let second = pool
+            .checkout()
+            .expect("second newest session retained by min_idle_sessions");
+        assert!(Arc::ptr_eq(&second.session, &sessions[3]));
+        assert!(
+            pool.checkout().is_err(),
+            "surplus expired sessions must never be checked out"
+        );
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_with_min_idle_evicts_expired_when_fresh_sessions_satisfy_floor() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 2,
+            disable_reuse: false,
+        });
+        let old1 = test_session();
+        let old2 = test_session();
+        register_idle(&pool, Arc::clone(&old1));
+        register_idle(&pool, Arc::clone(&old2));
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let fresh1 = test_session();
+        let fresh2 = test_session();
+        register_idle(&pool, Arc::clone(&fresh1));
+        register_idle(&pool, Arc::clone(&fresh2));
+
+        // t=35s: fresh1/fresh2 satisfy min_idle_sessions=2, so old1/old2 are
+        // surplus expired and must be evicted before checkout can reach them.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let first = pool.checkout().expect("fresh2");
+        assert!(Arc::ptr_eq(&first.session, &fresh2));
+        assert_eq!(pool.idle_len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            old1.wait_closed().await;
+            old2.wait_closed().await;
+        })
+        .await
+        .expect("surplus expired sessions behind fresh floor must close");
+
+        let second = pool.checkout().expect("fresh1");
+        assert!(Arc::ptr_eq(&second.session, &fresh1));
+        assert!(pool.checkout().is_err());
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_or_claim_closing_wait_evicts_expired_and_waits_for_closing() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_sessions: 0,
+            disable_reuse: false,
+        });
+        let expired = test_session();
+        register_idle(&pool, Arc::clone(&expired));
+
+        let closing_session = test_session();
+        let closing_checkout = pool
+            .register_checked_out(Arc::clone(&closing_session), pool.generation())
+            .expect("register closing");
+        let closing_state =
+            CheckoutState::from_checkout(Arc::downgrade(pool.inner()), closing_checkout);
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        closing_state.mark_closing();
+
+        let attempt = pool.checkout_or_claim_closing_wait();
+        assert!(
+            matches!(attempt, CheckoutAttempt::WaitClosing(_)),
+            "must evict expired idle session and wait for closing session"
+        );
+        assert_eq!(pool.idle_len(), 0);
+        tokio::time::timeout(Duration::from_secs(1), expired.wait_closed())
+            .await
+            .expect("expired idle session must be closed");
+
+        closing_state.finish_return();
+        let reused = pool
+            .poll_closing_checkout()
+            .expect("closing return")
+            .expect("freshly returned session");
+        assert!(Arc::ptr_eq(&reused.session, &closing_session));
+        drop(attempt);
+        drop(reused);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_zero_idle_timeout_matches_sweep_expiry() {
+        let zero_min = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::ZERO,
+            min_idle_sessions: 0,
+            disable_reuse: false,
+        });
+        let session = test_session();
+        register_idle(&zero_min, Arc::clone(&session));
+        assert!(zero_min.checkout().is_err());
+        tokio::time::timeout(Duration::from_secs(1), session.wait_closed())
+            .await
+            .expect("zero idle_timeout must expire on checkout");
+
+        let keep_one = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::ZERO,
+            min_idle_sessions: 1,
+            disable_reuse: false,
+        });
+        let older = test_session();
+        let newer = test_session();
+        register_idle(&keep_one, Arc::clone(&older));
+        register_idle(&keep_one, Arc::clone(&newer));
+        let checkout = keep_one
+            .checkout()
+            .expect("min_idle_sessions=1 keeps newest");
+        assert!(Arc::ptr_eq(&checkout.session, &newer));
+        assert!(keep_one.checkout().is_err());
+        tokio::time::timeout(Duration::from_secs(1), older.wait_closed())
+            .await
+            .expect("surplus session beyond min_idle_sessions=1 must close");
+        drop(checkout);
     }
 }
