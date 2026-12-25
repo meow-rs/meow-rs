@@ -512,6 +512,13 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
+            header_waiters: None,
+            pending_coalesced: None,
+            header_only_pending: false,
+            pending_payload: None,
+            pending_payload_accepted: 0,
+            consumed_payload: None,
         };
         (VisionConn::new(vless, UUID), server)
     }
@@ -778,6 +785,13 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
+            header_waiters: None,
+            pending_coalesced: None,
+            header_only_pending: false,
+            pending_payload: None,
+            pending_payload_accepted: 0,
+            consumed_payload: None,
         };
         let mut conn = VisionConn::new_mux(vless, UUID);
         // Pretend transport is raw-capable; Mux mode must still refuse DIRECT.
@@ -821,6 +835,13 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
+            header_waiters: None,
+            pending_coalesced: None,
+            header_only_pending: false,
+            pending_payload: None,
+            pending_payload_accepted: 0,
+            consumed_payload: None,
         };
         let mut mux_conn = VisionConn::new_mux(vless2, UUID);
         let mut bad_downlink = vec![0x00, 0x00];
@@ -913,6 +934,13 @@ mod tests {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            header_write_pending: false,
+            header_waiters: None,
+            pending_coalesced: None,
+            header_only_pending: false,
+            pending_payload: None,
+            pending_payload_accepted: 0,
+            consumed_payload: None,
         };
         let mut conn = VisionConn::new(vless, UUID);
 
