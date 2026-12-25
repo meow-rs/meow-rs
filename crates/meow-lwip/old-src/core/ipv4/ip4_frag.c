@@ -43,6 +43,7 @@
 #if LWIP_IPV4
 
 #include "lwip/ip4_frag.h"
+#include "lwip/timeouts.h"
 #include "lwip/def.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/netif.h"
@@ -112,6 +113,12 @@ PACK_STRUCT_END
 
 /* global variables */
 static struct ip_reassdata *reassdatagrams;
+
+/* meow: only a nonempty reassembly list needs aging. */
+int meow_ip_reass_pending(void)
+{
+  return reassdatagrams != NULL;
+}
 static u16_t ip_reass_pbufcount;
 
 /* function prototypes */
@@ -303,6 +310,9 @@ ip_reass_enqueue_new_datagram(struct ip_hdr *fraghdr, int clen)
   /* enqueue the new structure to the front of the list */
   ipr->next = reassdatagrams;
   reassdatagrams = ipr;
+  if (ipr->next == NULL) {
+    meow_timer_needed(ip_reass_tmr);
+  }
   /* copy the ip header for later tests and input */
   /* @todo: no ip options supported? */
   SMEMCPY(&(ipr->iphdr), fraghdr, IP_HLEN);

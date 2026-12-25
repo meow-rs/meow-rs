@@ -162,6 +162,10 @@ pub(crate) struct OutputCtx {
 pub(crate) static OUTPUT_PTR: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
+static TIMER_ARMS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TIMER_CHECKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 static FULL_TCP: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static FULL_UDP: AtomicU64 = AtomicU64::new(0);
@@ -640,9 +644,37 @@ impl LwipCore {
     /// The single driver loop. Exits when the `NetStack` handle drops (its
     /// ingress sender closes), then tears everything down deterministically.
     pub(crate) async fn run(mut self) {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(sleep);
+        let mut armed = None;
         loop {
+            // Recheck after every C entry point, including UDP retries. Check
+            // due work before selecting so a busy ingress cannot starve TCP.
+            let mut delay = unsafe { sys_timeouts_sleeptime() };
+            if delay == 0 {
+                #[cfg(test)]
+                TIMER_CHECKS.fetch_add(1, Ordering::Relaxed);
+                unsafe { sys_check_timeouts() };
+                armed = None;
+                // lwIP processes a snapshot. Bound immediate retries if
+                // another timer became due while callbacks were running.
+                delay = unsafe { sys_timeouts_sleeptime() }.max(1);
+            }
+            if delay == SYS_TIMEOUTS_SLEEPTIME_INFINITE {
+                armed = None;
+            } else {
+                // Comparing Instant::now() + delay would introduce jitter
+                // from sys_now's millisecond rounding on every packet.
+                let deadline = unsafe { meow_timeout_deadline() };
+                if armed != Some(deadline) {
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(delay.into()));
+                    #[cfg(test)]
+                    TIMER_ARMS.fetch_add(1, Ordering::Relaxed);
+                    armed = Some(deadline);
+                }
+            }
             tokio::select! {
                 frame = self.ingress_rx.recv() => match frame {
                     Some(f) => self.input(f),
@@ -664,7 +696,7 @@ impl LwipCore {
                         self.handle_cmd(cmd);
                     }
                 },
-                _ = tick.tick() => unsafe { sys_check_timeouts() },
+                _ = &mut sleep, if armed.is_some() => armed = None,
             }
         }
         self.teardown();
