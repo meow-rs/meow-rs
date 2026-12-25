@@ -438,7 +438,13 @@ impl AnytlsConnGuard {
             pooled.start_close();
             return;
         }
+        // `Stream::close` uses the same FIFO as `send_data`, so all accepted
+        // data is written before FIN. It is synchronous and idempotent.
         self.stream.close();
+    }
+
+    fn poll_shutdown_pooled(&self, cx: &mut Context<'_>) -> Option<Poll<io::Result<()>>> {
+        self.pooled.lock().as_mut().map(|p| p.poll_shutdown(cx))
     }
 }
 
@@ -589,9 +595,13 @@ impl AsyncWrite for AnytlsConn {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // AnyTLS Command::Fin is a bidirectional full close that purges unread receive bytes;
-        // flush outbound writes here and defer Fin to AnytlsConnGuard::drop.
-        self.get_mut().stream.poll_flush_data(cx)
+        // AnyTLS has no write-only half-close frame; emit Command::Fin (and
+        // return pooled sessions to idle) here so tunnel relays tear down
+        // immediately instead of pinning slots for RELAY_HALF_CLOSE_LINGER.
+        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
+            return poll;
+        }
+        self.get_mut().stream.poll_shutdown_data(cx)
     }
 }
 
@@ -612,10 +622,7 @@ impl ProxyConn for AnytlsConn {
                 stream: r,
                 _guard: Arc::clone(&guard),
             }),
-            Box::new(AnytlsWriteHalf {
-                stream: w,
-                _guard: guard,
-            }),
+            Box::new(AnytlsWriteHalf { stream: w, guard }),
         ))
     }
 }
@@ -637,7 +644,7 @@ impl AsyncRead for AnytlsReadHalf {
 
 struct AnytlsWriteHalf {
     stream: StreamWriteHalf,
-    _guard: Arc<AnytlsConnGuard>,
+    guard: Arc<AnytlsConnGuard>,
 }
 
 impl AsyncWrite for AnytlsWriteHalf {
@@ -654,7 +661,10 @@ impl AsyncWrite for AnytlsWriteHalf {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
+            return poll;
+        }
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 
@@ -1400,6 +1410,70 @@ mod tests {
         })
         .await
         .expect("second packet Drop must return the same session");
+    }
+
+    #[tokio::test]
+    async fn anytls_conn_poll_shutdown_returns_pooled_session_before_drop() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = AnytlsClient::new(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PacketPlainTls),
+            PaddingFactory::default(),
+        );
+        client.set_transport_dialer(Arc::new(PacketPoolDialer {
+            dials: Arc::clone(&dials),
+        }));
+        let pooled = client
+            .create_proxy_stream(("example.com".to_string(), 443))
+            .await
+            .unwrap();
+        let mut conn = AnytlsConn::from_pooled(pooled);
+        tokio::time::timeout(Duration::from_secs(2), conn.shutdown())
+            .await
+            .expect("poll_shutdown must complete without waiting for Drop")
+            .unwrap();
+        assert_eq!(
+            client.session_pool_counts(),
+            (1, 1),
+            "poll_shutdown must return the pooled session to idle while conn is still alive"
+        );
+
+        let pooled2 = client
+            .create_proxy_stream(("example.com".to_string(), 443))
+            .await
+            .unwrap();
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "next dial must reuse the pooled session returned by poll_shutdown"
+        );
+        drop(conn);
+        drop(AnytlsConn::from_pooled(pooled2));
+    }
+
+    #[tokio::test]
+    async fn anytls_split_write_half_poll_shutdown_sends_fin_while_read_half_alive() {
+        let (session, mut peer) = test_session().await;
+        let (stream, _) = session.open_stream().await.unwrap();
+        let id = stream.id();
+        assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
+
+        let conn = AnytlsConn::new(stream, Arc::clone(&session));
+        let (read_half, mut write_half) = Box::new(conn).into_split().expect("AnytlsConn splits");
+
+        tokio::time::timeout(Duration::from_secs(2), write_half.shutdown())
+            .await
+            .expect("split write-half shutdown must not hang")
+            .unwrap();
+        let (cmd, fin_id, _) = tokio::time::timeout(Duration::from_secs(2), wire_frame(&mut peer))
+            .await
+            .expect("peer must receive Command::Fin while read_half is still alive");
+        assert_eq!(cmd, Command::Fin);
+        assert_eq!(fin_id, id);
+
+        drop(write_half);
+        drop(read_half);
     }
 
     /// Push one data frame into the session from the peer end.

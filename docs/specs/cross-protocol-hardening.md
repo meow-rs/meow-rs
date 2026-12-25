@@ -44,7 +44,7 @@ Records the security and correctness contracts enforced across non-Shadowsocks p
 2. **AnyTLS auth, protocol & half-close**:
    - `authenticate_user` and `authenticate_client` compare 32-byte digests in constant time and unconditionally drain `padding0` in bounded chunks before failing auth (closing the early-close fingerprinting/credential oracle).
    - `Session` rejects `Command::Syn` with reserved `stream_id == 0`, requires non-empty parsed `Settings` before enabling SYN admission, and sends `UpdatePaddingScheme` at most once per session; `SessionPool` caps idle sessions at 64.
-   - `AnytlsConn`/`AnytlsWriteHalf::poll_shutdown` flushes outbound bytes without prematurely purging `client_recv_slot` or sending bidirectional `Command::Fin` (deferred to `Drop`).
+   - `AnytlsConn`/`AnytlsWriteHalf::poll_shutdown` emits `Command::Fin` (and returns pooled checkouts to idle via `poll_shutdown_pooled`) because AnyTLS has no write-only half-close frame; deferring `Fin` to `Drop` pins tunnel relays for `RELAY_HALF_CLOSE_LINGER` (30 s) and exhausts listener slots under short-lived connections.
    - `AnytlsPacketConn` aligns `MAX_UOT_FRAME` with `MAX_FRAME_PAYLOAD` (`65529`) and classifies oversize packets as per-packet payload-budget errors.
 3. **Snell**:
    - `SnellPacketConn::close()` poisons the association and triggers best-effort shutdown of the underlying stream.
