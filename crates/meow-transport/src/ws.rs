@@ -128,7 +128,6 @@ impl Default for WsConfig {
 /// that frames bytes as WebSocket binary messages.
 pub struct WsLayer {
     config: WsConfig,
-    half_close_on_shutdown: bool,
 }
 
 #[inline(never)]
@@ -220,17 +219,7 @@ impl WsLayer {
                  host_header wins (extra Host entry dropped)"
             );
         }
-        Ok(Self {
-            config,
-            half_close_on_shutdown: false,
-        })
-    }
-
-    /// Keep the read half alive across `poll_shutdown` by flushing without emitting an RFC 6455
-    /// Close frame (for byte-stream tunnels like raw Shadowsocks-over-WS that rely on half-close).
-    pub fn with_half_close_on_shutdown(mut self, enabled: bool) -> Self {
-        self.half_close_on_shutdown = enabled;
-        self
+        Ok(Self { config })
     }
 }
 
@@ -290,10 +279,7 @@ impl Transport for WsLayer {
                 tokio_tungstenite::tungstenite::Error::Io(io) => TransportError::Io(io),
                 e => TransportError::WebSocket(e.to_string()),
             })?;
-            Ok(Box::new(WsStream::connected(
-                ws,
-                self.half_close_on_shutdown,
-            )))
+            Ok(Box::new(WsStream::connected(ws)))
         } else {
             // Deferred path — accumulate early data on first writes.
             Ok(Box::new(WsStream::pending(
@@ -303,7 +289,6 @@ impl Transport for WsLayer {
                 extra,
                 max_early_data,
                 early_header,
-                self.half_close_on_shutdown,
             )))
         }
     }
@@ -485,7 +470,7 @@ struct ConnectedState {
     /// is re-observed on the next flush drive, keeping the read side
     /// terminal instead of silently clean.
     pending_read_flush_error: Option<io::Error>,
-    /// Local write half closed via `poll_shutdown` without emitting RFC 6455 Close (half-close safe).
+    /// Local write half closed via `poll_shutdown` after emitting RFC 6455 Close.
     write_closed: bool,
 }
 
@@ -498,11 +483,10 @@ enum WsInner {
 
 struct WsStream {
     inner: WsInner,
-    half_close_on_shutdown: bool,
 }
 
 impl WsStream {
-    fn connected(ws: WebSocketStream<BoxStream>, half_close_on_shutdown: bool) -> Self {
+    fn connected(ws: WebSocketStream<BoxStream>) -> Self {
         Self {
             inner: WsInner::Connected(Box::new(ConnectedState {
                 ws,
@@ -513,7 +497,6 @@ impl WsStream {
                 pending_read_flush_error: None,
                 write_closed: false,
             })),
-            half_close_on_shutdown,
         }
     }
 
@@ -524,7 +507,6 @@ impl WsStream {
         extra_headers: Vec<(String, String)>,
         max_early_data: usize,
         early_header_name: String,
-        half_close_on_shutdown: bool,
     ) -> Self {
         Self {
             inner: WsInner::Pending(Box::new(PendingState {
@@ -536,7 +518,6 @@ impl WsStream {
                 max_early_data,
                 early_header_name,
             })),
-            half_close_on_shutdown,
         }
     }
 }
@@ -1004,7 +985,6 @@ impl AsyncWrite for WsStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let half_close = self.half_close_on_shutdown;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
@@ -1016,35 +996,20 @@ impl AsyncWrite for WsStream {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {}
                 },
-                WsInner::Connected(state) => {
-                    if half_close {
-                        match poll_write_side_flush(state, cx) {
-                            Poll::Ready(Ok(())) => {
-                                state.write_closed = true;
-                                return Poll::Ready(Ok(()));
-                            }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => {
-                                park_write_waker(state, cx);
-                                return Poll::Pending;
-                            }
-                        }
+                WsInner::Connected(state) => match Pin::new(&mut state.ws).poll_close(cx) {
+                    Poll::Ready(Ok(())) => {
+                        state.flush_pending = false;
+                        state.write_closed = true;
+                        wake_parked_write_waker_write_side(state, cx);
+                        return Poll::Ready(Ok(()));
                     }
-                    match Pin::new(&mut state.ws).poll_close(cx) {
-                        Poll::Ready(Ok(())) => {
-                            state.flush_pending = false;
-                            state.write_closed = true;
-                            wake_parked_write_waker_write_side(state, cx);
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
-                        Poll::Pending => {
-                            state.flush_pending = true;
-                            park_write_waker(state, cx);
-                            return Poll::Pending;
-                        }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                    Poll::Pending => {
+                        state.flush_pending = true;
+                        park_write_waker(state, cx);
+                        return Poll::Pending;
                     }
-                }
+                },
             }
         }
     }
@@ -1258,7 +1223,7 @@ mod tests {
             Some(ws_config()),
         )
         .await;
-        (WsStream::connected(ws, false), state)
+        (WsStream::connected(ws), state)
     }
 
     /// A write error observed while part of an accepted inbound frame is still
@@ -1641,7 +1606,7 @@ mod tests {
             Some(ws_config()),
         )
         .await;
-        (WsStream::connected(ws, false), state)
+        (WsStream::connected(ws), state)
     }
 
     /// Split-task fan-out: a read-driven flush must not actively wake the
@@ -1883,7 +1848,6 @@ mod tests {
             Vec::new(),
             2048,
             "Sec-WebSocket-Protocol".into(),
-            false,
         );
 
         let (count_w, waker_w) = counting_cx();
@@ -2144,9 +2108,9 @@ mod io_preserve_tests {
     }
 
     #[tokio::test]
-    async fn ws_poll_shutdown_flushes_without_close_frame_and_preserves_inbound_reply() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn ws_poll_shutdown_sends_close_frame_and_rejects_subsequent_writes() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2155,12 +2119,13 @@ mod io_preserve_tests {
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let first = ws.next().await.unwrap().unwrap();
             assert_eq!(first, Message::Binary(Bytes::from_static(b"req")));
-            // Peer must NOT receive a Close frame on client half-close; send reply after brief delay.
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            ws.send(Message::Binary(Bytes::from_static(b"reply")))
+            let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
                 .await
-                .unwrap();
-            ws.close(None).await.unwrap();
+                .expect("server must observe Close frame before client Drop");
+            assert!(
+                matches!(next, Some(Ok(Message::Close(_)))),
+                "expected RFC 6455 Close frame, got {next:?}"
+            );
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2169,19 +2134,15 @@ mod io_preserve_tests {
             host_header: Some("example.com".into()),
             ..WsConfig::default()
         })
-        .unwrap()
-        .with_half_close_on_shutdown(true);
+        .unwrap();
         let mut stream = layer.connect(Box::new(tcp)).await.unwrap();
         stream.write_all(b"req").await.unwrap();
         stream.shutdown().await.unwrap();
-        // Post-shutdown writes must fail with BrokenPipe.
+        // Post-shutdown writes must fail with BrokenPipe while the server observes Close before Drop.
         let err = stream.write(b"late").await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-        // In-flight reply must still arrive cleanly.
-        let mut got = Vec::new();
-        stream.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, b"reply");
         server.await.unwrap();
+        drop(stream);
     }
 
     #[test]
