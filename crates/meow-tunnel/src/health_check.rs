@@ -2,11 +2,21 @@ use crate::tunnel::TunnelInner;
 use meow_common::{ChainHealth, HealthCheckSpec, Proxy};
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Waker};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum cooldown between dial-failure-triggered on-demand probes (capped by
+/// `spec.interval_secs` so short intervals are never slowed down).
+const WAKE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Base retry delay when a probe round observes `0/N` alive members; doubles
+/// per consecutive all-dead round up to `spec.interval_secs`.
+const ALL_DEAD_RETRY_BASE_SECS: u64 = 10;
+
+type WakeMap = Arc<parking_lot::RwLock<HashMap<SmolStr, Arc<tokio::sync::Notify>>>>;
 
 /// Owns the set of running health-check tasks, keyed by group name.
 /// `reconcile` is called on every config commit (startup, `PUT /configs`,
@@ -23,6 +33,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct HealthCheckSupervisor {
     tasks: HashMap<String, (HealthCheckSpec, tokio::task::JoinHandle<()>)>,
+    /// Shared per-group wake handles used to notify dependent parent groups
+    /// when a child automatic group recovers from `0/N` alive (issue #1266).
+    wakes: WakeMap,
 }
 
 impl HealthCheckSupervisor {
@@ -40,6 +53,10 @@ impl HealthCheckSupervisor {
             }
             keep
         });
+        {
+            let mut wakes = self.wakes.write();
+            wakes.retain(|name, _| self.tasks.contains_key(name.as_str()));
+        }
 
         // Spawn from `wanted` (last-wins), not `specs` — a caller that
         // passes conflicting duplicate names would otherwise store the
@@ -50,7 +67,16 @@ impl HealthCheckSupervisor {
                 continue;
             }
             let spec = (*spec).clone();
-            let task = tokio::spawn(run_health_check_loop(Arc::downgrade(inner), spec.clone()));
+            let parent_wake = Arc::new(tokio::sync::Notify::new());
+            self.wakes
+                .write()
+                .insert(SmolStr::from(&spec.group_name), Arc::clone(&parent_wake));
+            let task = tokio::spawn(run_health_check_loop_with_wakes(
+                Arc::downgrade(inner),
+                spec.clone(),
+                Arc::clone(&self.wakes),
+                parent_wake,
+            ));
             self.tasks.insert(spec.group_name.clone(), (spec, task));
         }
     }
@@ -64,17 +90,148 @@ impl HealthCheckSupervisor {
 
 impl Drop for HealthCheckSupervisor {
     fn drop(&mut self) {
+        self.wakes.write().clear();
         for (_, (_, task)) in self.tasks.drain() {
             task.abort();
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeReason {
+    Scheduled,
+    DialFailure,
+    ChildRecovered,
+}
+
 fn should_probe(lazy: bool, generation: u64, last_probed_generation: u64) -> bool {
     !lazy || (generation != 0 && generation != last_probed_generation)
 }
 
+fn should_probe_on_wake(
+    lazy: bool,
+    generation: u64,
+    last_probed_generation: u64,
+    last_alive_count: Option<u32>,
+    wake_reason: WakeReason,
+) -> bool {
+    if should_probe(lazy, generation, last_probed_generation) {
+        return true;
+    }
+    // A lazy parent that was actively used and entered 0/N all-dead state
+    // should re-probe once when a child group transitions 0 -> >0 alive.
+    lazy && generation != 0
+        && wake_reason == WakeReason::ChildRecovered
+        && last_alive_count == Some(0)
+}
+
+fn all_dead_retry_delay(interval_secs: u64, all_dead_streak: u32) -> Duration {
+    let shift = all_dead_streak.saturating_sub(1).min(6);
+    let backoff_secs = ALL_DEAD_RETRY_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(interval_secs);
+    Duration::from_secs(backoff_secs.max(1))
+}
+
+fn deadline_after(base: tokio::time::Instant, delay: Duration) -> tokio::time::Instant {
+    base.checked_add(delay)
+        .unwrap_or_else(|| base + Duration::from_secs(86_400 * 365))
+}
+
+fn consume_notify_permit(notify: &tokio::sync::Notify) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let fut = notify.notified();
+    tokio::pin!(fut);
+    let _ = Future::poll(fut, &mut cx);
+}
+
+/// Whether `candidate` immediately depends on `child_name` as a member or
+/// `dialer-proxy` front, descending through non-supervised wrappers (`select`,
+/// `relay`, chained leaves) while stopping at intermediate supervised groups
+/// so nested recoveries cascade cleanly bottom-up.
+fn group_immediately_depends_on(
+    candidate: &Arc<dyn Proxy>,
+    child_name: &str,
+    supervised: &HashSet<SmolStr>,
+) -> bool {
+    let mut visited: HashSet<*const ()> = HashSet::new();
+    let mut stack: Vec<Arc<dyn Proxy>> = Vec::new();
+    visited.insert(Arc::as_ptr(candidate).cast::<()>());
+    if let Some(members) = candidate.member_proxies() {
+        stack.extend(members);
+    }
+    while let Some(proxy) = stack.pop() {
+        if proxy.name() == child_name {
+            return true;
+        }
+        if !visited.insert(Arc::as_ptr(&proxy).cast::<()>()) {
+            continue;
+        }
+        if supervised.contains(proxy.name()) {
+            continue;
+        }
+        if let Some(front) = proxy.dialer_front() {
+            stack.push(front);
+        }
+        if let Some(members) = proxy.member_proxies() {
+            stack.extend(members);
+        }
+    }
+    false
+}
+
+fn wake_dependent_parents(
+    child_name: &str,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    wakes: &WakeMap,
+) {
+    // Snapshot wake entries before touching any `Proxy::member_proxies()`
+    // (`ProviderSlot` read lock) so `wakes` is never held across slot locks.
+    let entries: Vec<(SmolStr, Arc<tokio::sync::Notify>)> = {
+        let guard = wakes.read();
+        guard
+            .iter()
+            .map(|(name, notify)| (name.clone(), Arc::clone(notify)))
+            .collect()
+    };
+    if entries.len() <= 1 {
+        return;
+    }
+    let supervised: HashSet<SmolStr> = entries.iter().map(|(name, _)| name.clone()).collect();
+    for (parent_name, notify) in entries {
+        if parent_name.as_str() == child_name {
+            continue;
+        }
+        let Some(candidate) = proxies.get(parent_name.as_str()) else {
+            continue;
+        };
+        if group_immediately_depends_on(candidate, child_name, &supervised) {
+            debug!(
+                "health-check: child '{}' recovered, waking parent '{}'",
+                child_name, parent_name
+            );
+            notify.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
 async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) {
+    run_health_check_loop_with_wakes(
+        inner,
+        spec,
+        Arc::default(),
+        Arc::new(tokio::sync::Notify::new()),
+    )
+    .await;
+}
+
+async fn run_health_check_loop_with_wakes(
+    inner: Weak<TunnelInner>,
+    spec: HealthCheckSpec,
+    wakes: WakeMap,
+    parent_wake: Arc<tokio::sync::Notify>,
+) {
     // `interval(Duration::ZERO)` panics — extract clamps 0→300, but a
     // spec constructed directly (embedders) must not kill the task.
     // The ceiling matters too: `PUT /configs?force=true` persists a raw
@@ -82,23 +239,97 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // below still extracts its interval — clamping at the consumer
     // covers every population path (issue #648 review).
     let interval_secs = spec.interval_secs.clamp(1, meow_common::MAX_DURATION_SECS);
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    // `Delay` (not tokio's default `Burst`) so a probe that outlives a short
-    // `interval` schedules the next tick a full interval from *now* instead
-    // of firing a back-to-back burst of catch-up probes. For the common
-    // `interval >= probe timeout` case (default 300 s vs 5 s) no tick is ever
-    // missed and the schedule is identical to before; this also prevents a
-    // missed-tick probe storm right after system suspend.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_probed_generation = 0;
-    let mut dead_members: HashSet<SmolStr> = HashSet::new();
+    let interval = Duration::from_secs(interval_secs);
+    let wake_cooldown = WAKE_COOLDOWN.min(interval);
+    let mut route_rx = match inner.upgrade() {
+        Some(inner) => inner.proxies_epoch.subscribe(),
+        None => {
+            debug!(
+                "health-check: tunnel dropped, stopping '{}'",
+                spec.group_name
+            );
+            return;
+        }
+    };
 
-    if spec.lazy {
-        ticker.tick().await;
-    }
+    let mut last_probed_generation = 0u64;
+    let mut last_probe_finished: Option<tokio::time::Instant> = None;
+    let mut last_alive_count: Option<u32> = None;
+    let mut all_dead_streak = 0u32;
+    let mut dead_members: HashSet<SmolStr> = HashSet::new();
+    let now = tokio::time::Instant::now();
+    let mut next_deadline = if spec.lazy {
+        deadline_after(now, interval)
+    } else {
+        now
+    };
 
     loop {
-        ticker.tick().await;
+        let wake_reason = loop {
+            // Mark the current proxies epoch seen *before* reading `group_wake`
+            // so a concurrent `update_proxies` / `install_routing` cannot land
+            // unnoticed between the lookup and the `select!` below.
+            let _ = route_rx.borrow_and_update();
+            let group_wake = {
+                let Some(inner) = inner.upgrade() else {
+                    debug!(
+                        "health-check: tunnel dropped, stopping '{}'",
+                        spec.group_name
+                    );
+                    return;
+                };
+                inner
+                    .route()
+                    .proxies
+                    .get(spec.group_name.as_str())
+                    .and_then(|g| g.probe_wake().cloned())
+            };
+
+            let sleep = tokio::time::sleep_until(next_deadline);
+            tokio::pin!(sleep);
+            let group_notified = async {
+                match &group_wake {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                () = &mut sleep => break WakeReason::Scheduled,
+                () = parent_wake.notified() => break WakeReason::ChildRecovered,
+                () = group_notified => {
+                    let now = tokio::time::Instant::now();
+                    match last_probe_finished
+                        .map(|t| deadline_after(t, wake_cooldown))
+                    {
+                        Some(earliest) if earliest > now => {
+                            if earliest < next_deadline {
+                                next_deadline = earliest;
+                            }
+                        }
+                        _ => break WakeReason::DialFailure,
+                    }
+                }
+                changed = route_rx.changed() => {
+                    if changed.is_err() {
+                        debug!(
+                            "health-check: tunnel dropped, stopping '{}'",
+                            spec.group_name
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        // Advance an elapsed deadline before any early `continue` (missing
+        // group, lazy skip, empty members) so the loop can never busy-spin on
+        // a past `sleep_until`.
+        let now = tokio::time::Instant::now();
+        if next_deadline <= now {
+            next_deadline = deadline_after(now, interval);
+        }
 
         // Weak capture: a tunnel that no external handle pins means the
         // embedder dropped it — stop probing instead of keeping
@@ -120,7 +351,13 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             continue;
         };
         let generation = group.usage_generation();
-        if !should_probe(spec.lazy, generation, last_probed_generation) {
+        if !should_probe_on_wake(
+            spec.lazy,
+            generation,
+            last_probed_generation,
+            last_alive_count,
+            wake_reason,
+        ) {
             debug!(
                 "health-check: lazy group '{}' has no traffic since its last probe, skipping tick",
                 spec.group_name
@@ -135,6 +372,15 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             continue;
         };
 
+        // Consume any wake permits that accumulated *before* this probe round
+        // started so they do not trigger a redundant follow-up immediately
+        // after the sweep; wakes arriving *during* the sweep stay pending.
+        consume_notify_permit(&parent_wake);
+        if let Some(group_wake) = group.probe_wake() {
+            consume_notify_permit(group_wake);
+        }
+
+        let had_any_alive_before = member_proxies.iter().any(|p| p.alive());
         let members: Vec<_> = member_proxies
             .into_iter()
             .map(|p| (p.name().to_string(), p))
@@ -220,6 +466,33 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             // that still fails stays blocked, one that passes is cleared.
             probe_chain_targets(&spec, &group, chain, proxies, expected_status, hold).await;
         }
+
+        let recovered_from_all_dead = total_count > 0
+            && alive_count > 0
+            && (!had_any_alive_before || last_alive_count == Some(0));
+        if recovered_from_all_dead {
+            wake_dependent_parents(&spec.group_name, proxies, &wakes);
+        }
+
+        let finished_at = tokio::time::Instant::now();
+        last_probe_finished = Some(finished_at);
+        last_alive_count = (total_count > 0).then_some(alive_count);
+
+        let next_delay = if total_count > 0 && alive_count == 0 {
+            all_dead_streak = all_dead_streak.saturating_add(1);
+            // Eager groups always use capped exponential backoff while 0/N;
+            // lazy groups fast-retry only when new traffic arrived during this
+            // probe (otherwise they wait for `probe_wake` or `parent_wake`).
+            if !spec.lazy || group.usage_generation() != last_probed_generation {
+                all_dead_retry_delay(interval_secs, all_dead_streak)
+            } else {
+                interval
+            }
+        } else {
+            all_dead_streak = 0;
+            interval
+        };
+        next_deadline = deadline_after(finished_at, next_delay);
     }
 }
 
@@ -1916,5 +2189,420 @@ mod tests {
                     assert!(tick7_warns[0].contains("health-check: auto / jp-01 is dead ("));
                 });
         });
+    }
+
+    struct CountingSwitchableProbeMock {
+        name: String,
+        health: meow_common::ProxyHealth,
+        mode: std::sync::Mutex<ProbeMode>,
+        dials: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSwitchableProbeMock {
+        fn named(name: &str, mode: ProbeMode) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                health: meow_common::ProxyHealth::new(),
+                mode: std::sync::Mutex::new(mode),
+                dials: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn set_mode(&self, mode: ProbeMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+
+        fn dials(&self) -> usize {
+            self.dials.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyAdapter for CountingSwitchableProbeMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Shadowsocks
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            self.dials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                ProbeMode::Healthy => Ok(Box::new(Canned204Conn::new())),
+                ProbeMode::Refused => {
+                    Err(meow_common::MeowError::Proxy("connection refused".into()))
+                }
+                ProbeMode::Timeout => std::future::pending().await,
+            }
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("no udp".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for CountingSwitchableProbeMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_dead_eager_group_retries_with_exponential_backoff_and_resets_on_recovery() {
+        let tunnel = stub_tunnel();
+        let node = CountingSwitchableProbeMock::named("n1", ProbeMode::Refused);
+        let group: Arc<dyn Proxy> = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&node) as _],
+            50,
+        ));
+        let mut proxies = HashMap::new();
+        proxies.insert("n1".into(), Arc::clone(&node) as Arc<dyn Proxy>);
+        proxies.insert("auto".into(), Arc::clone(&group));
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "auto".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: false,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // T=0: initial probe fails (0/1 alive).
+        until(Duration::from_secs(1), || node.dials() == 1).await;
+        assert!(!node.alive());
+
+        // Backoff #1: 10s (well before 300s interval).
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(node.dials(), 1);
+        until(Duration::from_secs(2), || node.dials() == 2).await;
+
+        // Backoff #2: 20s.
+        tokio::time::sleep(Duration::from_secs(19)).await;
+        assert_eq!(node.dials(), 2);
+        until(Duration::from_secs(2), || node.dials() == 3).await;
+
+        // Node comes back online: Backoff #3 (40s) recovers well before 300s.
+        node.set_mode(ProbeMode::Healthy);
+        tokio::time::sleep(Duration::from_secs(39)).await;
+        assert_eq!(node.dials(), 3);
+        until(Duration::from_secs(2), || node.dials() == 4 && node.alive()).await;
+
+        // Backoff must reset after recovery: no probe for the next 150s (< 300s).
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        assert_eq!(
+            node.dials(),
+            4,
+            "normal 300s interval must resume after recovery"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_dead_lazy_group_stays_quiet_when_idle_and_wakes_with_cooldown_on_dial_failure() {
+        let tunnel = stub_tunnel();
+        let node = CountingSwitchableProbeMock::named("n1", ProbeMode::Refused);
+        let group = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "lazy-fb",
+            vec![Arc::clone(&node) as _],
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("n1".into(), Arc::clone(&node) as _);
+        proxies.insert("lazy-fb".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "lazy-fb".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // Unused lazy group stays silent.
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert_eq!(node.dials(), 0);
+
+        // First live user dial hits Refused -> escalates and wakes probe immediately
+        // instead of waiting the remaining 250s.
+        assert!(group.dial_tcp(&Metadata::default()).await.is_err());
+        assert_eq!(node.dials(), 1);
+        until(Duration::from_secs(2), || node.dials() == 2).await;
+        assert!(!node.alive());
+
+        // With no further user traffic, the all-dead lazy group must stay quiet
+        // (no background backoff probes while idle).
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(node.dials(), 2, "idle all-dead lazy group must not probe");
+
+        // Burst of 5 failed dials right after recovery-probe starts: cooldown
+        // must coalesce them into a single probe (no probe storm).
+        assert!(group.dial_tcp(&Metadata::default()).await.is_err());
+        // Last probe finished 60s ago (> 10s cooldown), so this wakes immediately.
+        until(Duration::from_secs(2), || node.dials() == 4).await;
+
+        // Immediately send 5 more failed dials within 1s of the completed probe:
+        // cooldown (10s) must defer the probe to T+10s and run only once.
+        for _ in 0..5 {
+            assert!(group.dial_tcp(&Metadata::default()).await.is_err());
+        }
+        let after_burst = node.dials();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(
+            node.dials(),
+            after_burst,
+            "cooldown must prevent immediate probe storm"
+        );
+        node.set_mode(ProbeMode::Healthy);
+        until(Duration::from_secs(4), || {
+            node.dials() == after_burst + 1 && node.alive()
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_child_recovery_wakes_parent_immediately_and_converges_in_one_cycle() {
+        let tunnel = stub_tunnel();
+        let dead_a = CountingSwitchableProbeMock::named("dead-a", ProbeMode::Refused);
+        let node_b = CountingSwitchableProbeMock::named("node-b", ProbeMode::Refused);
+
+        let pool_a = Arc::new(meow_proxy::UrlTestGroup::new(
+            "pool-a",
+            vec![Arc::clone(&dead_a) as _],
+            50,
+        ));
+        let pool_b = Arc::new(meow_proxy::UrlTestGroup::new(
+            "pool-b",
+            vec![Arc::clone(&node_b) as _],
+            50,
+        ));
+        let outer = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "outer",
+            vec![Arc::clone(&pool_a) as _, Arc::clone(&pool_b) as _],
+        ));
+
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("dead-a".into(), Arc::clone(&dead_a) as _);
+        proxies.insert("node-b".into(), Arc::clone(&node_b) as _);
+        proxies.insert("pool-a".into(), Arc::clone(&pool_a) as _);
+        proxies.insert("pool-b".into(), Arc::clone(&pool_b) as _);
+        proxies.insert("outer".into(), Arc::clone(&outer) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        // Deliberately use a long interval on outer (300s) and pool-b (60s)
+        // so without child-recovery parent waking, outer would stay dead long
+        // after pool-b recovers.
+        let specs = vec![
+            HealthCheckSpec {
+                group_name: "pool-a".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 60,
+                lazy: false,
+            },
+            HealthCheckSpec {
+                group_name: "pool-b".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 60,
+                lazy: false,
+            },
+            HealthCheckSpec {
+                group_name: "outer".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: false,
+            },
+        ];
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), &specs);
+
+        // Initial tick marks everything dead (0/N alive).
+        until(Duration::from_secs(2), || {
+            !dead_a.alive() && !node_b.alive() && !pool_b.alive() && !outer.alive()
+        })
+        .await;
+
+        // Node B recovers at T=2s; pool-b retries at T=10s, transitions 0->1,
+        // and must wake outer immediately so both converge well under 15s.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        node_b.set_mode(ProbeMode::Healthy);
+
+        until(Duration::from_secs(12), || {
+            pool_b.alive() && outer.alive() && outer.current().as_deref() == Some("pool-b")
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_lazy_parent_respects_usage_gate_on_child_recovery() {
+        let tunnel = stub_tunnel();
+        let node = CountingSwitchableProbeMock::named("node", ProbeMode::Refused);
+        let child = Arc::new(meow_proxy::UrlTestGroup::new(
+            "child",
+            vec![Arc::clone(&node) as _],
+            50,
+        ));
+        let unused_parent = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "unused-parent",
+            vec![Arc::clone(&child) as _],
+        ));
+        let used_parent = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "used-parent",
+            vec![Arc::clone(&child) as _],
+        ));
+
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("node".into(), Arc::clone(&node) as _);
+        proxies.insert("child".into(), Arc::clone(&child) as _);
+        proxies.insert("unused-parent".into(), Arc::clone(&unused_parent) as _);
+        proxies.insert("used-parent".into(), Arc::clone(&used_parent) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let specs = vec![
+            HealthCheckSpec {
+                group_name: "child".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 60,
+                lazy: false,
+            },
+            HealthCheckSpec {
+                group_name: "unused-parent".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: true,
+            },
+            HealthCheckSpec {
+                group_name: "used-parent".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: true,
+            },
+        ];
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), &specs);
+
+        // Child runs initial probe (0/1 -> dial #1). Use `used-parent` once
+        // (dial #2) and wait for `used-parent`'s dial-failure-triggered probe
+        // (dial #3) to finish while `node` is still failing, so `used-parent`
+        // settles into `last_probed_generation == 1, last_alive_count == Some(0)`
+        // and `child.health().alive() == false`, while `unused-parent` stays unused.
+        until(Duration::from_secs(2), || {
+            node.dials() == 1 && !node.alive()
+        })
+        .await;
+        assert!(used_parent.dial_tcp(&Metadata::default()).await.is_err());
+        until(Duration::from_secs(2), || {
+            node.dials() == 3 && !child.health().alive()
+        })
+        .await;
+        assert_eq!(unused_parent.usage_generation(), 0);
+
+        // Recover node; child retries at ~T+10s (dial #4) and wakes parents.
+        // `used-parent` must wake (dial #5) and heal `child.health()`, while
+        // `unused-parent` must not probe (generation == 0).
+        node.set_mode(ProbeMode::Healthy);
+        until(Duration::from_secs(15), || {
+            child.alive() && used_parent.alive()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(unused_parent.usage_generation(), 0);
+        assert_eq!(
+            node.dials(),
+            5,
+            "unused lazy parent must not probe on child recovery"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_swap_rebinds_probe_wake_for_existing_task() {
+        let tunnel = stub_tunnel();
+        let node1 = CountingSwitchableProbeMock::named("n1", ProbeMode::Healthy);
+        let group1: Arc<dyn Proxy> = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&node1) as _],
+            50,
+        ));
+        let mut proxies1 = HashMap::new();
+        proxies1.insert("n1".into(), Arc::clone(&node1) as Arc<dyn Proxy>);
+        proxies1.insert("auto".into(), group1);
+        tunnel.update_proxies(proxies1, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "auto".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: false,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+        let task_id = sup.tasks["auto"].1.id();
+
+        until(Duration::from_secs(2), || node1.dials() == 1).await;
+
+        // Swap in a brand-new group Arc with identical spec (like PUT /configs).
+        let node2 = CountingSwitchableProbeMock::named("n2", ProbeMode::Refused);
+        let group2 = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&node2) as _],
+            50,
+        ));
+        let mut proxies2: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies2.insert("n2".into(), Arc::clone(&node2) as _);
+        proxies2.insert("auto".into(), Arc::clone(&group2) as _);
+        tunnel.update_proxies(proxies2, Default::default());
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+        assert_eq!(
+            sup.tasks["auto"].1.id(),
+            task_id,
+            "unchanged spec keeps the same task"
+        );
+
+        // Wait past the 10s cooldown, then escalate a failure on group2:
+        // the existing sleeping task must have re-bound its `probe_wake` to
+        // group2 and probe immediately (well before 300s).
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(node2.dials(), 0);
+        assert!(group2.dial_tcp(&Metadata::default()).await.is_err());
+        assert_eq!(node2.dials(), 1);
+        until(Duration::from_secs(2), || node2.dials() == 2).await;
     }
 }

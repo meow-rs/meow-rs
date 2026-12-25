@@ -392,9 +392,12 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.usage.touch_user_traffic(metadata);
-        let (proxy, front_hop) = self
-            .pick_for(metadata, true)
-            .ok_or(MeowError::NoProxyAvailable)?;
+        let Some((proxy, front_hop)) = self.pick_for(metadata, true) else {
+            if self.any_member(|_| true) {
+                self.dial_failures.wake_probe();
+            }
+            return Err(MeowError::NoProxyAvailable);
+        };
         super::dial_group_member_tcp(
             &self.name,
             &self.dial_failures,
@@ -420,6 +423,9 @@ impl ProxyAdapter for LoadBalanceGroup {
                         self.name
                     ))
                 } else {
+                    if self.any_member(|_| true) {
+                        self.dial_failures.wake_probe();
+                    }
                     MeowError::NoProxyAvailable
                 }
             })?;
@@ -531,6 +537,10 @@ impl Proxy for LoadBalanceGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        Some(self.dial_failures.probe_wake())
     }
 }
 
@@ -1619,5 +1629,44 @@ mod tests {
         assert!(!g.alive() && !g.alive_for_url("https://x"));
         g.health().record_delay(50);
         assert!(g.alive());
+    }
+
+    #[tokio::test]
+    async fn all_dead_dial_tcp_and_udp_signal_probe_wake_on_no_proxy_available() {
+        fn has_permit(notify: &tokio::sync::Notify) -> bool {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let fut = notify.notified();
+            tokio::pin!(fut);
+            std::future::Future::poll(fut, &mut cx).is_ready()
+        }
+
+        let a = MockProxy::new("a");
+        a.set_alive(false);
+        let a_ref = Arc::clone(&a);
+        let g = LoadBalanceGroup::new("lb", vec![a], LbStrategy::RoundRobin);
+        let wake = g.probe_wake().expect("load-balance exposes probe_wake");
+
+        assert!(matches!(
+            g.dial_tcp(&Metadata::default()).await,
+            Err(MeowError::NoProxyAvailable)
+        ));
+        assert!(has_permit(wake), "all-dead dial_tcp must wake probe");
+
+        assert!(matches!(
+            g.dial_udp(&Metadata::default()).await,
+            Err(MeowError::NoProxyAvailable)
+        ));
+        assert!(has_permit(wake), "all-dead dial_udp must wake probe");
+
+        // Alive TCP-only member: UDP capability refusal must NOT wake probe.
+        a_ref.set_alive(true);
+        assert!(matches!(
+            g.dial_udp(&Metadata::default()).await,
+            Err(MeowError::NotSupported(_))
+        ));
+        assert!(
+            !has_permit(wake),
+            "UDP capability refusal must not wake probe"
+        );
     }
 }

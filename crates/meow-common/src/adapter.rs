@@ -500,6 +500,14 @@ pub trait Proxy: ProxyAdapter {
     fn chain_health(&self) -> Option<&Arc<crate::chain_health::ChainHealth>> {
         None
     }
+
+    /// Optional wake handle signaled by an automatic group when dial failures
+    /// escalate or hit an all-dead member so the health-check supervisor can
+    /// trigger a rate-limited recovery probe instead of sleeping the full
+    /// `interval` (issue #1266).
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// Call [`ProxyAdapter::reset_sessions`] once on every distinct adapter

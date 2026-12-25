@@ -148,14 +148,13 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// Dial-failure escalation state shared by the automatic groups, modeled on
 /// mihomo's `GroupBase.onDialFailed`.
 ///
-/// mihomo's terminal action on escalation is to force a provider health
-/// check. The group layer here cannot trigger probes (the health-check loop
-/// lives in meow-app), so the local equivalent is to mark the failed member
-/// dead: routing stops selecting it immediately. A member is revived by the
-/// next scheduled group probe — guaranteed to run for a lazy group, because
-/// a dial bumps the usage generation. The sweep resolves members through
-/// `member_proxies()`, so provider-slot members are probed and revived too
-/// (issue #543).
+/// Escalation marks the failed member dead immediately (so routing stops
+/// selecting it) and signals `probe_wake` so the health-check supervisor can
+/// run a rate-limited recovery probe without waiting for the next scheduled
+/// tick (issue #1266). When a non-exempt dial fails on an already-dead member
+/// (all-dead fallback), `record_dial_failure` also signals `probe_wake` so
+/// serial live traffic wakes recovery even when timeouts land farther apart
+/// than `DIAL_FAILURE_WINDOW`.
 ///
 /// Unlike [`UsageTracker::touch_user_traffic`], failure recording does NOT
 /// skip internal traffic (mihomo's `onDialFailed` ignores the touch flag
@@ -164,6 +163,7 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// traffic neither keeps a lazy group awake nor hides a dead member.
 pub(super) struct DialFailureTracker {
     state: Mutex<DialFailureState>,
+    probe_wake: Arc<tokio::sync::Notify>,
 }
 
 struct DialFailureState {
@@ -178,7 +178,16 @@ impl DialFailureTracker {
                 count: 0,
                 first_at: None,
             }),
+            probe_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(super) fn probe_wake(&self) -> &Arc<tokio::sync::Notify> {
+        &self.probe_wake
+    }
+
+    pub(super) fn wake_probe(&self) {
+        self.probe_wake.notify_one();
     }
 
     /// mihomo resets the failure streak on dial success
@@ -270,6 +279,9 @@ pub(super) fn record_dial_failure(
     ) {
         return;
     }
+    if err.is_capability_error() || err.is_local_resource_error() {
+        return;
+    }
     if tracker.on_failure(err) {
         debug!(
             "proxy-group '{group_name}': marking member '{}' dead after repeated dial failures \
@@ -280,6 +292,12 @@ pub(super) fn record_dial_failure(
         if let Some(chain) = chain {
             record_chained_down(group_name, member.name(), err, chain);
         }
+        tracker.wake_probe();
+    } else if !member.alive() {
+        // Live dial hit an already-dead member (all-dead group state): signal
+        // the rate-limited recovery wake even when serial timeouts exceed
+        // `DIAL_FAILURE_WINDOW`.
+        tracker.wake_probe();
     }
 }
 
