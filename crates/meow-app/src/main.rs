@@ -6,20 +6,16 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // Avoids musl churn-ratchet and glibc arena fragmentation under Tokio; mirrors Cargo.toml target gates.
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 fn reclaim_mimalloc_worker() {
     extern "C" {
@@ -42,17 +38,23 @@ fn reclaim_glibc_c_heap() {
     }
 }
 
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    not(feature = "alloc-mimalloc"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+fn reclaim_noop_worker() {}
+
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "returns None on non-Linux or dhat-heap builds"
+    reason = "returns None on platforms/configs without an allocator reclaim pass"
 )]
 fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer> {
     #[cfg(all(
         not(feature = "dhat-heap"),
-        any(
-            target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
-        )
+        feature = "alloc-mimalloc",
+        any(target_os = "linux", target_os = "android")
     ))]
     {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -64,11 +66,29 @@ fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer>
             after_workers,
         ))
     }
-    #[cfg(not(all(
+    #[cfg(all(
         not(feature = "dhat-heap"),
-        any(
+        not(feature = "alloc-mimalloc"),
+        target_os = "linux",
+        target_env = "gnu"
+    ))]
+    {
+        Some(meow_app::memory_reclaim::MemoryReclaimer::new(
+            reclaim_noop_worker,
+            Some(reclaim_glibc_c_heap),
+        ))
+    }
+    #[cfg(not(any(
+        all(
+            not(feature = "dhat-heap"),
+            feature = "alloc-mimalloc",
+            any(target_os = "linux", target_os = "android")
+        ),
+        all(
+            not(feature = "dhat-heap"),
+            not(feature = "alloc-mimalloc"),
             target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
+            target_env = "gnu"
         )
     )))]
     {

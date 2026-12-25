@@ -126,20 +126,24 @@ crashes.
 
 ## Low-memory routers
 
-The static musl binaries use `mimalloc` v2 (`no_thp`) for the Rust heap so
-periodic churn (health probes, provider refreshes) does not ratchet memory
-upward over long uptimes (issues #911, #912). Transparent huge pages are
-disabled by default, and a built-in idle/low-traffic scavenger wakes parked
-Tokio workers after bursts subside (15 s quiet window, or 120 s low-traffic
+The OpenWrt `.ipk`/`.apk` packages are built with the system musl allocator
+(`cargo zigbuild --no-default-features --features full`, without the
+`alloc-mimalloc` feature): on 64–128 MiB routers musl `mallocng` keeps idle
+and steady-state RSS substantially lower than `mimalloc`. Standalone Linux
+release binaries keep `mimalloc` v2 (`no_thp`) through the default feature set
+so periodic churn (health probes, provider refreshes) does not ratchet memory
+upward on larger hosts (issues #911, #912); transparent huge pages are disabled
+by default there and a built-in idle/low-traffic scavenger wakes parked Tokio
+workers after bursts subside (15 s quiet window, or 120 s low-traffic
 backstop) to drain cross-thread `xthread_free` lists via `mi_collect(true)`
 without adding hot-path CPU overhead (issues #1156, #1171). During active
-bursts, `mimalloc` still keeps thread-local segments warm (`MIMALLOC_GENERIC_COLLECT=10000`,
+bursts that build keeps thread-local segments warm (`MIMALLOC_GENERIC_COLLECT=10000`,
 `MIMALLOC_PURGE_DELAY=10` ms) to avoid repeated `MADV_DONTNEED` page-fault
 overhead. C dependencies (BoringSSL TLS buffers and SQLite databases) stay on
-musl's stock `malloc` because `mimalloc` symbol override is disabled on static
-musl links.
+musl's stock `malloc` on both builds because `mimalloc` symbol override is
+disabled on static musl links.
 
-On 128–256 MiB RAM routers that need tighter **in-burst peak (`VmHWM`)** caps,
+On 128–256 MiB routers that need tighter **in-burst peak (`VmHWM`)** caps,
 enable **Low-memory mode** in LuCI (**Services → meow → Settings → Service →
 Advanced**) or set the upgrade-safe preset in `/etc/config/meow` (a conffile
 preserved across `.ipk`/`.apk` upgrades):
@@ -151,9 +155,12 @@ uci commit meow
 ```
 
 `option low_memory '1'` passes `MIMALLOC_ALLOW_THP=0`,
-`MIMALLOC_PURGE_DELAY=0`, and `MIMALLOC_GENERIC_COLLECT=100` to `procd`. Note
-that eager synchronous purging trades CPU for lower post-burst RSS during heavy
-TLS concurrency.
+`MIMALLOC_PURGE_DELAY=0`, and `MIMALLOC_GENERIC_COLLECT=100` to `procd`. The
+`MIMALLOC_*` variables only affect binaries linked with `mimalloc` (for
+example a self-built `--features alloc-mimalloc` OpenWrt binary or the
+standalone Linux release tarball); the shipped OpenWrt packages use musl
+`mallocng` and ignore them. On a `mimalloc` build, eager synchronous purging
+trades CPU for lower post-burst RSS during heavy TLS concurrency.
 
 For finer tuning, add `list env 'KEY=VALUE'` entries under `config meow 'main'`
 (standalone or together with `low_memory='1'`, where explicit `list env`
@@ -181,7 +188,9 @@ key or non-numeric/out-of-range value:
 - `MIMALLOC_PURGE_DELAY` (`-1`, or `0`–`1000000` ms)
 - `MIMALLOC_GENERIC_COLLECT` (`1`–`1000000`)
 - `MIMALLOC_EAGER_COMMIT_DELAY`, `MIMALLOC_TARGET_SEGMENTS_PER_THREAD`,
-  `MIMALLOC_ARENA_PURGE_MULT`, `MIMALLOC_MAX_SEGMENT_RECLAIM` (`0`–`1000000`)
+  `MIMALLOC_ARENA_PURGE_MULT`, `MIMALLOC_MAX_SEGMENT_RECLAIM` (`0`–`1000000`;
+  `MIMALLOC_*` entries are accepted for compatibility and only affect builds
+  linked with `mimalloc`)
 
 To trim baseline RAM further in `/etc/meow/config.yaml` when persistent event
 history and 62-day per-host traffic accounting are not needed (the managed

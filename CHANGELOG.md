@@ -16,6 +16,7 @@ the canonical, in-repo source a release is cut from.
 ### Changed
 
 - **Default health-check `lazy` to `true` (upstream mihomo parity):** Checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` (`health-check.lazy`) now default to `lazy: true` instead of `false` when `lazy` is omitted, matching upstream mihomo and preventing immediate startup probe storms across all nodes from tripping upstream subscription IP/device connection limits. Set `health-check-lazy: false` at the top level (or `lazy: false` per group/provider) to restore eager probing.
+- **OpenWrt packages use the system allocator:** OpenWrt `.ipk`/`.apk` binaries are now built with `--no-default-features --features full`, leaving out the default `alloc-mimalloc` feature; desktop/standalone Linux release binaries keep `mimalloc` by default. On 64-512 MiB routers musl `mallocng` avoids mimalloc's higher idle/steady RSS, while `alloc-mimalloc` remains available as an explicit build feature.
 
 ### Fixed
 

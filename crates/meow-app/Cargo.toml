@@ -17,7 +17,7 @@ categories = ["network-programming", "command-line-utilities"]
 # fetches; ECH/uTLS included) — boring-sys is a hard requirement of the
 # `full` and `minimal` bundles alike, so every build needs cmake + a C++
 # compiler. `hysteria2` runs quiche on the same BoringSSL; no rustls.
-default = ["full"]
+default = ["full", "alloc-mimalloc"]
 # Compatibility alias: BoringSSL is the only TLS backend now, so this is a
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []
@@ -34,8 +34,11 @@ logbook = ["meow-common/logbook"]
 traffic-ledger = ["meow-common/traffic-ledger"]
 # Heap profiling via dhat crate — swaps global allocator; never enable in production.
 dhat-heap = ["dhat"]
-# mimalloc global allocator — always on for Linux (both musl and glibc), opt-in
-# on Android via this feature; mutually exclusive with dhat-heap in main.rs.
+# mimalloc global allocator — opt-in feature, enabled by the default release
+# bundle; orthogonal to `minimal`/`full` so a build can choose the allocator.
+# Mutual exclusion with dhat-heap is enforced in main.rs. Linux builds without
+# this feature use the system allocator (musl mallocng / glibc), e.g. the
+# OpenWrt package build in .github/workflows/build.yml.
 alloc-mimalloc = ["dep:mimalloc"]
 
 # Protocol features — forwarded to meow-proxy and meow-config
@@ -195,21 +198,18 @@ dhat = { workspace = true, optional = true }
 same-file = { workspace = true }
 
 # mimalloc semantics (see main.rs for the matching code gate):
-# - linux (musl and gnu): non-optional dep, always on — musl retains freed pages
-#   under churn (#911) and glibc ptmalloc2 pins interior arena holes under Tokio
-#   work-stealing (#1171). `no_thp` disables MADV_HUGEPAGE before main() so 2 MiB
-#   transparent huge pages do not pin sparse 4 KiB live objects (#1156, #1171).
-# - android: opt-in via --features alloc-mimalloc.
+# - enabled on Linux (musl and gnu) and Android through `alloc-mimalloc`; the
+#   default release bundle includes it, while `--no-default-features --features
+#   full` leaves it out (OpenWrt packages use the system malloc allocator).
+#   `no_thp` disables MADV_HUGEPAGE before main() so 2 MiB transparent huge
+#   pages do not pin sparse 4 KiB live objects (#1156, #1171).
 # v2 line pinned deliberately: libmimalloc-sys 0.1.49+ vendors mimalloc v3,
 # whose 3.3.x has a multi-threaded heap-corruption SIGSEGV upstream
 # (microsoft/mimalloc#1287).
 # No `override` feature: on musl static links it collides with musl's own
 # malloc symbol (microsoft/mimalloc#243); C deps (BoringSSL, SQLite) keep libc
 # malloc and glibc C arenas are trimmed during idle sweeps.
-[target.'cfg(target_os = "linux")'.dependencies]
-mimalloc = { version = "0.1", features = ["v2", "no_thp"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 mimalloc = { version = "0.1", optional = true, features = ["v2", "no_thp"] }
 
 [target.'cfg(windows)'.dependencies]
