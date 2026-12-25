@@ -377,6 +377,13 @@ pub async fn run_loop(
                                     continue;
                                 }
                             }
+                            if meow_api::routes::shutdown_requested() {
+                                info!(
+                                    "Skipping subscription '{}' commit: server is shutting down",
+                                    name
+                                );
+                                continue;
+                            }
                             // Publish the rebuilt resolver to every
                             // consumer before the route swap drops the old
                             // registry cell — a `#name` upstream resolving

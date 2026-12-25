@@ -3495,6 +3495,9 @@ pub async fn publish_dns(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        return;
+    }
     let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }

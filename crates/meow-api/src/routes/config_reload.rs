@@ -424,6 +424,15 @@ pub(super) async fn swap_config_and_reconcile_tun(
         }
     };
     let ntp_resolved = meow_config::resolve_ntp(&final_doc);
+    if shutdown_requested() {
+        if let Some(handle) = tun_handle {
+            state.tunnel.teardown_tun_handle(handle).await;
+        }
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is shutting down".to_string(),
+        ));
+    }
 
     // Synchronous commit point (no .await): installs document, globals, DNS, routes, providers, and TUN together.
     let PendingPublish {

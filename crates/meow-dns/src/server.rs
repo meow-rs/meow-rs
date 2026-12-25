@@ -1489,6 +1489,25 @@ impl BoundDnsServer {
             shutdown_rx: _,
         } = self;
         let mut buf = vec![0u8; 4096];
+        // Separate from `in_flight` (which is shared with TCP) so draining
+        // UDP tasks neither starves draining TCP queries behind a FIFO
+        // `acquire_many` nor releases the UDP socket before `reply.send`.
+        struct UdpTaskGuard(Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>);
+        impl Drop for UdpTaskGuard {
+            fn drop(&mut self) {
+                if self.0 .0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    self.0 .1.notify_one();
+                }
+            }
+        }
+        let udp_tasks = Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            tokio::sync::Notify::new(),
+        ));
+        let track_udp = |state: &Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>| {
+            state.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            UdpTaskGuard(Arc::clone(state))
+        };
         // A persistent recv failure must not spin the loop or flood the log;
         // a transient one must not be delayed meaningfully.
         #[cfg(target_os = "linux")]
@@ -1545,7 +1564,9 @@ impl BoundDnsServer {
                             // listener is left to answer anyway.
                             let sock = Arc::downgrade(&socket);
                             let dropped = Arc::clone(&dropped);
+                            let _udp_guard = track_udp(&udp_tasks);
                             tokio::task::spawn_blocking(move || {
+                                let _udp_guard = _udp_guard;
                                 work.run();
                                 if let Some(sock) = sock.upgrade() {
                                     send_local_answer(&sock, &response, &reply, &dropped);
@@ -1579,7 +1600,9 @@ impl BoundDnsServer {
             let data = buf[..len].to_vec();
             let resolver_slot = Arc::clone(&resolver);
             let sock: Weak<UdpSocket> = Arc::downgrade(&socket);
+            let _udp_guard = track_udp(&udp_tasks);
             tokio::spawn(async move {
+                let _udp_guard = _udp_guard;
                 let charge = Arc::new(permit);
                 // Snapshot the current resolver generation per query —
                 // a `PUT /configs` DNS reload swaps the slot (issue #514).
@@ -1616,20 +1639,28 @@ impl BoundDnsServer {
             });
         }
 
-        // Wait for in-flight query tasks (they hold `in_flight` permits)
+        // Wait for spawned UDP query + local-hook tasks (including reply send)
         // within the bounded drain window before releasing the socket.
-        match tokio::time::timeout(
-            DNS_SHUTDOWN_DRAIN_TIMEOUT,
-            in_flight.acquire_many(MAX_IN_FLIGHT as u32),
-        )
-        .await
+        let drain = async {
+            let notified = udp_tasks.1.notified();
+            tokio::pin!(notified);
+            loop {
+                notified.as_mut().enable();
+                if udp_tasks.0.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.as_mut().await;
+                notified.set(udp_tasks.1.notified());
+            }
+        };
+        if tokio::time::timeout(DNS_SHUTDOWN_DRAIN_TIMEOUT, drain)
+            .await
+            .is_err()
         {
-            Ok(Ok(permits)) => drop(permits),
-            Ok(Err(_)) => {}
-            Err(_) => warn!(
+            warn!(
                 "DNS shutdown drain timed out after {} ms; proceeding",
                 DNS_SHUTDOWN_DRAIN_TIMEOUT.as_millis()
-            ),
+            );
         }
         drop(socket);
         Ok(())

@@ -118,9 +118,13 @@ fn path_state_for(path: &Path) -> Arc<PathState> {
     state
 }
 
-fn claim_path_owner(path_state: &PathState, owner_id: u32) {
-    let _write = path_state.persist_lock.lock();
-    path_state.owner.store(owner_id, Ordering::Release);
+fn load_snapshot_locked(path: &Path) -> (Arc<PathState>, PersistedSnapshot) {
+    let path_state = path_state_for(path);
+    let snapshot = {
+        let _write = path_state.persist_lock.lock();
+        load_snapshot(path)
+    };
+    (path_state, snapshot)
 }
 
 /// Bidirectional host↔ip store backing a [`Pool`].
@@ -324,8 +328,8 @@ impl FileStore {
     /// warn — we never refuse to start because of a bad snapshot.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let snapshot = load_snapshot(&path);
-        Ok(Self::from_snapshot(path, snapshot, true))
+        let (path_state, snapshot) = load_snapshot_locked(&path);
+        Ok(Self::from_snapshot(path, path_state, snapshot, true))
     }
 
     /// Async opener for Tokio config-load paths. Snapshot read and JSON parse
@@ -344,16 +348,21 @@ impl FileStore {
     }
 
     async fn open_with(path: PathBuf, active: bool) -> io::Result<Self> {
-        let snapshot = tokio::task::spawn_blocking({
+        let (path_state, snapshot) = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || load_snapshot(&path)
+            move || load_snapshot_locked(&path)
         })
         .await
         .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
-        Ok(Self::from_snapshot(path, snapshot, active))
+        Ok(Self::from_snapshot(path, path_state, snapshot, active))
     }
 
-    fn from_snapshot(path: PathBuf, snapshot: PersistedSnapshot, active: bool) -> Self {
+    fn from_snapshot(
+        path: PathBuf,
+        path_state: Arc<PathState>,
+        snapshot: PersistedSnapshot,
+        active: bool,
+    ) -> Self {
         let reverse = snapshot
             .entries
             .iter()
@@ -366,9 +375,8 @@ impl FileStore {
         let closed = Arc::new(AtomicBool::new(false));
         let activated = Arc::new(AtomicBool::new(active));
         let owner_id = NEXT_FILE_STORE_OWNER.fetch_add(1, Ordering::Relaxed);
-        let path_state = path_state_for(&path);
         if active {
-            claim_path_owner(path_state.as_ref(), owner_id);
+            path_state.owner.store(owner_id, Ordering::Release);
         }
 
         let flush_task = Self::spawn_flush_task(
@@ -485,24 +493,20 @@ impl FileStore {
         })
     }
 
-    fn claim_if_needed(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
+    fn claim_if_needed(&self) {
+        if self.activated.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return;
         }
-        if self.activated.load(Ordering::Acquire) {
-            return self.path_state.owner.load(Ordering::Acquire) == self.owner_id;
-        }
-        let _write = self.path_state.persist_lock.lock();
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
+        // Every disk write checks `is_owner()` while holding `persist_lock`,
+        // so flipping ownership atomically here never blocks a Tokio worker
+        // on in-flight fsync while still preventing an old rename from landing
+        // after a new generation's write.
         if !self.activated.swap(true, Ordering::AcqRel) {
             self.path_state
                 .owner
                 .store(self.owner_id, Ordering::Release);
             self.notify.notify_one();
         }
-        self.path_state.owner.load(Ordering::Acquire) == self.owner_id
     }
 
     fn is_owner(&self) -> bool {
@@ -512,14 +516,21 @@ impl FileStore {
 
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
-        self.notify.notify_one();
+        if self.is_owner() {
+            self.notify.notify_one();
+        }
     }
 
     fn begin_mutation(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
         let life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+        if self.closed.load(Ordering::Acquire) {
             return None;
         }
+        // Keep in-memory forward/reverse tables consistent until `freeze()`
+        // even if a replacement generation already claimed disk ownership of
+        // the same file during reload; disk persistence remains gated on
+        // `is_owner()`.
+        self.claim_if_needed();
         Some(life)
     }
 
@@ -572,14 +583,14 @@ impl FileStore {
     /// Claim single-writer ownership for this store's path. Called when the
     /// owning resolver generation is installed/published.
     pub fn activate(&self) {
-        let _ = self.claim_if_needed();
+        let _life = self.lifecycle.read();
+        self.claim_if_needed();
     }
 
     fn release_owner(&self) {
         if !self.activated.load(Ordering::Acquire) {
             return;
         }
-        let _write = self.path_state.persist_lock.lock();
         let _ = self.path_state.owner.compare_exchange(
             self.owner_id,
             0,
@@ -1979,6 +1990,39 @@ mod tests {
         let snap: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(snap.entries.get("live.test"), Some(&ip));
         drop(live);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn superseded_pool_lookup_stays_mapped_in_memory_without_touching_disk() {
+        let tmp = tempdir();
+        let path = tmp.join("fakeip-superseded.json");
+        let old_store = FileStore::open_async(&path).await.unwrap();
+        let old_pool = Pool::new("198.18.0.0/24".parse().unwrap(), Arc::new(old_store)).unwrap();
+
+        let new_store = FileStore::open_deferred_async(&path).await.unwrap();
+        let new_pool = Pool::new("198.19.0.0/24".parse().unwrap(), Arc::new(new_store)).unwrap();
+        new_pool.store.activate();
+        let new_ip = new_pool.lookup("new.test").unwrap();
+        new_pool.shutdown().unwrap();
+
+        // Simulate a concurrent query hitting `old_pool` during the reload
+        // window after `new_pool.activate()` claimed disk ownership but before
+        // `old_pool.freeze()` runs: the returned IP must remain mapped in
+        // `old_pool` in memory without overwriting `new_pool`'s snapshot.
+        let late_ip = old_pool.lookup("late.test").unwrap();
+        assert_eq!(
+            old_pool.look_back(late_ip).as_deref(),
+            Some("late.test"),
+            "returned fake IP must be recorded in reverse table"
+        );
+        assert_eq!(old_pool.lookup("late.test"), Some(late_ip));
+        old_pool.shutdown().unwrap();
+
+        let snap: PersistedSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(snap.entries.get("new.test"), Some(&new_ip));
+        assert!(!snap.entries.contains_key("late.test"));
+        drop((old_pool, new_pool));
         let _ = fs::remove_dir_all(&tmp);
     }
 
