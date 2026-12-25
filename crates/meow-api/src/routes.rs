@@ -3294,7 +3294,6 @@ pub fn install_resolver_everywhere(
         "caller must hold the CONFIG_MUTATION lane"
     );
     if shutdown_requested() {
-        warn!("ignoring resolver publish during shutdown");
         return;
     }
     let previous = tunnel.resolver();
@@ -3430,7 +3429,6 @@ pub fn install_dns_publish(
     plan: DnsListenPlan,
 ) {
     if shutdown_requested() {
-        warn!("ignoring DNS listener publish during shutdown");
         return;
     }
     install_resolver_everywhere(tunnel, dns_server, dns);
@@ -3497,10 +3495,6 @@ pub async fn publish_dns(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
-    if shutdown_requested() {
-        warn!("ignoring DNS publish during shutdown");
-        return;
-    }
     let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }

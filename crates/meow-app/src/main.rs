@@ -2034,8 +2034,6 @@ async fn run(
                     DNS_SHUTDOWN_WAIT.as_secs()
                 );
                 handle.task.abort();
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle.task).await;
             }
         }
     }

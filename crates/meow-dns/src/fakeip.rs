@@ -64,10 +64,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
+                } else if !out.has_root() {
                     out.push(component.as_os_str());
                 }
             }
@@ -335,14 +332,7 @@ impl FileStore {
     /// run on the blocking pool because this store keeps a sync API for tests
     /// and non-Tokio callers.
     pub async fn open_async(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
-        let snapshot = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || load_snapshot(&path)
-        })
-        .await
-        .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
-        Ok(Self::from_snapshot(path, snapshot, true))
+        Self::open_with(path.into(), true).await
     }
 
     /// Candidate-building opener: ownership of the backing file is not
@@ -350,14 +340,17 @@ impl FileStore {
     /// mutated. A candidate config rejected before commit therefore cannot
     /// steal persistence from the live generation.
     pub async fn open_deferred_async(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
+        Self::open_with(path.into(), false).await
+    }
+
+    async fn open_with(path: PathBuf, active: bool) -> io::Result<Self> {
         let snapshot = tokio::task::spawn_blocking({
             let path = path.clone();
             move || load_snapshot(&path)
         })
         .await
         .map_err(|e| io::Error::other(format!("fakeip snapshot load task failed: {e}")))?;
-        Ok(Self::from_snapshot(path, snapshot, false))
+        Ok(Self::from_snapshot(path, snapshot, active))
     }
 
     fn from_snapshot(path: PathBuf, snapshot: PersistedSnapshot, active: bool) -> Self {
@@ -522,6 +515,14 @@ impl FileStore {
         self.notify.notify_one();
     }
 
+    fn begin_mutation(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        let life = self.lifecycle.read();
+        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+            return None;
+        }
+        Some(life)
+    }
+
     fn persist_dirty_locked(&self) -> io::Result<()> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
@@ -596,12 +597,6 @@ impl Drop for FileStore {
                 self.path.display(),
                 e
             );
-        }
-        // Abort and release the background flush task. It parks forever on
-        // `notify.notified()` (nothing signals it after the store drops) and
-        // holds `Arc` clones of `state`/`dirty`/`notify`.
-        if let Some(handle) = self.flush_task.take() {
-            handle.abort();
         }
         self.release_owner();
     }
@@ -733,10 +728,9 @@ impl Store for FileStore {
         self.reverse.lock().get(&ip).cloned()
     }
     fn put(&self, host: &str, ip: IpAddr) {
-        let _life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+        let Some(_life) = self.begin_mutation() else {
             return;
-        }
+        };
         self.reverse.lock().insert(ip, SmolStr::from(host));
         let mut s = self.state.lock();
         s.entries.insert(host.to_string(), ip);
@@ -744,10 +738,9 @@ impl Store for FileStore {
         self.mark_dirty();
     }
     fn del_by_ip(&self, ip: IpAddr) {
-        let _life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+        let Some(_life) = self.begin_mutation() else {
             return;
-        }
+        };
         let host = self.reverse.lock().remove(&ip);
         if let Some(host) = host {
             let mut s = self.state.lock();
@@ -778,10 +771,9 @@ impl Store for FileStore {
         self.persist_final_inner()
     }
     fn flush(&self) {
-        let _life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+        let Some(_life) = self.begin_mutation() else {
             return;
-        }
+        };
         self.reverse.lock().clear();
         let mut s = self.state.lock();
         s.entries.clear();
@@ -791,10 +783,9 @@ impl Store for FileStore {
         self.mark_dirty();
     }
     fn put_state(&self, offset: IpAddr, cycle: bool) {
-        let _life = self.lifecycle.read();
-        if self.closed.load(Ordering::Acquire) || !self.claim_if_needed() {
+        let Some(_life) = self.begin_mutation() else {
             return;
-        }
+        };
         let mut s = self.state.lock();
         s.offset = Some(offset);
         s.cycle = cycle;
