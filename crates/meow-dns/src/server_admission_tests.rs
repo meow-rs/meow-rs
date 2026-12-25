@@ -60,37 +60,30 @@ fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {
         return;
     }
     // Under a configured Cargo target runner (for example qemu-user sets
-    // CARGO_TARGET_*_RUNNER), exec the child through that runner; native test
-    // runs execute current_exe directly.
-    let runner = std::env::vars_os().find_map(|(key, value)| {
-        let key = key.to_string_lossy();
-        (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER")).then_some(value)
-    });
-    let exe = std::env::current_exe().unwrap();
-    let mut child = if let Some(runner) = runner {
-        std::process::Command::new("sh")
-            .args([
-                "-c",
-                "ulimit -n 96; exec \"$1\" \"$2\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture",
-                "dns-emfile",
-            ])
-            .arg(runner)
-            .arg(exe)
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap()
-    } else {
-        std::process::Command::new("sh")
-            .args([
-                "-c",
-                "ulimit -n 96; exec \"$1\" --exact server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers --nocapture",
-                "dns-emfile",
-            ])
-            .arg(exe)
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap()
-    };
+    // CARGO_TARGET_<TRIPLE>_RUNNER), exec the child through that exact target
+    // runner; native test runs execute current_exe directly. Empty values are
+    // ignored and Cargo's whitespace-separated runner tokens are forwarded as
+    // separate argv entries.
+    let runner_key = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        env!("MEOW_DNS_TEST_TARGET_TRIPLE")
+            .replace('-', "_")
+            .to_uppercase()
+    );
+    let runner = std::env::var_os(&runner_key).filter(|value| !value.is_empty());
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "ulimit -n 96; exec \"$@\"", "dns-emfile"]);
+    if let Some(runner) = runner {
+        cmd.args(runner.to_string_lossy().split_whitespace());
+    }
+    cmd.arg(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "server::admission_tests::tcp_emfile_preserves_cached_tcp_udp_and_recovers",
+        "--nocapture",
+    ]);
+    cmd.env(CHILD, "1");
+    let mut child = cmd.spawn().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
