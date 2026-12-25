@@ -405,7 +405,7 @@ fn add_native_roots(builder: &mut boring::x509::store::X509StoreBuilder) {
     }
 }
 
-/// Fields shaping `SSL_CTX` (plus OS-roots snapshot bit); SNI/ECH/overrides are per-connection and `additional_roots` bypass the cache.
+/// Fields shaping `SSL_CTX` (plus OS-roots snapshot bit and ECH isolation); SNI/overrides are per-connection and `additional_roots` bypass the cache.
 #[derive(PartialEq, Eq, Hash)]
 struct ConnectorKey {
     fingerprint: Option<String>,
@@ -414,6 +414,7 @@ struct ConnectorKey {
     alpn: Vec<String>,
     skip_cert_verify: bool,
     include_system_roots: bool,
+    ech_enabled: bool,
 }
 
 type SessionCache = Arc<Mutex<VecDeque<(String, boring::ssl::SslSession)>>>;
@@ -454,6 +455,7 @@ fn shared_connector(
         alpn: config.alpn.clone(),
         skip_cert_verify: config.skip_cert_verify,
         include_system_roots,
+        ech_enabled: config.ech.is_some() || config.ech_required,
     };
     let cache = CONNECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -487,6 +489,7 @@ pub(super) struct BoringInner {
     /// Mutex allows rotating to server `retry_configs` after an ECH rejection.
     ech: std::sync::Mutex<Option<EchOpts>>,
     ech_required: bool,
+    skip_cert_verify: bool,
 }
 
 impl BoringInner {
@@ -574,6 +577,7 @@ impl BoringInner {
             max_version: config.max_version.map(TlsVersion::to_ssl),
             ech: std::sync::Mutex::new(config.ech.clone()),
             ech_required: config.ech_required || config.ech.is_some(),
+            skip_cert_verify: config.skip_cert_verify,
         })
     }
 
@@ -650,20 +654,33 @@ impl BoringInner {
         }
 
         if let Some(cc) = &config.client_cert {
-            let cert = boring::x509::X509::from_pem(&cc.cert_pem).map_err(|e| {
+            let mut chain = boring::x509::X509::stack_from_pem(&cc.cert_pem).map_err(|e| {
                 TransportError::Config(format!(
                     "client_cert.cert_pem: PEM parse error (boring): {e}"
                 ))
             })?;
+            if chain.is_empty() {
+                return Err(TransportError::Config(
+                    "client_cert.cert_pem: no certificates found in PEM".into(),
+                ));
+            }
+            let leaf = chain.remove(0);
             let key = boring::pkey::PKey::private_key_from_pem(&cc.key_pem).map_err(|e| {
                 TransportError::Config(format!(
                     "client_cert.key_pem: PEM parse error (boring): {e}"
                 ))
             })?;
-            b.set_certificate(&cert)
+            b.set_certificate(&leaf)
                 .map_err(|e| TransportError::Tls(format!("boring: set_certificate: {e}")))?;
+            for intermediate in chain {
+                b.add_extra_chain_cert(intermediate).map_err(|e| {
+                    TransportError::Tls(format!("boring: add_extra_chain_cert: {e}"))
+                })?;
+            }
             b.set_private_key(&key)
                 .map_err(|e| TransportError::Tls(format!("boring: set_private_key: {e}")))?;
+            b.check_private_key()
+                .map_err(|e| TransportError::Config(format!("client_cert key mismatch: {e}")))?;
         }
 
         // CLIENT mode is required for BoringSSL's ssl_update_cache to invoke new_session_callback.
@@ -860,14 +877,21 @@ impl BoringInner {
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
                                 .collect::<String>();
-                            *self.ech.lock().expect("ech mutex poisoned") =
-                                Some(EchOpts::Config(new_bytes));
-                            tracing::warn!(
-                                sni = %self.server_name,
-                                retry_configs = %hex,
-                                "ECH rejected by server; rotated to retry_configs — \
-                                 next connect will use the new key"
-                            );
+                            if self.skip_cert_verify {
+                                tracing::warn!(
+                                    sni = %self.server_name,
+                                    "ECH rejected under skip_cert_verify; refusing to persist unverified retry_configs"
+                                );
+                            } else {
+                                *self.ech.lock().expect("ech mutex poisoned") =
+                                    Some(EchOpts::Config(new_bytes));
+                                tracing::warn!(
+                                    sni = %self.server_name,
+                                    retry_configs = %hex,
+                                    "ECH rejected by server; rotated to retry_configs — \
+                                     next connect will use the new key"
+                                );
+                            }
                             return Err(ConnectTypedError::Transport(TransportError::Tls(
                                 format!(
                                     "boring TLS handshake (ECH rejected; retry_configs={hex}): {e}"

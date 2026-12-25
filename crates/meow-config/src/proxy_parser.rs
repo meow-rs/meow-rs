@@ -1507,22 +1507,28 @@ fn parse_http(
         }
     };
 
-    let extra_headers: Vec<(String, String)> =
-        match config.get("headers").and_then(|v| v.as_object()) {
-            Some(m) => {
-                if m.len() > meow_transport::MAX_EXTRA_HEADERS {
-                    return Err(format!(
-                        "http[{name}]: headers has {} entries (max {})",
-                        m.len(),
-                        meow_transport::MAX_EXTRA_HEADERS
-                    ));
-                }
-                m.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                    .collect()
+    let extra_headers: Vec<(String, String)> = match config.get("headers") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(m)) => {
+            if m.len() > meow_transport::MAX_EXTRA_HEADERS {
+                return Err(format!(
+                    "http[{name}]: headers has {} entries (max {})",
+                    m.len(),
+                    meow_transport::MAX_EXTRA_HEADERS
+                ));
             }
-            None => Vec::new(),
-        };
+            let mut out = Vec::with_capacity(m.len());
+            for (k, v) in m {
+                let val = v
+                    .as_str()
+                    .ok_or_else(|| format!("http[{name}]: headers.{k} must be a string"))?;
+                out.push((k.clone(), val.to_string()));
+            }
+            HttpAdapter::validate_extra_headers(&out).map_err(|e| format!("http[{name}]: {e}"))?;
+            out
+        }
+        Some(_) => return Err(format!("http[{name}]: headers must be a mapping")),
+    };
 
     let ech = read_ech_request("http", config)?;
     if ech.required && !tls {

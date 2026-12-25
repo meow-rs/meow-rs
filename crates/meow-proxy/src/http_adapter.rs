@@ -99,6 +99,16 @@ impl HttpAdapter {
         }
     }
 
+    /// Validate extra CONNECT headers (header names, values, and disallowing
+    /// reserved/framing headers that would conflict with CONNECT framing).
+    pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<()> {
+        for (name, value) in headers {
+            validate_header_name(name)?;
+            validate_header_value(name, value)?;
+        }
+        Ok(())
+    }
+
     /// Replace the TLS layer. Used when `ech-opts` must be part of the
     /// context built at construction; an unusable list fails the node
     /// instead of panicking on the first dial.
@@ -301,24 +311,27 @@ impl ProxyAdapter for HttpAdapter {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Zero-alloc display wrapper for `host:port` from metadata.
-///
-/// Prefers `metadata.host` (domain name) over raw IP; this preserves the
-/// domain name for SNI and logging on the upstream proxy.
-///
-/// Refuses a `host` that is not a hostname or IP literal: the CONNECT
-/// authority is parsed by the peer, which reads `a@evil.com:443` as host
-/// `evil.com` while the rules matched `a@evil.com` (issue #734). The
-/// inbound side already refuses such names; this keeps the authority
-/// honest for any path that bypasses it.
-fn connect_target(metadata: &Metadata) -> Result<meow_common::AddrDisplay<'_>> {
-    if !metadata.host.is_empty() && !meow_common::is_valid_host(&metadata.host) {
-        return Err(MeowError::Proxy(format!(
-            "http proxy: CONNECT host {:?} is not a hostname",
-            metadata.host
-        )));
+/// Format the CONNECT authority (`host:port`), rejecting empty destinations,
+/// invalid hosts, and bracketing bare IPv6 literals.
+fn connect_target(metadata: &Metadata) -> Result<String> {
+    if !metadata.host.is_empty() {
+        if !meow_common::is_valid_host(&metadata.host) {
+            return Err(MeowError::Proxy(format!(
+                "http proxy: CONNECT host {:?} is not a hostname",
+                metadata.host
+            )));
+        }
+        if !metadata.host.starts_with('[') && metadata.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok(format!("[{}]:{}", metadata.host, metadata.dst_port));
+        }
+        return Ok(format!("{}:{}", metadata.host, metadata.dst_port));
     }
-    Ok(metadata.remote_address())
+    let Some(ip) = metadata.dst_ip else {
+        return Err(MeowError::Proxy(
+            "http proxy: no destination address in metadata".into(),
+        ));
+    };
+    Ok(std::net::SocketAddr::new(ip, metadata.dst_port).to_string())
 }
 
 /// Parse `"HTTP/1.x NNN ..."` → status code as `u16`.
@@ -351,11 +364,20 @@ fn validate_header_name(name: &str) -> Result<()> {
             "http proxy: invalid extra header name {name:?}"
         )));
     }
+    if name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+    {
+        return Err(MeowError::Config(format!(
+            "http proxy: reserved or framing header {name:?} is not allowed in extra_headers"
+        )));
+    }
     Ok(())
 }
 
 fn validate_header_value(name: &str, value: &str) -> Result<()> {
-    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return Err(MeowError::Config(format!(
             "http proxy: invalid value for extra header {name:?}"
         )));
@@ -869,5 +891,41 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn connect_target_brackets_ipv6_and_rejects_empty_destination() {
+        let ipv6_host = Metadata {
+            host: "2001:db8::1".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(connect_target(&ipv6_host).unwrap(), "[2001:db8::1]:443");
+
+        let empty = Metadata {
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert!(connect_target(&empty).is_err());
+
+        for bad_hdr in [
+            "Host",
+            "Proxy-Authorization",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            assert!(
+                HttpAdapter::validate_extra_headers(&[(bad_hdr.into(), "x".into())]).is_err(),
+                "{bad_hdr} must be rejected"
+            );
+        }
+        assert!(
+            HttpAdapter::validate_extra_headers(&[("X-Ok".into(), "a\x0bb".into())]).is_err(),
+            "non-HTAB CTL must be rejected"
+        );
+        assert!(
+            HttpAdapter::validate_extra_headers(&[("X-Ok".into(), "a\tb".into())]).is_ok(),
+            "HTAB must remain allowed"
+        );
     }
 }

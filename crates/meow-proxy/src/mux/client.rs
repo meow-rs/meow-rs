@@ -215,6 +215,10 @@ impl MuxStreamKind {
     fn requires_response(&self) -> bool {
         !matches!(self, MuxStreamKind::MuxCool(_))
     }
+
+    fn stashes_on_pending(&self) -> bool {
+        matches!(self, MuxStreamKind::H2Mux(_))
+    }
 }
 
 impl AsyncRead for MuxStreamKind {
@@ -274,6 +278,12 @@ impl MuxStream {
                 }
             }
         }
+    }
+}
+
+impl MuxStream {
+    pub(crate) fn stashes_on_pending(&self) -> bool {
+        self.kind.stashes_on_pending()
     }
 }
 

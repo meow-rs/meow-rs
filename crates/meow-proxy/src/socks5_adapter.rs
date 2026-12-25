@@ -245,6 +245,12 @@ impl Socks5Adapter {
             .await
             .map_err(MeowError::Io)?;
 
+        if resp_hdr[0] != VERSION {
+            return Err(MeowError::Proxy(format!(
+                "socks5: unexpected version byte {:#04x} in connect reply",
+                resp_hdr[0]
+            )));
+        }
         if resp_hdr[1] != REPLY_SUCCESS {
             return Err(MeowError::Socks5ConnectFailed(resp_hdr[1]));
         }
@@ -344,6 +350,12 @@ impl Socks5Adapter {
                     .await
                     .map_err(MeowError::Io)?;
 
+                if auth_resp[0] != AUTH_VERSION {
+                    return Err(MeowError::Proxy(format!(
+                        "socks5: unexpected auth version byte {:#04x}",
+                        auth_resp[0]
+                    )));
+                }
                 if auth_resp[1] != AUTH_SUCCESS {
                     return Err(MeowError::ProxyAuthFailed);
                 }
@@ -400,6 +412,12 @@ impl Socks5Adapter {
             .read_exact(&mut resp_hdr)
             .await
             .map_err(MeowError::Io)?;
+        if resp_hdr[0] != VERSION {
+            return Err(MeowError::Proxy(format!(
+                "socks5: unexpected version byte {:#04x} in udp associate reply",
+                resp_hdr[0]
+            )));
+        }
         if resp_hdr[1] != REPLY_SUCCESS {
             return Err(MeowError::Socks5ConnectFailed(resp_hdr[1]));
         }
@@ -454,6 +472,103 @@ impl Socks5Adapter {
                 .ok_or_else(|| MeowError::Proxy(format!("socks5: cannot resolve bound {host}"))),
         }
     }
+
+    /// Resolve a direct (unchained) UDP ASSOCIATE relay while blocking SSRF
+    /// and host DNS leaks from remote SOCKS5 servers.
+    async fn resolve_direct_udp_relay(&self, relay: &RelayAddr) -> Result<SocketAddr> {
+        match relay {
+            RelayAddr::Server { .. } => self.resolve_relay(relay).await,
+            RelayAddr::Addr(addr) => {
+                if !is_local_or_private_ip(addr.ip()) {
+                    return Ok(*addr);
+                }
+                let server_ips = self.direct_server_locality().await;
+                validate_direct_relay_ip(addr.ip(), server_ips)?;
+                Ok(*addr)
+            }
+            RelayAddr::Domain { .. } => {
+                let server_ips = self.direct_server_locality().await;
+                if !server_ips.is_local_or_private {
+                    return Err(MeowError::Proxy(
+                        "socks5: refusing server-supplied domain UDP relay from remote server"
+                            .into(),
+                    ));
+                }
+                let addr = self.resolve_relay(relay).await?;
+                validate_direct_relay_ip(addr.ip(), server_ips)?;
+                Ok(addr)
+            }
+        }
+    }
+
+    async fn direct_server_locality(&self) -> ServerLocality {
+        if self.server.eq_ignore_ascii_case("localhost") {
+            return ServerLocality {
+                is_loopback: true,
+                is_local_or_private: true,
+            };
+        }
+        if let Ok(ip) = self.server.parse::<IpAddr>() {
+            let ip = ip.to_canonical();
+            return ServerLocality {
+                is_loopback: ip.is_loopback(),
+                is_local_or_private: is_local_or_private_ip(ip),
+            };
+        }
+        match meow_common::resolve_host_all(&self.server, self.port).await {
+            Ok(addrs) if !addrs.is_empty() => ServerLocality {
+                is_loopback: addrs.iter().all(|a| a.ip().to_canonical().is_loopback()),
+                is_local_or_private: addrs.iter().all(|a| is_local_or_private_ip(a.ip())),
+            },
+            _ => ServerLocality {
+                is_loopback: false,
+                is_local_or_private: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ServerLocality {
+    is_loopback: bool,
+    is_local_or_private: bool,
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // RFC 6598 CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+fn validate_direct_relay_ip(relay_ip: IpAddr, server: ServerLocality) -> Result<()> {
+    let ip = relay_ip.to_canonical();
+    if ip.is_loopback() && !server.is_loopback {
+        return Err(MeowError::Proxy(format!(
+            "socks5: refusing loopback UDP relay {ip} advertised by non-loopback server"
+        )));
+    }
+    if is_local_or_private_ip(ip) && !server.is_local_or_private {
+        return Err(MeowError::Proxy(format!(
+            "socks5: refusing non-public UDP relay {ip} advertised by remote server"
+        )));
+    }
+    Ok(())
 }
 
 /// Read and discard the bound address + port from a SOCKS5 response.
@@ -973,7 +1088,8 @@ impl ProxyAdapter for Socks5Adapter {
             }));
         }
 
-        let relay_addr = meow_common::canonical_socket_addr(self.resolve_relay(&relay).await?);
+        let relay_addr = self.resolve_direct_udp_relay(&relay).await?;
+        let relay_addr = meow_common::canonical_socket_addr(relay_addr);
         let socket = meow_common::bind_udp_for_peer(relay_addr.ip())
             .await
             .map_err(MeowError::Io)?;
@@ -3609,5 +3725,68 @@ mod tests {
         assert_eq!(&rbuf[..rn], b"vectored");
         assert_eq!(rsrc, dst);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_version_bytes_and_remote_ssrf_udp_relays() {
+        let adapter = make_adapter("127.0.0.1", 1080, Some(("u".into(), "p".into())));
+        let (mut client, mut server) = tokio::io::duplex(128);
+        tokio::spawn(async move {
+            let mut g = [0u8; 4];
+            server.read_exact(&mut g).await.unwrap();
+            server
+                .write_all(&[VERSION, METHOD_USER_PASS])
+                .await
+                .unwrap();
+            let mut a = [0u8; 5];
+            server.read_exact(&mut a).await.unwrap();
+            server.write_all(&[0x02, AUTH_SUCCESS]).await.unwrap();
+        });
+        let err = adapter
+            .negotiate_and_auth(&mut client)
+            .await
+            .expect_err("wrong auth sub-negotiation version must fail");
+        assert!(err.to_string().contains("auth version"));
+
+        let remote_adapter = make_adapter("203.0.113.10", 1080, None).with_udp(true);
+        assert!(
+            remote_adapter
+                .resolve_direct_udp_relay(&RelayAddr::Addr("127.0.0.1:53".parse().unwrap()))
+                .await
+                .is_err(),
+            "remote SOCKS5 server must not redirect direct UDP to loopback"
+        );
+        assert!(
+            remote_adapter
+                .resolve_direct_udp_relay(&RelayAddr::Addr("192.168.1.1:53".parse().unwrap()))
+                .await
+                .is_err(),
+            "remote SOCKS5 server must not redirect direct UDP to RFC1918"
+        );
+        assert!(
+            remote_adapter
+                .resolve_direct_udp_relay(&RelayAddr::Domain {
+                    host: "internal.corp".into(),
+                    port: 53,
+                })
+                .await
+                .is_err(),
+            "remote SOCKS5 server must not trigger host DNS via ATYP_DOMAIN BND"
+        );
+        let lan_adapter = make_adapter("192.168.1.2", 1080, None).with_udp(true);
+        assert!(
+            lan_adapter
+                .resolve_direct_udp_relay(&RelayAddr::Addr("127.0.0.1:53".parse().unwrap()))
+                .await
+                .is_err(),
+            "LAN SOCKS5 server must not redirect direct UDP to loopback"
+        );
+        assert!(
+            lan_adapter
+                .resolve_direct_udp_relay(&RelayAddr::Addr("192.168.1.2:40000".parse().unwrap()))
+                .await
+                .is_ok(),
+            "LAN SOCKS5 server may advertise its own LAN relay"
+        );
     }
 }

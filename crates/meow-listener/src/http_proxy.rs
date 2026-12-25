@@ -361,12 +361,13 @@ async fn handle_http_inner(
                         // keep the path. Rebuild headers without Proxy-* headers while
                         // preserving all other field bytes exactly.
                         let path = extract_path_from_url(url);
-                        let rewritten = rewrite_plain_request(&request, path);
+                        let rewritten = rewrite_plain_request(&request, &path);
 
                         // Force a one-request upstream exchange. The bounded client
                         // wrapper forwards exactly this request body, holds any
                         // pipelined request back, and marks the final response close.
                         remote.write_all(&rewritten).await?;
+                        remote.flush().await?;
                         let up = Arc::clone(_guard.counters());
                         // The request head is upload too: written here, not
                         // by the relay below (mihomo counts it as well).
@@ -2013,14 +2014,24 @@ fn host_header<'a>(request: &'a RequestHead<'_>) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Strip an ASCII case-insensitive HTTP/WS scheme prefix, returning
+/// `(rest, default_port)`.
+fn strip_url_scheme(url: &str) -> (&str, u16) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url, 80);
+    };
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        (rest, 443)
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        (rest, 80)
+    } else {
+        (url, 80)
+    }
+}
+
 /// Parse host and port from an absolute HTTP or WebSocket URL.
 fn parse_url_host_port(url: &str) -> (&str, u16) {
-    // Strip scheme
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let (without_scheme, default_port) = strip_url_scheme(url);
     // Take the authority part: RFC 3986 ends it at the first `/`, `?` or
     // `#`, so `http://evil.com?x` names `evil.com` exactly as the origin
     // and any upstream read it (issue #734).
@@ -2028,20 +2039,25 @@ fn parse_url_host_port(url: &str) -> (&str, u16) {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(without_scheme);
-    let default_port = if url.starts_with("https://") { 443 } else { 80 };
     parse_host_port(authority, default_port)
 }
 
-/// Extract the path from an absolute HTTP or WebSocket URL.
-fn extract_path_from_url(url: &str) -> &str {
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    without_scheme
-        .find('/')
-        .map_or("/", |i| &without_scheme[i..])
+/// Extract the origin-form request-target (`path[?query]`) from an absolute
+/// HTTP or WebSocket URL, stripping any `#fragment` and normalizing
+/// query-only targets (`http://example.com?q=/admin` -> `/?q=/admin`).
+fn extract_path_from_url(url: &str) -> std::borrow::Cow<'_, str> {
+    let (without_scheme, _) = strip_url_scheme(url);
+    let without_fragment = without_scheme
+        .split_once('#')
+        .map_or(without_scheme, |(before, _)| before);
+    match (without_fragment.find('/'), without_fragment.find('?')) {
+        (Some(slash), Some(query)) if query < slash => {
+            std::borrow::Cow::Owned(format!("/{}", &without_fragment[query..]))
+        }
+        (Some(slash), _) => std::borrow::Cow::Borrowed(&without_fragment[slash..]),
+        (None, Some(query)) => std::borrow::Cow::Owned(format!("/{}", &without_fragment[query..])),
+        (None, None) => std::borrow::Cow::Borrowed("/"),
+    }
 }
 
 /// Parse `Proxy-Authorization: Basic <base64>` from parsed request headers.
@@ -2542,5 +2558,34 @@ mod tests {
             ),
             "expected post-sniff overridden host in plain-HTTP warn log, got: {logs}"
         );
+    }
+
+    #[test]
+    fn url_helpers_handle_case_insensitive_schemes_fragments_and_query_only_paths() {
+        assert_eq!(
+            parse_url_host_port("HTTP://EXAMPLE.COM/path"),
+            ("EXAMPLE.COM", 80)
+        );
+        assert_eq!(
+            parse_url_host_port("HTTPS://example.com/path"),
+            ("example.com", 443)
+        );
+        assert_eq!(
+            parse_url_host_port("HTTP://example.com?q=/admin#frag"),
+            ("example.com", 80)
+        );
+        assert_eq!(
+            extract_path_from_url("HTTP://example.com/a/b?x=1#frag"),
+            "/a/b?x=1"
+        );
+        assert_eq!(
+            extract_path_from_url("http://example.com?q=/admin"),
+            "/?q=/admin"
+        );
+        assert_eq!(
+            extract_path_from_url("http://example.com?q=/admin#frag"),
+            "/?q=/admin"
+        );
+        assert_eq!(extract_path_from_url("HTTP://example.com#frag"), "/");
     }
 }

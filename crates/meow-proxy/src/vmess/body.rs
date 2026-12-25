@@ -366,6 +366,11 @@ impl BodyCipher {
         reader.read_exact(buf).await?;
         let nonce = self.read_nonce();
         self.read.open(&nonce, buf)?;
+        // Authenticated empty AEAD chunk (length == TAG_LEN, 0 plaintext) is
+        // the chunk-streaming EOF marker used by xray/sing-vmess.
+        if buf.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(()))
     }
 
@@ -737,6 +742,21 @@ mod tests {
         let mut reader = BodyCipher::loopback(Security::Aes128Gcm, &req_key, &req_iv);
         let mut cursor = std::io::Cursor::new(wire);
         assert!(reader.read_record(&mut cursor).await.is_err());
+
+        // Authenticated 0-plaintext AEAD chunk (length == TAG_LEN) is clean EOF.
+        for security in [Security::Aes128Gcm, Security::ChaCha20Poly1305] {
+            let mut writer = BodyCipher::new_writer(security, &req_key, &req_iv);
+            let mut wire = Vec::new();
+            writer.write_record(&mut wire, b"").await.unwrap();
+            assert_eq!(wire.len(), 2 + TAG_LEN);
+            let mut reader = BodyCipher::loopback(security, &req_key, &req_iv);
+            let mut cursor = std::io::Cursor::new(wire);
+            assert_eq!(
+                reader.read_record(&mut cursor).await.unwrap(),
+                None,
+                "{security:?}: authenticated empty AEAD chunk must be Ok(None)"
+            );
+        }
     }
 
     #[tokio::test]

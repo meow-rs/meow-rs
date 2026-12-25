@@ -226,7 +226,7 @@ impl TrojanAdapter {
         pos += 2;
         out[pos] = cmd;
         pos += 1;
-        pos = encode_socks5_addr_from_metadata_buf(out, pos, metadata)?;
+        pos = encode_socks5_addr_from_metadata_buf(out, pos, metadata, cmd == CMD_UDP_ASSOCIATE)?;
         out[pos..pos + 2].copy_from_slice(b"\r\n");
         pos += 2;
         Ok(&out[..pos])
@@ -284,6 +284,7 @@ fn encode_socks5_addr_from_metadata_buf(
     buf: &mut [u8; TROJAN_HEADER_BUF_SIZE],
     mut pos: usize,
     metadata: &Metadata,
+    allow_unspecified: bool,
 ) -> Result<usize> {
     if !metadata.host.is_empty() {
         let host_bytes = metadata.host.as_bytes();
@@ -315,11 +316,15 @@ fn encode_socks5_addr_from_metadata_buf(
                 pos += 16;
             }
         }
-    } else {
+    } else if allow_unspecified {
         buf[pos] = ATYP_IPV4;
         pos += 1;
         buf[pos..pos + 4].copy_from_slice(&[0, 0, 0, 0]);
         pos += 4;
+    } else {
+        return Err(MeowError::Proxy(
+            "trojan: no destination address in metadata".into(),
+        ));
     }
     let port_bytes = metadata.dst_port.to_be_bytes();
     buf[pos..pos + 2].copy_from_slice(&port_bytes);
@@ -528,8 +533,16 @@ impl ProxyPacketConn for TrojanPacketConn {
                 .map_err(MeowError::Io)?;
         }
         if length > to_copy {
-            let mut sink = vec![0u8; length - to_copy];
-            reader.read_exact(&mut sink).await.map_err(MeowError::Io)?;
+            let mut remaining = length - to_copy;
+            let mut sink = [0u8; 8192];
+            while remaining > 0 {
+                let chunk = remaining.min(sink.len());
+                reader
+                    .read_exact(&mut sink[..chunk])
+                    .await
+                    .map_err(MeowError::Io)?;
+                remaining -= chunk;
+            }
         }
         guard.complete = true;
         Ok((to_copy, addr))
@@ -976,5 +989,34 @@ mod tests {
         assert_eq!(buf[1] as usize, "back.internal".len());
         assert_eq!(&buf[2..15], b"back.internal");
         assert_eq!(&buf[15..], &8388u16.to_be_bytes());
+    }
+
+    #[test]
+    fn build_header_rejects_empty_destination_on_connect_only() {
+        let adapter = TrojanAdapter::new(
+            "t",
+            "127.0.0.1",
+            443,
+            "secret",
+            "example.com",
+            true,
+            true,
+            std::sync::Arc::new(crate::dialer::DirectDialer),
+        );
+        let md = Metadata {
+            dst_port: 443,
+            ..Default::default()
+        };
+        let mut buf = [0u8; TROJAN_HEADER_BUF_SIZE];
+        assert!(
+            adapter.build_header(&md, CMD_CONNECT, &mut buf).is_err(),
+            "CMD_CONNECT must reject empty destination"
+        );
+        assert!(
+            adapter
+                .build_header(&md, CMD_UDP_ASSOCIATE, &mut buf)
+                .is_ok(),
+            "CMD_UDP_ASSOCIATE keeps placeholder destination"
+        );
     }
 }

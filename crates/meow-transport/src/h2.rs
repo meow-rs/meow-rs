@@ -7,21 +7,11 @@
 //!
 //! upstream: transport/vmess/h2.go
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use rand::seq::IndexedRandom as _;
 
-use crate::h2_common::{H2Stream, RecvState};
+use crate::h2_common::{H2Stream, RecvState, OPEN_TIMEOUT};
 use crate::{Result, Stream, Transport, TransportError};
-
-/// Timeout for acquiring send readiness (h2 `poll_ready`) during `connect`.
-/// Nothing upstream bounds the dial (`Tunnel::dial_tcp` and the transport
-/// chain carry no timeout), so without this a peer whose
-/// `SETTINGS_MAX_CONCURRENT_STREAMS` is exhausted — or that simply never
-/// settles — could park `connect` forever.  Mirrors h2mux's `OPEN_TIMEOUT`
-/// (5 s), which guards the same `ready()` call on the mux path.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -83,18 +73,22 @@ impl Transport for H2Layer {
         // Build and validate the request before opening the h2 connection.
         // Invalid config should fail deterministically instead of depending on
         // whether a peer is available to complete the h2 handshake.
+        let uri = crate::h2_common::build_h2_uri("http", host, &self.config.path, "h2")?;
         let request = http::Request::builder()
             .method(http::Method::POST)
-            .uri(format!("http://{}{}", host, self.config.path))
+            .uri(uri)
             .body(())
             .map_err(|e| TransportError::Config(format!("h2: invalid request config: {e}")))?;
 
         // HTTP/2 client handshake over the inner stream, with the
         // proxy-sized receive windows (see `h2_common::client_builder`).
-        let (mut h2, conn) = crate::h2_common::client_builder()
-            .handshake::<_, bytes::Bytes>(inner)
-            .await
-            .map_err(|e| crate::h2_common::h2_to_transport(e, TransportError::H2))?;
+        let (mut h2, conn) = tokio::time::timeout(
+            OPEN_TIMEOUT,
+            crate::h2_common::client_builder().handshake::<_, bytes::Bytes>(inner),
+        )
+        .await
+        .map_err(|_| TransportError::H2("timed out in h2 handshake".into()))?
+        .map_err(|e| crate::h2_common::h2_to_transport(e, TransportError::H2))?;
 
         // Drive the h2 connection (SETTINGS, WINDOW_UPDATE, PING, …) in a
         // background task so control frames keep flowing while we stream data.
