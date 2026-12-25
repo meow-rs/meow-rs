@@ -3794,6 +3794,33 @@ global-ua: my-client/1.0
     }
 
     #[test]
+    fn health_check_lazy_validates_top_level_and_warns_when_misplaced() {
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+health-check-lazy: false
+"#,
+        );
+        assert!(
+            !logs.contains("health-check-lazy"),
+            "top-level health-check-lazy must not warn: {logs}"
+        );
+
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [DIRECT]
+    health-check-lazy: false
+"#,
+        );
+        assert!(
+            logs.contains("health-check-lazy") && logs.contains("the top-level config"),
+            "misplaced health-check-lazy must emit misplaced-key hint: {logs}"
+        );
+    }
+
+    #[test]
     fn unsupported_global_client_fingerprint_warns_once() {
         let raw = meow_config::parse_raw_yaml("global-client-fingerprint: bogus-fp\n").unwrap();
         let (_result, logs) = capture_warns(|| rebuild_from_raw(&raw).unwrap());
@@ -4346,6 +4373,7 @@ strict-bogus-key: 1
             routing_mark: Some(0),
             interface_name: Some(String::new()),
             unified_delay: Some(false),
+            health_check_lazy: Some(true),
             global_client_fingerprint: Some(String::new()),
             global_ua: Some(String::new()),
             tcp_connect_timeout: Some(0),
@@ -4415,6 +4443,7 @@ strict-bogus-key: 1
             "geox-url",
             "global-client-fingerprint",
             "global-ua",
+            "health-check-lazy",
             "hosts",
             "interface-name",
             "ipv6",
@@ -6416,4 +6445,111 @@ rules:
         let resp = Message::from_vec(&buf[..n]).unwrap();
         assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
     }
+}
+
+#[tokio::test]
+async fn health_check_lazy_defaults_true_and_propagates_to_providers_and_groups() {
+    let default_yaml = r#"
+mode: rule
+proxy-providers:
+  inherit-hc:
+    type: inline
+    payload:
+      - {name: n1, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+  explicit-false:
+    type: inline
+    payload:
+      - {name: n2, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+      lazy: false
+proxy-groups:
+  - {name: Inherit, type: url-test, use: [inherit-hc]}
+  - {name: ExplicitFalse, type: fallback, use: [explicit-false], lazy: false}
+rules:
+  - MATCH,Inherit
+"#;
+    let cfg = meow_config::load_config_from_str(default_yaml)
+        .await
+        .unwrap();
+    assert!(cfg.general.health_check_lazy);
+    assert!(
+        cfg.proxy_providers["inherit-hc"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        !cfg.proxy_providers["explicit-false"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    let specs = meow_config::extract_health_check_specs_with_default(
+        cfg.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        cfg.general.health_check_lazy,
+    );
+    assert!(
+        specs
+            .iter()
+            .find(|s| s.group_name == "Inherit")
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        !specs
+            .iter()
+            .find(|s| s.group_name == "ExplicitFalse")
+            .unwrap()
+            .lazy
+    );
+
+    let global_false_yaml = format!(
+        "health-check-lazy: false\n{}",
+        default_yaml.replace("lazy: false", "lazy: true")
+    );
+    let cfg_false = meow_config::load_config_from_str(&global_false_yaml)
+        .await
+        .unwrap();
+    assert!(!cfg_false.general.health_check_lazy);
+    assert!(
+        !cfg_false.proxy_providers["inherit-hc"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        cfg_false.proxy_providers["explicit-false"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    let specs_false = meow_config::extract_health_check_specs_with_default(
+        cfg_false.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        cfg_false.general.health_check_lazy,
+    );
+    assert!(
+        !specs_false
+            .iter()
+            .find(|s| s.group_name == "Inherit")
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        specs_false
+            .iter()
+            .find(|s| s.group_name == "ExplicitFalse")
+            .unwrap()
+            .lazy
+    );
 }

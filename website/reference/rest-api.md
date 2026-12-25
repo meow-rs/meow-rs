@@ -167,7 +167,7 @@ evicting the least recently written first.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/configs` | Current `mode`, `log-level`, ports, controller, `tun`, `sniffing` (resolved — the deprecated `tproxy-sni` alias counts as enabled), `skip-auth-prefixes`, `routing-mark`, `interface-name`, `global-ua`, `global-client-fingerprint`, `tcp-concurrent`, `find-process-mode`, `keep-alive-*`, `profile`, `ntp` |
+| `GET` | `/configs` | Current `mode`, `log-level`, ports, controller, `tun`, `sniffing` (resolved — the deprecated `tproxy-sni` alias counts as enabled), `skip-auth-prefixes`, `routing-mark`, `interface-name`, `global-ua`, `global-client-fingerprint`, `health-check-lazy`, `tcp-concurrent`, `find-process-mode`, `keep-alive-*`, `profile`, `ntp` |
 | `PATCH` | `/configs` | Update live settings (`mode`, `log-level`, `tun`, `routing-mark`, `interface-name`, `global-ua`, `tcp-concurrent`, `find-process-mode`, `keep-alive-idle`, `keep-alive-interval`, `disable-keep-alive`) → 204 |
 | `PUT` | `/configs` | Hot-reload the whole config (below) |
 | `POST` | `/api/config/save` | Persist the current config to disk (400 when the daemon was started via `--config-string` — there is no backing file) |

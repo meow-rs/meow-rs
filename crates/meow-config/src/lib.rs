@@ -135,6 +135,8 @@ pub struct GeneralConfig {
     pub tcp_idle_timeout: Option<std::time::Duration>,
     /// Defaults to `true` (deliberate divergence from mihomo's `false` to preserve candidate racing).
     pub tcp_concurrent: bool,
+    /// Default `lazy` setting for checkable proxy groups and proxy-provider health checks (`true`, matching mihomo).
+    pub health_check_lazy: bool,
     pub find_process_mode: meow_common::ProcessLookupMode,
 }
 
@@ -146,6 +148,11 @@ pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
 /// Single source of truth for `tcp-concurrent` default (`true`, diverging from mihomo's `false`).
 pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
+}
+
+/// Single source of truth for `health-check-lazy` default (`true`, matching mihomo) across groups, providers, and API.
+pub fn effective_health_check_lazy(raw_health_check_lazy: Option<bool>) -> bool {
+    raw_health_check_lazy.unwrap_or(true)
 }
 
 pub fn effective_allow_inbound_loopback(raw: Option<bool>) -> bool {
@@ -3067,6 +3074,7 @@ fn materialize_proxy_providers(
     };
     let ipv6 = effective_ipv6(raw.ipv6);
     let global_fp = raw.global_client_fingerprint.as_deref();
+    let default_hc_lazy = effective_health_check_lazy(raw.health_check_lazy);
     let mut out = HashMap::with_capacity(raw_map.len());
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
@@ -3074,16 +3082,23 @@ fn materialize_proxy_providers(
             // Don't reuse a leniently ingested local provider when escalating to `strict: true`.
             let strict_reuse_ok =
                 !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
-            if strict_reuse_ok && provider.matches_def(def, ipv6, global_fp) {
+            if strict_reuse_ok
+                && provider.matches_def_with_health_check_lazy(
+                    def,
+                    ipv6,
+                    global_fp,
+                    default_hc_lazy,
+                )
+            {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
-            // Adopt predecessor's payload on fingerprint-only changes so `use:` slots don't go empty awaiting re-fetch.
+            // Adopt predecessor's payload on fingerprint-only or `health-check-lazy` changes so `use:` slots don't go empty awaiting re-fetch.
             if provider.matches_def_modulo_fingerprint(def, ipv6) {
                 inherited = provider.retained_payload();
             }
         }
-        match ProxyProvider::new_with_client_fingerprint(
+        match ProxyProvider::new_with_defaults(
             name,
             def,
             cache_dir,
@@ -3091,6 +3106,7 @@ fn materialize_proxy_providers(
             strict,
             provider_dialer_registry.clone(),
             global_fp,
+            default_hc_lazy,
             Some(Arc::clone(provider_dns_cell)),
         ) {
             Ok(provider) => {
@@ -3103,7 +3119,7 @@ fn materialize_proxy_providers(
                     if let Err(e) = provider.adopt_transferred_payload(content) {
                         warn!(provider = %name, error = %e,
                             "inherited proxy-provider payload failed to re-parse under \
-                             the new client fingerprint; starting empty until a fetch succeeds");
+                             the rebuilt provider config; starting empty until a fetch succeeds");
                     }
                 }
                 out.insert(name.clone(), Arc::new(provider));
@@ -7177,7 +7193,7 @@ fn declared_provider_buildable(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> bool {
-    proxy_provider::ProxyProvider::new_with_client_fingerprint(
+    proxy_provider::ProxyProvider::new_with_defaults(
         name,
         def,
         cache_dir,
@@ -7185,6 +7201,7 @@ fn declared_provider_buildable(
         raw.strict.unwrap_or(false),
         meow_proxy::dialer::ProxyRegistry::default(),
         raw.global_client_fingerprint.as_deref(),
+        effective_health_check_lazy(raw.health_check_lazy),
         None,
     )
     .is_ok()
@@ -8049,6 +8066,7 @@ async fn build_config_inner(
         logbook: raw::RawLogbook::enabled(raw.logbook.as_ref()),
         tcp_idle_timeout,
         tcp_concurrent: effective_tcp_concurrent(raw.tcp_concurrent),
+        health_check_lazy: effective_health_check_lazy(raw.health_check_lazy),
         find_process_mode: raw.find_process_mode.unwrap_or_default(),
     };
 
@@ -8069,6 +8087,7 @@ async fn build_config_inner(
                 raw.strict.unwrap_or(false),
                 &provider_dialer_registry,
                 raw.global_client_fingerprint.as_deref(),
+                general.health_check_lazy,
                 provider_fetch_deadline(),
                 Some(&provider_dns_cell),
                 Some(&direct_policy),
@@ -8300,8 +8319,19 @@ async fn build_config_inner(
 }
 
 /// Extracts health-check specs using last-wins on duplicate group names (even if a non-checkable group supersedes a checkable one).
+///
+/// Groups that omit `lazy` inherit the built-in default (`true`, matching mihomo).
+/// Call [`extract_health_check_specs_with_default`] when honoring top-level `health-check-lazy`.
 pub fn extract_health_check_specs(
     raw_groups: &[raw::RawProxyGroup],
+) -> Vec<meow_common::HealthCheckSpec> {
+    extract_health_check_specs_with_default(raw_groups, effective_health_check_lazy(None))
+}
+
+/// Extracts health-check specs using last-wins on duplicate group names, falling back to `default_lazy` when a group omits `lazy`.
+pub fn extract_health_check_specs_with_default(
+    raw_groups: &[raw::RawProxyGroup],
+    default_lazy: bool,
 ) -> Vec<meow_common::HealthCheckSpec> {
     const DEFAULT_URL: &str = meow_common::DEFAULT_HEALTH_CHECK_URL;
     const DEFAULT_INTERVAL_SECS: u64 = 300;
@@ -8331,8 +8361,7 @@ pub fn extract_health_check_specs(
                 url: g.url.as_deref().unwrap_or(DEFAULT_URL).to_string(),
                 chain_url: g.chain_url.clone(),
                 interval_secs,
-                // Deliberate divergence from mihomo (`lazy: true`): default `false` for eager probing.
-                lazy: g.lazy.unwrap_or(false),
+                lazy: g.lazy.unwrap_or(default_lazy),
             })
         })
         .collect()

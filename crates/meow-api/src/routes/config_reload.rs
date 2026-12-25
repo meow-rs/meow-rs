@@ -217,8 +217,9 @@ pub(super) async fn swap_config_and_reconcile_tun(
         let old = guard.tun.as_ref().is_some_and(|t| t.enable);
         // Semantic diff of parsed TunConfigs so no-op respellings or ignored fields don't restart TUN.
         let tun_changed = tun_reconcile_differs(&guard, &candidate);
-        let specs = meow_config::extract_health_check_specs(
+        let specs = meow_config::extract_health_check_specs_with_default(
             candidate.proxy_groups.as_deref().unwrap_or(&[]),
+            meow_config::effective_health_check_lazy(candidate.health_check_lazy),
         );
         // Gated on change so warm mutations (which clone raw_config) don't clobber a RUST_LOG override.
         let new_log_level =

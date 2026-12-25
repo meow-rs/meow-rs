@@ -16913,3 +16913,131 @@ rules:
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn get_and_put_configs_health_check_lazy_lifecycle() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mode: rule
+proxy-providers:
+  inherit-hc:
+    type: inline
+    payload:
+      - {name: n1, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+  explicit-true:
+    type: inline
+    payload:
+      - {name: n2, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+      lazy: true
+  no-hc:
+    type: inline
+    payload:
+      - {name: n3, type: direct}
+proxy-groups:
+  - {name: Auto, type: url-test, use: [inherit-hc, explicit-true, no-hc]}
+rules:
+  - MATCH,Auto
+"#,
+    )
+    .unwrap();
+    let cfg = meow_config::load_config_from_str(&serde_saphyr::to_string(&raw).unwrap())
+        .await
+        .unwrap();
+    let state = test_state(raw);
+    for (name, provider) in cfg.proxy_providers {
+        state.proxy_providers.insert(name, provider);
+    }
+
+    // Default when omitted: `health-check-lazy: true` and provider inherits `true`.
+    let (status, initial) = get_json(&state, "/configs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["health-check-lazy"], true);
+
+    let inherit_before = Arc::clone(state.proxy_providers.get("inherit-hc").unwrap().value());
+    let explicit_before = Arc::clone(state.proxy_providers.get("explicit-true").unwrap().value());
+    let no_hc_before = Arc::clone(state.proxy_providers.get("no-hc").unwrap().value());
+    assert!(inherit_before.health_check.as_ref().unwrap().lazy);
+    assert!(explicit_before.health_check.as_ref().unwrap().lazy);
+
+    // PUT /configs flipping top-level `health-check-lazy: false` updates GET /configs
+    // and rebuilds providers whose `health-check.lazy` is omitted without churning
+    // providers that specify explicit `lazy` or omit `health-check`.
+    let eager_yaml = r#"
+mode: rule
+health-check-lazy: false
+proxy-providers:
+  inherit-hc:
+    type: inline
+    payload:
+      - {name: n1, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+  explicit-true:
+    type: inline
+    payload:
+      - {name: n2, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+      lazy: true
+  no-hc:
+    type: inline
+    payload:
+      - {name: n3, type: direct}
+proxy-groups:
+  - {name: Auto, type: url-test, use: [inherit-hc, explicit-true, no-hc]}
+rules:
+  - MATCH,Auto
+"#;
+    assert_eq!(
+        put_configs_payload(&state, eager_yaml, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let (status, after_eager) = get_json(&state, "/configs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_eager["health-check-lazy"], false);
+
+    let inherit_eager = Arc::clone(state.proxy_providers.get("inherit-hc").unwrap().value());
+    let explicit_eager = Arc::clone(state.proxy_providers.get("explicit-true").unwrap().value());
+    let no_hc_eager = Arc::clone(state.proxy_providers.get("no-hc").unwrap().value());
+    assert!(
+        !Arc::ptr_eq(&inherit_before, &inherit_eager),
+        "provider inheriting health-check-lazy must rebuild on flip"
+    );
+    assert!(!inherit_eager.health_check.as_ref().unwrap().lazy);
+    assert!(
+        Arc::ptr_eq(&explicit_before, &explicit_eager),
+        "provider with explicit health-check.lazy must be reused"
+    );
+    assert!(explicit_eager.health_check.as_ref().unwrap().lazy);
+    assert!(
+        Arc::ptr_eq(&no_hc_before, &no_hc_eager),
+        "provider without health-check must be reused"
+    );
+
+    // PUT /configs omitting `health-check-lazy` restores default `true` and rebuilds again.
+    let lazy_yaml = eager_yaml.replace("health-check-lazy: false\n", "");
+    assert_eq!(
+        put_configs_payload(&state, &lazy_yaml, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let (status, after_lazy) = get_json(&state, "/configs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_lazy["health-check-lazy"], true);
+
+    let inherit_lazy = Arc::clone(state.proxy_providers.get("inherit-hc").unwrap().value());
+    assert!(!Arc::ptr_eq(&inherit_eager, &inherit_lazy));
+    assert!(inherit_lazy.health_check.as_ref().unwrap().lazy);
+}

@@ -120,7 +120,7 @@ is a `204` no-op. Stray `url` / `path` / `proxy` keys warn and are ignored.
 | `interval` | u64 (s) | `300` | Sweep period in seconds; `0` maps to `300`, never to "every tick" |
 | `timeout` | u64 (ms) | `5000` | Per-probe timeout; `0` maps to `5000` like an absent value |
 | `expected-status` | string or int | `200-299` | Status that counts as healthy: `204`, `"200-299"`, `"200/204"`, or `*` for any. Validated at load whenever the block is present — a bad value fails the provider even with `enable: false`. (Upstream treats empty as `*` — diverges deliberately) |
-| `lazy` | bool | `false` | When `true`, skips periodic sweeps unless a group attached to this provider dialed real user traffic less than one `interval` ago (internal health-check probes and housekeeping fetches do not count). Startup and member replacement always trigger a sweep; omitting `lazy` keeps periodic sweeps eager |
+| `lazy` | bool | `true` | When `true`, skips periodic sweeps unless a group attached to this provider dialed real user traffic less than one `interval` ago (internal health-check probes and housekeeping fetches do not count). Startup and member replacement always trigger a sweep. Inherits top-level [`health-check-lazy`](./configuration#top-level-keys) when omitted; set `lazy: false` (or `health-check-lazy: false` globally) for eager periodic sweeps |
 
 With `enable: true` and a `url`, members are probed at startup, as soon as
 a refreshed payload lands — the same behaviour as upstream's `setProxies`

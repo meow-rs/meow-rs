@@ -10,7 +10,12 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- **Top-level `health-check-lazy` configuration option:** Adds an optional top-level boolean `health-check-lazy` (default `true`, exposed on `GET /configs` and hot-reloaded via `PUT /configs`) setting the fallback `lazy` value for checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` `health-check` blocks that omit `lazy`. Explicit per-group `lazy:` and per-provider `health-check.lazy:` continue to take precedence; setting `health-check-lazy: false` restores eager background probing globally without editing every group or provider.
 - **TUIC v5 outbound (`type: tuic`, #1236):** mihomo-compatible TUIC v5 client over quiche + the existing vendored BoringSSL (no second TLS stack), behind the opt-in `tuic` Cargo feature in the `full` bundle (excluded from `minimal`; a feature-off build reports the named build-gap error). Supports `uuid` + `password`, TLS 1.3 exporter auth, TCP streams, UDP in `native` / `quic` / `udp-over-stream` (UoT v2), `reduce-rtt` 0-RTT resumption, heartbeat datagrams, `alpn`, `sni` / `disable-sni` (mihomo parity: also skips certificate verification) / `skip-cert-verify`, `congestion-controller` (`cubic`, `new_reno`, `bbr`, `bbr_meta_v1`, `bbr_meta_v2`), `udp-relay-mode`, `ip` dial-address override, `dialer-proxy` UDP association, and `tuic://` share-link parsing. `heartbeat-interval` is integer milliseconds (default `10000`). TUIC v4 (`token`) nodes fail with an explicit unsupported-version error; `udp-over-stream` requires `udp-over-stream-version: 2`. Unsupported TLS security options (`ech-opts` enabled, `fingerprint`, `name-cert-verify`, `certificate`/`private-key`) hard-error per ADR-0002; tuning keys (`fast-open`, `cwnd`, `max-open-streams`, `max-udp-relay-packet-size`, `bbr-profile`, `request-timeout`, receive-window/MTU knobs) are accepted and warn-ignored for now.
+
+### Changed
+
+- **Default health-check `lazy` to `true` (upstream mihomo parity):** Checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` (`health-check.lazy`) now default to `lazy: true` instead of `false` when `lazy` is omitted, matching upstream mihomo and preventing immediate startup probe storms across all nodes from tripping upstream subscription IP/device connection limits. Set `health-check-lazy: false` at the top level (or `lazy: false` per group/provider) to restore eager probing.
 
 ## [0.33.3] - 2026-12-23
 
