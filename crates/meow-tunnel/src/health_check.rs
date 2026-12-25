@@ -2631,4 +2631,98 @@ mod tests {
         assert_eq!(node2.dials(), 1);
         until(Duration::from_secs(2), || node2.dials() == 2).await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_all_lazy_groups_converge_when_live_dial_succeeds_after_outage() {
+        let tunnel = stub_tunnel();
+        let dead_a = CountingSwitchableProbeMock::named("dead-a", ProbeMode::Refused);
+        let node_b = CountingSwitchableProbeMock::named("node-b", ProbeMode::Refused);
+
+        let pool_a = Arc::new(meow_proxy::UrlTestGroup::new(
+            "pool-a",
+            vec![Arc::clone(&dead_a) as _],
+            50,
+        ));
+        let pool_b = Arc::new(meow_proxy::UrlTestGroup::new(
+            "pool-b",
+            vec![Arc::clone(&node_b) as _],
+            50,
+        ));
+        let outer = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "outer",
+            vec![Arc::clone(&pool_a) as _, Arc::clone(&pool_b) as _],
+        ));
+
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("dead-a".into(), Arc::clone(&dead_a) as _);
+        proxies.insert("node-b".into(), Arc::clone(&node_b) as _);
+        proxies.insert("pool-a".into(), Arc::clone(&pool_a) as _);
+        proxies.insert("pool-b".into(), Arc::clone(&pool_b) as _);
+        proxies.insert("outer".into(), Arc::clone(&outer) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        // Every group uses the post-#1264 default `lazy: true` with a long 300s interval.
+        let specs = vec![
+            HealthCheckSpec {
+                group_name: "pool-a".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: true,
+            },
+            HealthCheckSpec {
+                group_name: "pool-b".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: true,
+            },
+            HealthCheckSpec {
+                group_name: "outer".into(),
+                url: "http://probe.example/204".into(),
+                chain_url: None,
+                interval_secs: 300,
+                lazy: true,
+            },
+        ];
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), &specs);
+
+        // Outage: live user dials drive outer, pool-a, and pool-b into 0/N dead state.
+        assert!(outer.dial_tcp(&Metadata::default()).await.is_err());
+        assert!(outer.dial_tcp(&Metadata::default()).await.is_err());
+        until(Duration::from_secs(2), || {
+            !dead_a.alive()
+                && !node_b.alive()
+                && !pool_a.alive()
+                && !pool_b.alive()
+                && !outer.alive()
+        })
+        .await;
+
+        // Wait past the 10s wake cooldown, then bring node-b back online.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        node_b.set_mode(ProbeMode::Healthy);
+
+        // Live user traffic hits outer: all-dead exploration reaches pool-b
+        // and succeeds directly, which must wake pool-b's lazy probe, which
+        // in turn wakes outer via ChildRecovered — converging well under 300s.
+        let mut succeeded = false;
+        for _ in 0..2 {
+            if outer.dial_tcp(&Metadata::default()).await.is_ok() {
+                succeeded = true;
+            }
+        }
+        assert!(
+            succeeded,
+            "all-dead exploration must reach recovered pool-b"
+        );
+        until(Duration::from_secs(5), || {
+            node_b.alive()
+                && pool_b.alive()
+                && outer.alive()
+                && outer.current().as_deref() == Some("pool-b")
+        })
+        .await;
+    }
 }

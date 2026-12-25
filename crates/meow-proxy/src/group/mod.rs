@@ -1066,7 +1066,16 @@ fn settle_dial_attempt(
     chain: Option<&ChainedDial>,
 ) {
     match err {
-        None => tracker.on_success(),
+        None => {
+            tracker.on_success();
+            if !member.alive() {
+                // A live dial succeeded through a member still marked dead
+                // (all-dead recovery): trigger a rate-limited probe so the
+                // group refreshes member liveness/delays instead of staying
+                // in 0/N state for a full interval under `lazy: true`.
+                tracker.wake_probe();
+            }
+        }
         Some(err) if front_failed => debug!(
             "proxy-group '{group_name}': not counting a failed dial of '{}' against it: its \
              dialer-proxy front hop failed ({err})",
