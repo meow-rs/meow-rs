@@ -6447,8 +6447,9 @@ mod dns_provider_sharing_tests {
         .err()
         .expect("a payload GEOIP rule must trigger the mmdb load");
         let msg = format!("{err}");
+        let expected_path = std::path::Path::new("nonexistent-543").join("Country.mmdb");
         assert!(
-            msg.contains("nonexistent-543/Country.mmdb"),
+            msg.contains(&expected_path.display().to_string()),
             "error must name the attempted mmdb path: {msg}"
         );
         assert!(
