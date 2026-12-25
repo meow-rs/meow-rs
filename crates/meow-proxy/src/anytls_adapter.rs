@@ -438,13 +438,7 @@ impl AnytlsConnGuard {
             pooled.start_close();
             return;
         }
-        // `Stream::close` uses the same FIFO as `send_data`, so all accepted
-        // data is written before FIN. It is synchronous and idempotent.
         self.stream.close();
-    }
-
-    fn poll_shutdown_pooled(&self, cx: &mut Context<'_>) -> Option<Poll<io::Result<()>>> {
-        self.pooled.lock().as_mut().map(|p| p.poll_shutdown(cx))
     }
 }
 
@@ -595,10 +589,9 @@ impl AsyncWrite for AnytlsConn {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
-            return poll;
-        }
-        self.get_mut().stream.poll_shutdown_data(cx)
+        // AnyTLS Command::Fin is a bidirectional full close that purges unread receive bytes;
+        // flush outbound writes here and defer Fin to AnytlsConnGuard::drop.
+        self.get_mut().stream.poll_flush_data(cx)
     }
 }
 
@@ -619,7 +612,10 @@ impl ProxyConn for AnytlsConn {
                 stream: r,
                 _guard: Arc::clone(&guard),
             }),
-            Box::new(AnytlsWriteHalf { stream: w, guard }),
+            Box::new(AnytlsWriteHalf {
+                stream: w,
+                _guard: guard,
+            }),
         ))
     }
 }
@@ -641,7 +637,7 @@ impl AsyncRead for AnytlsReadHalf {
 
 struct AnytlsWriteHalf {
     stream: StreamWriteHalf,
-    guard: Arc<AnytlsConnGuard>,
+    _guard: Arc<AnytlsConnGuard>,
 }
 
 impl AsyncWrite for AnytlsWriteHalf {
@@ -658,10 +654,7 @@ impl AsyncWrite for AnytlsWriteHalf {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(poll) = self.guard.poll_shutdown_pooled(cx) {
-            return poll;
-        }
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 }
 
@@ -738,7 +731,7 @@ const SOCKS5_ATYP_IPV6: u8 = 0x04;
 /// header must fit in 64 KiB. The largest possible IPv6 header is
 /// ATYP(1) + addr(16) + port(2) + length(2) = 21 bytes, which still leaves
 /// room for a maximum-size (65507-byte) UDP payload.
-const MAX_UOT_FRAME: usize = u16::MAX as usize;
+const MAX_UOT_FRAME: usize = anytls_rs::session::writer::MAX_FRAME_PAYLOAD;
 
 /// Encode the one-shot uot request: `isConnect = 0` followed by the session's
 /// nominal destination in SOCKS5 form. In non-connect mode the server ignores
@@ -879,20 +872,16 @@ impl ProxyPacketConn for AnytlsPacketConn {
             None => encode_uot_addr(&mut frame, addr),
         }
         let Ok(length) = u16::try_from(buf.len()) else {
-            return Err(MeowError::Proxy(format!(
-                "anytls udp: packet too large ({} > {})",
-                buf.len(),
-                u16::MAX
+            return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                "anytls udp: packet too large",
             )));
         };
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(buf);
 
-        // The AnyTLS frame header is a u16 too; reject oversized datagrams.
         if frame.len() > MAX_UOT_FRAME {
-            return Err(MeowError::Proxy(format!(
-                "anytls udp: framed packet too large ({} > {MAX_UOT_FRAME})",
-                frame.len()
+            return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                "anytls udp: framed packet too large",
             )));
         }
 

@@ -34,3 +34,19 @@ Records the security and correctness contracts enforced across non-Shadowsocks p
    - TrustTunnel H3 budgets per-peer handshake timeouts across resolved candidate IPs so unreachable addresses fail over cleanly.
    - MASQUE `CapsuleParser` avoids 32-bit `usize::try_from` failures on large skipped capsules; TrustTunnel rejects `dst_port == 0` on `dial_tcp`.
 
+## Batch 3 — AnyTLS & Snell Protocol, Inbound DoS & Async I/O Hardening
+
+1. **AnyTLS inbound DoS & async I/O**:
+   - `AnytlsListener` isolates pre-auth TLS/preface handshakes behind a separate non-blocking semaphore (64 concurrent handshakes) so slowloris sockets cannot starve authenticated sessions or block the accept loop.
+   - `anytls_uot` enforces session-wide UoT flow count (`MAX_ASSOC_FLOWS = 128`) and shared ingress byte budgets (`4 MiB`) across all UoT streams of one TCP connection, exits immediately if the writer dies, and aborts/bounds writer teardown on malformed packets.
+   - `BufferedServerTls::poll_write` returns `Poll::Ready(Ok(0))` when `SslStream::poll_write` returns `Ok(0)` without registering a waker (fixing a lost-waker hang).
+   - Rejects `dst_port == 0` on ordinary AnyTLS TCP and UoT destinations; UoT marker matching in `meow-anytls` is case-insensitive and strips trailing dots.
+2. **AnyTLS auth, protocol & half-close**:
+   - `authenticate_user` and `authenticate_client` compare 32-byte digests in constant time and unconditionally drain `padding0` in bounded chunks before failing auth (closing the early-close fingerprinting/credential oracle).
+   - `Session` rejects `Command::Syn` with reserved `stream_id == 0`, requires non-empty parsed `Settings` before enabling SYN admission, and sends `UpdatePaddingScheme` at most once per session; `SessionPool` caps idle sessions at 64.
+   - `AnytlsConn`/`AnytlsWriteHalf::poll_shutdown` flushes outbound bytes without prematurely purging `client_recv_slot` or sending bidirectional `Command::Fin` (deferred to `Drop`).
+   - `AnytlsPacketConn` aligns `MAX_UOT_FRAME` with `MAX_FRAME_PAYLOAD` (`65529`) and classifies oversize packets as per-packet payload-budget errors.
+3. **Snell**:
+   - `SnellPacketConn::close()` poisons the association and triggers best-effort shutdown of the underlying stream.
+
+

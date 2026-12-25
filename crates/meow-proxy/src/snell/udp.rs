@@ -263,6 +263,18 @@ where
     }
 
     fn close(&self) -> Result<()> {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let stream = Arc::clone(&self.stream);
+            handle.spawn(async move {
+                let _ = std::future::poll_fn(|cx| {
+                    let mut guard = stream.lock();
+                    std::pin::Pin::new(&mut *guard).poll_shutdown(cx)
+                })
+                .await;
+            });
+        }
         Ok(())
     }
 }

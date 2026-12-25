@@ -91,6 +91,7 @@ pub struct AnytlsListener {
     /// each `run_on` invocation (one semaphore per socket would
     /// multiply the real cap by address count).
     conn_slots: Option<Arc<Semaphore>>,
+    handshake_slots: Arc<Semaphore>,
     /// The configured cap behind `conn_slots` — the semaphore only
     /// knows REMAINING permits, so saturation diagnostics must read
     /// this, not the semaphore (N07).
@@ -176,6 +177,7 @@ impl AnytlsListener {
             padding,
             conn_slots: (DEFAULT_MAX_CONNECTIONS > 0)
                 .then(|| Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS))),
+            handshake_slots: Arc::new(Semaphore::new(64)),
             conn_max: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             client_acl: None,
@@ -228,7 +230,6 @@ impl AnytlsListener {
             self.users.len(),
         );
 
-        let mut warned_saturated = false;
         let mut accept_backoff = meow_common::ErrorBackoff::new();
         loop {
             // Acquire AFTER accept(): the cap must bound connections the
@@ -257,41 +258,34 @@ impl AnytlsListener {
                     continue;
                 }
             }
-            let permit = if let Some(sem) = &self.conn_slots {
-                let sem = Arc::clone(sem);
-                if sem.available_permits() == 0 && !warned_saturated {
-                    warn!(
-                        "anytls listener '{}' saturated at {} concurrent connections; new clients will queue",
-                        self.name, max_connections
-                    );
-                    warned_saturated = true;
-                }
-                match sem.acquire_owned().await {
-                    Ok(p) => {
-                        if warned_saturated {
-                            debug!("anytls listener '{}' has free capacity again", self.name);
-                            warned_saturated = false;
-                        }
-                        Some(p)
-                    }
-                    Err(_) => return Ok(()),
-                }
-            } else {
-                None
+            let Ok(hs_permit) = Arc::clone(&self.handshake_slots).try_acquire_owned() else {
+                debug!(
+                    "anytls listener '{}' dropped {peer}: pre-auth handshake limit reached",
+                    self.name
+                );
+                continue;
             };
 
             crate::tcp_posture::apply(&stream, self.tcp_keepalive, &self.name);
 
             let listener = Arc::clone(self);
             tokio::spawn(async move {
-                listener.handle_conn(stream, peer, in_port).await;
-                drop(permit);
+                listener
+                    .handle_conn(stream, peer, in_port, hs_permit, max_connections)
+                    .await;
             });
         }
     }
 
     /// Per-connection pipeline: TLS/plaintext → auth preface → session.
-    async fn handle_conn(&self, stream: tokio::net::TcpStream, peer: SocketAddr, in_port: u16) {
+    async fn handle_conn(
+        &self,
+        stream: tokio::net::TcpStream,
+        peer: SocketAddr,
+        in_port: u16,
+        hs_permit: tokio::sync::OwnedSemaphorePermit,
+        max_connections: usize,
+    ) {
         // ONE absolute deadline for TLS accept + auth preface combined:
         // two independent per-phase timeouts would double the window a
         // parked peer can hold a concurrency slot.
@@ -356,6 +350,22 @@ impl AnytlsListener {
             }
         };
 
+        drop(hs_permit);
+        let _conn_permit = if let Some(sem) = &self.conn_slots {
+            match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    warn!(
+                        "anytls listener '{}' saturated at {} concurrent connections; dropping authenticated client {peer}",
+                        self.name, max_connections
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let inner = Arc::clone(self.tunnel.inner());
         let flow_ctx = Arc::new(FlowCtx {
             peer,
@@ -363,6 +373,8 @@ impl AnytlsListener {
             in_port,
             user: user.into(),
             route_override: self.route_override.clone(),
+            uot_flow_slots: Arc::new(Semaphore::new(crate::udp_assoc::MAX_ASSOC_FLOWS)),
+            uot_pending_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         // Bounded per-session stream concurrency (N02): `recv_loop` acquires a
         // permit synchronously and spawns `handle_stream` directly after the
@@ -405,6 +417,8 @@ pub(crate) struct FlowCtx {
     pub in_port: u16,
     pub user: SmolStr,
     pub route_override: Option<meow_common::InboundRouteOverride>,
+    pub uot_flow_slots: Arc<Semaphore>,
+    pub uot_pending_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The stream's single close owner (F04): scope exit — normal return,
@@ -473,6 +487,7 @@ async fn handle_stream_inner(
         in_port,
         user,
         route_override,
+        ..
     } = &*ctx;
     let stream_id = stream.id();
     let mut io = StreamIo::new(Arc::clone(&stream));
@@ -515,6 +530,10 @@ async fn handle_stream_inner(
                 debug!("anytls stream {stream_id}: target {host:?} is not a hostname");
                 return;
             }
+        }
+        if dest.port() == 0 {
+            debug!("anytls stream {stream_id}: rejecting TCP target with port 0");
+            return;
         }
         StreamTarget::Tcp
     };
@@ -890,7 +909,11 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         }
         this.tls.get_mut().write_batching = false;
         if written == 0 {
-            return Poll::Pending;
+            return if this.tls_write_pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(0))
+            };
         }
         match this.tls.get_mut().poll_drain_write(cx) {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

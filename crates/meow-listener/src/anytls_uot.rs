@@ -26,7 +26,7 @@ use meow_tunnel::TunnelInner;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -89,10 +89,19 @@ pub(crate) async fn run_uot_stream(
             return;
         }
     };
-    if let Some(UotAddr::Domain(host, _)) = &request_dest {
-        if !meow_common::is_valid_host(host) {
-            debug!("anytls uot stream {}: invalid connect target host", io.id());
+    if let Some(dest) = &request_dest {
+        if dest.port() == 0 {
+            debug!(
+                "anytls uot stream {}: rejecting connect target port 0",
+                io.id()
+            );
             return;
+        }
+        if let UotAddr::Domain(host, _) = dest {
+            if !meow_common::is_valid_host(host) {
+                debug!("anytls uot stream {}: invalid connect target host", io.id());
+                return;
+            }
         }
     }
     let reply_form = if is_connect {
@@ -127,7 +136,8 @@ pub(crate) async fn run_uot_stream(
 
     let sessions: Arc<parking_lot::Mutex<HashMap<UotKey, FlowEntry>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let pending_bytes = Arc::new(AtomicUsize::new(0));
+    let pending_bytes = Arc::clone(&flow.uot_pending_bytes);
+    let session_flow_slots = Arc::clone(&flow.uot_flow_slots);
     let sweeper = tokio::spawn({
         let sessions = Arc::clone(&sessions);
         async move {
@@ -164,6 +174,9 @@ pub(crate) async fn run_uot_stream(
     // sweeper — the lock hand-off is momentary both ways.
     let read_result: Result<(), ()> = async {
         loop {
+            if out_tx.is_closed() {
+                break Err(());
+            }
             let (key, payload) = if is_connect {
                 let payload = match uot::read_uot_packet(&mut io).await {
                     Ok(p) => p,
@@ -196,6 +209,13 @@ pub(crate) async fn run_uot_stream(
                         return Err(());
                     }
                 };
+                if addr.port() == 0 {
+                    debug!(
+                        "anytls uot stream {}: dropping datagram with port 0",
+                        io.id()
+                    );
+                    continue;
+                }
                 if let UotAddr::Domain(host, _) = &addr {
                     if !meow_common::is_valid_host(host) {
                         debug!(
@@ -220,7 +240,7 @@ pub(crate) async fn run_uot_stream(
                 }
             };
 
-            // Deliver or spawn.
+            // Deliver or spawn (bounded across ALL UoT streams of this session).
             let deliver = live_session_sender(&mut sessions.lock(), &key);
             let tx = match deliver {
                 Some(tx) => tx,
@@ -229,12 +249,21 @@ pub(crate) async fn run_uot_stream(
                     if let Some(old) = evicted {
                         old.kill();
                     }
+                    let Ok(flow_permit) = Arc::clone(&session_flow_slots).try_acquire_owned()
+                    else {
+                        debug!(
+                            "anytls uot stream {}: session-wide UoT flow cap reached, dropping datagram",
+                            io.id()
+                        );
+                        continue;
+                    };
                     let session = spawn_uot_session(
                         Arc::clone(&inner),
                         &dest_for_new,
                         &ctx,
                         out_tx.clone(),
                         reply_form,
+                        flow_permit,
                     );
                     let tx = session.tx.clone();
                     sessions.lock().insert(key.clone(), session);
@@ -274,16 +303,20 @@ pub(crate) async fn run_uot_stream(
     }
     .await;
 
-    let _ = read_result;
-    // Teardown: kill every session, stop accepting replies, then drain
-    // the writer so the last replies still reach the wire before the
-    // stream's FIN. The guard's Drop repeats the aborts — cheap and
-    // idempotent — and covers the cancelled/cancel arm with no code path.
     abort_all_flows(&mut guard.sessions.lock());
     guard.sweeper.abort();
     drop(out_tx);
-    if let Ok(w) = (&mut guard.writer).await {
-        w.close();
+    if read_result.is_ok() {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut guard.writer).await {
+            Ok(Ok(w)) => w.close(),
+            _ => {
+                guard.writer.abort();
+                io.close();
+            }
+        }
+    } else {
+        guard.writer.abort();
+        io.close();
     }
 }
 
@@ -323,6 +356,7 @@ fn spawn_uot_session(
     ctx: &FlowMetaCtx<'_>,
     out_tx: mpsc::Sender<Bytes>,
     reply_form: ReplyForm,
+    flow_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> FlowEntry {
     let (tx, rx) = mpsc::channel::<QueuedPacket>(SESSION_QUEUE);
     let last_activity = Arc::new(AtomicU::new(now_ms()));
@@ -344,6 +378,7 @@ fn spawn_uot_session(
             reply_form,
             last_activity: Arc::clone(&last_activity),
             dead: Arc::clone(&dead),
+            _flow_permit: Some(flow_permit),
         },
     ));
 
@@ -361,6 +396,7 @@ struct UotSessionIo {
     reply_form: ReplyForm,
     last_activity: Arc<AtomicU>,
     dead: Arc<AtomicBool>,
+    _flow_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn run_uot_session(
@@ -375,6 +411,7 @@ async fn run_uot_session(
         reply_form,
         last_activity,
         dead,
+        _flow_permit,
     } = io;
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
     let mut flush = inner.udp_flush_watch();
@@ -609,6 +646,7 @@ mod tests {
                     reply_form: ReplyForm::Connect,
                     last_activity: Arc::new(AtomicU::new(now_ms())),
                     dead: Arc::clone(&dead),
+                    _flow_permit: None,
                 },
             )
             .await;
@@ -640,6 +678,7 @@ mod tests {
                     reply_form: ReplyForm::Connect,
                     last_activity: Arc::new(AtomicU::new(now_ms())),
                     dead: Arc::clone(&dead),
+                    _flow_permit: None,
                 },
             ));
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -696,6 +735,7 @@ mod tests {
                     reply_form: ReplyForm::Connect,
                     last_activity: Arc::new(AtomicU::new(now_ms())),
                     dead,
+                    _flow_permit: None,
                 },
             ));
             // Wait until the session actually dialed (conn exists to

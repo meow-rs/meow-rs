@@ -711,13 +711,22 @@ impl PoolInner {
                 if was_closing {
                     state.closing_count = state.closing_count.saturating_sub(1);
                 }
+                const MAX_IDLE_SESSIONS: usize = 64;
                 state.idle.insert(seq, session_id);
+                let evicted = if state.idle.len() > MAX_IDLE_SESSIONS {
+                    state
+                        .idle
+                        .pop_first()
+                        .and_then(|(_, old_id)| state.take_live(old_id))
+                } else {
+                    None
+                };
                 self.ensure_cleanup_task_locked(&mut state, session);
                 tracing::debug!(
                     "[SessionPool] Returned session to idle (id={session_id}, idle={})",
                     state.idle.len()
                 );
-                (None, true)
+                (evicted, true)
             }
         };
         if notify {
