@@ -1,9 +1,19 @@
 mixed-port: 7890
-tproxy-port: 7893
-tproxy-sni: true
 routing-mark: 9527
 mode: rule
 log-level: debug
+
+# Explicit managed listener (firewall: true) — the Linux top-level
+# `tproxy-port` shorthand is a real TPROXY inbound owned by the deployer.
+listeners:
+  - name: tproxy
+    type: tproxy
+    listen: 127.0.0.1
+    port: 7893
+    firewall: true
+    transparent: false
+
+tproxy-sni: true
 
 dns:
   enable: true

@@ -9,8 +9,10 @@ as their default route, so their traffic is intercepted and routed by meow's
 rules without any per-device proxy configuration.
 
 If you only want to transparently proxy traffic originating **on the meow host
-itself** (not forward other devices), most of this is unnecessary — set
-`tproxy-port` and meow's built-in firewall handles it. The
+itself** (not forward other devices), most of this is unnecessary — on macOS
+set `tproxy-port` and meow's built-in firewall handles it; on Linux declare a
+managed `listeners:` tproxy entry (or use the real-TPROXY `tproxy-port`
+shorthand with your own rules). The
 [`scripts/tproxy-local-linux.sh`](../scripts/tproxy-local-linux.sh) /
 [`scripts/tproxy-local-macos.sh`](../scripts/tproxy-local-macos.sh) wrappers run
 meow that way (`up`/`down`/`status`) and confirm the auto-created firewall. Read
@@ -27,7 +29,10 @@ Understand this before configuring — it explains every step below.
   recovers the original destination with `getsockopt(SO_ORIGINAL_DST)`; a
   `listeners:` `type: tproxy` entry with `transparent: true` (Linux only,
   `firewall: false` required) instead accepts **real TCP TPROXY** — the
-  accepted socket's local address is the original destination. UDP TPROXY is a
+  accepted socket's local address is the original destination. On Linux the
+  top-level `tproxy-port` shorthand is real TCP TPROXY (`firewall: false`,
+  `transparent: true`, bound per `bind-address`/`allow-lan`, TCP-only); on
+  macOS it keeps the historical managed pf REDIRECT behavior. UDP TPROXY is a
   separate Linux opt-in (`udp: true`): transparent UDP sockets receive
   forwarded datagrams steered by per-family mangle-prerouting `tproxy` rules,
   recover the original destination from the per-family original-destination
@@ -37,14 +42,17 @@ Understand this before configuring — it explains every step below.
   TPROXY variant: mangle-prerouting `tproxy` rules plus fwmark policy routes
   to `local … dev lo`.
 - **The built-in firewall is `output`-chain only.** When you set a tproxy
-  listener with managed firewall (the default), meow auto-creates an nftables
+  listener with managed firewall (the default for explicit `listeners:`
+  entries), meow auto-creates an nftables
   table (`inet meow_tproxy_<pid>_<seq>` — unique per listener instance, swept
   at the next startup when its owning pid is dead or was recycled by a
   non-meow process) with a `nat` hook on `output` that redirects the
   **host's own** outbound TCP to the listener. It is torn down automatically
   on shutdown (RAII guard). It includes loop-avoidance: a `meta mark` bypass
   for `DIRECT`-marked sockets (`routing-mark`), loopback bypass, and per-IP
-  bypass for your upstream proxy servers.
+  bypass for your upstream proxy servers. The Linux `tproxy-port` shorthand is
+  real TPROXY and installs **no** rules; use an explicit `listeners:` entry
+  with `firewall: true` for the managed output-chain table.
 - **It does NOT touch forwarded traffic.** Traffic from *other* LAN devices
   passes through the `prerouting`/`forward` path, which meow's built-in table
   never hooks. **You must add those rules yourself** (this guide's `meow_gateway`
@@ -60,10 +68,12 @@ For **forwarded** traffic, a `prerouting` `REDIRECT` rewrites the destination to
 the **inbound interface's primary IP** (e.g. `192.168.1.1`), *not* `127.0.0.1`.
 So the listener has to be reachable on a non-loopback address.
 
-The convenient top-level `tproxy-port:` key **hard-binds `127.0.0.1`**, which
-only catches the `output`-chain redirect (the host's own traffic) — forwarded
-connections land on `<LAN_IP>:<port>` and get refused. **For a gateway you must
-declare the listener explicitly with a non-loopback `listen`:**
+On Linux the top-level `tproxy-port:` shorthand binds like the other
+shorthands (`bind-address`/`allow-lan`) and is a real TCP TPROXY inbound, so
+forwarded connections steered by `prerouting` `tproxy` rules can reach it — but
+it is **TCP-only** and installs no firewall rules. On macOS the shorthand still
+hard-binds `127.0.0.1` for the managed pf anchor. For a Linux gateway the
+explicit listener form is recommended:
 
 ```yaml
 listeners:
@@ -73,8 +83,8 @@ listeners:
     port: 7893
 ```
 
-(Do not also set the top-level `tproxy-port` — that would create a second,
-loopback-bound listener on a different port.)
+(Do not also set the top-level `tproxy-port` — that would create a second
+listener on a different port, or collide if the ports match.)
 
 ### `firewall: false` — fully external rule management
 
@@ -120,9 +130,13 @@ viable if you read the bound port back via `GET /listeners` (requires
 `external-controller`) or the startup log, and install rules afterwards.
 Changes need a restart; there is no listener hot-reload.
 
-The `tproxy-port:` shorthand always keeps the managed firewall — a top-level
-`firewall:` key does not exist (it warns and is ignored), so external
-management requires declaring the listener under `listeners:` as above.
+On Linux the top-level `tproxy-port:` shorthand is itself deployer-managed
+real TPROXY (`firewall: false`, `transparent: true`, TCP-only); the former
+managed output-chain REDIRECT requires declaring the listener under
+`listeners:` with `firewall: true`. On macOS `tproxy-port:` keeps the managed
+pf REDIRECT shorthand. A top-level `firewall:` key does not exist (it warns and
+is ignored), so external management requires declaring the listener under
+`listeners:` as above.
 
 This is the mode to reach for when nftables is unavailable, when another
 privileged service (or iptables) owns redirect policy, or when you want custom
@@ -158,9 +172,11 @@ to real kernel TPROXY: the listener socket is created with
 connection's *local* address is the original destination — no
 `SO_ORIGINAL_DST` call. It requires `firewall: false` (the deployer owns the
 mangle `tproxy` rule and the fwmark→`local` policy route) and errors at
-startup on a non-Linux build. `transparent: false` — the default — keeps the
-REDIRECT semantic for backward compatibility, and the `tproxy-port` /
-`redir-port` shorthands never set it.
+startup on a non-Linux build. `transparent: false` — the default for explicit
+listeners — keeps the REDIRECT semantic for backward compatibility. On Linux
+the top-level `tproxy-port` shorthand sets `transparent: true` and binds per
+`bind-address`/`allow-lan`; `redir-port` never sets it, and non-Linux
+`tproxy-port` keeps the managed REDIRECT mode.
 
 ```yaml
 listeners:
@@ -180,7 +196,9 @@ binds one UDP socket per family on the same port.
 ### `udp: true` — UDP TPROXY on the same port (Linux only)
 
 The named listener can additionally serve **UDP** via TPROXY on the same port
-(issues #564/#1017). Scope in this release:
+(issues #564/#1017). The Linux `tproxy-port` shorthand is TCP-only, so UDP
+always requires an explicit `listeners:` entry with `udp: true`. Scope in this
+release:
 
 - **Linux only.** A non-Linux build rejects `udp: true` at startup.
 - **External firewall required.** `udp: true` must be combined with

@@ -8,6 +8,22 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`tproxy-port` is a real TCP TPROXY inbound on Linux:** The top-level shorthand now creates a `type: tproxy` listener with `firewall: false` and `transparent: true`, bound per `bind-address`/`allow-lan` (TCP-only, rules owned by the deployer, matching mihomo). Existing Linux configs that relied on `tproxy-port` installing meow's managed output-chain REDIRECT will now start without installing nftables rules; migrate by declaring an explicit managed listener:
+
+  ```yaml
+  listeners:
+    - name: tproxy
+      type: tproxy
+      listen: 127.0.0.1
+      port: 7893
+      firewall: true
+      transparent: false
+  ```
+
+  On macOS (and other non-Linux platforms) the shorthand keeps its historical managed pf REDIRECT bound to `127.0.0.1`. UDP TPROXY still requires an explicit listener with `udp: true`. Startup logs one notice when the Linux shorthand is used, and scripts/tests/docs are migrated to the explicit managed listener where they rely on managed rules.
+
 ### Added
 
 - **Top-level `health-check-lazy` configuration option:** Adds an optional top-level boolean `health-check-lazy` (default `true`, exposed on `GET /configs` and hot-reloaded via `PUT /configs`) setting the fallback `lazy` value for checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` `health-check` blocks that omit `lazy`. Explicit per-group `lazy:` and per-provider `health-check.lazy:` continue to take precedence; setting `health-check-lazy: false` restores eager background probing globally without editing every group or provider.

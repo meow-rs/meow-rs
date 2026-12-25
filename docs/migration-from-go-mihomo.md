@@ -108,7 +108,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `dns:` — `fallback-filter` | ✓ | GeoIP/IP-CIDR/domain gates. |
 | `hosts:` (top level) + `dns:` `use-system-hosts` | ✓ | M1.E-5, wildcards supported. |
 | `dns:` — `fake-ip` mode | ✓ | v4/v6 pools, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip` JSON persistence. See §fake-ip mode. |
-| `tproxy-port` | ✓ | Linux nftables / macOS pf. Managed-REDIRECT semantic (TCP, host `output` chain) — mihomo's real-TPROXY shorthand maps to `listeners:` `type: tproxy transparent: true` instead. |
+| `tproxy-port` | ✓ | Linux: real TPROXY TCP inbound (`firewall: false`, `transparent: true`, rules owned by the deployer, bound per `bind-address`/`allow-lan`); macOS: managed pf REDIRECT bound to `127.0.0.1` (unchanged). For the former Linux managed output-chain REDIRECT, declare `listeners:` `type: tproxy` with `firewall: true`. |
 | `redir-port` | ✓ | Deployer-REDIRECT listener, meow owns no rules. Same as `listeners:` `type: redir`. |
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
 | `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
@@ -1061,18 +1061,22 @@ Most common format from public providers. Typical issues:
 1. **TUN users** — meow-rs has a `tun:` section (feature `listener-tun`;
    `auto-route: true` captures all traffic and `dns-hijack` defaults on, no
    `auto-redirect` / `strict-route` needed; see `docs/tun.md`), or use
-   `tproxy-port` with nftables `TPROXY`/`REDIRECT` rules.
+   `tproxy-port` with deployer-owned nftables TPROXY rules (Linux) / managed
+   pf REDIRECT rules (macOS).
 2. **`redir-port`** — supported: a `type: redir` REDIRECT inbound whose
-   rules the deployer owns entirely (meow installs nothing). Upstream's
-   `tproxy-port` real-TPROXY semantic is a `listeners:` `type: tproxy`
-   entry with `transparent: true` (Linux only, `firewall: false`
-   required) — meow's `tproxy-port` shorthand keeps the managed-REDIRECT
-   behaviour the crate has always had. `routing-mark` is also supported
-   (Linux only) — `SO_MARK` on all outbound sockets so the deployer's
-   nftables `meta mark` accept rule keeps meow's own traffic out of its
-   TPROXY/REDIRECT rules; meow's managed firewall installs the matching
-   exemption itself and refuses runtime `routing-mark` changes while it
-   is up.
+   rules the deployer owns entirely (meow installs nothing). On Linux,
+   `tproxy-port` is now mihomo's real TCP TPROXY inbound: it creates a
+   `type: tproxy` listener with `transparent: true` and `firewall: false`,
+   bound per `bind-address`/`allow-lan`, and expects mangle-prerouting
+   `tproxy` rules plus fwmark policy routing from the deployer. The same
+   listener can be declared explicitly under `listeners:` (`type: tproxy`,
+   `transparent: true`, `firewall: false`, Linux only). Non-Linux platforms
+   (macOS) keep the historical `tproxy-port` managed pf REDIRECT behavior
+   unchanged. `routing-mark` is also supported (Linux only) — `SO_MARK` on all
+   outbound sockets so the deployer's nftables `meta mark` accept rule keeps
+   meow's own traffic out of its TPROXY/REDIRECT rules; a managed firewall
+   installs the matching exemption itself and refuses runtime `routing-mark`
+   changes while it is up.
 3. **PROCESS-NAME / PROCESS-PATH rules** — platform lookup wired (Linux netlink,
    macOS libproc) via M1.D-1. Elsewhere (Android, iOS) they stay dead unless
    the embedder's inbound names each flow's owner itself and calls
@@ -1082,8 +1086,9 @@ Most common format from public providers. Typical issues:
 4. **Firewall-management polarity is reversed.** In Go mihomo the top-level
    `iptables:` block defaults **off** (the deployer owns redirect rules
    unless they opt in); in meow-rs the equivalent `firewall:` key lives on a
-   `listeners:` tproxy entry and defaults **on** (managed nftables/pf table),
-   and the `tproxy-port` shorthand is always managed. A config that ran
+   `listeners:` tproxy entry and defaults **on** (managed nftables/pf table).
+   On Linux `tproxy-port` is deployer-managed (real TPROXY, `firewall: false`);
+   on macOS it keeps the managed pf REDIRECT shorthand. A config that ran
    externally-managed rules upstream must set `firewall: false` explicitly on
    the listener, or meow will install its own `inet meow_tproxy_<pid>_<seq>` /
    `com.apple/com.meow.tproxy.<pid>.<seq>` pf anchor alongside yours. A stray top-level `firewall:` key warns and is ignored —
@@ -1091,10 +1096,10 @@ Most common format from public providers. Typical issues:
    `iptables:` block itself (`enable`/`inbound-interface`/`bypass`/
    `dns-redirect`) is likewise ignored.
 5. **UDP TPROXY is opt-in and externally managed.** Upstream's
-   `tproxy-port` intercepts TCP **and** UDP; meow-rs's shorthand is TCP-only —
-   a migrated deployer steering UDP at it silently blackholes the datagrams
-   (they never reach a socket meow owns). To serve UDP, declare a
-   `listeners:` tproxy entry with `udp: true`, which requires
+   `tproxy-port` intercepts TCP **and** UDP; meow-rs's Linux `tproxy-port`
+   shorthand is TCP-only — a migrated deployer steering UDP at it silently
+   blackholes the datagrams (they never reach a socket meow owns). To serve
+   UDP, declare a `listeners:` tproxy entry with `udp: true`, which requires
    `firewall: false` (the managed firewall only covers host output-chain TCP
    REDIRECT) — upstream's `udp: true` + managed `iptables` combination has no
    direct equivalent. UDP is Linux-only and `prerouting`-scoped; IPv4 and
