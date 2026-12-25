@@ -61,6 +61,7 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
             dropped_udp: AtomicU64::new(0),
             coalesce: AckCoalesce::default(),
             closed: Arc::new(AtomicBool::new(false)),
+            idle_closed: Arc::new(AtomicBool::new(false)),
         },
         conn,
     )
@@ -1513,6 +1514,8 @@ async fn dead_front_association_redials_a_fresh_association() {
 // service as the single peer (auth, request accumulation, echo, datagram
 // echo), minus the single-peer instrumentation the pool tests don't use.
 
+type PeerCloseEvent = (usize, Option<(bool, u64, Vec<u8>)>);
+
 struct PeerMulti {
     addr: SocketAddr,
     /// Connections accepted so far — one per client slot that has dialed.
@@ -1522,6 +1525,9 @@ struct PeerMulti {
     stream_seen: mpsc::UnboundedReceiver<usize>,
     /// `(ordinal, client addr)` per auth — the per-connection `auth_seen`.
     auth_seen: mpsc::UnboundedReceiver<(usize, SocketAddr)>,
+    /// `(ordinal, peer_error)` reported when an accepted connection observes
+    /// `CONNECTION_CLOSE` from the client or finishes closing.
+    close_seen: mpsc::UnboundedReceiver<PeerCloseEvent>,
     /// Aborts the demux and every accepted connection task on drop.
     _tasks: PeerMultiTasks,
 }
@@ -1544,6 +1550,7 @@ struct PoolConnParams {
     idle_timeout_ms: u64,
     auth_tx: mpsc::UnboundedSender<(usize, SocketAddr)>,
     stream_tx: mpsc::UnboundedSender<usize>,
+    close_tx: mpsc::UnboundedSender<PeerCloseEvent>,
 }
 
 impl PeerMulti {
@@ -1569,6 +1576,7 @@ fn peer_multi_on(
     let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (auth_tx, auth_seen) = mpsc::unbounded_channel();
     let (stream_tx, stream_seen) = mpsc::unbounded_channel();
+    let (close_tx, close_seen) = mpsc::unbounded_channel();
     let params = Arc::new(PoolConnParams {
         cert_der: key.cert.der().to_vec(),
         key_der: key.key_pair.serialize_der(),
@@ -1578,6 +1586,7 @@ fn peer_multi_on(
         idle_timeout_ms,
         auth_tx,
         stream_tx,
+        close_tx,
     });
     let accepts = Arc::new(AtomicUsize::new(0));
     let conns: Arc<std::sync::Mutex<Vec<DriverTask>>> = Default::default();
@@ -1630,6 +1639,7 @@ fn peer_multi_on(
         accepts,
         stream_seen,
         auth_seen,
+        close_seen,
         _tasks: PeerMultiTasks {
             _demux: DriverTask::detached(demux),
             _conns: conns,
@@ -1687,6 +1697,7 @@ async fn pool_conn(
     let mut established = std::collections::HashSet::new();
     let mut pending: HashMap<u64, VecDeque<u8>> = HashMap::new();
     let mut finished = std::collections::HashSet::new();
+    let mut close_reported = false;
     let mut dgram = vec![0; 65535];
     let mut out = [0; PEER_SEND_CAP];
     loop {
@@ -1794,6 +1805,13 @@ async fn pool_conn(
         }
         while let Ok((n, info)) = conn.send(&mut out) {
             socket.send_to(&out[..n], info.to).await.unwrap();
+        }
+        if !close_reported && (conn.peer_error().is_some() || conn.is_closed()) {
+            let err = conn
+                .peer_error()
+                .map(|e| (e.is_app, e.error_code, e.reason.clone()));
+            let _ = params.close_tx.send((ordinal, err));
+            close_reported = true;
         }
         if conn.is_closed() {
             return;
@@ -2055,4 +2073,169 @@ async fn pool_slots_bind_their_own_front_associations() {
         "both associations bind the literal endpoint non-internally: {dials:?}"
     );
     assert_eq!(peer.accepts.load(Ordering::Relaxed), 2);
+}
+
+/// An idle Hysteria2 QUIC connection with zero open TCP streams and zero UDP
+/// sessions must reuse cleanly within its idle grace window, then close
+/// gracefully (`CONNECTION_CLOSE(0, b"idle")`), release its UDP socket, and
+/// transparently reconnect on the next dial.
+#[tokio::test]
+async fn idle_connection_closes_gracefully_releases_socket_and_reconnects() {
+    let mut peer = peer_multi().await;
+    let client = peer
+        .client(true, 1)
+        .with_idle_timeout(Duration::from_millis(300));
+
+    let mut s1 = timeout(TEST_TIMEOUT, client.tcp_connect(TARGET))
+        .await
+        .unwrap()
+        .unwrap();
+    round_trip(&mut s1).await;
+    let (ord0, client_addr0) = timeout(TEST_TIMEOUT, peer.auth_seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ord0, 0);
+    drop(s1);
+
+    // A second dial well inside the 300ms idle grace window reuses the warm
+    // QUIC connection without dialing a new one.
+    let mut s2 = timeout(TEST_TIMEOUT, client.tcp_connect(TARGET))
+        .await
+        .unwrap()
+        .unwrap();
+    round_trip(&mut s2).await;
+    assert_eq!(
+        peer.accepts.load(Ordering::Relaxed),
+        1,
+        "warm connection must be reused inside the idle window"
+    );
+    drop(s2);
+
+    // Once all streams are gone for > idle_timeout, the driver must send an
+    // explicit application-level CONNECTION_CLOSE(0, b"idle") and release its
+    // UDP socket.
+    let (closed_ord, close_err) = timeout(TEST_TIMEOUT, peer.close_seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed_ord, 0);
+    assert_eq!(
+        close_err,
+        Some((true, 0, b"idle".to_vec())),
+        "idle close must send explicit CONNECTION_CLOSE(0, \"idle\")"
+    );
+    assert_socket_released(client_addr0).await;
+    assert!(
+        !client.slot_active(0).await,
+        "slot must become inactive once idle-closed"
+    );
+
+    // The next dial transparently establishes a fresh QUIC connection.
+    let mut s3 = timeout(TEST_TIMEOUT, client.tcp_connect(TARGET))
+        .await
+        .unwrap()
+        .unwrap();
+    round_trip(&mut s3).await;
+    assert_eq!(peer.accepts.load(Ordering::Relaxed), 2);
+    assert!(client.slot_active(0).await);
+}
+
+/// Active TCP streams and UDP sessions must keep the QUIC connection open
+/// indefinitely past the idle close timeout; once the last session drops, the
+/// idle grace timer closes the connection cleanly.
+#[tokio::test]
+async fn active_stream_and_udp_session_prevent_idle_close() {
+    let mut peer = peer_multi().await;
+    let client = peer
+        .client(true, 1)
+        .with_idle_timeout(Duration::from_millis(250));
+
+    let mut stream = timeout(TEST_TIMEOUT, client.tcp_connect(TARGET))
+        .await
+        .unwrap()
+        .unwrap();
+    round_trip(&mut stream).await;
+
+    // Hold the TCP stream silent for > 2x idle_timeout: must stay alive.
+    sleep(Duration::from_millis(600)).await;
+    round_trip(&mut stream).await;
+    assert_eq!(peer.accepts.load(Ordering::Relaxed), 1);
+    assert!(
+        peer.close_seen.try_recv().is_err(),
+        "open TCP stream must suppress idle close"
+    );
+
+    // Hand off liveness to a UDP session on the same connection.
+    let mut udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    drop(stream);
+    sleep(Duration::from_millis(600)).await;
+    udp.send(b"still-alive", TARGET).unwrap();
+    let (data, addr) = timeout(TEST_TIMEOUT, udp.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        (data.as_slice(), addr.as_str()),
+        (&b"still-alive"[..], TARGET)
+    );
+    assert_eq!(peer.accepts.load(Ordering::Relaxed), 1);
+    assert!(
+        peer.close_seen.try_recv().is_err(),
+        "open UDP session must suppress idle close"
+    );
+
+    // Dropping the UDP session makes the connection idle -> graceful close.
+    drop(udp);
+    let (closed_ord, close_err) = timeout(TEST_TIMEOUT, peer.close_seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed_ord, 0);
+    assert_eq!(close_err, Some((true, 0, b"idle".to_vec())));
+    timeout(TEST_TIMEOUT, async {
+        while client.slot_active(0).await {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slot must drop to inactive after UDP session closes");
+}
+
+/// Dials racing the idle-close boundary across a multi-slot pool must retry
+/// transparently rather than surfacing spurious `Error::Closed` errors.
+#[tokio::test]
+async fn idle_close_boundary_dials_retry_transparently() {
+    let peer = peer_multi().await;
+    let client = Arc::new(
+        peer.client(true, 2)
+            .with_idle_timeout(Duration::from_millis(40)),
+    );
+
+    for i in 0..16usize {
+        let delay = Duration::from_millis(((i * 13) % 65) as u64);
+        sleep(delay).await;
+        let c1 = Arc::clone(&client);
+        let c2 = Arc::clone(&client);
+        let tcp_task = tokio::spawn(async move {
+            let mut s = timeout(TEST_TIMEOUT, c1.tcp_connect(TARGET))
+                .await
+                .unwrap()
+                .expect("TCP dial across idle boundary must succeed");
+            round_trip(&mut s).await;
+        });
+        let udp_task = tokio::spawn(async move {
+            let mut u = timeout(TEST_TIMEOUT, c2.udp())
+                .await
+                .unwrap()
+                .expect("UDP bind across idle boundary must succeed");
+            u.send(b"ping", TARGET).unwrap();
+            let (data, addr) = timeout(TEST_TIMEOUT, u.recv()).await.unwrap().unwrap();
+            assert_eq!((data.as_slice(), addr.as_str()), (&b"ping"[..], TARGET));
+        });
+        tcp_task.await.unwrap();
+        udp_task.await.unwrap();
+    }
+
+    assert!(
+        peer.accepts.load(Ordering::Relaxed) > 2,
+        "test must exercise multiple idle-close and reconnect cycles"
+    );
 }

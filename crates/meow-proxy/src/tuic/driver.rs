@@ -41,6 +41,12 @@ const RECV_BATCH: usize = 128;
 const CMD_BATCH: usize = 64;
 const QUIESCE_GRACE: Duration = Duration::from_millis(500);
 const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+/// Idle grace window before gracefully closing a TUIC QUIC connection carrying
+/// zero active streams, UDP sessions, or pending commands. Below TUIC's 60 s
+/// `MAX_IDLE_TIMEOUT_MS` so the peer immediately receives `CONNECTION_CLOSE`
+/// while preserving a 30 s warm reuse window (and cached 0-RTT ticket).
+pub(crate) const DEFAULT_IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMER_PARKED: Duration = Duration::from_secs(86400);
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(10);
 const INCOMING_UNI_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -159,6 +165,7 @@ impl Drop for UdpRegistration {
 pub(crate) struct ConnHandle {
     pub(crate) cmd_tx: mpsc::Sender<Cmd>,
     closed: Arc<AtomicBool>,
+    idle_closed: Arc<AtomicBool>,
     pub(crate) early_data: Arc<AtomicBool>,
     _task: DriverTask,
 }
@@ -167,11 +174,13 @@ pub(crate) struct ConnHandle {
 pub(crate) fn test_handle() -> (ConnHandle, mpsc::Receiver<Cmd>) {
     let (cmd_tx, cmd_rx) = mpsc::channel(4);
     let closed = Arc::new(AtomicBool::new(false));
+    let idle_closed = Arc::new(AtomicBool::new(false));
     let join = tokio::spawn(async { std::future::pending::<()>().await });
     (
         ConnHandle {
             cmd_tx,
             closed,
+            idle_closed,
             early_data: Arc::new(AtomicBool::new(false)),
             _task: DriverTask { join },
         },
@@ -181,7 +190,13 @@ pub(crate) fn test_handle() -> (ConnHandle, mpsc::Receiver<Cmd>) {
 
 impl ConnHandle {
     pub(crate) fn is_active(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && !self.cmd_tx.is_closed()
+        !self.closed.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+    }
+
+    /// `true` when the driver exited cleanly because no streams, UDP sessions,
+    /// or pending commands remained for the idle grace window.
+    pub(crate) fn is_idle_closed(&self) -> bool {
+        self.idle_closed.load(Ordering::Acquire)
     }
 }
 
@@ -403,6 +418,16 @@ struct State {
     saw_early_data: bool,
 }
 
+impl State {
+    fn is_idle(&self) -> bool {
+        self.streams.is_empty()
+            && self.udp_sessions.is_empty()
+            && self.pending_uni.is_empty()
+            && self.pending_native_udp.is_empty()
+            && self.pending_quiesce.is_empty()
+    }
+}
+
 /// Spawn a driver for a freshly created (pre-handshake) connection.
 /// `early_capable` means a cached session was installed; the driver returns
 /// the handle as soon as 0-RTT is actually active (checked after the first
@@ -418,10 +443,12 @@ pub(crate) async fn spawn(
     session_generation: Arc<AtomicU>,
     generation: Uint,
     early_capable: bool,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let read_notify = Arc::new(Notify::new());
     let closed = Arc::new(AtomicBool::new(false));
+    let idle_closed = Arc::new(AtomicBool::new(false));
     let early_flag = Arc::new(AtomicBool::new(false));
     let state = State {
         socket,
@@ -461,6 +488,7 @@ pub(crate) async fn spawn(
     let heartbeat_interval = cfg.heartbeat_interval;
     let handshake_timeout = cfg.request_timeout.max(Duration::from_secs(10));
     let closed_task = Arc::clone(&closed);
+    let idle_closed_task = Arc::clone(&idle_closed);
     let flag_task = Arc::clone(&early_flag);
     let task = DriverTask {
         join: tokio::spawn(async move {
@@ -471,10 +499,12 @@ pub(crate) async fn spawn(
                 password,
                 heartbeat_interval,
                 handshake_timeout,
+                idle_timeout,
                 early_capable,
                 ready_tx,
                 flag_task,
                 Arc::clone(&closed_task),
+                idle_closed_task,
             )
             .await;
             closed_task.store(true, Ordering::Release);
@@ -488,6 +518,7 @@ pub(crate) async fn spawn(
     Ok(ConnHandle {
         cmd_tx,
         closed,
+        idle_closed,
         early_data: early_flag,
         _task: task,
     })
@@ -501,15 +532,18 @@ async fn run(
     password: String,
     heartbeat_interval: Duration,
     handshake_timeout: Duration,
+    idle_timeout: Duration,
     early_capable: bool,
     ready_tx: oneshot::Sender<Result<()>>,
     early_flag: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    idle_closed: Arc<AtomicBool>,
 ) {
     let mut ready_tx = Some(ready_tx);
     let mut auth_done = false;
     let mut auth_started = false;
     let mut cmd_closed = false;
+    let mut graceful_idle_close = false;
     let mut auth: Option<AuthState> = None;
     let mut buf = vec![0u8; 65535];
     let mut send_buf = vec![0u8; tls::MAX_SEND_UDP_PAYLOAD];
@@ -527,6 +561,9 @@ async fn run(
     tokio::pin!(quiesce_timer);
     let mut quiesce_armed = None;
     let mut armed = None;
+    let idle_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(idle_timer);
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
 
     if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
         fail(&mut ready_tx, &mut st, Error::Io(e));
@@ -557,6 +594,21 @@ async fn run(
                 quiesce_timer.as_mut().reset(deadline);
             }
             quiesce_armed = quiesce_deadline;
+        }
+        let is_idle = auth_done && !cmd_closed && st.is_idle();
+        match (is_idle, idle_deadline) {
+            (true, None) => {
+                let deadline = tokio::time::Instant::now() + idle_timeout;
+                idle_timer.as_mut().reset(deadline);
+                idle_deadline = Some(deadline);
+            }
+            (false, Some(_)) => {
+                idle_deadline = None;
+                idle_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + IDLE_TIMER_PARKED);
+            }
+            _ => {}
         }
 
         tokio::select! {
@@ -637,8 +689,40 @@ async fn run(
             () = &mut quiesce_timer, if quiesce_armed.is_some() => {
                 quiesce_armed = None;
             }
+            () = &mut idle_timer, if idle_deadline.is_some() => {
+                // Drain any command that arrived concurrently with the idle
+                // deadline so a warm connection is reused instead of forced
+                // through a reconnect.
+                if !cmd_closed {
+                    loop {
+                        match st.cmd_rx.try_recv() {
+                            Ok(cmd) => handle_cmd(&mut st, &mut conn, cmd),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                cmd_closed = true;
+                                let _ = conn.close(true, 0, b"done");
+                                break;
+                            }
+                        }
+                    }
+                }
+                cleanup_streams(&mut st, &mut conn);
+                cleanup_udp_sessions(&mut st, &mut conn);
+                if !cmd_closed && st.is_idle() {
+                    graceful_idle_close = true;
+                    idle_closed.store(true, Ordering::Release);
+                    closed.store(true, Ordering::Release);
+                    st.cmd_rx.close();
+                    while st.cmd_rx.try_recv().is_ok() {}
+                    break;
+                }
+                idle_deadline = None;
+                idle_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + IDLE_TIMER_PARKED);
+            }
             _ = st.read_notify.notified() => {}
-            _ = heartbeat.tick(), if auth_done => {
+            _ = heartbeat.tick(), if auth_done && !is_idle => {
                 if let Err(e) = conn.dgram_send(&proto::heartbeat_frame()) {
                     tracing::debug!("tuic: heartbeat datagram dropped: {e}");
                 }
@@ -776,6 +860,9 @@ async fn run(
             if let Some(err) = conn.peer_error() {
                 exit = Error::quic(format!("peer closed connection: {}", close_error(err)));
             } else if conn.is_timed_out() {
+                if auth_done && st.is_idle() {
+                    idle_closed.store(true, Ordering::Release);
+                }
                 exit = Error::quic("TUIC connection idle timeout");
             } else if let Some(err) = conn.local_error() {
                 exit = Error::quic(format!("local close: {}", close_error(err)));
@@ -809,7 +896,13 @@ async fn run(
         let _ = waiting.done.send(());
     }
     if !io_exit {
-        let _ = conn.close(true, 0, b"tuic closed");
+        let reason: &[u8] = if graceful_idle_close {
+            tracing::debug!("tuic: closing idle QUIC connection");
+            b"idle"
+        } else {
+            b"tuic closed"
+        };
+        let _ = conn.close(true, 0, reason);
         let _ = tokio::time::timeout(
             TEARDOWN_FLUSH_TIMEOUT,
             flush_send(&mut st, &mut conn, &mut send_buf),

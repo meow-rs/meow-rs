@@ -17,6 +17,10 @@ the canonical, in-repo source a release is cut from.
 
 - **Default health-check `lazy` to `true` (upstream mihomo parity):** Checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` (`health-check.lazy`) now default to `lazy: true` instead of `false` when `lazy` is omitted, matching upstream mihomo and preventing immediate startup probe storms across all nodes from tripping upstream subscription IP/device connection limits. Set `health-check-lazy: false` at the top level (or `lazy: false` per group/provider) to restore eager probing.
 
+### Fixed
+
+- **Reclaim idle Hysteria2 and TUIC v5 QUIC connections instead of keeping them alive indefinitely:** Gated Hysteria2's 10 s ACK-eliciting keepalive and TUIC v5's `heartbeat-interval` datagrams on active work (open TCP streams, UDP sessions, or pending TUIC control/UDP commands) and added a graceful idle-close grace window (`25 s` for Hysteria2, below its 30 s QUIC `max_idle_timeout`; `30 s` for TUIC v5, below its 60 s `max_idle_timeout`, preserving cached 0-RTT session tickets). Once idle past the grace window, each driver sends an explicit `CONNECTION_CLOSE(0, "idle")` so servers can release session/device-limit slots immediately and frees its UDP socket and task, while `ReconnectableClient` and `TuicClient` transparently retry a concurrent dial that races the idle-close boundary.
+
 ## [0.33.3] - 2026-12-23
 
 This release ships the prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.33.2` engine and security updates (`maxminddb` `0.31.0` for `RUSTSEC-2026-0712`, WireGuard outbound sleep/resume & DDNS endpoint recovery `#1230`, AnyTLS late `SYNACK` log downgrade `#1226`, health-check dead-member log deduplication `#1225`, and TProxy/HTTP/UDP dial-error outbound context `#1224`), whose `v0.33.2` GitHub Release artifact assembly was skipped due to the Alpine CDN `apk-tools-static` rotation fixed below.

@@ -6,12 +6,15 @@
 //! the request in 1-RTT without falsely reporting early data as used.
 
 use meow_proxy::tuic::{Config, Target, TuicClient, UdpRelayMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 const TICKET_KEY: [u8; 48] = [0x42; 48];
 
@@ -480,6 +483,361 @@ async fn disable_sni_with_insecure_false_still_skips_verification() {
     cfg.disable_sni = true;
     let client = std::sync::Arc::new(TuicClient::new(cfg, 1));
     echo_once(&client, b"disable-sni parity").await;
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[derive(Default)]
+struct MultiServerStats {
+    accepts: AtomicUsize,
+    heartbeats: AtomicUsize,
+    dissociates: AtomicUsize,
+    udp_packets: AtomicUsize,
+    zero_rtt_packets: AtomicUsize,
+}
+
+struct MultiServerConn {
+    conn: quiche::Connection,
+    client_uni: HashMap<u64, Vec<u8>>,
+    counted_dissociate: HashSet<u64>,
+    streams: HashMap<u64, (Vec<u8>, usize)>,
+    close_reported: bool,
+}
+
+type CloseEvent = (SocketAddr, Option<(bool, u64, Vec<u8>)>);
+
+/// Multi-connection minimal TUIC server demuxed by client source address.
+/// Tracks accepted connections, heartbeat datagrams, Dissociate commands,
+/// 0-RTT packets, and explicit peer `CONNECTION_CLOSE` frames.
+async fn serve_multi_until_stop(
+    socket: UdpSocket,
+    mut cfg: quiche::Config,
+    stats: Arc<MultiServerStats>,
+    close_tx: mpsc::UnboundedSender<CloseEvent>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let local = socket.local_addr().unwrap();
+    let mut conns: HashMap<SocketAddr, MultiServerConn> = HashMap::new();
+    let mut buf = vec![0u8; 65535];
+    let mut out = vec![0u8; 65535];
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tick.tick() => {
+                let mut closed_addrs = Vec::new();
+                for (&from, entry) in &mut conns {
+                    entry.conn.on_timeout();
+                    while let Ok((write, _)) = entry.conn.send(&mut out) {
+                        let _ = socket.send_to(&out[..write], from).await;
+                    }
+                    if !entry.close_reported
+                        && (entry.conn.peer_error().is_some() || entry.conn.is_closed())
+                    {
+                        let err = entry
+                            .conn
+                            .peer_error()
+                            .map(|e| (e.is_app, e.error_code, e.reason.clone()));
+                        let _ = close_tx.send((from, err));
+                        entry.close_reported = true;
+                    }
+                    if entry.conn.is_closed() {
+                        closed_addrs.push(from);
+                    }
+                }
+                for addr in closed_addrs {
+                    conns.remove(&addr);
+                }
+            }
+            recv = socket.recv_from(&mut buf) => {
+                let Ok((len, from)) = recv else { break };
+                let pkt = &mut buf[..len];
+                let Ok(hdr) = quiche::Header::from_slice(pkt, quiche::MAX_CONN_ID_LEN) else {
+                    continue;
+                };
+                if hdr.ty == quiche::Type::ZeroRTT {
+                    stats.zero_rtt_packets.fetch_add(1, Ordering::Relaxed);
+                }
+                let entry = match conns.entry(from) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        if hdr.ty != quiche::Type::Initial {
+                            continue;
+                        }
+                        let scid = hdr.dcid.clone();
+                        let Ok(c) = quiche::accept(&scid, None, local, from, &mut cfg) else {
+                            continue;
+                        };
+                        stats.accepts.fetch_add(1, Ordering::Relaxed);
+                        v.insert(MultiServerConn {
+                            conn: c,
+                            client_uni: HashMap::new(),
+                            counted_dissociate: HashSet::new(),
+                            streams: HashMap::new(),
+                            close_reported: false,
+                        })
+                    }
+                };
+                let info = quiche::RecvInfo { from, to: local };
+                if entry.conn.recv(pkt, info).is_err() {
+                    continue;
+                }
+                let readable: Vec<u64> = entry.conn.readable().collect();
+                for id in readable {
+                    if (id & 0x3) == 0x2 || (id & 0x3) == 0x3 {
+                        let mut data = Vec::new();
+                        while let Ok((n, fin)) = entry.conn.stream_recv(id, &mut buf) {
+                            if n > 0 {
+                                data.extend_from_slice(&buf[..n]);
+                            }
+                            if n == 0 || fin {
+                                break;
+                            }
+                        }
+                        if (id & 0x3) == 0x2 && !data.is_empty() {
+                            let uni = entry.client_uni.entry(id).or_default();
+                            uni.extend_from_slice(&data);
+                            if uni.len() >= 2
+                                && uni[..2] == [5, 3]
+                                && entry.counted_dissociate.insert(id)
+                            {
+                                stats.dissociates.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        continue;
+                    }
+                    let stream = entry.streams.entry(id).or_default();
+                    while let Ok((n, fin)) = entry.conn.stream_recv(id, &mut buf) {
+                        stream.0.extend_from_slice(&buf[..n]);
+                        if n == 0 || fin {
+                            break;
+                        }
+                    }
+                    if let Some(hlen) = connect_header_len(&stream.0) {
+                        let start = hlen + stream.1;
+                        if stream.0.len() > start {
+                            let data = stream.0[start..].to_vec();
+                            if entry.conn.stream_send(id, &data, false).is_ok() {
+                                stream.1 += data.len();
+                            }
+                        }
+                    }
+                }
+                while let Ok(n) = entry.conn.dgram_recv(&mut buf) {
+                    if n == 2 && buf[..2] == [5, 4] {
+                        stats.heartbeats.fetch_add(1, Ordering::Relaxed);
+                    } else if n >= 2 && buf[..2] == [5, 2] {
+                        stats.udp_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                while let Ok((write, _)) = entry.conn.send(&mut out) {
+                    let _ = socket.send_to(&out[..write], from).await;
+                }
+                if !entry.close_reported
+                    && (entry.conn.peer_error().is_some() || entry.conn.is_closed())
+                {
+                    let err = entry
+                        .conn
+                        .peer_error()
+                        .map(|e| (e.is_app, e.error_code, e.reason.clone()));
+                    let _ = close_tx.send((from, err));
+                    entry.close_reported = true;
+                }
+                if entry.conn.is_closed() {
+                    conns.remove(&from);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_tuic_connection_suppresses_heartbeat_closes_gracefully_and_reconnects_with_zero_rtt()
+{
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let mut cfg = client_config(port);
+    cfg.heartbeat_interval = Duration::from_millis(80);
+    cfg.zero_rtt = true;
+    let client = Arc::new(TuicClient::new(cfg, 1).with_idle_timeout(Duration::from_millis(350)));
+
+    echo_once(&client, b"first").await;
+    for _ in 0..200 {
+        if client.has_cached_session() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        client.has_cached_session(),
+        "initial connection must cache a TLS session ticket"
+    );
+    let hb_after_first = stats.heartbeats.load(Ordering::Relaxed);
+
+    // Wait for the idle QUIC connection to close gracefully.
+    let (_addr, close_err) = tokio::time::timeout(Duration::from_secs(5), close_rx.recv())
+        .await
+        .expect("idle connection must close")
+        .expect("server must report close");
+    assert_eq!(
+        close_err,
+        Some((true, 0, b"idle".to_vec())),
+        "idle TUIC connection must send explicit CONNECTION_CLOSE(0, \"idle\")"
+    );
+    assert_eq!(
+        stats.heartbeats.load(Ordering::Relaxed),
+        hb_after_first,
+        "heartbeat datagrams must not be sent while the connection is idle"
+    );
+    assert!(
+        client.has_cached_session(),
+        "idle close must preserve cached 0-RTT session ticket"
+    );
+
+    // Reconnect transparently on the next dial and reuse the cached 0-RTT ticket.
+    echo_once(&client, b"after idle").await;
+    assert_eq!(stats.accepts.load(Ordering::Relaxed), 2);
+    assert!(
+        stats.zero_rtt_packets.load(Ordering::Relaxed) > 0,
+        "reconnect after idle close should send 0-RTT packets using the preserved ticket"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn active_tuic_stream_and_udp_session_receive_heartbeats_and_stay_open_past_idle_timeout() {
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, false),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let mut cfg = client_config(port);
+    cfg.heartbeat_interval = Duration::from_millis(80);
+    cfg.zero_rtt = false;
+    let client = Arc::new(TuicClient::new(cfg, 1).with_idle_timeout(Duration::from_millis(250)));
+
+    let target = Target::Ip("127.0.0.1:80".parse().unwrap());
+    let mut stream = client.tcp_connect(&target).await.expect("connect");
+    stream.write_all(b"before").await.unwrap();
+    let mut buf = [0u8; 6];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"before");
+
+    // Hold the TCP stream open silently past > 2x idle_timeout and > 6x heartbeat_interval.
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    stream.write_all(b"after!").await.unwrap();
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"after!");
+    assert_eq!(stats.accepts.load(Ordering::Relaxed), 1);
+    assert!(
+        close_rx.try_recv().is_err(),
+        "open TCP stream must suppress idle close"
+    );
+    assert!(
+        stats.heartbeats.load(Ordering::Relaxed) >= 2,
+        "heartbeats must continue firing while a TCP stream is active"
+    );
+
+    // Hand off liveness to an active UDP session on the same connection.
+    let udp = client.udp_session().await.expect("udp session");
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    udp.send(b"still-live", &Target::Ip("127.0.0.1:53".parse().unwrap()))
+        .await
+        .expect("udp send must succeed while active");
+    assert_eq!(stats.accepts.load(Ordering::Relaxed), 1);
+    assert!(
+        close_rx.try_recv().is_err(),
+        "open UDP session must suppress idle close"
+    );
+
+    // Dropping the UDP session sends Dissociate and then closes the idle connection.
+    drop(udp);
+    let (_addr, close_err) = tokio::time::timeout(Duration::from_secs(5), close_rx.recv())
+        .await
+        .expect("connection must close after UDP session drops")
+        .expect("server must report close");
+    assert_eq!(close_err, Some((true, 0, b"idle".to_vec())));
+    assert!(
+        stats.dissociates.load(Ordering::Relaxed) >= 1,
+        "Dissociate must be flushed before idle close tears down the connection"
+    );
+    assert!(stats.udp_packets.load(Ordering::Relaxed) >= 1);
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn tuic_idle_close_boundary_dials_retry_transparently() {
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    let (close_tx, _close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let cfg = client_config(port);
+    let client = Arc::new(TuicClient::new(cfg, 2).with_idle_timeout(Duration::from_millis(40)));
+
+    for i in 0..16usize {
+        let delay = Duration::from_millis(((i * 13) % 65) as u64);
+        tokio::time::sleep(delay).await;
+        let c1 = Arc::clone(&client);
+        let c2 = Arc::clone(&client);
+        let tcp_task = tokio::spawn(async move {
+            echo_once(&c1, b"boundary").await;
+        });
+        let udp_task = tokio::spawn(async move {
+            let udp = c2
+                .udp_session()
+                .await
+                .expect("UDP bind across idle boundary must succeed");
+            udp.send(b"udp", &Target::Ip("127.0.0.1:53".parse().unwrap()))
+                .await
+                .expect("UDP send must succeed");
+        });
+        tcp_task.await.unwrap();
+        udp_task.await.unwrap();
+    }
+
+    assert!(
+        stats.accepts.load(Ordering::Relaxed) > 2,
+        "test must exercise multiple idle-close and reconnect cycles"
+    );
+
     let _ = stop_tx.send(());
     let _ = server.await;
 }
