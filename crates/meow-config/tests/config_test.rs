@@ -2536,10 +2536,6 @@ listeners:
 
 #[test]
 fn test_top_level_firewall_warns_and_is_ignored() {
-    let yaml = r#"
-firewall: false
-tproxy-port: 7893
-"#;
     #[derive(Clone)]
     struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -2557,52 +2553,56 @@ tproxy-port: 7893
             self.clone()
         }
     }
-    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
     install_capture_fallback();
-    let config = tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(load_config_from_str(yaml))
-            .unwrap()
-    });
-    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
-    assert!(
-        logs.contains("top-level key is ignored"),
-        "expected a top-level `firewall:` warning, got: {logs}"
-    );
+    for firewall in ["false", "true"] {
+        let yaml = format!("firewall: {firewall}\ntproxy-port: 7893\n");
+        let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(load_config_from_str(&yaml))
+                .unwrap()
+        });
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(
+            logs.contains("top-level key is ignored"),
+            "expected a top-level `firewall:` warning, got: {logs}"
+        );
 
-    let tproxy = config
-        .listeners
-        .named
-        .iter()
-        .find(|nl| nl.name == "tproxy")
-        .expect("tproxy shorthand listener must exist");
-    match &tproxy.spec {
-        ListenerSpec::TProxy {
-            firewall,
-            transparent,
-            ..
-        } => {
-            if cfg!(target_os = "linux") {
-                assert!(
-                    !*firewall && *transparent,
-                    "Linux tproxy-port is real TPROXY, not the managed REDIRECT"
-                );
-            } else {
-                assert!(
-                    *firewall && !*transparent,
-                    "non-Linux tproxy-port keeps the managed REDIRECT default"
-                );
+        let tproxy = config
+            .listeners
+            .named
+            .iter()
+            .find(|nl| nl.name == "tproxy")
+            .expect("tproxy shorthand listener must exist");
+        match &tproxy.spec {
+            ListenerSpec::TProxy {
+                firewall,
+                transparent,
+                ..
+            } => {
+                // Both explicit values must be ignored by the shorthand.
+                if cfg!(target_os = "linux") {
+                    assert!(
+                        !*firewall && *transparent,
+                        "Linux tproxy-port is real TPROXY, not the managed REDIRECT"
+                    );
+                } else {
+                    assert!(
+                        *firewall && !*transparent,
+                        "non-Linux tproxy-port keeps the managed REDIRECT default"
+                    );
+                }
             }
+            other => panic!("expected a tproxy listener, got {other:?}"),
         }
-        other => panic!("expected a tproxy listener, got {other:?}"),
     }
 }
 

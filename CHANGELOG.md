@@ -8,9 +8,21 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
-### Changed
+### Breaking Changes
 
-- **`tproxy-port` is a real TCP TPROXY inbound on Linux:** The top-level shorthand now creates a `type: tproxy` listener with `firewall: false` and `transparent: true`, bound per `bind-address`/`allow-lan` (TCP-only, rules owned by the deployer, matching mihomo). On macOS (and other non-Linux platforms) the shorthand keeps its historical managed pf REDIRECT bound to `127.0.0.1`. For the former Linux managed output-chain REDIRECT, declare a `listeners:` entry with `type: tproxy` and `firewall: true`; UDP TPROXY still requires an explicit listener with `udp: true`. Startup logs a warning when the Linux shorthand is used, and scripts/tests/docs are migrated to the explicit managed listener where they rely on managed rules.
+- **`tproxy-port` is a real TCP TPROXY inbound on Linux:** The top-level shorthand now creates a `type: tproxy` listener with `firewall: false` and `transparent: true`, bound per `bind-address`/`allow-lan` (TCP-only, rules owned by the deployer, matching mihomo). Existing Linux configs that relied on `tproxy-port` installing meow's managed output-chain REDIRECT will now start without installing nftables rules; migrate by declaring an explicit managed listener:
+
+  ```yaml
+  listeners:
+    - name: tproxy
+      type: tproxy
+      listen: 127.0.0.1
+      port: 7893
+      firewall: true
+      transparent: false
+  ```
+
+  On macOS (and other non-Linux platforms) the shorthand keeps its historical managed pf REDIRECT bound to `127.0.0.1`. UDP TPROXY still requires an explicit listener with `udp: true`. Startup logs one notice when the Linux shorthand is used, and scripts/tests/docs are migrated to the explicit managed listener where they rely on managed rules.
 
 ### Added
 
