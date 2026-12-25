@@ -596,7 +596,7 @@ proxy-groups:
     url: https://www.gstatic.com/generate_204
     interval: 300               # health-check sweep, seconds (0 = disabled)
     strategy: round-robin       # round-robin (default) | consistent-hashing
-    lazy: false
+    lazy: true                  # default (inherits top-level health-check-lazy)
 ```
 
 **Divergences from Go mihomo:**

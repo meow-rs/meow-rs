@@ -435,7 +435,61 @@ mod tests {
         assert_eq!(specs[0].group_name, "lb");
         assert_eq!(specs[0].url, "https://www.gstatic.com/generate_204");
         assert_eq!(specs[0].interval_secs, 300);
-        assert!(!specs[0].lazy);
+        assert!(specs[0].lazy);
+    }
+
+    #[tokio::test]
+    async fn extract_specs_with_default_lazy_honors_global_default_and_group_override() {
+        let groups = [
+            raw_group("inherit-ut", "url-test", Some(3600)),
+            raw_group("inherit-fb", "fallback", Some(3600)),
+            raw_group("inherit-lb", "load-balance", Some(3600)),
+            meow_config::raw::RawProxyGroup {
+                lazy: Some(true),
+                ..raw_group("explicit-true", "url-test", Some(3600))
+            },
+            meow_config::raw::RawProxyGroup {
+                lazy: Some(false),
+                ..raw_group("explicit-false", "fallback", Some(3600))
+            },
+        ];
+
+        let default_true = meow_config::extract_health_check_specs_with_default(&groups, true);
+        let by_name = |specs: &[HealthCheckSpec], name: &str| {
+            specs.iter().find(|s| s.group_name == name).unwrap().lazy
+        };
+        assert!(by_name(&default_true, "inherit-ut"));
+        assert!(by_name(&default_true, "inherit-fb"));
+        assert!(by_name(&default_true, "inherit-lb"));
+        assert!(by_name(&default_true, "explicit-true"));
+        assert!(!by_name(&default_true, "explicit-false"));
+
+        let default_false = meow_config::extract_health_check_specs_with_default(&groups, false);
+        assert!(!by_name(&default_false, "inherit-ut"));
+        assert!(!by_name(&default_false, "inherit-fb"));
+        assert!(!by_name(&default_false, "inherit-lb"));
+        assert!(by_name(&default_false, "explicit-true"));
+        assert!(!by_name(&default_false, "explicit-false"));
+
+        // Reconcile respawns inheriting tasks when global default flips,
+        // without churning tasks whose explicit `lazy` stayed identical.
+        let tunnel = stub_tunnel();
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), &default_true);
+        let inherit_id = sup.tasks["inherit-ut"].1.id();
+        let explicit_id = sup.tasks["explicit-true"].1.id();
+
+        sup.reconcile(tunnel.inner(), &default_false);
+        assert_ne!(
+            sup.tasks["inherit-ut"].1.id(),
+            inherit_id,
+            "flipping global default must respawn groups inheriting lazy"
+        );
+        assert_eq!(
+            sup.tasks["explicit-true"].1.id(),
+            explicit_id,
+            "groups with explicit lazy must not churn on global default flip"
+        );
     }
 
     /// Issue #555: `select`/`relay` accept `url`/`interval`/`lazy` in the

@@ -73,6 +73,10 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
         "global-client-fingerprint",
         "the top-level config (use 'client-fingerprint' on a proxies: entry)",
     ),
+    (
+        "health-check-lazy",
+        "the top-level config (use 'lazy' on a proxy-groups: or proxy-providers: health-check entry)",
+    ),
     ("global-ua", "the top-level config"),
     ("allow-inbound-loopback", "the top-level config"),
     ("disallow-inbound-private", "the top-level config"),

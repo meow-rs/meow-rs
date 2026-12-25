@@ -441,8 +441,11 @@ pub async fn run_loop(
                             // Health-check tasks follow the new group set
                             // (issue #514).
                             tunnel.reconcile_health_checks(
-                                &meow_config::extract_health_check_specs(
+                                &meow_config::extract_health_check_specs_with_default(
                                     candidate.proxy_groups.as_deref().unwrap_or(&[]),
+                                    meow_config::effective_health_check_lazy(
+                                        candidate.health_check_lazy,
+                                    ),
                                 ),
                             );
                             info!("Subscription '{}' refreshed successfully", name);

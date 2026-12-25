@@ -1150,8 +1150,9 @@ async fn run(
         );
     }
 
-    tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
+    tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs_with_default(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
     ));
 
     let dns_server_handle = Arc::new(parking_lot::RwLock::new(None));

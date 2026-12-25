@@ -873,6 +873,8 @@ pub struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unified_delay: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_check_lazy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub global_client_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_ua: Option<String>,

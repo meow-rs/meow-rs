@@ -1330,6 +1330,11 @@ struct ConfigResponse {
     ipv6: bool,
     #[serde(rename = "unified-delay")]
     unified_delay: bool,
+    /// Top-level `health-check-lazy` default (`true` when unset) — inherited by
+    /// checkable proxy groups and proxy-provider health checks that omit `lazy`.
+    /// PUT-only: providers bake `health_check.lazy` and `ProviderUsage` at build.
+    #[serde(rename = "health-check-lazy")]
+    health_check_lazy: bool,
     /// `sniffer.enable`, under mihomo's name for it.
     sniffing: bool,
     #[serde(rename = "skip-auth-prefixes")]
@@ -1418,6 +1423,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meow_proxy::health::unified_delay(),
+        health_check_lazy: meow_config::effective_health_check_lazy(raw.health_check_lazy),
         // The field echoes the committed config's intent: `sniffer.enable`
         // when the block is present — an explicit block wins over the
         // deprecated `tproxy-sni` alias even without an `enable:` key

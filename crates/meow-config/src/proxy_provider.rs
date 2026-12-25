@@ -331,6 +331,35 @@ impl ProxyProvider {
         global_client_fingerprint: Option<&str>,
         dns_cell: Option<meow_dns::DnsOutboundCell>,
     ) -> Result<Self, String> {
+        Self::new_with_defaults(
+            name,
+            raw,
+            cache_dir,
+            ipv6,
+            strict,
+            dialer_registry,
+            global_client_fingerprint,
+            crate::effective_health_check_lazy(None),
+            dns_cell,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is an independent provider-build input; bundling \
+                  them would only rename the same list"
+    )]
+    pub(crate) fn new_with_defaults(
+        name: &str,
+        raw: &RawProxyProvider,
+        cache_dir: Option<&Path>,
+        ipv6: bool,
+        strict: bool,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        global_client_fingerprint: Option<&str>,
+        default_health_check_lazy: bool,
+        dns_cell: Option<meow_dns::DnsOutboundCell>,
+    ) -> Result<Self, String> {
         // All on-disk paths must remain contained inside `cache_dir`.
         let (vehicle, vehicle_type) = match raw.provider_type.as_str() {
             "file" => {
@@ -426,8 +455,9 @@ impl ProxyProvider {
         let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
 
-        let health_check = build_health_check_config(name, raw.health_check.as_ref())
-            .map_err(|e| format!("proxy-provider '{name}': health-check {e}"))?;
+        let health_check =
+            build_health_check_config(name, raw.health_check.as_ref(), default_health_check_lazy)
+                .map_err(|e| format!("proxy-provider '{name}': health-check {e}"))?;
         let header = raw
             .header
             .as_ref()
@@ -580,14 +610,34 @@ impl ProxyProvider {
         ipv6: bool,
         global_client_fingerprint: Option<&str>,
     ) -> bool {
+        self.matches_def_with_health_check_lazy(
+            def,
+            ipv6,
+            global_client_fingerprint,
+            crate::effective_health_check_lazy(None),
+        )
+    }
+
+    pub fn matches_def_with_health_check_lazy(
+        &self,
+        def: &RawProxyProvider,
+        ipv6: bool,
+        global_client_fingerprint: Option<&str>,
+        default_health_check_lazy: bool,
+    ) -> bool {
         self.ipv6 == ipv6
             && self.global_client_fingerprint.as_deref()
                 == crate::proxy_parser::normalize_client_fingerprint(global_client_fingerprint)
                     .as_deref()
             && self.def == Self::def_identity(def)
+            && self.health_check.as_ref().map(|hc| hc.lazy)
+                == def
+                    .health_check
+                    .as_ref()
+                    .map(|hc| hc.lazy.unwrap_or(default_health_check_lazy))
     }
 
-    /// Like `matches_def` ignoring fingerprint so fingerprint-only rebuilds can inherit `retained_payload`.
+    /// Like `matches_def` ignoring top-level fingerprint and `health-check-lazy` defaults so rebuilds can inherit `retained_payload`.
     pub fn matches_def_modulo_fingerprint(&self, def: &RawProxyProvider, ipv6: bool) -> bool {
         self.ipv6 == ipv6 && self.def == Self::def_identity(def)
     }
@@ -1528,6 +1578,7 @@ pub async fn load_proxy_providers_within(
         strict,
         dialer_registry,
         global_client_fingerprint,
+        crate::effective_health_check_lazy(None),
         deadline,
         dns_cell,
         None,
@@ -1548,6 +1599,7 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
     strict: bool,
     dialer_registry: &meow_proxy::dialer::ProxyRegistry,
     global_client_fingerprint: Option<&str>,
+    default_health_check_lazy: bool,
     deadline: Option<Duration>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     direct_policy: Option<&meow_common::DirectPolicyCell>,
@@ -1556,7 +1608,7 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
     for (name, raw) in raw_map {
-        let provider = match ProxyProvider::new_with_client_fingerprint(
+        let provider = match ProxyProvider::new_with_defaults(
             name,
             raw,
             cache_dir,
@@ -1564,6 +1616,7 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
             strict,
             dialer_registry.clone(),
             global_client_fingerprint,
+            default_health_check_lazy,
             dns_cell.cloned(),
         ) {
             Ok(provider) => Arc::new(provider.with_direct_policy(direct_policy.cloned())),
@@ -1881,6 +1934,7 @@ async fn read_cache(path: Option<&Path>, name: &str) -> Result<String, String> {
 fn build_health_check_config(
     name: &str,
     raw: Option<&RawHealthCheck>,
+    default_lazy: bool,
 ) -> Result<Option<HealthCheckConfig>, String> {
     let Some(hc) = raw else { return Ok(None) };
     // Validate `expected-status` even when `enable: false` (mihomo parity).
@@ -1917,7 +1971,7 @@ fn build_health_check_config(
             Some(v) => v.min(meow_common::MAX_DURATION_SECS.saturating_mul(1000)),
         },
         expected_status: hc.expected_status.clone().unwrap_or_default(),
-        lazy: hc.lazy.unwrap_or(false),
+        lazy: hc.lazy.unwrap_or(default_lazy),
     }))
 }
 
@@ -2163,7 +2217,7 @@ mod tests {
 
     #[test]
     fn health_check_absent_block_is_none() {
-        assert!(build_health_check_config("p", None)
+        assert!(build_health_check_config("p", None, true)
             .expect("absent block")
             .is_none());
     }
@@ -2181,12 +2235,121 @@ mod tests {
                     None,
                     None,
                 )),
+                true,
             )
             .expect("block must parse")
             .expect("the block is kept, not dropped");
             assert!(!cfg.enable);
             assert_eq!(cfg.url, "https://probe.test/204");
+            assert!(cfg.lazy);
         }
+    }
+
+    #[test]
+    fn health_check_lazy_inherits_default_and_honors_explicit_override() {
+        let base = |lazy| {
+            hc(
+                Some(true),
+                Some("https://probe.test/204"),
+                None,
+                None,
+                None,
+                lazy,
+            )
+        };
+        assert!(
+            build_health_check_config("p", Some(&base(None)), true)
+                .unwrap()
+                .unwrap()
+                .lazy
+        );
+        assert!(
+            !build_health_check_config("p", Some(&base(None)), false)
+                .unwrap()
+                .unwrap()
+                .lazy
+        );
+        assert!(
+            build_health_check_config("p", Some(&base(Some(true))), false)
+                .unwrap()
+                .unwrap()
+                .lazy,
+            "explicit lazy: true must override global false"
+        );
+        assert!(
+            !build_health_check_config("p", Some(&base(Some(false))), true)
+                .unwrap()
+                .unwrap()
+                .lazy,
+            "explicit lazy: false must override global true"
+        );
+    }
+
+    #[test]
+    fn matches_def_tracks_effective_health_check_lazy_and_usage() {
+        let mut inherit_def = raw_file_provider("nodes.yaml");
+        inherit_def.health_check = Some(hc(
+            Some(true),
+            Some("http://127.0.0.1:1/204"),
+            Some(60),
+            None,
+            None,
+            None,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let p_lazy = ProxyProvider::new_with_defaults(
+            "p",
+            &inherit_def,
+            Some(dir.path()),
+            false,
+            false,
+            Default::default(),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(p_lazy.health_check.as_ref().unwrap().lazy);
+        assert!(p_lazy.usage.is_some());
+        assert!(p_lazy.matches_def_with_health_check_lazy(&inherit_def, false, None, true));
+        assert!(!p_lazy.matches_def_with_health_check_lazy(&inherit_def, false, None, false));
+        assert!(p_lazy.matches_def_modulo_fingerprint(&inherit_def, false));
+
+        let p_eager = ProxyProvider::new_with_defaults(
+            "p",
+            &inherit_def,
+            Some(dir.path()),
+            false,
+            false,
+            Default::default(),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!p_eager.health_check.as_ref().unwrap().lazy);
+        assert!(p_eager.usage.is_none());
+        assert!(p_eager.matches_def_with_health_check_lazy(&inherit_def, false, None, false));
+        assert!(!p_eager.matches_def_with_health_check_lazy(&inherit_def, false, None, true));
+
+        let mut explicit_def = inherit_def;
+        explicit_def.health_check.as_mut().unwrap().lazy = Some(true);
+        let p_explicit = ProxyProvider::new_with_defaults(
+            "p",
+            &explicit_def,
+            Some(dir.path()),
+            false,
+            false,
+            Default::default(),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(p_explicit.health_check.as_ref().unwrap().lazy);
+        assert!(p_explicit.usage.is_some());
+        assert!(p_explicit.matches_def_with_health_check_lazy(&explicit_def, false, None, true));
+        assert!(p_explicit.matches_def_with_health_check_lazy(&explicit_def, false, None, false));
     }
 
     #[test]
@@ -2201,6 +2364,7 @@ mod tests {
                 None,
                 None,
             )),
+            true,
         )
         .unwrap()
         .unwrap();
@@ -2216,6 +2380,7 @@ mod tests {
                 None,
                 None,
             )),
+            true,
         )
         .unwrap()
         .unwrap();
@@ -2226,10 +2391,13 @@ mod tests {
     #[test]
     fn health_check_url_keeps_empty() {
         for url in [None, Some("")] {
-            let cfg =
-                build_health_check_config("p", Some(&hc(Some(true), url, None, None, None, None)))
-                    .unwrap()
-                    .unwrap();
+            let cfg = build_health_check_config(
+                "p",
+                Some(&hc(Some(true), url, None, None, None, None)),
+                true,
+            )
+            .unwrap()
+            .unwrap();
             assert!(cfg.url.is_empty(), "no implicit probe url: {:?}", cfg.url);
         }
     }
@@ -2246,15 +2414,19 @@ mod tests {
                 None,
                 None,
             )),
+            true,
         )
         .unwrap()
         .unwrap();
         assert_eq!(cfg.url, "https://probe.test/204");
         for url in [Some("   "), Some("\t \n")] {
-            let cfg =
-                build_health_check_config("p", Some(&hc(Some(true), url, None, None, None, None)))
-                    .unwrap()
-                    .unwrap();
+            let cfg = build_health_check_config(
+                "p",
+                Some(&hc(Some(true), url, None, None, None, None)),
+                true,
+            )
+            .unwrap()
+            .unwrap();
             assert!(
                 cfg.url.is_empty(),
                 "whitespace-only must normalise to empty: {:?}",
@@ -2276,6 +2448,7 @@ mod tests {
                     Some("garbage"),
                     None,
                 )),
+                true,
             ) else {
                 panic!("a malformed expected-status must fail the build")
             };
@@ -2284,6 +2457,7 @@ mod tests {
         let cfg = build_health_check_config(
             "p",
             Some(&hc(None, None, None, None, Some("200-299"), None)),
+            true,
         )
         .unwrap()
         .unwrap();

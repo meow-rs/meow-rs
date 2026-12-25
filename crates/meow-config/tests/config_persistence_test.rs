@@ -170,6 +170,23 @@ fn save_roundtrips_global_client_fingerprint_and_global_ua() {
     assert!(!loaded.extra.contains_key("global-ua"));
 }
 
+#[test]
+fn save_roundtrips_health_check_lazy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    let mut raw = minimal_raw_config();
+    raw.health_check_lazy = Some(false);
+    save_raw_config(path_str, &raw).unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("health-check-lazy: false"), "{content}");
+    let loaded: RawConfig = serde_saphyr::from_str(&content).unwrap();
+    assert_eq!(loaded.health_check_lazy, Some(false));
+    assert!(!loaded.extra.contains_key("health-check-lazy"));
+}
+
 /// Issue #974: the flat `geo-*` aliases and the nested `geodata:` block
 /// are typed fields — a committed save keeps both spellings under their
 /// mihomo kebab-case names and the reload restores them, including an

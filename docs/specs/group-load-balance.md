@@ -101,7 +101,7 @@ proxy-groups:
     url: https://www.gstatic.com/generate_204
     interval: 300          # health-check sweep interval in seconds
     strategy: round-robin  # round-robin (our default; upstream: consistent-hashing) | consistent-hashing
-    lazy: false            # defer the sweep until the group carries traffic
+    lazy: true             # defer the sweep until the group carries traffic
 ```
 
 Field reference:
@@ -112,7 +112,7 @@ Field reference:
 | `url` | string | no | `https://www.gstatic.com/generate_204` | Health-check probe URL. Members are probed against it by the periodic sweep. |
 | `interval` | integer | no | `300` | Health-check sweep interval in seconds. Each member is probed every `interval` seconds; a member whose probe fails is skipped by both strategies until it recovers. `0` disables the periodic sweep (upstream `HealthCheck.auto()`). |
 | `strategy` | enum | no | `round-robin` | Selection strategy. |
-| `lazy` | bool | no | `false` | When `true`, the periodic sweep is deferred until the group next carries traffic (same as `url-test`/`fallback`). Upstream defaults to `true`; see divergence 5. |
+| `lazy` | bool | no | `true` (inherits `health-check-lazy`) | When `true`, the periodic sweep is deferred until the group next carries traffic (same as `url-test`/`fallback`). Matches upstream default; top-level `health-check-lazy: false` restores eager probing globally for groups omitting `lazy`. |
 | `expected-status` | string/int | no | `2xx` | Expected HTTP status for health probes (same handling as `url-test`/`fallback`: int or `"a-b"` range list). Honored by the sweep since #555. |
 
 **Divergences from upstream** (classified per
@@ -124,7 +124,7 @@ Field reference:
 | 2 | `strategy: consistent-hashing` with no alive proxies — upstream panics (index out of bounds) | A | We return `MeowError::NoProxyAvailable` and surface it as a clean dial error. NOT a panic. |
 | 3 | All proxies dead — upstream returns the round-robin slot (dead proxy) | B | We return `NoProxyAvailable` error immediately instead of dialing a known-dead proxy. Same reachability outcome (connection fails), but our failure is fast and named. |
 | 4 | ~~`strategy: consistent-hashing` diverges on key/hash/dead-member handling~~ — **resolved** (issue #621) | B | Was: we hashed the *client* `src_ip` with FNV-1a mod the alive subset (Clash-Premium-style src affinity). Now: the upstream scheme — `getKey` derives the destination key (IP-literal host → host, domain → eTLD+1 via `psl`, else `dst_ip`), hashed with FNV-1a-64 and `jumpHash`-ed over the **full** member list, retrying `key+1` up to 5× on dead members before a linear alive scan. One residual difference: upstream's `utils.MapHash` is seeded per process (assignments are not reproducible across restarts even upstream); our FNV-1a-64 is deterministic, which is strictly better for stability. |
-| 5 | `lazy` defaults to `false` — upstream defaults to `true` (`GroupCommonOption{Lazy: true}`, `adapter/outboundgroup/parser.go`) | B | Pre-existing default shared with `url-test`/`fallback`; an unset `lazy` probes eagerly instead of only while the group carries traffic. Subscription-compatible either way; only background probe volume differs. Tracked in #555. |
+| 5 | ~~`lazy` defaults to `false` — upstream defaults to `true` (`GroupCommonOption{Lazy: true}`, `adapter/outboundgroup/parser.go`)~~ — **resolved** | B | Now defaults to `true` across `url-test`, `fallback`, and `load-balance` (matching upstream); top-level `health-check-lazy: false` restores eager probing globally for groups that omit `lazy`. |
 | 6 | ~~`test_url` is not stored on `LoadBalanceGroup`~~ — **resolved** (issue #621) | B | `with_test_url` stores the configured `url` (default `https://www.gstatic.com/generate_204`); selection eligibility uses `alive_for_url(test_url)` like upstream's `AliveForTestUrl(testUrl)`, and `GET /proxies` now emits `testUrl` for LB groups. `expected-status` continues via `with_expected_status`. |
 | 7 | Duplicate `use:` entries are deduped — upstream appends per entry, so `use: [A, A]` double-weights provider A | B | A duplicated provider name can only ever produce an identical member view (group `filter:`/`exclude-*` are group scalars), so double-wiring it is always a weighting accident, never intent. Static `proxies:` duplicates still double-weight, matching upstream. |
 | 8 | `include-all` pulls providers only; upstream's `include-all` also pulls statics (`include-all-providers` is the providers-only alias upstream) | B | Pre-existing shared group semantics — `include-all-proxies` already covers the all-statics case, so `include-all` here equals upstream's `include-all-providers`. Combined with `use:`, `include-all` wins and `use:` is ignored — same as upstream. |
@@ -225,13 +225,14 @@ the public-suffix list is not something to hand-maintain.)
 `url-test`/`fallback`, driven by the `HealthCheckSupervisor` in
 `crates/meow-tunnel/src/health_check.rs`:
 
-- `meow_config::extract_health_check_specs` reads the raw group config and
-  emits a `HealthCheckSpec` (`group_name`, `url`, `interval_secs`, `lazy`)
-  for every `load-balance` group, using the shared defaults (`url` →
+- `meow_config::extract_health_check_specs_with_default` (and
+  `extract_health_check_specs`) reads the raw group config and emits a
+  `HealthCheckSpec` (`group_name`, `url`, `interval_secs`, `lazy`) for every
+  `load-balance` group, using the shared defaults (`url` →
   `https://www.gstatic.com/generate_204`, `interval` → 300 s, `lazy` →
-  false); `interval: 0` emits no spec. The supervisor reconciles the spec
-  set on every config commit, so groups added or removed at runtime are
-  picked up.
+  top-level `health-check-lazy`, default `true`); `interval: 0` emits no
+  spec. The supervisor reconciles the spec set on every config commit, so
+  groups added or removed at runtime are picked up.
 - The per-group task ticks every `interval` seconds. Each tick resolves the
   group's `member_proxies()` — statics and provider-slot members alike —
   and probes them via

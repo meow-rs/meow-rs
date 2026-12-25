@@ -58,7 +58,7 @@ Periodically probes each member with an HTTP GET and auto-selects the fastest.
 | `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes; when omitted, defaults to `url` unless `url` targets the chained server's own host/IP, in which case chain probes automatically fall back to `https://www.gstatic.com/generate_204` |
 | `interval` | u64 | — | Probe interval in seconds |
 | `tolerance` | u16 | `150` | Only switch if the new node is faster by more than this (ms) |
-| `lazy` | bool | `false` | Probe only when the group is in use — housekeeping traffic (provider/geodata downloads, DNS-via-proxy exchanges, probes chained through `dialer-proxy`) does not count |
+| `lazy` | bool | `true` | Probe only when the group is in use — housekeeping traffic (provider/geodata downloads, DNS-via-proxy exchanges, probes chained through `dialer-proxy`) does not count. Inherits top-level [`health-check-lazy`](./configuration#top-level-keys) when omitted |
 | `expected-status` | string | — | Probe success expression, e.g. `204` |
 
 ```yaml
@@ -80,7 +80,7 @@ moves to the next.
 | `url` | string | `https://www.gstatic.com/generate_204` | Single-hop member health-check URL |
 | `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes (auto-falls back to `https://www.gstatic.com/generate_204` when `url` targets the chained server itself) |
 | `interval` | u64 | — | Probe interval in seconds |
-| `lazy` | bool | `false` | Probe only when in use — housekeeping traffic does not count |
+| `lazy` | bool | `true` | Probe only when in use — housekeeping traffic does not count. Inherits top-level [`health-check-lazy`](./configuration#top-level-keys) when omitted |
 | `expected-status` | string | — | Probe success expression, e.g. `204` |
 
 ```yaml
@@ -101,7 +101,7 @@ Spreads connections across members.
 | `url` | string | `https://www.gstatic.com/generate_204` | Single-hop member health-check URL |
 | `chain-url` | string | — | Optional URL for active `[member, proxy]` `dialer-proxy` chain probes (auto-falls back to `https://www.gstatic.com/generate_204` when `url` targets the chained server itself) |
 | `interval` | u64 | — | Probe interval in seconds |
-| `lazy` | bool | `false` | Probe only when in use — housekeeping traffic does not count |
+| `lazy` | bool | `true` | Probe only when in use — housekeeping traffic does not count. Inherits top-level [`health-check-lazy`](./configuration#top-level-keys) when omitted |
 | `expected-status` | string | — | Probe success expression, e.g. `204` |
 
 `consistent-hashing` pins each *destination* to the same node (mihomo

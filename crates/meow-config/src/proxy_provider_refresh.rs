@@ -864,7 +864,7 @@ health-check:
             assert_eq!(sweeps(&p), 1, "single startup for {lazy}");
             step(10).await;
             step(10).await;
-            assert_eq!(sweeps(&p), if lazy == "lazy: true" { 1 } else { 3 });
+            assert_eq!(sweeps(&p), if lazy == "lazy: false" { 3 } else { 1 });
         }
     }
 
