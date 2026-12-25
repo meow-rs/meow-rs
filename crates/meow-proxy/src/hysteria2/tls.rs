@@ -276,9 +276,13 @@ fn parse_sha256_pin(raw: &str) -> Result<Option<[u8; 32]>> {
     if raw.is_empty() {
         return Ok(None);
     }
-    let without_prefix = raw
-        .strip_prefix("sha256=")
-        .or_else(|| raw.strip_prefix("SHA256="))
+    let without_prefix = ["sha256 fingerprint=", "sha256=", "sha256:"]
+        .into_iter()
+        .find_map(|prefix| {
+            raw.get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| raw[prefix.len()..].trim())
+        })
         .unwrap_or(raw);
     let normalized: String = without_prefix
         .chars()

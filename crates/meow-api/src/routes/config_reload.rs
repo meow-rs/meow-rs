@@ -800,10 +800,21 @@ pub(super) async fn put_configs(
         }
     };
 
+    let reload_cache_dir = state
+        .config_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(meow_config::resource_cache_dir_for_config_path);
     if let Err(msg) = reject_api_external_plugins(&raw_config) {
         return reload_rejected(StatusCode::BAD_REQUEST, &msg);
     }
     if let Err(e) = meow_config::validate_external_ui_name(raw_config.external_ui_name.as_deref()) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
+    }
+    if let Err(e) = meow_config::validate_external_ui_path(
+        raw_config.external_ui.as_deref(),
+        reload_cache_dir.as_deref(),
+    ) {
         return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
     }
 
@@ -948,7 +959,9 @@ pub(super) async fn put_configs(
         }
     }
 
-    if let Err(e) = meow_config::geodata::parse_geodata(&raw_config) {
+    if let Err(e) =
+        meow_config::geodata::parse_geodata_with_base(&raw_config, reload_cache_dir.as_deref())
+    {
         return reload_rejected(
             StatusCode::BAD_REQUEST,
             &format!("geodata config error: {e}"),

@@ -1864,12 +1864,11 @@ fn build_fallback_filter(
         }
     }
 
-    // Attempt to load GeoIP MMDB for the geoip gate.
+    // Attempt to load GeoIP MMDB for the geoip gate (bounded regular-file read).
     let geoip_reader = if geoip {
         let mmdb_path =
             explicit_mmdb_path.map_or_else(crate::default_geoip_path, std::path::PathBuf::from);
-        match std::fs::read(&mmdb_path)
-            .map_err(|e| format!("{e}"))
+        match read_mmdb_bounded(&mmdb_path)
             .and_then(|b| maxminddb::Reader::from_source(b).map_err(|e| format!("{e}")))
         {
             Ok(reader) => Some(Arc::new(reader)),
@@ -1897,6 +1896,33 @@ fn build_fallback_filter(
         domain,
         geoip_reader,
     })
+}
+
+const MAX_MMDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_mmdb_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|e| format!("{e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_MMDB_FILE_BYTES {
+        return Err(format!("MMDB file exceeds {MAX_MMDB_FILE_BYTES} bytes"));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MMDB_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}"))?;
+    if buf.len() as u64 > MAX_MMDB_FILE_BYTES {
+        return Err(format!("MMDB file exceeds {MAX_MMDB_FILE_BYTES} bytes"));
+    }
+    Ok(buf)
 }
 
 /// Build the hosts trie from top-level mihomo-compatible `hosts:` entries.

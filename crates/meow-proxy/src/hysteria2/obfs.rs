@@ -117,9 +117,16 @@ impl Wire {
 /// Salamander XOR obfuscation (hysteria2 `obfs: salamander`). Each datagram is
 /// prefixed with a random 8-byte salt; the key is `BLAKE2b-256(password||salt)`
 /// and the payload is XORed with the repeating key.
-#[derive(Debug)]
 pub(crate) struct Salamander {
     password: Vec<u8>,
+}
+
+impl std::fmt::Debug for Salamander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Salamander")
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Salamander {

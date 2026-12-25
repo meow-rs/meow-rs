@@ -4371,3 +4371,176 @@ fn external_plugin_with_dialer_proxy_never_falls_back_to_relay_wrapper() {
         "must be an unavailable placeholder, not a live DialerProxyAdapter"
     );
 }
+
+#[test]
+fn non_ss_parsers_fail_closed_on_tls_policies_and_non_bools() {
+    let mut http: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "h",
+        "type": "http",
+        "server": "proxy.example.com",
+        "port": 443,
+        "tls": "true"
+    }))
+    .unwrap();
+    assert!(parse_proxy(&http).is_err(), "non-bool tls must error");
+
+    http.insert("tls".into(), serde_json::json!(true));
+    http.insert("sni".into(), serde_json::json!("sni.example.com"));
+    assert!(parse_proxy(&http).is_ok(), "http tls with sni should parse");
+
+    for bad in [
+        "fingerprint",
+        "cert-fingerprint",
+        "ca",
+        "ca-str",
+        "certificate",
+        "private-key",
+        "reality-opts",
+        "client-fingerprint",
+        "alpn",
+    ] {
+        let mut cfg = http.clone();
+        cfg.insert(bad.into(), serde_json::json!("val"));
+        assert!(parse_proxy(&cfg).is_err(), "http must fail closed on {bad}");
+    }
+
+    let mut socks: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "s",
+        "type": "socks5",
+        "server": "proxy.example.com",
+        "port": 1080,
+        "tls": true,
+        "skip-cert-verify": true,
+        "fingerprint": "deadbeef"
+    }))
+    .unwrap();
+    assert!(
+        parse_proxy(&socks).is_err(),
+        "socks5 skip-cert-verify + fingerprint must fail closed"
+    );
+    socks.remove("fingerprint");
+    socks.insert("udp".into(), serde_json::json!("true"));
+    assert!(
+        parse_proxy(&socks).is_err(),
+        "socks5 non-bool udp must error"
+    );
+
+    #[cfg(feature = "trojan")]
+    {
+        let mut trojan: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "type": "trojan",
+                "server": "t.example.com",
+                "port": 443,
+                "password": "pw",
+                "alpn": ["h2", "http/1.1"],
+                "client-fingerprint": "chrome"
+            }))
+            .unwrap();
+        assert!(parse_proxy(&trojan).is_ok());
+        trojan.insert("fingerprint".into(), serde_json::json!("deadbeef"));
+        assert!(
+            parse_proxy(&trojan).is_err(),
+            "trojan must fail closed on fingerprint"
+        );
+        trojan.remove("fingerprint");
+        trojan.insert(
+            "reality-opts".into(),
+            serde_json::json!({"public-key": "k"}),
+        );
+        assert!(
+            parse_proxy(&trojan).is_err(),
+            "trojan must fail closed on reality-opts"
+        );
+    }
+
+    #[cfg(feature = "vmess")]
+    {
+        let mut vmess: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "v",
+                "type": "vmess",
+                "server": "v.example.com",
+                "port": 443,
+                "uuid": "22222222-3333-4444-5555-666666666666",
+                "tls": true,
+                "skip-cert-verify": true,
+                "fingerprint": "deadbeef"
+            }))
+            .unwrap();
+        assert!(
+            parse_proxy(&vmess).is_err(),
+            "vmess must fail closed on fingerprint"
+        );
+        vmess.remove("fingerprint");
+        vmess.insert("tls".into(), serde_json::json!("true"));
+        assert!(
+            parse_proxy(&vmess).is_err(),
+            "vmess non-bool tls must error"
+        );
+    }
+
+    #[cfg(feature = "hysteria2")]
+    {
+        let mut hy2 = hy2_config(
+            "name: h2\ntype: hysteria2\nserver: 1.2.3.4\nport: 443\npassword: pw\n\
+             skip-cert-verify: true\nfingerprint: 12345\n",
+        );
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "non-string hy2 fingerprint must fail closed"
+        );
+        hy2.insert(
+            "fingerprint".into(),
+            serde_json::json!(format!("sha256:{}", "aa".repeat(32))),
+        );
+        assert!(parse_proxy(&hy2).is_ok(), "sha256: prefix must parse");
+        hy2.insert(
+            "fingerprint".into(),
+            serde_json::json!(format!("md5={}", "aa".repeat(32))),
+        );
+        assert!(parse_proxy(&hy2).is_err(), "md5= prefix must be rejected");
+        hy2.remove("fingerprint");
+        hy2.insert("cert-fingerprint".into(), serde_json::json!("aa"));
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "cert-fingerprint must be rejected"
+        );
+    }
+
+    #[cfg(feature = "snell")]
+    {
+        let snell: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "name": "sn",
+            "type": "snell",
+            "server": "s.example.com",
+            "port": 443,
+            "psk": "secret",
+            "obfs-opts": "http"
+        }))
+        .unwrap();
+        assert!(
+            parse_proxy(&snell).is_err(),
+            "non-mapping snell obfs-opts must error"
+        );
+    }
+
+    #[cfg(feature = "anytls")]
+    {
+        let anytls: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "a",
+                "type": "anytls",
+                "server": "a.example.com",
+                "port": 443,
+                "password": "pw",
+                "min-idle-session": 1000
+            }))
+            .unwrap();
+        assert!(
+            parse_proxy(&anytls).is_err(),
+            "excessive min-idle-session must error"
+        );
+    }
+}

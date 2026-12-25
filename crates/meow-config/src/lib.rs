@@ -452,7 +452,7 @@ pub enum ListenerSpec {
 }
 
 /// No file I/O at build; `certificate`/`private_key` stay raw for bind-time resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AnytlsListenerConfig {
     /// Empty is valid (reject-all authentication while still serving TLS).
     pub users: Vec<AnytlsUser>,
@@ -464,6 +464,25 @@ pub struct AnytlsListenerConfig {
     pub addresses: Vec<ListenerBind>,
 }
 
+impl std::fmt::Debug for AnytlsListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsListenerConfig")
+            .field("users", &self.users)
+            .field("certificate", &self.certificate.as_ref().map(|_| "<set>"))
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allow_insecure", &self.allow_insecure)
+            .field(
+                "padding_scheme",
+                &self.padding_scheme.as_ref().map(|_| "<set>"),
+            )
+            .field("addresses", &self.addresses)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerBind {
     pub listen: String,
@@ -471,11 +490,20 @@ pub struct ListenerBind {
 }
 
 /// Wire credential is `SHA256(password)`, matching the auth preface lookup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnytlsUser {
     pub name: String,
     #[serde(with = "digest_serde")]
     pub password_sha256: [u8; 32],
+}
+
+impl std::fmt::Debug for AnytlsUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsUser")
+            .field("name", &self.name)
+            .field("password_sha256", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Hex serde for `[u8; 32]` digests to avoid storing plaintext passwords.
@@ -1046,21 +1074,35 @@ fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
     }
 }
 
-fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
+fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(base);
-    if path.is_absolute() {
-        return path;
+    let root = cache_dir.map_or_else(meow_common::resolved_home_dir, Path::to_path_buf);
+    let is_plain_relative = !path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if is_plain_relative
+        && meow_common::meow_home_dir().is_none()
+        && !root.join(&path).is_dir()
+        && path.is_dir()
+    {
+        let cwd = std::env::current_dir()
+            .map_err(|e| anyhow::anyhow!("external-ui: cannot resolve current directory: {e}"))?;
+        return safe_path::resolve_contained(&cwd, &path)
+            .map_err(|e| anyhow::anyhow!("external-ui: {e}"));
     }
-    let primary = match cache_dir {
-        Some(dir) => dir.join(&path),
-        None => meow_common::resolved_home_dir().join(&path),
+    safe_path::resolve_contained(&root, &path).map_err(|e| anyhow::anyhow!("external-ui: {e}"))
+}
+
+pub fn validate_external_ui_path(
+    raw: Option<&str>,
+    cache_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let Some(base) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
     };
-    // Compatibility fallback for CWD `external-ui` when `-d` was omitted and `primary` doesn't exist yet.
-    if meow_common::meow_home_dir().is_none() && !primary.is_dir() && path.is_dir() {
-        path
-    } else {
-        primary
-    }
+    resolve_external_ui_dir(base, cache_dir)?;
+    Ok(())
 }
 
 pub fn parse_tun_config_with_dns(
@@ -2209,11 +2251,11 @@ pub async fn parse_dns_from_raw(
     dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
 ) -> Result<DnsConfig, anyhow::Error> {
     dns_parser::validate_node_policy_sources(raw)?;
-    let geo = geodata::parse_geodata(raw)?;
+    let geo = geodata::parse_geodata_with_base(raw, cache_dir)?;
     let empty = rule_provider::PrefetchedPayloads::default();
     let scan_payloads: &rule_provider::PrefetchedPayloads =
         prefetched_payloads.map_or(&empty, Arc::as_ref);
-    let ctx = build_parser_context_from_raw(raw, scan_payloads)?;
+    let ctx = build_parser_context_with_geo(raw, &geo, scan_payloads)?;
     let rule_providers = if dns_parser::dns_needs_rule_providers(raw) {
         match rule_providers {
             Some(shared) => shared.clone(),
@@ -3731,7 +3773,7 @@ fn rebuild_from_raw_impl(
     let ctx = match shared_ctx {
         Some(c) => c,
         None => {
-            let geo = geodata::parse_geodata(raw)?;
+            let geo = geodata::parse_geodata_with_base(raw, cache_dir)?;
             if fetch_geodata {
                 ensure_geodata_blocking(
                     raw,
@@ -4474,14 +4516,6 @@ fn ensure_geodata_blocking(
             rule_provider::panic_message(payload.as_ref())
         ),
     }
-}
-
-fn build_parser_context_from_raw(
-    raw: &raw::RawConfig,
-    provider_payloads: &rule_provider::PrefetchedPayloads,
-) -> Result<meow_rules::ParserContext, anyhow::Error> {
-    let geo = geodata::parse_geodata(raw)?;
-    build_parser_context_with_geo(raw, &geo, provider_payloads)
 }
 
 fn build_parser_context_with_geo(
@@ -5807,11 +5841,6 @@ const MAX_TLS_IDENTITY_FILE_BYTES: u64 = 1 << 20;
 fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::Error> {
     use std::io::Read as _;
 
-    let meta = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
-    if !meta.is_file() {
-        anyhow::bail!("{what}: not a regular file");
-    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -5819,6 +5848,12 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
     let file = opts
         .open(path)
         .map_err(|e| anyhow::anyhow!("{what}: cannot open PEM file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("{what}: not a regular file");
+    }
     let mut buf = Vec::new();
     file.take(MAX_TLS_IDENTITY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -7970,7 +8005,7 @@ async fn build_config_inner(
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
-    let geodata = geodata::parse_geodata(&raw)?;
+    let geodata = geodata::parse_geodata_with_base(&raw, cache_dir)?;
     let mode = match raw.mode.as_deref().unwrap_or("rule").parse::<TunnelMode>() {
         Ok(m) => m,
         Err(e) if raw.strict.unwrap_or(false) => {
@@ -8170,8 +8205,10 @@ async fn build_config_inner(
     let external_ui = raw
         .external_ui
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|base| resolve_external_ui_dir(base, cache_dir));
+        .map(|base| resolve_external_ui_dir(base, cache_dir))
+        .transpose()?;
     let external_controller_tls = raw
         .external_controller_tls
         .as_deref()
