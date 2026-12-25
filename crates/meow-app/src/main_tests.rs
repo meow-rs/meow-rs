@@ -789,7 +789,7 @@ fn service_startup_error_is_flushed_before_ready() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("meow");
     let log_dir = temp.path().join("logs");
-    let mmdb_path = temp.path().join("Country.mmdb");
+    let mmdb_path = home.join("Country.mmdb");
     let config_path = temp.path().join("test.yaml");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(&mmdb_path, b"not a maxmind database").unwrap();
