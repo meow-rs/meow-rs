@@ -615,6 +615,7 @@ pub struct Session {
     // it is a protocol violation (upstream refuses the session), not a
     // stream to route.
     client_settings_received: std::sync::atomic::AtomicBool,
+    padding_update_sent: std::sync::atomic::AtomicBool,
 
     /// One-shot pool unregister, fired after `is_closed` is published.
     /// Weak-referenced by the pool so this cannot keep the pool alive.
@@ -805,6 +806,7 @@ impl Session {
             pending_in: Arc::new(ServerPendingIn::new()),
             client_demux: Some(Arc::new(ClientDemuxMeter::default())),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
+            padding_update_sent: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
@@ -887,6 +889,7 @@ impl Session {
             pending_in: Arc::new(ServerPendingIn::new()),
             client_demux: None,
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
+            padding_update_sent: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
@@ -2061,6 +2064,13 @@ impl Session {
                         ));
                     }
 
+                    if stream_id == 0 {
+                        tracing::warn!(
+                            session_id = session_id,
+                            "[Session] rejecting SYN with reserved stream_id 0"
+                        );
+                        return Ok(None);
+                    }
                     let (receive_tx, receive_rx) = mpsc::unbounded_channel();
                     let budget = Arc::new(PendingBudget {
                         stream: std::sync::atomic::AtomicUsize::new(0),
@@ -2404,27 +2414,27 @@ impl Session {
                 }
             }
             Command::Settings => {
-                // Client settings (server side). Only a NON-EMPTY map
-                // arms SYN admission — an empty Settings frame carries
-                // no `v`/client info and upstream leaves `hasSettings`
-                // unset for it, so it must not unlock SYN.
+                // Client settings (server side). Only a non-empty parsed map
+                // arms SYN admission.
                 if self.is_client || frame.data.is_empty() {
                     return Ok(None);
                 }
                 {
+                    let settings = StringMap::from_bytes(&frame.data);
+                    if settings.is_empty() {
+                        return Ok(None);
+                    }
                     self.client_settings_received
                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                    let settings = StringMap::from_bytes(&frame.data);
 
-                    // padding-md5 parity with upstream
-                    // (`m["padding-md5"] != paddingF.Md5`): a missing key
-                    // compares as "" — different from any real md5 — so a
-                    // client that omits the fingerprint gets the raw
-                    // scheme pushed exactly like a mismatched one.
+                    // Send at most one UpdatePaddingScheme per session to prevent amplification.
                     {
                         let padding_guard = self.padding.load();
                         if settings.get("padding-md5").map(String::as_str)
                             != Some(padding_guard.md5())
+                            && !self
+                                .padding_update_sent
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
                         {
                             tracing::debug!(
                                 "[Session] Client padding-md5 missing/mismatch, sending update"

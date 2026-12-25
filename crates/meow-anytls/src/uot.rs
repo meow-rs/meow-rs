@@ -65,20 +65,24 @@ impl UotAddr {
     }
 
     /// True when this stream destination opens a UoT v2 association —
-    /// exactly `sp.v2.udp-over-tcp.arpa:0`.
+    /// `sp.v2.udp-over-tcp.arpa:0` (case-insensitive, optional trailing dot).
     pub fn is_uot_v2(&self) -> bool {
-        matches!(self, UotAddr::Domain(host, 0) if host == UOT_V2_DOMAIN)
+        matches!(
+            self,
+            UotAddr::Domain(host, 0)
+                if host.trim_end_matches('.').eq_ignore_ascii_case(UOT_V2_DOMAIN)
+        )
     }
 
     /// True when this stream destination is any *rejected* UoT form:
     /// the legacy domain (any port) or the v2 domain on a port other
     /// than 0. Must not be treated as an ordinary TCP destination.
-    /// Mutually exclusive with [`is_uot_v2`](Self::is_uot_v2) — the
-    /// legal marker `sp.v2.udp-over-tcp.arpa:0` is neither.
     pub fn is_uot_rejected(&self) -> bool {
         match self {
             UotAddr::Domain(host, port) => {
-                host == UOT_LEGACY_DOMAIN || (host == UOT_V2_DOMAIN && *port != 0)
+                let norm = host.trim_end_matches('.');
+                norm.eq_ignore_ascii_case(UOT_LEGACY_DOMAIN)
+                    || (norm.eq_ignore_ascii_case(UOT_V2_DOMAIN) && *port != 0)
             }
             UotAddr::Ip(_) => false,
         }
@@ -545,5 +549,13 @@ mod tests {
         assert!(parse_socks_addr_prefix(&[0x03, 0x00, 0x00, 0x50]).is_err());
         assert!(parse_socks_addr_prefix(&[0x03, 0x02, 0xff, 0xfe, 0x00, 0x50]).is_err());
         assert!(parse_socks_addr_prefix(&[0x99, 0x01]).is_err());
+    }
+
+    #[test]
+    fn uot_markers_match_case_insensitively_with_optional_trailing_dot() {
+        assert!(UotAddr::Domain("SP.V2.UDP-OVER-TCP.ARPA".into(), 0).is_uot_v2());
+        assert!(UotAddr::Domain("sp.v2.udp-over-tcp.arpa.".into(), 0).is_uot_v2());
+        assert!(UotAddr::Domain("SP.V2.UDP-OVER-TCP.ARPA".into(), 53).is_uot_rejected());
+        assert!(UotAddr::Domain("SP.UDP-OVER-TCP.ARPA.".into(), 0).is_uot_rejected());
     }
 }

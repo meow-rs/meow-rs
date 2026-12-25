@@ -19,14 +19,31 @@ pub fn hash_password(password: &str) -> [u8; 32] {
 /// stamps on the authenticated flow.
 pub type UserMap = HashMap<[u8; 32], String>;
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+async fn drain_padding0<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<()> {
+    let mut padding_len_bytes = [0u8; 2];
+    reader.read_exact(&mut padding_len_bytes).await?;
+    let mut remaining = u16::from_be_bytes(padding_len_bytes) as usize;
+    let mut scratch = [0u8; 4096];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        reader.read_exact(&mut scratch[..chunk]).await?;
+        remaining -= chunk;
+    }
+    Ok(())
+}
+
 /// Authenticate a client connection against a multi-user table.
 ///
-/// Same wire contract as [`authenticate_client`] — `SHA256(password)`
-/// (32 bytes), `padding0_length` (u16be), `padding0` — but the digest
-/// is looked up in `users` and the matching username returned. An
-/// unknown digest is an [`AnyTlsError::AuthenticationFailed`] so the
-/// caller can distinguish "wrong password → close silently" from
-/// session-protocol errors.
+/// Always drains `padding0` before failing so an active prober cannot
+/// distinguish invalid credentials from valid ones via early close.
 pub async fn authenticate_user<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     users: &UserMap,
@@ -34,58 +51,31 @@ pub async fn authenticate_user<R: AsyncReadExt + Unpin>(
     let mut password_hash = [0u8; 32];
     reader.read_exact(&mut password_hash).await?;
 
-    let Some(user) = users.get(&password_hash) else {
-        return Err(AnyTlsError::AuthenticationFailed);
-    };
-    let user = user.clone();
-
-    let mut padding_len_bytes = [0u8; 2];
-    reader.read_exact(&mut padding_len_bytes).await?;
-    let padding_len = u16::from_be_bytes(padding_len_bytes) as usize;
-    // Discard padding in bounded chunks — a declared 64 KiB must not
-    // become one up-front allocation, and a short read must fail (not be
-    // silently accepted like `take().read_to_end` would).
-    let mut remaining = padding_len;
-    let mut scratch = [0u8; 4096];
-    while remaining > 0 {
-        let chunk = remaining.min(scratch.len());
-        reader.read_exact(&mut scratch[..chunk]).await?;
-        remaining -= chunk;
+    let mut matched: Option<&str> = None;
+    for (digest, name) in users {
+        if ct_eq_32(&password_hash, digest) {
+            matched = Some(name.as_str());
+        }
     }
+    let user = matched.map(str::to_owned);
 
-    Ok(user)
+    drain_padding0(reader).await?;
+    user.ok_or(AnyTlsError::AuthenticationFailed)
 }
 
 /// Authenticate a client connection (server side)
-///
-/// Reads authentication data from the connection:
-/// - SHA256(password) (32 bytes)
-/// - padding0_length (2 bytes, big-endian)
-/// - padding0 (variable length)
 pub async fn authenticate_client<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     expected_password_hash: &[u8; 32],
     _padding_factory: &Arc<PaddingFactory>,
 ) -> Result<()> {
-    // Read SHA256(password)
     let mut password_hash = [0u8; 32];
     reader.read_exact(&mut password_hash).await?;
 
-    // Verify password
-    if password_hash != *expected_password_hash {
+    let ok = ct_eq_32(&password_hash, expected_password_hash);
+    drain_padding0(reader).await?;
+    if !ok {
         return Err(AnyTlsError::AuthenticationFailed);
-    }
-
-    // Read padding0_length
-    let mut padding_len_bytes = [0u8; 2];
-    reader.read_exact(&mut padding_len_bytes).await?;
-    let padding_len = u16::from_be_bytes(padding_len_bytes) as usize;
-
-    // Read padding0
-    if padding_len > 0 {
-        let mut padding = vec![0u8; padding_len];
-        reader.read_exact(&mut padding).await?;
-        // Padding is discarded
     }
 
     Ok(())
@@ -276,6 +266,25 @@ mod tests {
         assert!(
             record[34..].iter().all(|&b| b == 0),
             "padding0 must be zero-filled"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_drains_padding0_before_failing() {
+        let mut users = UserMap::new();
+        users.insert(hash_password("right"), "alice".to_string());
+
+        let mut preface = Vec::new();
+        preface.extend_from_slice(&hash_password("wrong"));
+        preface.extend_from_slice(&16u16.to_be_bytes());
+        preface.extend_from_slice(&[0x55u8; 16]);
+        let mut cursor = std::io::Cursor::new(preface);
+        let err = authenticate_user(&mut cursor, &users).await.unwrap_err();
+        assert!(matches!(err, AnyTlsError::AuthenticationFailed));
+        assert_eq!(
+            cursor.position() as usize,
+            32 + 2 + 16,
+            "padding0 must be fully drained before failing auth"
         );
     }
 }
