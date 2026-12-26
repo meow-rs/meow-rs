@@ -10,6 +10,8 @@ homepage.workspace = true
 
 [features]
 http-capture = ["meow-common/http-capture"]
+# Per-tunnel Tailscale registry binding and inbound responder guard storage.
+tailscale = ["meow-common/tailscale", "meow-dns/tailscale", "meow-rules/tailscale"]
 
 [dependencies]
 meow-common = { workspace = true }

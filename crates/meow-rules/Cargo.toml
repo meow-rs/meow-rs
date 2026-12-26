@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# `TAILSCALE,<node>,<policy>` dynamic tailnet matcher (in `full`; excluded
+# from `minimal` per ADR-0007).
+tailscale = ["meow-common/tailscale"]
+
 [dependencies]
 meow-common = { workspace = true }
 meow-trie = { workspace = true }

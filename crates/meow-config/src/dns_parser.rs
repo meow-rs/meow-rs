@@ -188,12 +188,12 @@ async fn parse_dns_with_system_hosts(
     for list in ts_lists {
         for entry in list {
             if let meow_dns::NameServerUrl::Tailscale { node } = &entry.url {
-                if !cfg!(feature = "tailscale") {
-                    anyhow::bail!(
-                        "ts nameserver '{node}' requires a build with the 'tailscale' feature; \
-                         this binary was built without it"
-                    );
-                }
+                #[cfg(not(feature = "tailscale"))]
+                anyhow::bail!(
+                    "ts nameserver '{node}' requires a build with the 'tailscale' feature; \
+                     this binary was built without it"
+                );
+                #[cfg(feature = "tailscale")]
                 if proxy_registry.contains_key("DIRECT") {
                     match proxy_registry.get(node.as_str()) {
                         Some(p) if p.adapter_type() == meow_common::AdapterType::Tailscale => {}

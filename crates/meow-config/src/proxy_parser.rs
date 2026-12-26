@@ -4196,6 +4196,7 @@ mod groups;
 mod hysteria2;
 #[cfg(feature = "masque")]
 mod masque;
+#[cfg(feature = "tailscale")]
 pub(crate) mod tailscale;
 #[cfg(test)]
 mod tests;
