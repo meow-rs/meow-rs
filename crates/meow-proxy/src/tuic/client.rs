@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 use tracing::{debug, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -312,7 +312,8 @@ impl TuicClient {
         for attempt in 0..max_attempts {
             let handle = self.handle().await?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            let admitted = timeout(self.cfg.request_timeout, async {
+            let deadline = Instant::now() + self.cfg.request_timeout;
+            let admitted = timeout_at(deadline, async {
                 handle
                     .cmd_tx
                     .send(Cmd::OpenTcp {
@@ -335,7 +336,7 @@ impl TuicClient {
                 }
                 Err(e) => return Err(e),
             };
-            timeout(self.cfg.request_timeout, stream.wait_connected())
+            timeout_at(deadline, stream.wait_connected())
                 .await
                 .map_err(|_| Error::quic("TUIC TCP connect timeout"))??;
             return Ok(stream);
@@ -863,5 +864,56 @@ mod tests {
         let h2 = h2.unwrap().unwrap();
         assert!(Arc::ptr_eq(&h1, &h2), "both callers share one live handle");
         assert_eq!(connects.load(Ordering::SeqCst), 1, "no duplicate dial");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_connect_shares_single_timeout_budget_across_admit_and_wait_connected() {
+        let mut cfg = test_cfg();
+        cfg.request_timeout = Duration::from_millis(200);
+        let client = TuicClient::new(cfg, 1);
+        let (handle, mut cmd_rx) = driver::test_handle();
+        let cmd_tx = handle.cmd_tx.clone();
+        *client.slots[0].lock().await = Some((Arc::new(handle), client.generation()));
+
+        let fake_driver = tokio::spawn(async move {
+            let Some(Cmd::OpenTcp { reply, .. }) = cmd_rx.recv().await else {
+                panic!("expected OpenTcp command");
+            };
+            // Each stage is 120ms (< 200ms), but combined 240ms exceeds the
+            // single 200ms request_timeout budget.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (_read_tx, read_rx) = mpsc::channel(1);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let stream = DuplexStream::new(
+                0,
+                read_rx,
+                Arc::new(tokio::sync::Notify::new()),
+                cmd_tx,
+                Arc::new(tokio::sync::Semaphore::new(1024)),
+                connected_rx,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let _ = reply.send(Ok(stream));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = connected_tx.send(Ok(()));
+        });
+
+        let started = Instant::now();
+        let target = Target::Ip("127.0.0.1:443".parse().unwrap());
+        let err = client
+            .tcp_connect(&target)
+            .await
+            .err()
+            .expect("combined admit + wait_connected exceeding request_timeout must time out");
+        assert!(
+            matches!(err, Error::Quic(ref msg) if msg.contains("timeout")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(200),
+            "tcp_connect must expire at a single request_timeout deadline"
+        );
+        fake_driver.abort();
     }
 }

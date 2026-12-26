@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 use tracing::warn;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -155,7 +155,8 @@ impl ReconnectableClient {
             let handle = self.handle().await?;
             let first_frame = proto::encode_tcp_request(target, &[])?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            let admitted = timeout(CONNECT_TIMEOUT, async {
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            let admitted = timeout_at(deadline, async {
                 handle
                     .cmd_tx
                     .send(Cmd::OpenTcp {
@@ -179,7 +180,7 @@ impl ReconnectableClient {
                 }
                 Err(e) => return Err(e),
             };
-            timeout(CONNECT_TIMEOUT, stream.wait_connected())
+            timeout_at(deadline, stream.wait_connected())
                 .await
                 .map_err(|_| {
                     Error::Quic(format!("TCP connect timeout after {CONNECT_TIMEOUT:?}"))
@@ -826,5 +827,60 @@ mod tests {
             Error::Quic("second".into()),
         );
         assert!(matches!(acc, Some(Error::Quic(ref s)) if s == "second"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_connect_shares_single_timeout_budget_across_admit_and_wait_connected() {
+        let cfg = Config {
+            server_addr: "127.0.0.1:443".into(),
+            auth: "pw".into(),
+            insecure: true,
+            ..Default::default()
+        };
+        let client = ReconnectableClient::new(cfg, 1);
+        let (handle, mut cmd_rx) = driver::ConnHandle::test_handle();
+        let cmd_tx = handle.cmd_tx.clone();
+        *client.slots[0].lock().await = Some((Arc::new(handle), client.generation()));
+
+        let fake_driver = tokio::spawn(async move {
+            let Some(Cmd::OpenTcp { reply, .. }) = cmd_rx.recv().await else {
+                panic!("expected OpenTcp command");
+            };
+            // Consume 60% of CONNECT_TIMEOUT before admitting the stream, then
+            // another 60% before completing wait_connected (120% total).
+            let step = CONNECT_TIMEOUT * 3 / 5;
+            tokio::time::sleep(step).await;
+            let (_read_tx, read_rx) = tokio::sync::mpsc::channel(1);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let stream = DuplexStream::new(
+                0,
+                read_rx,
+                Arc::new(tokio::sync::Notify::new()),
+                cmd_tx,
+                Arc::new(tokio::sync::Semaphore::new(1024)),
+                connected_rx,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let _ = reply.send(Ok(stream));
+            tokio::time::sleep(step).await;
+            let _ = connected_tx.send(Ok(()));
+        });
+
+        let started = Instant::now();
+        let err = client
+            .tcp_connect("example.com:443")
+            .await
+            .err()
+            .expect("combined admit + wait_connected exceeding CONNECT_TIMEOUT must time out");
+        assert!(
+            matches!(err, Error::Quic(ref msg) if msg.contains("timeout")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            CONNECT_TIMEOUT,
+            "tcp_connect must expire at a single CONNECT_TIMEOUT deadline"
+        );
+        fake_driver.abort();
     }
 }
