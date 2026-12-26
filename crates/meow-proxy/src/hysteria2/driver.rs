@@ -190,6 +190,24 @@ impl Drop for DriverTask {
 }
 
 impl ConnHandle {
+    #[cfg(test)]
+    pub(crate) fn test_handle() -> (Self, mpsc::Receiver<Cmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        let idle_closed = Arc::new(AtomicBool::new(false));
+        let join = tokio::spawn(async { std::future::pending::<()>().await });
+        (
+            Self {
+                cmd_tx,
+                udp_enabled: true,
+                closed,
+                idle_closed,
+                _task: DriverTask::detached(join),
+            },
+            cmd_rx,
+        )
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         !self.closed.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
     }

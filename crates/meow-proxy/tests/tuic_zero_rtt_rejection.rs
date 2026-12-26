@@ -9,7 +9,7 @@ use meow_proxy::tuic::{Config, Target, TuicClient, UdpRelayMode};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -494,6 +494,10 @@ struct MultiServerStats {
     dissociates: AtomicUsize,
     udp_packets: AtomicUsize,
     zero_rtt_packets: AtomicUsize,
+    /// When set, echo responses include stream FIN and the server stops
+    /// transmitting packets back after flushing that FIN (so the client never
+    /// receives an ACK for its own FIN).
+    fin_and_silence_after_echo: AtomicBool,
 }
 
 struct MultiServerConn {
@@ -502,6 +506,7 @@ struct MultiServerConn {
     counted_dissociate: HashSet<u64>,
     streams: HashMap<u64, (Vec<u8>, usize)>,
     close_reported: bool,
+    silenced: bool,
 }
 
 type CloseEvent = (SocketAddr, Option<(bool, u64, Vec<u8>)>);
@@ -531,7 +536,9 @@ async fn serve_multi_until_stop(
                 for (&from, entry) in &mut conns {
                     entry.conn.on_timeout();
                     while let Ok((write, _)) = entry.conn.send(&mut out) {
-                        let _ = socket.send_to(&out[..write], from).await;
+                        if !entry.silenced {
+                            let _ = socket.send_to(&out[..write], from).await;
+                        }
                     }
                     if !entry.close_reported
                         && (entry.conn.peer_error().is_some() || entry.conn.is_closed())
@@ -577,6 +584,7 @@ async fn serve_multi_until_stop(
                             counted_dissociate: HashSet::new(),
                             streams: HashMap::new(),
                             close_reported: false,
+                            silenced: false,
                         })
                     }
                 };
@@ -615,14 +623,23 @@ async fn serve_multi_until_stop(
                             break;
                         }
                     }
+                    let mut silence_after_flush = false;
                     if let Some(hlen) = connect_header_len(&stream.0) {
                         let start = hlen + stream.1;
                         if stream.0.len() > start {
                             let data = stream.0[start..].to_vec();
-                            if entry.conn.stream_send(id, &data, false).is_ok() {
+                            let send_fin = stats.fin_and_silence_after_echo.load(Ordering::Relaxed);
+                            if entry.conn.stream_send(id, &data, send_fin).is_ok() {
                                 stream.1 += data.len();
+                                silence_after_flush = send_fin;
                             }
                         }
+                    }
+                    if silence_after_flush {
+                        while let Ok((write, _)) = entry.conn.send(&mut out) {
+                            let _ = socket.send_to(&out[..write], from).await;
+                        }
+                        entry.silenced = true;
                     }
                 }
                 while let Ok(n) = entry.conn.dgram_recv(&mut buf) {
@@ -633,7 +650,9 @@ async fn serve_multi_until_stop(
                     }
                 }
                 while let Ok((write, _)) = entry.conn.send(&mut out) {
-                    let _ = socket.send_to(&out[..write], from).await;
+                    if !entry.silenced {
+                        let _ = socket.send_to(&out[..write], from).await;
+                    }
                 }
                 if !entry.close_reported
                     && (entry.conn.peer_error().is_some() || entry.conn.is_closed())
@@ -836,6 +855,59 @@ async fn tuic_idle_close_boundary_dials_retry_transparently() {
     assert!(
         stats.accepts.load(Ordering::Relaxed) > 2,
         "test must exercise multiple idle-close and reconnect cycles"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn tuic_finished_stream_enters_idle_immediately_without_waiting_for_fin_ack() {
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    stats
+        .fin_and_silence_after_echo
+        .store(true, Ordering::Relaxed);
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let mut cfg = client_config(port);
+    cfg.heartbeat_interval = Duration::from_millis(60);
+    cfg.zero_rtt = false;
+    let client = Arc::new(TuicClient::new(cfg, 1).with_idle_timeout(Duration::from_millis(220)));
+
+    let target = Target::Ip("127.0.0.1:80".parse().unwrap());
+    let mut stream = client.tcp_connect(&target).await.expect("connect");
+    stream.write_all(b"bye").await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"bye");
+    let hb_before_shutdown = stats.heartbeats.load(Ordering::Relaxed);
+
+    // Gracefully FIN and drop while the peer sends no further ACKs: the driver
+    // must evict the finished stream immediately after pumping the FIN so no
+    // extra heartbeat fires before the idle-close timer expires.
+    stream.shutdown().await.unwrap();
+    drop(stream);
+
+    let (_addr, close_err) = tokio::time::timeout(Duration::from_secs(5), close_rx.recv())
+        .await
+        .expect("idle connection must close without waiting for FIN ACK")
+        .expect("server must report close");
+    assert_eq!(close_err, Some((true, 0, b"idle".to_vec())));
+    assert_eq!(
+        stats.heartbeats.load(Ordering::Relaxed),
+        hb_before_shutdown,
+        "finished stream must not trigger an extra heartbeat while awaiting FIN ACK"
     );
 
     let _ = stop_tx.send(());

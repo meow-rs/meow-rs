@@ -843,10 +843,13 @@ async fn run(
         }
         // Cleanup runs before the write pumps so a dissociate enqueued here
         // (from a close flag set outside the command channel) is flushed in
-        // this same iteration, ahead of any `Quiesce` reply.
+        // this same iteration, ahead of any `Quiesce` reply. Run stream
+        // cleanup again after `pump_writes` so a stream that just sent its
+        // final FIN is evicted immediately before `is_idle` is checked next.
         cleanup_streams(&mut st, &mut conn);
         cleanup_udp_sessions(&mut st, &mut conn);
         let _ = pump_writes(&mut st, &mut conn);
+        cleanup_streams(&mut st, &mut conn);
         if auth_done {
             pump_uni_writes(&mut st, &mut conn);
         }
