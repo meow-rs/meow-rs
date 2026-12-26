@@ -4,13 +4,8 @@ mod udp;
 
 use crate::sniffer::SnifferRuntime;
 use firewall::FirewallGuard;
-use meow_common::{
-    with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
-};
-use meow_tunnel::{
-    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, DialVia,
-    MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
-};
+use meow_common::{ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig};
+use meow_tunnel::Tunnel;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -820,7 +815,8 @@ async fn handle_tproxy_conn(
         name,
         route_override,
     )
-    .await
+    .await;
+    Ok(())
 }
 
 /// Everything after original-destination recovery, split out so tests can
@@ -833,7 +829,7 @@ async fn handle_tproxy_conn(
 )]
 async fn handle_tproxy_flow(
     tunnel: Tunnel,
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     src_addr: SocketAddr,
     orig_dst: SocketAddr,
     listen_addr: SocketAddr,
@@ -841,8 +837,7 @@ async fn handle_tproxy_flow(
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     route_override: Option<InboundRouteOverride>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Build initial metadata with IP-literal host for sniffer / DNS-snoop.
+) {
     let mut metadata = Metadata {
         network: Network::Tcp,
         conn_type: ConnType::TProxy,
@@ -881,109 +876,7 @@ async fn handle_tproxy_flow(
         }
     );
 
-    let inner = tunnel.inner();
-    // Fake-IP → host rewrite / unmapped-fake-IP drop (issue #618). Runs
-    // after the sniffer + snoop recovery above so a still-known host
-    // rescues the flow instead of dropping it.
-    if matches!(
-        inner.pre_handle_metadata(&mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
-        return Err("unmapped fake-ip destination".into());
-    }
-    // Lazy resolution, the same contract plain TCP flows get: fake-IP
-    // rescue above may have cleared `dst_ip` after recovering the
-    // hostname, and a staged conditional SUB-RULE reports its IP demand
-    // to the demand gate — the lazy path resolves then re-scans. A flow
-    // matched by a domain rule never pays the resolution (issue #974
-    // review — the eager `pre_resolve` could not answer a staged demand
-    // at all).
-    let admission = inner.tcp_admission();
-    let Some(ResolvedTarget {
-        adapter: proxy,
-        rule_name,
-        rule_payload,
-        route,
-    }) = inner.resolve_proxy_lazy(&mut metadata).await
-    else {
-        return Err("no matching rule".into());
-    };
-    // The registry pin is needed only until the dial resolves its chained
-    // front hops — a long-lived relay must not pin the generation.
-    let mut route = Some(route);
-
-    info!(
-        "{} --> {} match {} using {}",
-        metadata.source_address(),
-        metadata.remote_address(),
-        MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-        UsingProxy::new(proxy.as_ref(), &metadata)
-    );
-
-    let Some(_guard) = admission.track_named(&metadata, rule_name, rule_payload, proxy.as_ref())
-    else {
-        return Ok(());
-    };
-
-    // Relay buffers on the future's stack — zero per-relay heap allocation (ADR-0011 T6).
-    let mut relay_buf_up = [0u8; RELAY_BUF_SIZE];
-    let mut relay_buf_dn = [0u8; RELAY_BUF_SIZE];
-
-    _guard
-        .run_until_closed(async {
-            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
-                proxy.name(),
-                proxy.dial_tcp(&metadata),
-            ))
-            .await;
-            drop(route.take());
-            match dial {
-                Ok(mut remote) => {
-                    drop(pick);
-                    let up = Arc::clone(_guard.counters());
-                    let dn = Arc::clone(_guard.counters());
-                    match RelayOptions::new()
-                        .with_tcp_views(tcp_view, proxy_conn_tcp_view)
-                        .with_write_bytes_views(no_write_bytes_view, proxy_conn_write_bytes_view)
-                        .with_callbacks(
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_upload(&up, n as meow_common::atomic::Int);
-                            },
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_download(&dn, n as meow_common::atomic::Int);
-                            },
-                        )
-                        .with_idle_timeout(inner.tcp_idle_timeout())
-                        .run(
-                            &mut stream,
-                            &mut *remote,
-                            &mut relay_buf_up,
-                            &mut relay_buf_dn,
-                        )
-                        .await
-                    {
-                        Ok((up, down)) => {
-                            debug!("TProxy relay closed: up={up} down={down}");
-                        }
-                        Err(e) => debug!("TProxy relay error: {e}"),
-                    }
-                }
-                Err(e) => warn!(
-                    "{} {} dial error using {}: {}",
-                    metadata.conn_type,
-                    metadata.remote_address(),
-                    DialVia::new(proxy.as_ref(), pick, &metadata),
-                    e
-                ),
-            }
-        })
-        .await;
-    // _guard drops here, removing the entry from Statistics.
-    Ok(())
+    meow_tunnel::route_inbound_tcp_owned(tunnel.inner(), stream, metadata, &[]).await;
 }
 
 #[cfg(test)]
@@ -1459,6 +1352,83 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn transparent_tcp_applies_https_policy_to_sniffed_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Handler;
+
+        #[async_trait::async_trait]
+        impl meow_common::conn::HttpsHandler for Handler {
+            fn matches(&self, host: &str, _: u16) -> bool {
+                host == "sniffed.example"
+            }
+
+            async fn serve(
+                &self,
+                host: &str,
+                _: u16,
+                client: &mut dyn meow_common::conn::ClientStream,
+                _: Box<dyn meow_common::ProxyConn>,
+            ) -> std::io::Result<()> {
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).await?;
+                assert_eq!(bytes, crate::sniffer::tests::build_client_hello(host));
+                client.write_all(b"processed").await
+            }
+        }
+
+        let tunnel = Tunnel::new(Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        )));
+        tunnel.update_routing_with_https(
+            Default::default(),
+            vec![Box::new(meow_rules::final_rule::FinalRule::new("DIRECT"))],
+            Default::default(),
+            Default::default(),
+            Some(Arc::new(Handler)),
+        );
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = origin.local_addr().unwrap();
+        let sniffer = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig {
+            enable: true,
+            override_destination: false,
+            tls_ports: vec![dst.port()],
+            ..Default::default()
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let hello = crate::sniffer::tests::build_client_hello("sniffed.example");
+        client.write_all(&hello).await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_tproxy_flow(
+                tunnel,
+                socket,
+                peer,
+                dst,
+                addr,
+                true,
+                Some(sniffer),
+                "tp".into(),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"processed");
+    }
+
     /// Issue #625 review: `resolve_proxy_lazy` must satisfy a fake-IP-rescued
     /// flow's IP demand — it arrives with `dst_ip=None` and a recovered host,
     /// so the lazy resolver must resolve it or the IP-CIDR slot can never
@@ -1516,7 +1486,7 @@ mod tests {
             // The relay waits for client EOF — close our end so the flow
             // completes after the REJECT adapter yields its eof stream.
             drop(client);
-            let _ = task.await.unwrap();
+            task.await.unwrap();
             let snap = stats.rule_match.snapshot();
             assert!(
                 snap.contains(&(("IP-CIDR", "REJECT"), 1)),
@@ -1663,7 +1633,7 @@ mod tests {
                 client.write_all(&hello).await.unwrap();
                 let _ = client.shutdown().await;
                 drop(client);
-                let _ = task.await.unwrap();
+                task.await.unwrap();
             })
             .await
             .expect("tproxy flow timed out");
@@ -1841,7 +1811,7 @@ mod tests {
                 }
                 let _ = client.shutdown().await;
                 drop(client);
-                let _ = task.await.unwrap();
+                task.await.unwrap();
             })
             .await
             .expect("tproxy flow timed out");
@@ -1998,7 +1968,7 @@ mod tests {
                         }
                         let _ = client.shutdown().await;
                         drop(client);
-                        let _ = task.await.unwrap();
+                        task.await.unwrap();
                     }
                 };
 

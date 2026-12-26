@@ -29,6 +29,7 @@ pub use safe_path::resolve_home_contained;
 pub mod sub_rules_parser;
 pub mod subscription;
 pub mod subscription_userinfo;
+pub mod surge_modules;
 #[cfg(test)]
 mod test_support;
 
@@ -101,6 +102,7 @@ pub struct Config {
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
     pub direct_policy: meow_common::DirectPolicyCell,
     pub rules: Vec<Box<dyn Rule>>,
+    pub https: meow_common::conn::HttpsPolicy,
     /// Published into the route table in the same snapshot as `rules` so `listeners[].rule` never sees mismatched state.
     pub sub_rules: sub_rules_parser::SubRuleBlocks,
     pub rule_providers: HashMap<String, Arc<rule_provider::RuleProvider>>,
@@ -238,6 +240,12 @@ pub fn validate_rule_admission_candidate(
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     let rule_strict = effective_rule_strict(raw.strict);
+    surge_modules::compile(raw, cache_dir, |name| {
+        BUILTIN_ADAPTER_NAMES.contains(&name)
+            || name == "GLOBAL"
+            || declared_leaf_binding(name, raw).is_some()
+            || declared_group_lands(name, raw, cache_dir)
+    })?;
     let dead_domain_strict = effective_dead_domain_strict(raw.strict);
     let ctx = meow_rules::ParserContext {
         geoip: Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
@@ -2069,6 +2077,7 @@ mod save_scratch_tests {
 pub struct RebuildResult {
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub rules: Vec<Box<dyn Rule>>,
+    pub https: meow_common::conn::HttpsPolicy,
     pub sub_rules: sub_rules_parser::SubRuleBlocks,
     pub dialer_registry: meow_proxy::dialer::ProxyRegistry,
     /// Commit into live state only after all validation passes; rejected builds' fetch contexts pin this dialer cell.
@@ -3841,7 +3850,12 @@ fn rebuild_from_raw_impl(
     };
 
     let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
-    let rules = rule_parser::parse_rules_full_with_lenient_items(
+    let surge_modules::Compiled { mut rules, https } =
+        surge_modules::compile(raw, cache_dir, |name| {
+            proxies.contains_key(name) && !placeholder_names.contains(name)
+        })
+        .map_err(|e| rule_admission_err(&e))?;
+    let base_rules = rule_parser::parse_rules_full_with_lenient_items(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
         ctx,
@@ -3851,6 +3865,11 @@ fn rebuild_from_raw_impl(
         Some(&subscription_lenient_items),
     )
     .map_err(|e| rule_admission_err(&e))?;
+    if rules.is_empty() {
+        rules = base_rules;
+    } else {
+        rules.extend(base_rules);
+    }
 
     // Promote undefined `SUB-RULE` targets to hard errors here (only well-formed refs; malformed ones fail at parse).
     if let Some(raw_rules) = raw.rules.as_deref() {
@@ -3917,6 +3936,7 @@ fn rebuild_from_raw_impl(
     Ok(RebuildResult {
         proxies,
         rules,
+        https,
         sub_rules,
         dialer_registry: registry.clone(),
         rule_providers,
@@ -8067,6 +8087,7 @@ async fn build_config_inner(
     // Validate mux shape before ECH pre-resolution opens sockets.
     proxy_parser::check_mux_shape(&raw, raw.strict.unwrap_or(false))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let module_cache = surge_modules::prepare(&mut raw, cache_dir).await?;
     // Pre-resolve DNS-sourced ECH configs so sync `parse_proxy` can stay synchronous.
     if let Some(ps) = raw.proxies.as_mut() {
         ech_dns::preresolve_ech(ps, raw.strict.unwrap_or(false))
@@ -8322,6 +8343,7 @@ async fn build_config_inner(
     // Publish `store_selected` to un-fence attached `SelectionBacking` writers.
     selection_backing.commit(resolved_profile.store_selected);
 
+    module_cache.commit().await;
     Ok(Config {
         general,
         dns: dns_config,
@@ -8331,6 +8353,7 @@ async fn build_config_inner(
         provider_dns_cell,
         direct_policy,
         rules,
+        https: res.https,
         sub_rules,
         rule_providers,
         dropped_providers,

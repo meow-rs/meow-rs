@@ -1,6 +1,7 @@
 use crate::rule_ir::{CompiledMatchResult, CompiledRuleSet, DemandGate, LazyMatchOutcome};
 use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
+use meow_common::conn::HttpsPolicy;
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{
@@ -50,6 +51,7 @@ pub struct SubRuleRoute {
 }
 
 pub struct RouteTable {
+    pub https: HttpsPolicy,
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub compiled_rules: Arc<CompiledRuleSet>,
     /// `sub-rules:` blocks a named listener's `rule:` override selects by
@@ -80,6 +82,7 @@ impl RouteTable {
         rules: Vec<Box<dyn Rule>>,
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
         prior: Option<&RouteTable>,
     ) -> Self {
         let rule_stats = prior.map_or_else(
@@ -89,6 +92,7 @@ impl RouteTable {
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         let sub_rules = compile_sub_rule_routes(sub_rules);
         Self {
+            https,
             rule_stats: Arc::new(rule_stats),
             rules: Arc::new(rules),
             compiled_rules: Arc::new(compiled_rules),
@@ -100,6 +104,7 @@ impl RouteTable {
 
     fn empty() -> Self {
         Self {
+            https: None,
             rules: Arc::new(Vec::new()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             sub_rules: Arc::new(HashMap::new()),
@@ -115,6 +120,7 @@ impl RouteTable {
     /// field or init step must join (issue #882 review).
     fn inherit(&self) -> Self {
         Self {
+            https: self.https.clone(),
             rules: Arc::clone(&self.rules),
             compiled_rules: Arc::clone(&self.compiled_rules),
             sub_rules: Arc::clone(&self.sub_rules),
@@ -2191,7 +2197,7 @@ impl Tunnel {
     }
 
     pub fn update_rules(&self, rules: Vec<Box<dyn Rule>>) {
-        self.update_rules_inner(rules, None);
+        self.update_rules_inner(rules, None, None);
     }
 
     /// [`Self::update_rules`] plus the `sub-rules:` blocks from the same
@@ -2204,13 +2210,24 @@ impl Tunnel {
         rules: Vec<Box<dyn Rule>>,
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
     ) {
-        self.update_rules_inner(rules, Some(sub_rules));
+        self.update_rules_inner(rules, Some(sub_rules), None);
+    }
+
+    /// Publish a matching set of rules and HTTPS policy in one route snapshot.
+    pub fn update_rules_with_https(
+        &self,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        https: HttpsPolicy,
+    ) {
+        self.update_rules_inner(rules, Some(sub_rules), Some(https));
     }
 
     fn update_rules_inner(
         &self,
         rules: Vec<Box<dyn Rule>>,
         sub_rules: Option<HashMap<String, meow_rules::sub_rule::SubRuleBlock>>,
+        https: Option<HttpsPolicy>,
     ) {
         let rule_stats = {
             let prior = self.route_snapshot();
@@ -2231,6 +2248,7 @@ impl Tunnel {
         let (old, needs_ip) = {
             let mut route = self.inner.route.write();
             let new_route = RouteTable {
+                https: https.unwrap_or_else(|| route.https.clone()),
                 rule_stats: Arc::new(rule_stats),
                 rules: Arc::new(rules),
                 compiled_rules: Arc::new(compiled_rules),
@@ -2376,11 +2394,23 @@ impl Tunnel {
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) {
+        self.update_routing_with_https(proxies, rules, sub_rules, dialer_registry, None);
+    }
+
+    pub fn update_routing_with_https(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
+    ) {
         let route = RouteTable::new(
             proxies,
             rules,
             sub_rules,
             dialer_registry,
+            https,
             Some(&self.route_snapshot()),
         );
         drop(self.install_routing(Arc::new(route)));
@@ -2408,6 +2438,18 @@ impl Tunnel {
         mode: Option<TunnelMode>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) -> usize {
+        self.reload_routing_with_https(proxies, rules, sub_rules, mode, dialer_registry, None)
+    }
+
+    pub fn reload_routing_with_https(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        mode: Option<TunnelMode>,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
+    ) -> usize {
         // A `type: dns` leaf's conn is an in-process pipe to the shared
         // resolver cell — the swap itself cannot strand it; its next query
         // reads the new generation. Cancelling it would only force a
@@ -2424,6 +2466,7 @@ impl Tunnel {
             rules,
             sub_rules,
             dialer_registry,
+            https,
             Some(&self.route_snapshot()),
         ));
         let mut generation = self.inner.tcp_generation.write();

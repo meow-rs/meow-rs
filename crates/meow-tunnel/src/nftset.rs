@@ -492,6 +492,7 @@ mod tests {
     ) -> RouteTable {
         let rule_stats = crate::rule_stats::RuleStats::new(rules.len());
         RouteTable {
+            https: None,
             rules: Arc::new(rules),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             proxies: Arc::new(proxies),

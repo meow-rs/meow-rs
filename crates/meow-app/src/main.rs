@@ -1157,11 +1157,12 @@ async fn run(
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
     tunnel.set_process_lookup_mode(config.general.find_process_mode);
-    tunnel.update_routing(
+    tunnel.update_routing_with_https(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.https,
     );
     tunnel.spawn_background_tasks();
     let _reclaim_guard = reclaimer.as_ref().map(|r| {
@@ -1255,6 +1256,15 @@ async fn run(
         .as_deref()
         .filter(|p| !p.is_empty())
         .map(meow_config::resource_cache_dir_for_config_path);
+
+    #[cfg(feature = "surge-module-core")]
+    tokio::spawn(meow_app::module_refresh::run_loop(
+        Arc::clone(&raw_config),
+        tunnel.clone(),
+        geodata_cache_dir.clone(),
+        Arc::clone(&proxy_providers),
+        Arc::clone(&rule_providers),
+    ));
 
     if config.geo_needs.geosite && !meow_config::geosite_db_present(&config.geodata) {
         let geodata = config.geodata.clone();

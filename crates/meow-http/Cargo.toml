@@ -1,0 +1,55 @@
+[package]
+name = "meow-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Opt-in HTTPS processing for the meow-rs proxy kernel."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = ["jsc"]
+# The interrupt for synchronous scripts uses a private WebKit API.
+jsc = [
+    "dep:base64", "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util",
+    "dep:javascriptcore-sys", "dep:serde", "dep:serde_json", "dep:tracing",
+    "dep:url", "dep:uuid",
+]
+
+[dependencies]
+meow-common = { workspace = true }
+meow-module = { workspace = true }
+meow-transport = { workspace = true, features = ["tls"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+boring = { workspace = true }
+boring-sys = { workspace = true }
+foreign-types = { workspace = true }
+http = { workspace = true }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+tokio-boring = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+futures-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+javascriptcore-sys = { version = "0.0.6", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

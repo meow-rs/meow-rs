@@ -347,6 +347,7 @@ jobs:
             --test dns_cache_test --test dns_response_rules \
             --test proxy_routed_dns --test socket_factory_snapshot --test linux_dns_reply \
             --test config_test \
+            --test surge_module_test \
             --test tun_config_test --test sniffer_config_test \
             --test dialer_proxy_group \
             --test statistics_test \
@@ -1008,6 +1009,7 @@ jobs:
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
+            --test surge_module_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meow_cli_test \
@@ -1017,6 +1019,13 @@ jobs:
             --test ws_test \
             --test crate_publish_metadata_test --test yaml_backend_test \
             --test yaml_boundary_test --retries 2 --no-fail-fast
+
+      # Separate invocations keep the workspace's full feature set from
+      # enabling JavaScriptCore or module support in these configurations.
+      - name: Surge config tests without JavaScriptCore and with modules disabled
+        run: |
+          cargo nextest run -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meow-config --no-default-features --test surge_module_test
 
       # `listener-tun` is not a default feature; this leg runs the tun
       # module's tests — notably the macOS regression guard that an unset

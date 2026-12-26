@@ -14,6 +14,8 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+mod https;
+
 /// RAII wrapper around `Statistics::track_connection` /
 /// `close_connection`. The previous implementation called
 /// `close_connection` on the last line of `handle_tcp`, which is
@@ -395,15 +397,13 @@ pub async fn handle_tcp_socket(
 /// Route a decrypted inbound TCP connection through the rule engine and relay
 /// it to the matched proxy.
 ///
-/// This is the shared tail of every blind-tunnel listener (SOCKS5 CONNECT,
-/// HTTP CONNECT, the `handle_tcp` entry point, and — once added — the
-/// shadowsocks inbound). It owns the four pieces that were previously
-/// copy-pasted into each listener:
+/// Shared by blind-tunnel listeners including CONNECT, TUN and TProxy
+/// after inbound-specific address recovery and sniffing.
 ///
 /// 1. fake-IP / snooping rewrite (`pre_handle_metadata`),
 /// 2. lazy rule match + connection tracking,
 /// 3. dial the matched proxy,
-/// 4. bidirectional relay with byte counters.
+/// 4. optional HTTPS processing or bidirectional relay with byte counters.
 ///
 /// `prefix` carries any bytes the listener already buffered ahead of the
 /// relay (e.g. HTTP CONNECT pipelined application data); they are written to
@@ -417,8 +417,7 @@ pub async fn handle_tcp_socket(
 ///
 /// Listeners whose relay is *not* a blind tunnel (e.g. the plain-HTTP proxy
 /// path that rewrites the request line and wraps the client in a bounded
-/// `SingleRequestClient`, or the TProxy path that uses eager rule
-/// resolution) keep their own inline routing — this helper only targets the
+/// `SingleRequestClient`) keep their own inline routing — this helper only targets the
 /// `pre_handle_metadata` + `resolve_proxy_lazy` + blind-relay shape.
 ///
 /// # Visibility
@@ -534,7 +533,7 @@ fn inbound_bulk_size_view<C: 'static>(conn: &C) -> Option<usize> {
 
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
-    conn: InboundStream<'_, C>,
+    mut conn: InboundStream<'_, C>,
     mut metadata: Metadata,
     prefix: &[u8],
 ) where
@@ -590,6 +589,12 @@ async fn route_inbound_tcp_scoped<C>(
         rule_payload,
         route,
     } = target;
+    let https = route
+        .https
+        .as_ref()
+        .filter(|_| https::can_forward(proxy.adapter_type()))
+        .filter(|handler| handler.matches(metadata.rule_host(), metadata.dst_port))
+        .map(Arc::clone);
     let mut route = Some(route);
 
     // Track the connection — guard drops it on every exit path, including
@@ -628,8 +633,55 @@ async fn route_inbound_tcp_scoped<C>(
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    // A group can select a reject or in-process DNS adapter.
+                    let https = https.filter(|_| {
+                        pick.as_ref()
+                            .is_none_or(|p| https::can_forward(p.adapter_type()))
+                    });
                     drop(pick);
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
+                    let mut probe_buf = [0; 6];
+                    let mut prefix = prefix;
+                    if let Some(handler) = https {
+                        let (buffered, tls) = match https::probe(
+                            &mut conn,
+                            &mut *remote,
+                            prefix,
+                            &mut probe_buf,
+                            inner,
+                            guard.counters(),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) => {
+                                conn_note!(Relay, "HTTPS probe failed: {error}");
+                                return;
+                            }
+                        };
+                        prefix = buffered;
+                        if tls {
+                            // Never replay a failed client TLS session to the origin.
+                            let result = Box::pin(https::run(
+                                handler.as_ref(),
+                                conn,
+                                prefix,
+                                remote,
+                                &metadata,
+                                inner,
+                                guard.counters(),
+                            ))
+                            .await;
+                            if let Err(error) = result {
+                                debug!(
+                                    "{} HTTPS processing failed: {error}",
+                                    metadata.remote_address()
+                                );
+                                conn_note!(Relay, "HTTPS processing failed: {error}");
+                            }
+                            return;
+                        }
+                    }
                     // Re-emit any bytes the listener already read past the handshake
                     // (e.g. pipelined TLS ClientHello after a CONNECT 200). Counted
                     // as upload so the connection stats stay accurate. A failure
@@ -831,6 +883,155 @@ mod tests {
             false,
             false,
         )))
+    }
+
+    struct TestHttps(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl meow_common::conn::HttpsHandler for TestHttps {
+        fn matches(&self, _: &str, _: u16) -> bool {
+            true
+        }
+
+        async fn serve(
+            &self,
+            _: &str,
+            _: u16,
+            client: &mut dyn meow_common::conn::ClientStream,
+            _: Box<dyn ProxyConn>,
+        ) -> std::io::Result<()> {
+            use tokio::io::AsyncReadExt;
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut hello = [0; 8];
+            client.read_exact(&mut hello).await?;
+            assert_eq!(hello, [22, 3, 1, 0, 3, 1, 0, 0]);
+            client.write_all(b"tls").await
+        }
+    }
+
+    #[tokio::test]
+    async fn https_probe_replays_split_prefixes_and_skips_non_forwarding_adapters() {
+        use tokio::io::AsyncReadExt;
+        let handler = Arc::new(TestHttps(Default::default()));
+        let tunnel = test_tunnel();
+        let raw = meow_config::parse_raw_yaml(
+            r#"
+proxies:
+  - {name: Resolver, type: dns}
+proxy-groups:
+  - {name: Block, type: select, proxies: [REJECT]}
+  - {name: Resolve, type: select, proxies: [Resolver]}
+"#,
+        )
+        .unwrap();
+        let proxies = meow_config::rebuild_from_raw(&raw).unwrap().proxies;
+        let hello = [22, 3, 1, 0, 3, 1, 0, 0];
+        let plain = b"GET / HTTP/1.1\r\n\r\n";
+        for (route, request, split, expected) in [
+            ("DIRECT", plain.as_slice(), 0, plain.as_slice()),
+            ("DIRECT", plain.as_slice(), 3, plain.as_slice()),
+            ("DIRECT", plain.as_slice(), plain.len(), plain.as_slice()),
+            ("DIRECT", &hello, 2, b"tls"),
+            ("DIRECT", &hello, hello.len(), b"tls"),
+            ("REJECT", &hello, 8, b""),
+            ("PASS-RULE", &hello, 8, b""),
+            ("Block", &hello, 8, b""),
+            ("Resolver", &hello, 8, b""),
+            ("Resolve", &hello, 8, b""),
+        ] {
+            tunnel.update_routing_with_https(
+                proxies.clone(),
+                vec![rule(&format!("MATCH,{route}"))],
+                Default::default(),
+                Default::default(),
+                Some(Arc::<TestHttps>::clone(&handler)),
+            );
+            let addr = echo_server().await;
+            let meta = Metadata {
+                conn_type: ConnType::Socks5,
+                dst_ip: Some(addr.ip()),
+                dst_port: addr.port(),
+                ..metadata()
+            };
+            let (mut client, mut inbound) = tokio::io::duplex(128);
+            client.write_all(&request[split..]).await.unwrap();
+            client.shutdown().await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                route_inbound_tcp(tunnel.inner(), &mut inbound, meta, &request[..split]),
+            )
+            .await
+            .unwrap();
+            drop(inbound);
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, expected, "{route}");
+        }
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn https_probe_preserves_upload_after_server_fin() {
+        check_server_first(&[]).await;
+    }
+
+    #[tokio::test]
+    async fn https_probe_forwards_server_greeting_and_counts_each_byte_once() {
+        check_server_first(b"hello").await;
+    }
+
+    async fn check_server_first(greeting: &[u8]) {
+        use tokio::io::AsyncReadExt;
+        let handler = Arc::new(TestHttps(Default::default()));
+        let tunnel = test_tunnel();
+        tunnel.update_routing_with_https(
+            Default::default(),
+            vec![rule("MATCH,DIRECT")],
+            Default::default(),
+            Default::default(),
+            Some(Arc::<TestHttps>::clone(&handler)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let meta = Metadata {
+            dst_ip: Some(addr.ip()),
+            dst_port: addr.port(),
+            ..metadata()
+        };
+        let (mut client, mut inbound) = tokio::io::duplex(128);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if greeting.is_empty() {
+                socket.shutdown().await.unwrap();
+            } else {
+                socket.write_all(greeting).await.unwrap();
+            }
+            let mut reply = Vec::new();
+            socket.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"ok");
+        };
+        let user = async {
+            if greeting.is_empty() {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            } else {
+                let mut bytes = vec![0; greeting.len()];
+                client.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, greeting);
+            }
+            client.write_all(b"ok").await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let route = route_inbound_tcp(tunnel.inner(), &mut inbound, meta, &[]);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(route, server, user)
+        })
+        .await
+        .unwrap();
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            tunnel.inner().stats.snapshot(),
+            (2, greeting.len() as meow_common::atomic::Int)
+        );
     }
 
     #[tokio::test]

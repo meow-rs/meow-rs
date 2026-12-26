@@ -17,6 +17,14 @@ pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn write_script_value(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    stage_write(path, OWNER_READ_WRITE, |file| file.write_all(bytes))?.publish()
+}
+
 pub(crate) async fn write_cache(path: &Path, bytes: Vec<u8>) {
     let path = path.to_path_buf();
     let staged = crate::spawn_blocking_with_current_dispatcher(move || {

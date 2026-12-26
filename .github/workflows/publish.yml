@@ -86,7 +86,7 @@ jobs:
           # intentionally not published.
           crates=(
             meow-common meow-trie meow-anytls meow-lwip meow-wireguard
-            meow-wgstack meow-transport meow-rules meow-dns meow-proxy
+            meow-wgstack meow-transport meow-rules meow-module meow-http meow-dns meow-proxy
             meow-config meow-tunnel meow-listener meow-api
             meow-app
           )

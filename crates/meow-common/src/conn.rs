@@ -93,6 +93,88 @@ impl ConnWriteHalf for Box<dyn AsyncWrite + Unpin + Send> {}
 /// Independent read and write halves returned by [`ProxyConn::into_split`].
 pub type SplitConn = (Box<dyn ConnReadHalf>, Box<dyn ConnWriteHalf>);
 
+/// A listener may lend its stream to the handler for just this connection.
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ClientStream for T {}
+
+/// An optional HTTPS processor published with the route that picked the outbound.
+#[async_trait::async_trait]
+pub trait HttpsHandler: Send + Sync {
+    fn matches(&self, host: &str, port: u16) -> bool;
+
+    async fn serve(
+        &self,
+        host: &str,
+        port: u16,
+        client: &mut dyn ClientStream,
+        remote: Box<dyn ProxyConn>,
+    ) -> std::io::Result<()>;
+}
+
+pub type HttpsPolicy = Option<Arc<dyn HttpsHandler>>;
+
+/// Both TLS drivers and their HTTP hooks are polled in the same connection
+/// task. Keep the idle clock local to it, independent of traffic accounting.
+pub mod https_idle {
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::io;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    tokio::task_local! {
+        static LAST_IO: Cell<Option<Instant>>;
+    }
+
+    pub fn progress() {
+        let _ = LAST_IO.try_with(|clock| {
+            if clock.get().is_some() {
+                clock.set(Some(Instant::now()));
+            }
+        });
+    }
+
+    /// The script queue and worker enforce their own shared deadline.
+    /// Body buffering happens outside this scope and still needs wire progress.
+    pub async fn during_script<T>(work: impl Future<Output = T>) -> T {
+        struct Resume;
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                let _ = LAST_IO.try_with(|clock| clock.set(Some(Instant::now())));
+            }
+        }
+        let _ = LAST_IO.try_with(|clock| clock.set(None));
+        let _resume = Resume;
+        work.await
+    }
+
+    pub async fn watch(
+        timeout: Duration,
+        serve: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let idle = async {
+            loop {
+                let last = LAST_IO.with(Cell::get).unwrap_or_else(Instant::now);
+                tokio::time::sleep_until(last + timeout).await;
+                if LAST_IO
+                    .with(Cell::get)
+                    .is_some_and(|t| t.elapsed() >= timeout)
+                {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        };
+        LAST_IO
+            .scope(Cell::new(Some(Instant::now())), async {
+                tokio::select! {
+                    result = serve => result,
+                    result = idle => result,
+                }
+            })
+            .await
+    }
+}
+
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn remote_destination(&self) -> String {
         String::new()
