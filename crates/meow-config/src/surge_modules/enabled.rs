@@ -11,7 +11,11 @@ use std::time::{Duration, SystemTime};
 use tracing::warn;
 use zeroize::Zeroizing;
 
-#[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(
+    feature = "surge-module",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
 mod javascript;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,7 +27,11 @@ pub struct Mitm {
     upstream_ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hostname: Vec<String>,
-    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        feature = "surge-module",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
     #[serde(skip)]
     scripts: javascript::Sources,
     #[serde(skip)]
@@ -465,7 +473,11 @@ fn validate(entries: &[Entry]) -> Result<()> {
 
 enum Resource {
     Module(Entry),
-    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        feature = "surge-module",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
     Script(Arc<javascript::SourceFile>),
 }
 
@@ -484,7 +496,11 @@ impl Refresh {
                 next = next.min(delay);
             }
         }
-        #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+        #[cfg(all(
+            feature = "surge-module",
+            not(target_env = "ohos"),
+            any(target_os = "linux", target_os = "macos", target_os = "ios")
+        ))]
         if let Some(mitm) = &raw.mitm {
             mitm.poll_scripts(&mut next, &mut due);
         }
@@ -494,7 +510,11 @@ impl Refresh {
     pub fn current(&self, raw: &RawConfig) -> bool {
         match &self.0 {
             Resource::Module(old) => raw.module.iter().flatten().any(|e| e.same_generation(old)),
-            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             Resource::Script(old) => raw.mitm.as_ref().is_some_and(|m| m.contains_script(old)),
         }
     }
@@ -510,7 +530,11 @@ impl Refresh {
                 };
                 cache_path(Some(dir), entry.name(), url)?
             }
-            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             Resource::Script(file) => Some(file.cache_path(dir)?),
         };
         if let Some(path) = path {
@@ -541,7 +565,11 @@ impl Refresh {
                     return Ok(None);
                 };
                 *slot = new;
-                #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+                #[cfg(all(
+                    feature = "surge-module",
+                    not(target_env = "ohos"),
+                    any(target_os = "linux", target_os = "macos", target_os = "ios")
+                ))]
                 if raw.mitm.is_some() {
                     let mut pending = pending;
                     javascript::prepare(raw, dir, &mut pending).await?;
@@ -549,7 +577,11 @@ impl Refresh {
                 }
                 Ok(Some(pending))
             }
-            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             Resource::Script(old) => {
                 let mut pending = PendingCache::default();
                 if !javascript::update(raw, old, dir, &mut pending).await? {
@@ -601,14 +633,18 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
             }
         }
     }
-    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        feature = "surge-module",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
     if let Some(mitm) = &mut raw.mitm {
         mitm.scripts = javascript::Sources::default();
         javascript::prepare(raw, dir, &mut pending).await?;
         return Ok(pending);
     }
     if raw.scripts().next().is_some() {
-        warn!("HTTP scripts require mitm and the surge-module feature on macOS or iOS");
+        warn!("HTTP scripts require mitm and the surge-module feature on Linux, macOS or iOS");
     }
     Ok(pending)
 }
@@ -652,7 +688,11 @@ pub(crate) fn compile(
             policy
                 .extend(&loaded.https)
                 .with_context(|| format!("module '{name}'"))?;
-            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             javascript::compile(
                 raw,
                 &loaded.scripts,
@@ -684,7 +724,11 @@ pub(crate) fn compile(
     }
     let https = match &raw.mitm {
         Some(mitm) => {
-            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             if let Some(scripts) = &raw.script {
                 javascript::compile(raw, scripts.as_slice(), None, dir, &mut policy)?;
             }

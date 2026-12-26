@@ -382,6 +382,31 @@ jobs:
             --test smux_singbox_integration \
             --test tuic_singbox_integration --retries 2 --no-fail-fast
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Linux Surge scripts through CONNECT and config reload
+        run: |
+          cargo build --locked -p meow-app --bin meow
+          node tests/test_surge_scripts.mjs
+
+      - name: Surge feature boundaries and QuickJS dependency check
+        run: |
+          cargo nextest run -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meow-config --no-default-features --test surge_module_test
+          cargo tree --locked -p meow-config --no-default-features --features surge-module-core -e normal,build > "$RUNNER_TEMP/core.tree"
+          if grep -E 'meow-quickjs|javascriptcore-sys' "$RUNNER_TEMP/core.tree"; then
+            echo "::error::surge-module-core pulled in a script engine"
+            exit 1
+          fi
+          cargo tree --locked -p meow-app --no-default-features --features minimal -e normal,build > "$RUNNER_TEMP/minimal.tree"
+          if grep -E 'meow-(module|http|quickjs)|javascriptcore-sys' "$RUNNER_TEMP/minimal.tree"; then
+            echo "::error::minimal pulled in Surge modules"
+            exit 1
+          fi
+          cargo tree --locked -p meow-quickjs --edges all --target all > "$RUNNER_TEMP/quickjs.tree"
+          test "$(wc -l < "$RUNNER_TEMP/quickjs.tree")" -eq 1
+
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
       # `full` never enters the graph), so the `cfg(not(feature =
       # "listener-tun"))` TUN-reconcile tests actually execute — in the
@@ -710,7 +735,7 @@ jobs:
             cache_key: listener
             needs_nextest: false
             cmd: cargo hack check -p meow-listener --feature-powerset --depth 2 --no-dev-deps
-          - name: transport, dns, config ss-only
+          - name: transport, dns, http, config ss-only
             cache_key: misc
             needs_nextest: true
             cmd: |
@@ -718,6 +743,7 @@ jobs:
               # legs); `boring-tls` is a no-op alias of it, so skip that duplicate.
               cargo hack check -p meow-transport --feature-powerset --depth 2 --no-dev-deps --exclude-features boring-tls
               cargo hack check -p meow-dns --feature-powerset --depth 2 --no-dev-deps
+              cargo hack check -p meow-http --feature-powerset --no-dev-deps
               # `ss`-only meow-config: the reserved-plugin contract tests compile
               # only when none of the four built-in plugin features are on.
               cargo nextest run -p meow-config --no-default-features --features ss --lib --retries 2 --no-fail-fast
@@ -909,6 +935,7 @@ jobs:
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
+            --test surge_module_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meow_cli_test \
@@ -1020,12 +1047,25 @@ jobs:
             --test crate_publish_metadata_test --test yaml_backend_test \
             --test yaml_boundary_test --retries 2 --no-fail-fast
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: macOS Surge scripts through CONNECT and config reload
+        run: |
+          cargo build --locked -p meow-app --bin meow
+          node tests/test_surge_scripts.mjs
+
       # Separate invocations keep the workspace's full feature set from
       # enabling JavaScriptCore or module support in these configurations.
       - name: Surge config tests without JavaScriptCore and with modules disabled
         run: |
           cargo nextest run -p meow-config --no-default-features --features surge-module-core --test surge_module_test
           cargo nextest run -p meow-config --no-default-features --test surge_module_test
+          cargo tree --locked -p meow-config --no-default-features --features surge-module-core -e normal,build > "$RUNNER_TEMP/core.tree"
+          if grep -E 'meow-quickjs|javascriptcore-sys' "$RUNNER_TEMP/core.tree"; then
+            echo "::error::surge-module-core pulled in a script engine"
+            exit 1
+          fi
 
       # `listener-tun` is not a default feature; this leg runs the tun
       # module's tests — notably the macOS regression guard that an unset
@@ -1148,7 +1188,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.tc.outputs.channel }}
-          targets: ${{ env.TARGET }}
+          targets: ${{ env.TARGET }},armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf,riscv64gc-unknown-linux-musl
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
@@ -1164,6 +1204,12 @@ jobs:
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Cross-link QuickJS tests for ARM and RISC-V Linux
+        run: |
+          for arch in "$TARGET" armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
+            cargo zigbuild --release --locked --target "$arch" -p meow-quickjs --tests
+          done
 
       - name: Build minimal release binary
         run: |

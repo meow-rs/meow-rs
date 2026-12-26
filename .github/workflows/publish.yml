@@ -1,6 +1,6 @@
 name: Publish to crates.io
 
-# Publishes all 15 publishable workspace crates to crates.io in dependency order.
+# Publishes the publishable workspace crates to crates.io in dependency order.
 #
 # Triggers:
 #   - push a tag `vX.Y.Z`  -> real publish (tag must match the workspace version)
@@ -82,11 +82,11 @@ jobs:
           fi
 
           # Dependency-safe order (includes dev-dependency edges, e.g. meow-tunnel
-          # dev-depends on meow-config, so config precedes tunnel). meow-bench is
-          # intentionally not published.
+          # dev-depends on meow-config, so config precedes tunnel).
+          # meow-bench and meow-cli are workspace-only.
           crates=(
             meow-common meow-trie meow-anytls meow-lwip meow-wireguard
-            meow-wgstack meow-transport meow-rules meow-module meow-http meow-dns meow-proxy
+            meow-wgstack meow-transport meow-rules meow-module meow-quickjs meow-http meow-dns meow-proxy
             meow-config meow-tunnel meow-listener meow-api
             meow-app
           )

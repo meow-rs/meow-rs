@@ -41,7 +41,7 @@ pub struct HttpsLine {
     pub value: String,
 }
 
-/// Parse a single module for a target OS (e.g. "macos", "ios" or "tvos").
+/// Parse a single module for a target OS (e.g. "linux", "macos", "ios" or "tvos").
 /// Diagnostic locations are one-based and refer to the original module.
 pub fn parse(text: &str, arguments: &BTreeMap<String, String>, os: &str) -> Result<Module> {
     ensure!(text.len() <= MAX_BYTES, "module exceeds 4 MiB");

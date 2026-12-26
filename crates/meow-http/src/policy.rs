@@ -8,7 +8,11 @@ pub struct PolicyBuilder {
     hosts: Vec<(String, bool)>,
     urls: Vec<String>,
     headers: Vec<HeaderRule>,
-    #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        feature = "scripts",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
     pub(crate) scripts: crate::script::Scripts,
 }
 
@@ -17,7 +21,11 @@ pub(crate) struct Policy {
     included: Vec<bool>,
     urls: RegexSet,
     headers: Vec<HeaderRule>,
-    #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        feature = "scripts",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
     pub(crate) scripts: crate::script::Scripts,
 }
 
@@ -141,7 +149,11 @@ impl PolicyBuilder {
             included,
             urls,
             headers: self.headers,
-            #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+            #[cfg(all(
+                feature = "scripts",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
             scripts: self.scripts,
         })
     }

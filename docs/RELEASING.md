@@ -1,6 +1,6 @@
 # Releasing meow-rs
 
-meow-rs ships as **15 crates** published together to [crates.io](https://crates.io)
+meow-rs ships as **18 crates** published together to [crates.io](https://crates.io)
 at a single workspace version. This is the checklist for cutting a release.
 
 > [!IMPORTANT]
@@ -16,20 +16,21 @@ at a single workspace version. This is the checklist for cutting a release.
 2. Add it to the repo as the **`CARGO_REGISTRY_TOKEN`** Actions secret
    (`Settings → Secrets and variables → Actions`). The
    [`publish.yml`](../.github/workflows/publish.yml) workflow reads it.
-3. Confirm you own all 15 crate names on crates.io.
+3. Confirm you own all 18 crate names on crates.io.
 
 ## The crates & publish order
 
 All crates share the workspace version (`[workspace.package] version` in the root
-`Cargo.toml`). `meow-bench` and `meow-cli` are **not** published (`publish = false`, leaving 15 published crates out of 17 workspace members). The publish order is dictated by
+`Cargo.toml`). `meow-bench` and `meow-cli` are **not** published (`publish = false`, leaving 18 published crates out of 20 workspace members). The publish order is dictated by
 dependencies — including **dev-dependencies**, which crates.io validates at publish
 time (e.g. `meow-tunnel` dev-depends on `meow-config`, so config goes first):
 
 ```
-meow-common  meow-trie  meow-anytls  meow-lwip  meow-wireguard  meow-transport   (leaves)
+meow-common  meow-trie  meow-anytls  meow-lwip  meow-wireguard  meow-transport  meow-module  meow-quickjs   (leaves)
 meow-rules   meow-dns   meow-wgstack           (→ common, trie)
+meow-http                                    (→ common, module, transport, quickjs on Linux)
 meow-proxy                                   (→ common, dns, transport, anytls, wireguard, wgstack)
-meow-config                                  (→ common, trie, dns, rules, proxy)
+meow-config                                  (→ common, trie, dns, rules, proxy, module, http)
 meow-tunnel                                  (→ …, + dev-dep on config)
 meow-listener  meow-api                      (→ tunnel, config)
 meow-app                                     (→ everything)
@@ -105,7 +106,7 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    It checks that `CHANGELOG.md` has the `## [X.Y.Z]` section, creates the
    annotated tag `vX.Y.Z` on the merge commit, and then calls:
    - [`publish.yml`](../.github/workflows/publish.yml) — verifies the tag
-     matches the workspace version and publishes all 15 crates in order;
+     matches the workspace version and publishes all 18 crates in order;
    - [`release.yml`](../.github/workflows/release.yml) — builds the binaries
      and OpenWrt packages and publishes the GitHub Release, with the
      `CHANGELOG.md` section as its notes.
@@ -143,7 +144,7 @@ wins; the other sees the tag and stands down.
 ### Rehearsal
 
 - **crates.io:** `Actions → Publish to crates.io → Run workflow` with
-  **dry-run** left ticked packages and verifies all 15 crates without
+  **dry-run** left ticked packages and verifies all 18 crates without
   uploading.
 - **Binaries:** `Actions → Release → Run workflow` with a tag builds the full
   artifact matrix without publishing a Release.
@@ -180,7 +181,7 @@ part of cutting a stable release; it needs no manual steps.
   *first* publish (0.15.0). It does **not** apply to new versions of existing
   crates.
 - **New versions of existing crates:** a much higher limit, so a normal release
-  publishes all 15 crates back-to-back without throttling.
+  publishes all 18 crates back-to-back without throttling.
 
 ## Forked dependencies
 
@@ -196,6 +197,7 @@ anything can depend on it:
 
 | Fork | Route | Notes |
 |------|-------|-------|
+| QuickJS-NG | Vendored in [`crates/meow-quickjs`](../crates/meow-quickjs/README.md) with its MIT license | Publish the wrapper before `meow-http`. Verify the packaged sources with `cargo package -p meow-quickjs`. |
 | `anytls-rs` | Vendored as `crates/meow-anytls` (lib name `anytls_rs`), published with the workspace | Upstream lacks `Stream::close()`. Opt-in via `meow-proxy`'s `anytls` feature. |
 | `lwip` | Vendored as `crates/meow-lwip` (lib name `lwip`), published with the workspace at the shared version | Upstream `lwip` is **not** a substitute: the fork rewrites the Rust layer (single-owner core) and carries the `poll_next` UAF, `poll_flush` deadlock, FIN_WAIT_2 leak and livelock fixes. Required by `listener-tun`, which is in `meow-app`'s default `full` bundle. Only the files build.rs consumes are vendored (`old-src/`, `src/api/err.c`, `rust/`) — re-check that list when syncing a newer fork commit. `meow-lwip 0.3.15`, published once from the fork repo before vendoring, is superseded by the workspace-versioned releases. |
 
@@ -208,7 +210,8 @@ If the publish workflow is unavailable, publish locally (logged in via `cargo lo
 
 ```bash
 for c in meow-common meow-trie meow-anytls meow-lwip meow-wireguard \
-         meow-wgstack meow-transport meow-rules meow-dns meow-proxy \
+         meow-wgstack meow-transport meow-rules meow-module meow-quickjs \
+         meow-http meow-dns meow-proxy \
          meow-config meow-tunnel meow-listener meow-api \
          meow-app; do
   cargo publish -p "$c" || break   # waits for index propagation between crates

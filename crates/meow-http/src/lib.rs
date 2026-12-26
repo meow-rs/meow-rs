@@ -1,7 +1,11 @@
 //! Host-scoped HTTPS processing on a pair of streams already routed by Meow.
 mod ca;
 mod policy;
-#[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(
+    feature = "scripts",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
 pub mod script;
 #[cfg(test)]
 mod tests;
@@ -12,12 +16,24 @@ pub use policy::PolicyBuilder;
 use anyhow::{ensure, Context, Result};
 use boring::ssl::NameType;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Version};
-#[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(
+    feature = "scripts",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
 use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
-#[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(
+    feature = "scripts",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
 use script::HttpBody;
-#[cfg(not(all(feature = "jsc", any(target_os = "macos", target_os = "ios"))))]
+#[cfg(not(all(
+    feature = "scripts",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+)))]
 type HttpBody = Incoming;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper::service::service_fn;
@@ -181,7 +197,11 @@ impl Origin<'_> {
         let url = format!("https://{}{}", self.authority, request.uri());
         strip_hop_headers(request.version(), request.headers_mut())?;
         self.policy.rewrite(&url, false, request.headers_mut())?;
-        #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+        #[cfg(all(
+            feature = "scripts",
+            not(target_env = "ohos"),
+            any(target_os = "linux", target_os = "macos", target_os = "ios")
+        ))]
         let (request, url, reply) = {
             let mut request = request.map(BodyExt::boxed_unsync);
             let mut url = url;
@@ -203,7 +223,11 @@ impl Origin<'_> {
             && !response.headers().contains_key(header::TRANSFER_ENCODING);
         let close = strip_hop_headers(response.version(), response.headers_mut())?;
         self.policy.rewrite(&url, true, response.headers_mut())?;
-        #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
+        #[cfg(all(
+            feature = "scripts",
+            not(target_env = "ohos"),
+            any(target_os = "linux", target_os = "macos", target_os = "ios")
+        ))]
         let mut response = {
             let mut response = response.map(BodyExt::boxed_unsync);
             if let Some(hook) = reply {

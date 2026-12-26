@@ -17,7 +17,11 @@ pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Resu
     Ok(())
 }
 
-#[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(
+    feature = "surge-module",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
 pub(crate) fn write_script_value(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

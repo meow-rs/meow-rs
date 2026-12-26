@@ -142,22 +142,27 @@
                         : { ...fields, "content-type": "application/json" };
                 }
             }
-            const message = { op: "http", method, options: encodeMessage(args) };
+            const binary = args["binary-mode"];
+            let message = { op: "http", method, options: encodeMessage(args) };
             Promise.resolve().then(() => {
                 // A callback-free request queued before $done still runs.
-                if (typeof callback !== "function") {
-                    call(message);
-                    return;
-                }
-                if (result !== undefined) return;
-                const reply = call(message);
+                const hasCallback = typeof callback === "function";
+                if (hasCallback && result !== undefined) return;
+                // Release the encoded body before the host copies the payload
+                // and release the payload before dispatching a nested callback.
+                let payload = JSON.stringify(message);
+                message = null;
+                let reply = host(payload);
+                payload = null;
+                if (!hasCallback) return;
                 if (!reply) {
                     callback("HTTP request failed", null, null);
                     return;
                 }
-                const { status, headers: fields, data } = reply;
-                callback(null, { status, headers: headers(fields) },
-                    args["binary-mode"] ? bytes(data) : data);
+                const { status, headers: fields } = reply;
+                const data = binary ? bytes(reply.data) : reply.data;
+                reply = null;
+                callback(null, { status, headers: headers(fields) }, data);
             });
         };
     }

@@ -2598,6 +2598,7 @@ dependencies = [
  "lru 0.18.5",
  "meow-common",
  "meow-module",
+ "meow-quickjs",
  "meow-transport",
  "parking_lot",
  "regex",
@@ -2742,6 +2743,10 @@ dependencies = [
  "yamux",
  "zeroize",
 ]
+
+[[package]]
+name = "meow-quickjs"
+version = "0.33.3"
 
 [[package]]
 name = "meow-rules"
