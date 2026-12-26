@@ -406,7 +406,9 @@ async fn run_health_check_loop_with_wakes(
             last_alive_count,
             wake_reason,
         ) {
-            if spec.lazy && wake_reason == WakeReason::Scheduled {
+            let probe_stale =
+                last_probe_finished.is_none_or(|t| now >= deadline_after(t, interval));
+            if spec.lazy && wake_reason == WakeReason::Scheduled && probe_stale {
                 waiting_for_use = true;
             }
             debug!(
@@ -2992,6 +2994,65 @@ mod tests {
             (a.dials(), b.dials()),
             (3, 1),
             "ready_on_use must disarm lazy wake before running the sweep"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_deferred_idle_deadline_does_not_rearm_lazy_wake_early() {
+        let tunnel = stub_tunnel();
+        let a = CountingSwitchableProbeMock::named("a", ProbeMode::Healthy);
+        let b = CountingSwitchableProbeMock::named("b", ProbeMode::Healthy);
+        let group = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "lazy-fb",
+            vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("a".into(), Arc::clone(&a) as _);
+        proxies.insert("b".into(), Arc::clone(&b) as _);
+        proxies.insert("lazy-fb".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "lazy-fb".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // First real user dial triggers the initial sweep at t=0.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || a.dials() == 2 && b.dials() == 1).await;
+
+        // An internal dial fails 1s after the sweep: DialFailureTracker signals
+        // `probe_wake` without advancing `usage_generation`, so `GroupWake`
+        // shortens `next_deadline` to the 10s cooldown boundary. When that
+        // cooldown deadline fires and is skipped (no new user traffic), the
+        // probe is only 10s old (< 300s interval) and must NOT re-arm lazy wake.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a.set_mode(ProbeMode::Refused);
+        let internal = Metadata {
+            internal: true,
+            ..Metadata::default()
+        };
+        assert!(group.dial_tcp(&internal).await.is_err());
+        a.set_mode(ProbeMode::Healthy);
+
+        // Let the 10s cooldown deadline fire and skip.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let a_before = a.dials();
+        let b_before = b.dials();
+
+        // Normal user traffic arriving right after hits alive fallback `b` and
+        // must NOT trigger an early probe before the 300s interval elapses.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (a_before, b_before + 1),
+            "cooldown-deferred deadline must not prematurely re-arm lazy wake"
         );
     }
 }
