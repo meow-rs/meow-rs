@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 #[cfg(all(
     feature = "surge-module",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 ))]
 mod javascript;
@@ -28,6 +29,7 @@ pub struct Mitm {
     hostname: Vec<String>,
     #[cfg(all(
         feature = "surge-module",
+        not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "ios")
     ))]
     #[serde(skip)]
@@ -473,6 +475,7 @@ enum Resource {
     Module(Entry),
     #[cfg(all(
         feature = "surge-module",
+        not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "ios")
     ))]
     Script(Arc<javascript::SourceFile>),
@@ -495,6 +498,7 @@ impl Refresh {
         }
         #[cfg(all(
             feature = "surge-module",
+            not(target_env = "ohos"),
             any(target_os = "linux", target_os = "macos", target_os = "ios")
         ))]
         if let Some(mitm) = &raw.mitm {
@@ -508,6 +512,7 @@ impl Refresh {
             Resource::Module(old) => raw.module.iter().flatten().any(|e| e.same_generation(old)),
             #[cfg(all(
                 feature = "surge-module",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             Resource::Script(old) => raw.mitm.as_ref().is_some_and(|m| m.contains_script(old)),
@@ -527,6 +532,7 @@ impl Refresh {
             }
             #[cfg(all(
                 feature = "surge-module",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             Resource::Script(file) => Some(file.cache_path(dir)?),
@@ -561,6 +567,7 @@ impl Refresh {
                 *slot = new;
                 #[cfg(all(
                     feature = "surge-module",
+                    not(target_env = "ohos"),
                     any(target_os = "linux", target_os = "macos", target_os = "ios")
                 ))]
                 if raw.mitm.is_some() {
@@ -572,6 +579,7 @@ impl Refresh {
             }
             #[cfg(all(
                 feature = "surge-module",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             Resource::Script(old) => {
@@ -627,6 +635,7 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
     }
     #[cfg(all(
         feature = "surge-module",
+        not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "ios")
     ))]
     if let Some(mitm) = &mut raw.mitm {
@@ -681,6 +690,7 @@ pub(crate) fn compile(
                 .with_context(|| format!("module '{name}'"))?;
             #[cfg(all(
                 feature = "surge-module",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             javascript::compile(
@@ -716,6 +726,7 @@ pub(crate) fn compile(
         Some(mitm) => {
             #[cfg(all(
                 feature = "surge-module",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             if let Some(scripts) = &raw.script {

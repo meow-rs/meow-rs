@@ -6,7 +6,8 @@
 struct bridge {
     size_t max_string_units;
     void *data;
-    const char *(*call)(void *, const char *, size_t);
+    char *(*call)(void *, const char *, size_t);
+    void (*free_reply)(char *);
 };
 
 static const char *read_string(JSContext *ctx, JSValueConst value, size_t *len) {
@@ -27,12 +28,13 @@ static JSValue host_call(JSContext *ctx, JSValueConst self, int argc, JSValueCon
     if (!message)
         return JS_HasException(ctx) ? JS_EXCEPTION : JS_NULL;
     const struct bridge *bridge = JS_GetContextOpaque(ctx);
-    const char *reply = bridge->call(bridge->data, message, len);
+    char *reply = bridge->call(bridge->data, message, len);
     JS_FreeCString(ctx, message);
-    // The callback owns the reply through this parse, until its next call.
     if (!reply)
         return JS_NULL;
-    return JS_ParseJSON(ctx, reply, strlen(reply), "<host>");
+    JSValue result = JS_ParseJSON(ctx, reply, strlen(reply), "<host>");
+    bridge->free_reply(reply);
+    return result;
 }
 
 bool meow_qjs_install(JSContext *ctx, struct bridge *bridge, const char *json) {

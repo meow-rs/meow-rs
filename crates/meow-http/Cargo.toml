@@ -36,14 +36,14 @@ regex = { workspace = true }
 tokio = { workspace = true }
 tokio-boring = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 meow-quickjs = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # The interrupt for synchronous scripts uses a private WebKit API.
 javascriptcore-sys = { version = "0.0.6", optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
+[target.'cfg(all(not(target_env = "ohos"), any(target_os = "linux", target_os = "macos", target_os = "ios")))'.dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }

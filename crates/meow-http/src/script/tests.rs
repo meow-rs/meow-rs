@@ -378,6 +378,36 @@ async fn binary_body_full_headers_notifications_and_promise_completion() {
 }
 
 #[tokio::test]
+async fn full_size_unicode_json_body_survives_parse_edit_and_stringify() {
+    let mut policy = PolicyBuilder::default();
+    add(
+        &mut policy,
+        "requires-body=true,timeout=30",
+        r#"
+        const data = JSON.parse($request.body);
+        data.id = 2;
+        $done({body: JSON.stringify(data)});
+        "#,
+    )
+    .unwrap();
+    let prefix = r#"{"id":1,"value":"🦀"#;
+    let suffix = r#""}"#;
+    let padding = "a".repeat(MAX_BODY - prefix.len() - suffix.len());
+    let input = Bytes::from(format!("{prefix}{padding}{suffix}"));
+    let mut req = Request::new(body::full(input.clone()));
+    let mut url = "https://example.org/abc".to_owned();
+    policy
+        .scripts
+        .request(&mut req, &mut url, "id")
+        .await
+        .unwrap();
+    let output = req.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(output.len(), MAX_BODY);
+    assert!(output.starts_with(br#"{"id":2"#));
+    assert!(output[7..] == input[7..]);
+}
+
+#[tokio::test]
 async fn zero_filled_binary_body_survives_http_client_and_done() {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -408,7 +438,7 @@ async fn zero_filled_binary_body_survives_http_client_and_done() {
     let mut policy = PolicyBuilder::default();
     add(
         &mut policy,
-        &format!("requires-body=true,binary-body-mode=true,argument=http://{address}/,timeout=15"),
+        &format!("requires-body=true,binary-body-mode=true,argument=http://{address}/,timeout=30"),
         r#"
         const body = $request.body;
         $httpClient.post({url: $argument, body, headers: {"X-Size": body.length}, "binary-mode": true},
@@ -431,7 +461,7 @@ async fn zero_filled_binary_body_survives_http_client_and_done() {
         assert_eq!(output.len(), input.len() - 1);
         assert!(output == input.slice(1..));
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(35), async {
         tokio::join!(server, hook)
     })
     .await

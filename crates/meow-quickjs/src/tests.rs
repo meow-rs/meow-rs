@@ -110,15 +110,20 @@ fn synchronous_loops_and_requeued_jobs_share_the_deadline() {
         "try { for (;;) {} } catch {}",
         "function next() { Promise.resolve().then(next) } next()",
         "Promise.resolve().then(() => { for (;;) {} })",
+        "new Promise(() => { for (;;) {} }); __meowHost('late')",
+        "Promise.resolve({ then() { for (;;) {} } }).catch(() => __meowHost('late'))",
     ] {
         let limits = Limits {
             deadline: Instant::now() + Duration::from_millis(50),
             ..limits()
         };
-        assert_eq!(
-            limits.run("null", "", source, "''", |_| None),
-            Err(Error::Deadline)
-        );
+        let mut calls = 0;
+        let result = limits.run("null", "", source, "''", |_| {
+            calls += 1;
+            None
+        });
+        assert_eq!(result, Err(Error::Deadline));
+        assert_eq!(calls, 0, "{source}");
     }
     let expired = Limits {
         deadline: Instant::now(),
@@ -134,11 +139,17 @@ fn blocking_host_work_and_result_evaluation_use_the_same_budget() {
         ..limits()
     };
     let mut calls = 0;
-    let result = limits.run("null", "", "__meowHost('slow')", "'late'", |_| {
-        calls += 1;
-        std::thread::sleep(Duration::from_millis(60));
-        None
-    });
+    let result = limits.run(
+        "null",
+        "",
+        "__meowHost('slow'); __meowHost('late')",
+        "'late'",
+        |_| {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(60));
+            None
+        },
+    );
     assert_eq!(calls, 1);
     assert_eq!(result, Err(Error::Deadline));
     let limits = Limits {
@@ -154,7 +165,8 @@ fn blocking_host_work_and_result_evaluation_use_the_same_budget() {
 #[test]
 fn runtime_globals_and_host_state_are_isolated() {
     let source = r#"
-        if (typeof marker !== 'undefined' || typeof std !== 'undefined' ||
+        if (typeof marker !== 'undefined' || typeof Atomics !== 'undefined' ||
+            typeof std !== 'undefined' ||
             typeof os !== 'undefined' || typeof process !== 'undefined' ||
             typeof require !== 'undefined') throw Error();
         globalThis.marker = __meowHost('id');

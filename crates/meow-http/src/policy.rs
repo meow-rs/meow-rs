@@ -10,6 +10,7 @@ pub struct PolicyBuilder {
     headers: Vec<HeaderRule>,
     #[cfg(all(
         feature = "scripts",
+        not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "ios")
     ))]
     pub(crate) scripts: crate::script::Scripts,
@@ -22,6 +23,7 @@ pub(crate) struct Policy {
     headers: Vec<HeaderRule>,
     #[cfg(all(
         feature = "scripts",
+        not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "ios")
     ))]
     pub(crate) scripts: crate::script::Scripts,
@@ -149,6 +151,7 @@ impl PolicyBuilder {
             headers: self.headers,
             #[cfg(all(
                 feature = "scripts",
+                not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
             scripts: self.scripts,

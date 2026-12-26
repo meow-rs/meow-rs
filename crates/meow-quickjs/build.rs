@@ -20,7 +20,28 @@ fn setting(key: &str) -> Option<String> {
     for name in &names {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    names.iter().find_map(|name| env::var(name).ok())
+    names
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|value| !value.trim().is_empty()))
+}
+
+fn compiler(os: &str, cross: bool) -> String {
+    if let Some(cc) = setting("CC") {
+        return cc;
+    }
+    if !cross || os == "macos" {
+        return "cc".into();
+    }
+    // Cargo exports the configured target linker here. Only compiler
+    // drivers can also build our C files, not a bare ld or rust-lld.
+    println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
+    if let Ok(linker) = env::var("RUSTC_LINKER") {
+        if linker.ends_with("cc") || linker.ends_with("clang") {
+            return linker;
+        }
+    }
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    panic!("set CC_{target} to the target C compiler or use cargo zigbuild");
 }
 
 fn tool(value: &str) -> Command {
@@ -42,19 +63,26 @@ fn run(command: &mut Command) {
 
 fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if !matches!(os.as_str(), "linux" | "macos") {
+    if !matches!(os.as_str(), "linux" | "macos")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos")
+    {
         return;
     }
     println!("cargo:rerun-if-changed=vendor");
     println!("cargo:rerun-if-changed=src/bridge.c");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let cc = setting("CC").unwrap_or_else(|| "cc".into());
+    let cross = env::var("HOST").unwrap() != env::var("TARGET").unwrap();
+    let cc = compiler(&os, cross);
     let flags = setting("CFLAGS").unwrap_or_default();
     let mut archive = tool(&setting("AR").unwrap_or_else(|| "ar".into()));
     let release = env::var("PROFILE").unwrap() == "release";
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    archive.arg("crs").arg(out.join("libmeow_quickjs.a"));
+    let library = out.join("libmeow_quickjs.a");
+    if library.exists() {
+        std::fs::remove_file(&library).unwrap();
+    }
+    archive.arg("crs").arg(library);
     for source in [
         "vendor/quickjs.c",
         "vendor/libregexp.c",
@@ -66,12 +94,15 @@ fn main() {
             .join(Path::new(source).file_stem().unwrap())
             .with_extension("o");
         let mut compiler = tool(&cc);
-        if os == "macos" {
+        if os == "macos" && cross {
             compiler.args(["-arch", if arch == "aarch64" { "arm64" } else { &arch }]);
         }
         compiler.args([
             "-std=gnu11",
             "-D_GNU_SOURCE",
+            // A hook has a single private VM. Omit the Atomics wait queue
+            // and the 64-bit libatomic operations on 32-bit routers.
+            "-D__STDC_NO_ATOMICS__=1",
             "-fPIC",
             "-fvisibility=hidden",
             "-fwrapv",
@@ -90,5 +121,7 @@ fn main() {
     run(&mut archive);
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=meow_quickjs");
-    println!("cargo:rustc-link-lib=m");
+    if os == "linux" {
+        println!("cargo:rustc-link-lib=m");
+    }
 }

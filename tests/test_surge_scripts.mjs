@@ -2,9 +2,8 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
-import { createServer as createSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -22,11 +21,12 @@ async function listen(server) {
 }
 
 test("module request + standalone response through CONNECT and config reload", { timeout: 30000 }, async t => {
+    assert.ok(system, "unsupported platform " + process.platform);
     const root = mkdtempSync(join(tmpdir(), "meow-scripts-"));
     let child;
     t.after(async () => {
         if (child?.kill()) {
-            const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+            const timer = setTimeout(() => child.kill("SIGKILL"), 2000).unref();
             await once(child, "exit");
             clearTimeout(timer);
         }
@@ -63,13 +63,10 @@ test("module request + standalone response through CONNECT and config reload", {
     });
     const port = await listen(origin);
     t.after(() => origin.close());
-    const proxy = createSocket();
-    const api = createSocket();
-    const mixed = await listen(proxy);
-    const controller = await listen(api);
-    const base = "http://127.0.0.1:" + controller;
-    write("config.yaml", `mixed-port: ${mixed}
-external-controller: 127.0.0.1:${controller}
+    // Let the daemon bind both sockets and discover its actual ports.
+    write("config.yaml", `listeners:
+  - {name: fixture, type: mixed, listen: 127.0.0.1, port: 0}
+external-controller: 127.0.0.1:0
 ipv6: false
 hosts:
   fixture.test: 127.0.0.1
@@ -100,26 +97,27 @@ script: |
         Promise.resolve().then(() => $done({status: 201, body: $response.body + "-first"}));
     `;
     write("reply.js", reply);
-    proxy.close();
-    api.close();
+    const runtime = join(root, "controllers");
     child = spawn(binary, ["-d", root, "-f", join(root, "config.yaml")], {
         cwd: root, stdio: ["ignore", "ignore", "inherit"],
+        env: { ...process.env, MEOW_RUNTIME_DIR: runtime },
     });
     await once(child, "spawn");
-    let ready = false;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    const entry = join(runtime, child.pid + ".json");
+    for (let attempt = 0; attempt < 100 && !existsSync(entry); attempt++) {
         assert.equal(child.exitCode, null, "meow exited during startup");
         assert.equal(child.signalCode, null, "meow terminated during startup");
-        const response = await fetch(base + "/version", { signal: AbortSignal.timeout(1000) })
-            .catch(() => null);
-        if (response) {
-            assert.equal(response.status, 200, await response.text());
-            ready = true;
-            break;
-        }
         await delay(50);
     }
-    assert.ok(ready, "meow controller failed to start");
+    assert.ok(existsSync(entry), "meow controller failed to start");
+    const { controller, pid } = JSON.parse(readFileSync(entry, "utf8"));
+    assert.equal(pid, child.pid);
+    const base = "http://" + controller;
+    const response = await fetch(base + "/listeners", { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    const listeners = await response.json();
+    const mixed = listeners.find(item => item.name === "fixture")?.port;
+    assert.ok(mixed > 0, "missing mixed listener");
     async function check(expected) {
         const { stdout } = await run("curl", ["-q", "-fsS", "--max-time", "5", "--http1.1",
             "--noproxy", "", "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem"),

@@ -178,6 +178,11 @@ $done({body: JSON.stringify(data)});
   allocation limit and a 512 KiB engine stack limit. Promise jobs and host
   callbacks share the invocation deadline. The allocation limit covers
   the engine heap. HTTP buffers and host data use additional memory.
+  QuickJS-NG checks for interrupts during bytecode execution. Compilation
+  and native operations such as large BigInt arithmetic can finish after
+  the deadline. Meow passes the HTTP message through at timeout, rejects
+  further host calls and releases the worker slot when the VM returns.
+  The Linux build omits the JavaScript `Atomics` API.
 - `$persistentStore.read(key)` and `.write(data, key)` use private files
   under `surge-store`. The default key identifies the script path.
   Explicit keys are shared within the profile directory. Meow hashes keys

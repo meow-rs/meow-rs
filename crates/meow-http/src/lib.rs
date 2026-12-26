@@ -3,6 +3,7 @@ mod ca;
 mod policy;
 #[cfg(all(
     feature = "scripts",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 ))]
 pub mod script;
@@ -17,17 +18,20 @@ use boring::ssl::NameType;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Version};
 #[cfg(all(
     feature = "scripts",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 ))]
 use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 #[cfg(all(
     feature = "scripts",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 ))]
 use script::HttpBody;
 #[cfg(not(all(
     feature = "scripts",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 )))]
 type HttpBody = Incoming;
@@ -195,6 +199,7 @@ impl Origin<'_> {
         self.policy.rewrite(&url, false, request.headers_mut())?;
         #[cfg(all(
             feature = "scripts",
+            not(target_env = "ohos"),
             any(target_os = "linux", target_os = "macos", target_os = "ios")
         ))]
         let (request, url, reply) = {
@@ -220,6 +225,7 @@ impl Origin<'_> {
         self.policy.rewrite(&url, true, response.headers_mut())?;
         #[cfg(all(
             feature = "scripts",
+            not(target_env = "ohos"),
             any(target_os = "linux", target_os = "macos", target_os = "ios")
         ))]
         let mut response = {

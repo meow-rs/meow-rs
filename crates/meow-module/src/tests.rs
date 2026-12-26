@@ -99,6 +99,20 @@ fn metadata_arguments_and_sections_keep_original_locations() {
 }
 
 #[test]
+fn linux_module_and_script_requirements_match_the_runtime_system() {
+    let text = r#"#!system=Linux
+[Script]
+#!REQUIREMENT SYSTEM=='Linux' active = type=http-request,pattern=.,script-path=a.js
+#!REQUIREMENT SYSTEM!='Linux' other = type=http-response,pattern=.,script-path=b.js
+"#;
+    let linux = parse(text, &BTreeMap::new(), "linux").unwrap();
+    assert_eq!(linux.scripts.len(), 1);
+    assert_eq!(linux.scripts[0].name, "active");
+    let mac = parse(text, &BTreeMap::new(), "macos").unwrap();
+    assert!(mac.platform_mismatch && mac.scripts.is_empty());
+}
+
+#[test]
 fn platform_and_both_line_requirement_forms() {
     let text = "#!system=mac\n#!requirement=SYSTEM == 'macOS'\n[Rule]\n\
         #!REQUIREMENT SYSTEM=='iOS' DOMAIN,a.test,REJECT\n\

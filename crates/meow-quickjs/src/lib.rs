@@ -3,7 +3,10 @@
 //! The caller supplies JSON data, a bootstrap, guest code and an expression
 //! that retrieves a string after Promise jobs finish. The only host binding
 //! accepts a string and returns JSON. All callbacks run on the caller's thread.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(all(
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos")
+))]
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fmt;
@@ -65,7 +68,9 @@ impl Limits {
 
     /// Install __meowInput and __meowHost, evaluate bootstrap and source as
     /// separate scripts, drain pending jobs, then evaluate the result expression.
-    /// Returning None from the host gives the guest a JavaScript null.
+    /// Returning None gives the guest a JavaScript null. Invalid JSON throws
+    /// a JavaScript exception. An unwinding host panic also returns null, so
+    /// the callback must remain usable after a panic.
     pub fn run(
         &self,
         input: &str,
@@ -74,20 +79,26 @@ impl Limits {
         result: &str,
         mut host: impl FnMut(&str) -> Option<String>,
     ) -> Result<String, Error> {
+        self.check()?;
         let input = CString::new(input).map_err(|_| Error::Input)?;
         let mut state = Host {
             callback: &mut host,
-            reply: None,
+            limits: self,
         };
         let mut bridge = Bridge {
             max_string_units: self.max_string_units,
             data: ptr::from_mut(&mut state).cast(),
             call,
+            free_reply,
         };
         let vm = Vm::new(self)?;
         // SAFETY: state and bridge outlive vm, including its destructor. The
         // context invokes the callback synchronously and cannot escape run.
-        if !unsafe { meow_qjs_install(vm.context, &mut bridge, input.as_ptr()) } {
+        let installed =
+            unsafe { meow_qjs_install(vm.context, ptr::from_mut(&mut bridge), input.as_ptr()) };
+        drop(input);
+        self.check()?;
+        if !installed {
             return Err(Error::Input);
         }
         vm.eval(bootstrap, false)?;
@@ -99,27 +110,39 @@ impl Limits {
 
 struct Host<'a> {
     callback: &'a mut dyn FnMut(&str) -> Option<String>,
-    reply: Option<CString>,
+    limits: &'a Limits,
 }
 
 #[repr(C)]
 struct Bridge {
     max_string_units: usize,
     data: *mut c_void,
-    call: unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *const c_char,
+    call: unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_char,
+    free_reply: unsafe extern "C" fn(*mut c_char),
 }
 
-unsafe extern "C" fn call(data: *mut c_void, bytes: *const c_char, len: usize) -> *const c_char {
+unsafe extern "C" fn call(data: *mut c_void, bytes: *const c_char, len: usize) -> *mut c_char {
     // SAFETY: bridge.c passes the live Host from run and exactly len readable
     // bytes. A host has no handle to this VM, so it cannot re-enter it.
     let state = unsafe { &mut *data.cast::<Host<'_>>() };
     let message = unsafe { std::slice::from_raw_parts(bytes.cast(), len) };
-    state.reply = catch_unwind(AssertUnwindSafe(|| {
-        let reply = (state.callback)(std::str::from_utf8(message).ok()?)?;
+    catch_unwind(AssertUnwindSafe(|| {
+        // A Promise executor can turn an interrupt into a rejection and
+        // run more guest statements before the next interpreter poll.
+        let message = std::str::from_utf8(message).ok()?;
+        state.limits.check().ok()?;
+        let reply = (state.callback)(message)?;
+        state.limits.check().ok()?;
         CString::new(reply).ok()
     }))
-    .unwrap_or_default();
-    state.reply.as_ref().map_or(ptr::null(), |s| s.as_ptr())
+    .unwrap_or_default()
+    .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+unsafe extern "C" fn free_reply(reply: *mut c_char) {
+    // SAFETY: bridge.c returns each non-null pointer from call exactly
+    // once, unmodified, after JS_ParseJSON finishes borrowing it.
+    drop(unsafe { CString::from_raw(reply) });
 }
 
 unsafe extern "C" fn interrupt(_: *mut Context, data: *mut c_void) -> c_int {
@@ -210,6 +233,7 @@ impl<'a> Vm<'a> {
     }
 
     fn result(&self, expression: &str) -> Result<String, Error> {
+        self.limits.check()?;
         let text = CString::new(expression).map_err(|_| Error::Output)?;
         let mut output = ptr::null();
         let mut len = 0;

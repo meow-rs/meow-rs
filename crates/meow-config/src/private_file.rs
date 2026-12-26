@@ -19,6 +19,7 @@ pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Resu
 
 #[cfg(all(
     feature = "surge-module",
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "ios")
 ))]
 pub(crate) fn write_script_value(path: &Path, bytes: &[u8]) -> io::Result<()> {

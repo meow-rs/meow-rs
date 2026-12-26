@@ -6,8 +6,15 @@ of the upstream MIT license, the four core C sources from the upstream
 `qjs_sources` list and their headers. Update them together, including the
 generated builtin headers. The CLI, libc modules and module loaders are
 excluded. The build runs offline with a C11 compiler and archiver.
+For cross-compilation use `cargo zigbuild` or set the target-specific
+`CC` and `AR` variables, for example `CC_aarch64_unknown_linux_musl`.
+Tool arguments and `CFLAGS` use whitespace separation. Use a compiler
+wrapper for flags that contain spaces.
 
 Run `cargo test -p meow-quickjs` on Linux or macOS. The Meow HTTP processor
 selects this engine on Linux. Each call owns a fresh runtime on its calling
-thread. Hosts should bound their own work against the same deadline since
-the engine polls for interruptions only while running JavaScript.
+thread. The engine is built without `Atomics`. The deadline is cooperative.
+The wrapper checks it between script evaluations and Promise jobs and
+before calling the host. QuickJS polls during bytecode execution, but
+parsing and native operations such as BigInt arithmetic can overrun the
+budget. A blocking host must enforce the same deadline on its own work.
