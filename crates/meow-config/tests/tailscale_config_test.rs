@@ -388,4 +388,43 @@ mod enabled {
         // Clean global registry after test.
         let _ = meow_common::global_tailscale_registry().reconcile(Vec::new());
     }
+
+    #[tokio::test]
+    async fn mihomo_state_dir_and_dns_ipv6_override_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("ts-states");
+        let url = hs_url("hs.corp.example:8443");
+        let ts_dns = ts_scheme_url("ts-one");
+
+        // 1. Two Tailscale nodes sharing `state-dir` resolve to `<state-dir>/<name>.json`
+        //    without colliding, and `dns.ipv6: true` overrides top-level `ipv6: false`.
+        let yaml = format!(
+            "ipv6: false\ndns:\n  enable: true\n  ipv6: true\n  nameserver:\n    - '{ts_dns}'\nproxies:\n  - name: ts-one\n    type: tailscale\n    control-url: '{url}'\n    state-dir: '{}'\n    on-demand: true\n  - name: ts-two\n    type: tailscale\n    control-url: '{url}'\n    state-dir: '{}'\n    on-demand: true\nrules:\n  - MATCH,DIRECT\n",
+            state_dir.display(),
+            state_dir.display(),
+        );
+        let cfg = meow_config::load_config_from_str(&yaml)
+            .await
+            .expect("shared state-dir and dns.ipv6: true must parse cleanly");
+        assert!(
+            cfg.dns.resolver.ipv6_enabled(),
+            "dns.ipv6: true must enable AAAA resolution even when top-level ipv6 is false"
+        );
+
+        // 2. Specifying both `state-file` and `state-dir` on the same node fails cleanly.
+        let conflict_yaml = format!(
+            "proxies:\n  - name: ts-both\n    type: tailscale\n    control-url: '{url}'\n    state-file: '{}'\n    state-dir: '{}'\nrules:\n  - MATCH,DIRECT\n",
+            state_dir.join("a.json").display(),
+            state_dir.display(),
+        );
+        let err = meow_config::load_config_from_str(&conflict_yaml)
+            .await
+            .err()
+            .expect("setting both state-file and state-dir must be rejected")
+            .to_string();
+        assert!(
+            err.contains("cannot specify both `state-file` and `state-dir`"),
+            "unexpected error: {err}"
+        );
+    }
 }

@@ -3029,9 +3029,18 @@ fn validate_tailscale_declarations(
                 Some(serde_json::Value::String(s)) => Some(s.as_str()),
                 Some(_) => anyhow::bail!("proxies[{idx}] '{name}': `state-file` must be a string"),
             };
-            let resolved =
-                proxy_parser::tailscale::resolve_tailscale_state_file(name, raw_state, base_dir)
-                    .map_err(|e| anyhow::anyhow!("proxies[{idx}]: {e}"))?;
+            let raw_state_dir = match raw_proxy.get("state-dir") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(_) => anyhow::bail!("proxies[{idx}] '{name}': `state-dir` must be a string"),
+            };
+            let resolved = proxy_parser::tailscale::resolve_tailscale_state_file(
+                name,
+                raw_state,
+                raw_state_dir,
+                base_dir,
+            )
+            .map_err(|e| anyhow::anyhow!("proxies[{idx}]: {e}"))?;
             if let Some(prev) = seen_state_files.insert(resolved.clone(), name) {
                 anyhow::bail!(
                     "proxies[{idx}] '{name}': Tailscale `state-file` '{}' is already used by \

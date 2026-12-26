@@ -75,7 +75,12 @@ async fn parse_dns_with_system_hosts(
             }
             let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Resolver::new_system(hosts, use_hosts, crate::effective_ipv6(raw.ipv6));
+            let dns_ipv6 = raw
+                .dns
+                .as_ref()
+                .and_then(|d| d.ipv6)
+                .unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
+            let resolver = Resolver::new_system(hosts, use_hosts, dns_ipv6);
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
                 // Disabled is published on the generation itself: a
@@ -95,6 +100,7 @@ async fn parse_dns_with_system_hosts(
     let exclusive = dns.nameserver_policy_exclusive.unwrap_or(true);
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
+    let dns_ipv6 = dns.ipv6.unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
 
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
@@ -444,7 +450,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             proxy_policy,
             None,
             proxy_registry,
@@ -560,7 +566,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             direct_policy,
             None,
             proxy_registry,
@@ -594,7 +600,7 @@ async fn parse_dns_with_system_hosts(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.ipv6),
+        dns_ipv6,
         policy,
         fallback_filter,
         proxy_registry,
@@ -619,7 +625,7 @@ async fn parse_dns_with_system_hosts(
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
             })?;
-            if !crate::effective_ipv6(raw.ipv6) {
+            if !dns_ipv6 {
                 warn!(
                     "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
                      pool installs yet AAAA queries never consult it"

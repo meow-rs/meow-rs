@@ -247,6 +247,8 @@ struct RegisteredPeerRecord {
     v4: Ipv4Addr,
     endpoints: Vec<SocketAddr>,
     routable_ips: Vec<IpNet>,
+    preferred_derp: Option<u16>,
+    key_expiry: Option<String>,
 }
 
 struct ControlState {
@@ -258,6 +260,8 @@ struct ControlState {
     interactive_approve: Notify,
     interactive_approved: Mutex<bool>,
     nodes_by_key: RwLock<HashMap<String, RegisteredPeerRecord>>,
+    seen_versions: Mutex<Vec<u16>>,
+    seen_omit_peers_derp: Mutex<Vec<u16>>,
     map_gen_tx: watch::Sender<u64>,
 }
 
@@ -288,6 +292,8 @@ impl MockControlServer {
             interactive_approve: Notify::new(),
             interactive_approved: Mutex::new(false),
             nodes_by_key: RwLock::new(HashMap::new()),
+            seen_versions: Mutex::new(Vec::new()),
+            seen_omit_peers_derp: Mutex::new(Vec::new()),
             map_gen_tx,
         });
 
@@ -315,6 +321,19 @@ impl MockControlServer {
     fn approve_interactive_login(&self) {
         *self.state.interactive_approved.lock() = true;
         self.state.interactive_approve.notify_waiters();
+    }
+
+    fn expire_node_by_hostname(&self, hostname: &str) {
+        {
+            let mut table = self.state.nodes_by_key.write();
+            for rec in table.values_mut() {
+                if rec.hostname == hostname {
+                    rec.key_expiry = Some(String::from("2020-01-01T00:00:00Z"));
+                }
+            }
+        }
+        let next_gen = self.state.map_gen_tx.borrow().wrapping_add(1);
+        let _ = self.state.map_gen_tx.send(next_gen);
     }
 }
 
@@ -426,6 +445,7 @@ async fn handle_ts2021_h2_request(
 
     if path == "/machine/register" {
         let reg_req: RegisterRequestWire = serde_json::from_slice(&body).unwrap();
+        state.seen_versions.lock().push(reg_req.version);
         let valid_ak = reg_req
             .auth
             .as_ref()
@@ -481,6 +501,17 @@ async fn handle_ts2021_h2_request(
 
     if path == "/machine/map" {
         let map_req: MapRequestWire = serde_json::from_slice(&body).unwrap();
+        state.seen_versions.lock().push(map_req.version);
+        if map_req.omit_peers == Some(true) {
+            if let Some(pref) = map_req
+                .hostinfo
+                .as_ref()
+                .and_then(|h| h.net_info.as_ref())
+                .and_then(|ni| ni.preferred_derp)
+            {
+                state.seen_omit_peers_derp.lock().push(pref);
+            }
+        }
         let use_zstd = map_req.compress == "zstd";
         let my_key = map_req.node_key.clone();
         let _ = parse_prefixed_key(&my_key, KEY_PREFIX_NODE)
@@ -500,6 +531,8 @@ async fn handle_ts2021_h2_request(
                     v4,
                     endpoints: Vec::new(),
                     routable_ips: Vec::new(),
+                    preferred_derp: None,
+                    key_expiry: None,
                 }
             });
             if !map_req.disco_key.is_empty() {
@@ -515,6 +548,11 @@ async fn handle_ts2021_h2_request(
                     }
                 }
                 entry.routable_ips.clone_from(&hi.routable_ips);
+                if let Some(pref) = hi.net_info.as_ref().and_then(|ni| ni.preferred_derp) {
+                    if pref > 0 {
+                        entry.preferred_derp = Some(pref);
+                    }
+                }
             }
         }
 
@@ -579,13 +617,13 @@ fn build_map_response_for(state: &ControlState, self_key: &str) -> MapResponseWi
             id: rec.id,
             name: format!("{}.tailnet.example.", rec.hostname),
             key: rec.node_key.clone(),
-            key_expiry: None,
+            key_expiry: rec.key_expiry.clone(),
             disco_key: (!rec.disco_key.is_empty()).then(|| rec.disco_key.clone()),
             addresses: vec![v4_net, v6_net],
             allowed_ips: Some(allowed),
             endpoints: rec.endpoints.clone(),
-            legacy_derp: Some(String::from("127.3.3.40:1")),
-            home_derp: Some(1),
+            legacy_derp: rec.preferred_derp.map(|r| format!("127.3.3.40:{r}")),
+            home_derp: rec.preferred_derp.or(Some(1)),
             hostinfo: Some(NodeHostinfoView {
                 hostname: rec.hostname.clone(),
                 os: String::from("linux"),
@@ -637,19 +675,28 @@ fn build_map_response_for(state: &ControlState, self_key: &str) -> MapResponseWi
         },
     );
 
-    let packet_filter = vec![FilterRuleWire {
-        src_ips: vec![String::from("*")],
-        src_bits: Vec::new(),
-        dst_ports: vec![NetPortRangeWire {
-            ip: String::from("*"),
-            bits: None,
-            ports: PortRangeWire {
-                first: 0,
-                last: 65535,
-            },
-        }],
-        ip_proto: vec![1, 6, 17, 58],
-    }];
+    // Mirror Headscale v0.29+: send rules in `PacketFilters` ("*" reset +
+    // "headscale" chunk using `IPProto: [0]` wildcard) and an IP-literal
+    // `MapResponse.Domain` while placing the real MagicDNS suffix in
+    // `DNSConfig.Domains[0]`.
+    let mut packet_filters = BTreeMap::new();
+    packet_filters.insert(String::from("*"), None);
+    packet_filters.insert(
+        String::from("headscale"),
+        Some(vec![FilterRuleWire {
+            src_ips: vec![String::from("*")],
+            src_bits: Vec::new(),
+            dst_ports: vec![NetPortRangeWire {
+                ip: String::from("*"),
+                bits: None,
+                ports: PortRangeWire {
+                    first: 0,
+                    last: 65535,
+                },
+            }],
+            ip_proto: vec![0],
+        }]),
+    );
 
     MapResponseWire {
         keep_alive: false,
@@ -671,15 +718,16 @@ fn build_map_response_for(state: &ControlState, self_key: &str) -> MapResponseWi
             fallback_resolvers: Vec::new(),
             domains: vec![String::from("tailnet.example")],
             proxied: true,
-            nameservers: Vec::new(),
+            nameservers: vec![IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100))],
             extra_records: vec![DnsRecordWire {
                 name: String::from("svc.corp.example"),
                 record_type: String::from("A"),
                 value: String::from("100.64.0.2"),
             }],
         })),
-        domain: Some(String::from("tailnet.example")),
-        packet_filter: Some(packet_filter),
+        domain: Some(String::from("127.0.0.1")),
+        packet_filter: None,
+        packet_filters: Some(packet_filters),
     }
 }
 
@@ -958,6 +1006,106 @@ async fn two_peers_sync_over_ts2021_derp_upgrade_to_disco_udp_and_pass_magic_dns
         ext_calls.0.load(Ordering::Relaxed),
         0,
         "unknown tailnet MagicDNS host must never leak to external DNS"
+    );
+
+    // 7. Verify CAPABILITY_VERSION == 151, magic_dns_suffix ignores IP-literal
+    //    `MapResponse.Domain`, and `PreferredDERP == 1` is reported via lite
+    //    `OmitPeers: true` MapRequest.
+    assert_eq!(
+        node_a.summary().magic_dns_suffix.as_deref(),
+        Some("tailnet.example")
+    );
+    {
+        let vers = control.state.seen_versions.lock().clone();
+        assert!(!vers.is_empty());
+        assert!(
+            vers.iter().all(|&v| v == 151),
+            "expected all TS2021 requests to advertise CAPABILITY_VERSION=151, got {vers:?}"
+        );
+    }
+    for _ in 0..40 {
+        if control.state.seen_omit_peers_derp.lock().contains(&1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        control.state.seen_omit_peers_derp.lock().contains(&1),
+        "node must publish Hostinfo.NetInfo.PreferredDERP=1 via OmitPeers lite MapRequest"
+    );
+
+    // 8. Direct Quad100 (100.100.100.100:53) TCP & UDP DNS queries dialed through
+    //    `TailscaleAdapter` answer locally in memory (including AAAA records).
+    let mut aaaa_q = DnsMessage::new(0x7777, MessageType::Query, OpCode::Query);
+    aaaa_q.add_query(DnsQuery::query(
+        DnsName::from_ascii("beta.tailnet.example.").unwrap(),
+        RecordType::AAAA,
+    ));
+    let aaaa_wire = aaaa_q.to_bytes().unwrap();
+
+    let quad100_tcp_meta = Metadata {
+        network: Network::Tcp,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100))),
+        dst_port: 53,
+        ..Metadata::default()
+    };
+    let mut tcp_dns_conn = adapter_a.dial_tcp(&quad100_tcp_meta).await.unwrap();
+    let qlen = u16::try_from(aaaa_wire.len()).unwrap();
+    tcp_dns_conn.write_all(&qlen.to_be_bytes()).await.unwrap();
+    tcp_dns_conn.write_all(&aaaa_wire).await.unwrap();
+    tcp_dns_conn.flush().await.unwrap();
+    let mut rlen_hdr = [0u8; 2];
+    tcp_dns_conn.read_exact(&mut rlen_hdr).await.unwrap();
+    let mut rbody = vec![0u8; usize::from(u16::from_be_bytes(rlen_hdr))];
+    tcp_dns_conn.read_exact(&mut rbody).await.unwrap();
+    let parsed_tcp_aaaa = DnsMessage::from_bytes(&rbody).unwrap();
+    assert_eq!(
+        parsed_tcp_aaaa.answers[0].data,
+        RData::AAAA(
+            "fd7a:115c:a1e0::2"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .into()
+        )
+    );
+
+    let quad100_sa: SocketAddr = "100.100.100.100:53".parse().unwrap();
+    let quad100_udp_meta = Metadata {
+        network: Network::Udp,
+        dst_ip: Some(quad100_sa.ip()),
+        dst_port: 53,
+        ..Metadata::default()
+    };
+    let quad100_udp = adapter_a.dial_udp(&quad100_udp_meta).await.unwrap();
+    quad100_udp
+        .write_packet(&aaaa_wire, &quad100_sa)
+        .await
+        .unwrap();
+    let mut q100_rx = [0u8; 512];
+    let (qn, qfrom) = tokio::time::timeout(
+        Duration::from_secs(2),
+        quad100_udp.read_packet(&mut q100_rx),
+    )
+    .await
+    .expect("Quad100 UDP DNS must answer without timeout")
+    .unwrap();
+    assert_eq!(qfrom, quad100_sa);
+    let parsed_udp_aaaa = DnsMessage::from_bytes(&q100_rx[..qn]).unwrap();
+    assert_eq!(parsed_udp_aaaa.answers.len(), 1);
+
+    // 9. Server-side `nodes expire` (`KeyExpiry` in the past) immediately
+    //    transitions the running node to `NeedsLogin`.
+    control.expire_node_by_hostname("alpha");
+    for _ in 0..60 {
+        if node_a.summary().backend_state == "NeedsLogin" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        node_a.summary().backend_state,
+        "NeedsLogin",
+        "server-pushed past KeyExpiry must exit Running into NeedsLogin"
     );
 
     b_echo_task.abort();

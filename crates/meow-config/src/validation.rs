@@ -507,6 +507,7 @@ const TAILSCALE_NODE_KEYS: &[&str] = &[
     "auth-key",
     "oauth-client-secret",
     "state-file",
+    "state-dir",
     "hostname",
     "ephemeral",
     "advertise-tags",

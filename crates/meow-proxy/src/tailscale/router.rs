@@ -14,7 +14,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use meow_common::{normalize_dns_name, TailnetRouteSnapshot, QUAD100_V4, QUAD100_V6};
 use smol_str::SmolStr;
 
-use super::types::{FilterRuleWire, NetmapState, NodeWire, PortRangeWire};
+use super::types::{current_unix_secs, FilterRuleWire, NetmapState, NodeWire, PortRangeWire};
 
 const MAGIC_DNS_TTL: u32 = 60;
 
@@ -67,8 +67,9 @@ impl AllowedIpsTable {
         let mut v6_routes = Vec::new();
         let mut all_nets = Vec::new();
 
+        let now_utc = current_unix_secs();
         for (&node_id, peer) in &netmap.peers {
-            if peer.expired == Some(true) {
+            if peer.is_expired_at(now_utc) {
                 continue;
             }
             for addr_net in &peer.addresses {
@@ -215,14 +216,17 @@ pub fn resolve_exit_node_peer<'a>(netmap: &'a NetmapState, spec: &str) -> Option
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return None;
     }
+    let now_utc = current_unix_secs();
     if trimmed.eq_ignore_ascii_case("auto:any") {
         return netmap
             .peers
             .values()
-            .find(|p| p.expired != Some(true) && p.is_exit_node_option() && p.online == Some(true))
+            .find(|p| {
+                !p.is_expired_at(now_utc) && p.is_exit_node_option() && p.online == Some(true)
+            })
             .or_else(|| {
                 netmap.peers.values().find(|p| {
-                    p.expired != Some(true) && p.is_exit_node_option() && p.online != Some(false)
+                    !p.is_expired_at(now_utc) && p.is_exit_node_option() && p.online != Some(false)
                 })
             });
     }
@@ -230,7 +234,7 @@ pub fn resolve_exit_node_peer<'a>(netmap: &'a NetmapState, spec: &str) -> Option
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         let canonical = ip.to_canonical();
         return netmap.peers.values().find(|p| {
-            p.expired != Some(true)
+            !p.is_expired_at(now_utc)
                 && p.addresses
                     .iter()
                     .any(|net| net.addr().to_canonical() == canonical)
@@ -239,7 +243,7 @@ pub fn resolve_exit_node_peer<'a>(netmap: &'a NetmapState, spec: &str) -> Option
 
     let norm = normalize_dns_name(trimmed);
     netmap.peers.values().find(|p| {
-        if p.expired == Some(true) {
+        if p.is_expired_at(now_utc) {
             return false;
         }
         let fqdn = normalize_dns_name(&p.name);
@@ -257,7 +261,7 @@ enum IpSelector {
 }
 
 impl IpSelector {
-    fn parse(raw: &str, legacy_bits: Option<u8>) -> Option<Self> {
+    fn parse(raw: &str, legacy_bits: Option<usize>) -> Option<Self> {
         let s = raw.trim();
         if s == "*" {
             return Some(Self::Any);
@@ -286,10 +290,10 @@ impl IpSelector {
             let ip = ip.to_canonical();
             let prefix = match (ip, legacy_bits) {
                 (IpAddr::V4(v4), Some(bits)) if bits <= 32 => {
-                    IpNet::V4(Ipv4Net::new_assert(v4, bits).trunc())
+                    IpNet::V4(Ipv4Net::new_assert(v4, bits as u8).trunc())
                 }
                 (IpAddr::V6(v6), Some(bits)) if bits <= 128 => {
-                    IpNet::V6(Ipv6Net::new_assert(v6, bits).trunc())
+                    IpNet::V6(Ipv6Net::new_assert(v6, bits as u8).trunc())
                 }
                 _ => host_ipnet(ip),
             };
@@ -359,7 +363,8 @@ impl CompiledPacketFilter {
                 continue;
             }
 
-            let protos = if wr.ip_proto.is_empty() {
+            // `IPProto` empty or containing `0` (`ipproto.Unknown`) means wildcard protocol match.
+            let protos = if wr.ip_proto.is_empty() || wr.ip_proto.contains(&0) {
                 None
             } else {
                 let valid: Vec<u8> = wr
@@ -566,18 +571,18 @@ impl MagicDnsTable {
         let mut routed_nets: Vec<IpNet> = Vec::new();
         let mut self_ips: Vec<IpAddr> = Vec::new();
 
-        if let Some(domain) = &netmap.domain {
-            let clean = normalize_dns_name(domain);
-            if !clean.is_empty() {
-                magic_suffixes.push(clean.clone());
-                domain_suffixes.push(SmolStr::new(&clean));
-            }
+        if let Some(primary_suffix) = netmap.effective_magic_dns_suffix() {
+            magic_suffixes.push(primary_suffix.clone());
+            domain_suffixes.push(SmolStr::new(&primary_suffix));
         }
 
         if let Some(dns_cfg) = &netmap.dns_config {
             for dom in &dns_cfg.domains {
                 let clean = normalize_dns_name(dom);
-                if !clean.is_empty() && !magic_suffixes.contains(&clean) {
+                if !clean.is_empty()
+                    && clean.parse::<IpAddr>().is_err()
+                    && !magic_suffixes.contains(&clean)
+                {
                     magic_suffixes.push(clean.clone());
                     domain_suffixes.push(SmolStr::new(&clean));
                 }
@@ -603,6 +608,7 @@ impl MagicDnsTable {
                 for &ip in &ips {
                     entry.add_ip(ip);
                     if let Some(arpa) = reverse_ptr_name(ip) {
+                        exact_domains.insert(SmolStr::new(&arpa));
                         ptr_records
                             .entry(arpa)
                             .or_insert_with(|| format!("{fqdn}."));
@@ -622,8 +628,9 @@ impl MagicDnsTable {
         if let Some(me) = &netmap.self_node {
             register_node(me, true, &mut routed_nets);
         }
+        let now_utc = current_unix_secs();
         for peer in netmap.peers.values() {
-            if peer.expired == Some(true) {
+            if peer.is_expired_at(now_utc) {
                 continue;
             }
             register_node(peer, false, &mut routed_nets);
@@ -678,7 +685,9 @@ impl MagicDnsTable {
             }
             if global_resolvers.is_empty() {
                 for &ns in &dns_cfg.nameservers {
-                    global_resolvers.push(SocketAddr::new(ns, 53));
+                    if !meow_common::is_quad100(ns) {
+                        global_resolvers.push(SocketAddr::new(ns, 53));
+                    }
                 }
             }
         }
@@ -814,21 +823,44 @@ impl MagicDnsTable {
             }
         }
 
-        if let Some(upstreams) = self.split_upstreams_for(&qname_str) {
-            return Ok(MagicDnsLookup::ForwardTo(upstreams.to_vec()));
-        }
-
-        let in_magic_zone = self.magic_suffixes.iter().any(|suffix| {
-            qname_str == *suffix
+        // 1. Explicit per-domain Split-DNS routes take precedence over the
+        //    authoritative MagicDNS suffix (e.g. delegated sub-zones).
+        for (suffix, upstreams) in &self.split_routes {
+            if qname_str == *suffix
                 || (qname_str.len() > suffix.len()
                     && qname_str.ends_with(suffix.as_str())
                     && qname_str.as_bytes()[qname_str.len() - suffix.len() - 1] == b'.')
-        });
-        let rcode = if in_magic_zone {
-            ResponseCode::NXDomain
-        } else {
-            ResponseCode::Refused
-        };
+            {
+                return Ok(MagicDnsLookup::ForwardTo(upstreams.clone()));
+            }
+        }
+
+        // 2. Authoritative MagicDNS suffixes and Tailscale CGNAT/ULA reverse-PTR
+        //    zones fail closed with NXDOMAIN before global fallback resolvers so
+        //    unknown internal Tailnet names never leak upstream.
+        let in_magic_zone = self.enabled
+            && (self.magic_suffixes.iter().any(|suffix| {
+                qname_str == *suffix
+                    || (qname_str.len() > suffix.len()
+                        && qname_str.ends_with(suffix.as_str())
+                        && qname_str.as_bytes()[qname_str.len() - suffix.len() - 1] == b'.')
+            }) || (qtype == RecordType::PTR
+                && meow_common::is_tailscale_reverse_ptr_domain(&qname_str)));
+        if in_magic_zone {
+            return Ok(MagicDnsLookup::LocalAnswer(encode_dns_reply(
+                &req,
+                ResponseCode::NXDomain,
+                Vec::new(),
+            )?));
+        }
+
+        // 3. Global tailnet resolvers (when configured via DNSConfig) handle
+        //    non-MagicDNS names if no local or split-route match applied.
+        if !self.global_resolvers.is_empty() {
+            return Ok(MagicDnsLookup::ForwardTo(self.global_resolvers.clone()));
+        }
+
+        let rcode = ResponseCode::Refused;
         Ok(MagicDnsLookup::LocalAnswer(encode_dns_reply(
             &req,
             rcode,
@@ -845,9 +877,13 @@ fn parse_resolver_addrs(list: &[super::types::DnsResolverWire]) -> Vec<SocketAdd
             continue;
         }
         if let Ok(sa) = raw.parse::<SocketAddr>() {
-            out.push(sa);
+            if !(sa.port() == 53 && meow_common::is_quad100(sa.ip())) {
+                out.push(sa);
+            }
         } else if let Ok(ip) = raw.parse::<IpAddr>() {
-            out.push(SocketAddr::new(ip, 53));
+            if !meow_common::is_quad100(ip) {
+                out.push(SocketAddr::new(ip, 53));
+            }
         }
     }
     out
@@ -1074,6 +1110,109 @@ mod tests {
         assert_eq!(
             targets,
             vec!["100.64.0.2:53".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn packet_filter_proto_zero_wildcard_and_headscale_magic_dns_nxdomain_isolation() {
+        let mut nm = NetmapState::default();
+        let resp: MapResponseWire = serde_json::from_str(
+            r#"{
+                "Domain": "10.77.0.1",
+                "Node": {
+                    "ID": 1,
+                    "Name": "meow1.tailnet.example.",
+                    "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]
+                },
+                "Peers": [
+                    {
+                        "ID": 2,
+                        "Name": "expired-peer.tailnet.example.",
+                        "Addresses": ["100.64.0.99/32"],
+                        "KeyExpiry": "2020-01-01T00:00:00Z",
+                        "Online": true
+                    }
+                ],
+                "DNSConfig": {
+                    "Domains": ["tailnet.example"],
+                    "Nameservers": ["100.100.100.100", "198.51.100.53"]
+                },
+                "PacketFilters": {
+                    "*": null,
+                    "headscale": [
+                        {
+                            "SrcIPs": ["100.64.0.2"],
+                            "DstPorts": [{"IP": "100.64.0.1", "Ports": {"Last": 65535}}],
+                            "IPProto": [0]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        nm.apply_delta(resp);
+
+        let acl = CompiledPacketFilter::compile(&nm.packet_filter);
+        let src: IpAddr = "100.64.0.2".parse().unwrap();
+        let dst: IpAddr = "100.64.0.1".parse().unwrap();
+        assert!(
+            acl.allows_tuple(src, dst, 6, 443),
+            "IPProto 0 must admit TCP"
+        );
+        assert!(
+            acl.allows_tuple(src, dst, 17, 9000),
+            "IPProto 0 must admit UDP"
+        );
+        assert!(
+            acl.allows_tuple(src, dst, 1, 0),
+            "IPProto 0 must admit ICMP"
+        );
+        assert!(!acl.allows_tuple("100.64.0.3".parse().unwrap(), dst, 6, 443));
+
+        // Expired peer must be omitted from both L3 routes and MagicDNS records.
+        let routes = AllowedIpsTable::build(&nm, true, "", false);
+        assert_eq!(
+            routes.lookup("100.64.0.99".parse().unwrap()),
+            RouteDecision::Unreachable
+        );
+
+        let (dns, snap) = MagicDnsTable::build_with_route_snapshot(&nm, true, true, true);
+        assert!(!snap.matches_domain("10.77.0.1"));
+        assert!(snap.matches_domain("ghost.tailnet.example"));
+        assert!(dns
+            .resolve_local_ips("expired-peer.tailnet.example", true)
+            .is_none());
+
+        let build_q = |name: &str, qtype: RecordType| -> Vec<u8> {
+            let mut m = Message::new(0x2222, MessageType::Query, OpCode::Query);
+            m.add_query(hickory_proto::op::Query::query(
+                Name::from_ascii(name).unwrap(),
+                qtype,
+            ));
+            m.to_bytes().unwrap()
+        };
+
+        // Unknown host inside authoritative MagicDNS suffix MUST return NXDOMAIN locally
+        // even when global_resolvers (198.51.100.53) is present (Quad100 excluded).
+        let MagicDnsLookup::LocalAnswer(nx_wire) = dns
+            .handle_wire_query(&build_q("ghost.tailnet.example.", RecordType::A))
+            .unwrap()
+        else {
+            panic!("authoritative MagicDNS unknown host must not forward to global_resolvers");
+        };
+        let nx_msg = Message::from_bytes(&nx_wire).unwrap();
+        assert_eq!(nx_msg.metadata.response_code, ResponseCode::NXDomain);
+
+        // Non-tailnet domain forwards to global_resolvers (with Quad100 filtered out!).
+        let MagicDnsLookup::ForwardTo(global_upstreams) = dns
+            .handle_wire_query(&build_q("public.example.", RecordType::A))
+            .unwrap()
+        else {
+            panic!("expected ForwardTo for non-tailnet domain");
+        };
+        assert_eq!(
+            global_upstreams,
+            vec!["198.51.100.53:53".parse::<SocketAddr>().unwrap()]
         );
     }
 }

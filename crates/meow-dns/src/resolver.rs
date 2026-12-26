@@ -525,6 +525,48 @@ impl Resolver {
     pub fn set_tailscale_registry(&mut self, registry: Arc<meow_common::TailscaleRegistry>) {
         self.bind_tailscale_registry(registry);
     }
+
+    /// When `host` belongs to an active Tailscale node's authoritative MagicDNS or
+    /// Split-DNS domain table and this resolver has a matching `ts://<node>` or
+    /// Quad100 upstream in `main` or `fallback`, return only those owning Tailscale
+    /// clients so internal Tailnet queries fail closed locally without racing or
+    /// falling back to public nameservers.
+    #[cfg(feature = "tailscale")]
+    fn authoritative_tailscale_clients(&self, host: &str) -> Option<Vec<Arc<DnsClient>>> {
+        let reg = Arc::clone(&self.tailscale_registry.read());
+        let mut owning_nodes = reg.matching_magic_dns_nodes(host);
+        if owning_nodes.is_empty() {
+            owning_nodes = meow_common::global_tailscale_registry().matching_magic_dns_nodes(host);
+        }
+        if owning_nodes.is_empty() {
+            return None;
+        }
+        let fallback = self.fallback.as_deref().unwrap_or_default();
+        let exact: Vec<Arc<DnsClient>> = self
+            .main
+            .iter()
+            .chain(fallback)
+            .filter(|c| {
+                c.tailscale_node()
+                    .is_some_and(|n| owning_nodes.iter().any(|own| own.as_str() == n))
+            })
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return Some(exact);
+        }
+        let quad100: Vec<Arc<DnsClient>> = self
+            .main
+            .iter()
+            .chain(fallback)
+            .filter(|c| c.is_quad100_client())
+            .cloned()
+            .collect();
+        if !quad100.is_empty() {
+            return Some(quad100);
+        }
+        None
+    }
     /// Install wire-response rules after configuring the fake-IP pools.
     pub fn set_response_rules(&mut self, rules: Vec<ResponseRule>) -> Result<(), &'static str> {
         if rules
@@ -2898,6 +2940,22 @@ impl Resolver {
             .await;
         }
 
+        #[cfg(feature = "tailscale")]
+        if matched.is_none() {
+            if let Some(ts_clients) = self.authoritative_tailscale_clients(host) {
+                conn_note!(Dns, "tailscale MagicDNS exclusively handles {host}");
+                return query_pool_maybe_bounded(
+                    &ts_clients,
+                    host,
+                    want,
+                    self.ipv6,
+                    routing,
+                    tier_budget,
+                )
+                .await;
+            }
+        }
+
         // Domain-gate: skip primary entirely, go straight to fallback.
         if let Some(ff) = &self.fallback_filter {
             if ff.domain_gated(host) {
@@ -3099,6 +3157,12 @@ impl Resolver {
                 Self::note_empty_exclusive_pool(domain);
             }
             return query_pool_generic(&entry.nameservers, query_name, record_type).await;
+        }
+        #[cfg(feature = "tailscale")]
+        if matched.is_none() {
+            if let Some(ts_clients) = self.authoritative_tailscale_clients(domain) {
+                return query_pool_generic(&ts_clients, query_name, record_type).await;
+            }
         }
         if let Some(ff) = &self.fallback_filter {
             if ff.domain_gated(domain) {
@@ -7876,5 +7940,210 @@ mod bootstrap_transport_tests {
             public_ip,
             IpAddr::V4(v4) if v4.octets()[0] == 198 && v4.octets()[1] == 18
         ));
+    }
+
+    #[cfg(feature = "tailscale")]
+    #[tokio::test]
+    async fn tailscale_unknown_tailnet_domain_never_leaks_to_parallel_or_fallback_dns() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+        use hickory_proto::serialize::binary::{BinDecodable as _, BinEncodable as _};
+        use meow_common::{
+            TailnetRouteHandle, TailnetRouteSnapshot, TailscaleControlHandle,
+            TailscaleInboundBridge, TailscaleLoginResponse, TailscaleNodeDetail,
+            TailscaleNodeSummary, TailscalePingResult, TailscaleRegistry,
+        };
+        use smol_str::SmolStr;
+        use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AuthoritativeNxTsHandle {
+            route: TailnetRouteHandle,
+        }
+
+        #[async_trait::async_trait]
+        impl TailscaleControlHandle for AuthoritativeNxTsHandle {
+            fn name(&self) -> &str {
+                "ts-leak-guard"
+            }
+            fn identity_fingerprint(&self) -> [u8; 32] {
+                [0x77; 32]
+            }
+            fn route_handle(&self) -> TailnetRouteHandle {
+                self.route.clone()
+            }
+            fn summary(&self) -> TailscaleNodeSummary {
+                TailscaleNodeSummary {
+                    name: "ts-leak-guard".into(),
+                    backend_state: "Running".into(),
+                    tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                    magic_dns_suffix: Some("tailnet.example".into()),
+                    home_derp: Some(1),
+                    auth_url: None,
+                    exit_node: None,
+                    online_peers: 1,
+                    total_peers: 1,
+                }
+            }
+            fn detail(&self) -> TailscaleNodeDetail {
+                TailscaleNodeDetail {
+                    name: "ts-leak-guard".into(),
+                    backend_state: "Running".into(),
+                    control_url: String::new(),
+                    hostname: "meow-guard".into(),
+                    tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                    magic_dns_suffix: Some("tailnet.example".into()),
+                    key_expiry: None,
+                    auth_url: None,
+                    home_derp: Some(1),
+                    derp_rtt_ms: std::collections::BTreeMap::new(),
+                    exit_node: None,
+                    accept_routes: true,
+                    inbound_enabled: false,
+                    last_error: None,
+                    peers: Vec::new(),
+                }
+            }
+            fn attach_inbound(&self) -> Option<TailscaleInboundBridge> {
+                None
+            }
+            async fn query_dns(&self, wire_query: &[u8]) -> Result<Vec<u8>, String> {
+                let req = Message::from_bytes(wire_query).map_err(|e| e.to_string())?;
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.name.to_ascii() == "nas.tailnet.example." && q.query_type == RecordType::A
+                    {
+                        resp.metadata.response_code = ResponseCode::NoError;
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(100, 64, 0, 42))),
+                        ));
+                    } else {
+                        resp.metadata.response_code = ResponseCode::NXDomain;
+                    }
+                }
+                resp.to_bytes().map_err(|e| e.to_string())
+            }
+            async fn resolve_host(&self, _host: &str, _ipv6: bool) -> Result<Vec<IpAddr>, String> {
+                Err("unused".into())
+            }
+            async fn login(&self) -> Result<TailscaleLoginResponse, String> {
+                Err("unused".into())
+            }
+            async fn logout(&self) -> Result<TailscaleLoginResponse, String> {
+                Err("unused".into())
+            }
+            async fn set_exit_node(&self, _e: &str) -> Result<TailscaleNodeSummary, String> {
+                Err("unused".into())
+            }
+            async fn ping(&self, _t: &str) -> Result<TailscalePingResult, String> {
+                Err("unused".into())
+            }
+            async fn shutdown(&self) {}
+        }
+
+        let canary_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary_sock.local_addr().unwrap();
+        let fallback_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_sock.local_addr().unwrap();
+        let leaked_tailnet_queries = Arc::new(AtomicUsize::new(0));
+        let public_queries = Arc::new(AtomicUsize::new(0));
+
+        let spawn_canary = |sock: tokio::net::UdpSocket,
+                            leaked: Arc<AtomicUsize>,
+                            pub_cnt: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                    let req = Message::from_vec(&buf[..n]).unwrap();
+                    let q = req.queries[0].clone();
+                    let qn = q.name.to_ascii();
+                    if qn.ends_with("tailnet.example.") || qn.ends_with(".64.100.in-addr.arpa.") {
+                        leaked.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        pub_cnt.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut resp =
+                        Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name,
+                            60,
+                            RData::A(A(Ipv4Addr::new(203, 0, 113, 77))),
+                        ));
+                    }
+                    let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            })
+        };
+
+        let t1 = spawn_canary(
+            canary_sock,
+            Arc::clone(&leaked_tailnet_queries),
+            Arc::clone(&public_queries),
+        );
+        let t2 = spawn_canary(
+            fallback_sock,
+            Arc::clone(&leaked_tailnet_queries),
+            Arc::clone(&public_queries),
+        );
+
+        let reg = TailscaleRegistry::new();
+        let route = reg.route_handle_for("ts-leak-guard");
+        route.store(TailnetRouteSnapshot {
+            ready: true,
+            magic_dns: true,
+            self_ips: vec!["100.64.0.1".parse().unwrap()],
+            routed_nets: vec!["100.64.0.42/32".parse().unwrap()],
+            exact_domains: std::collections::HashSet::new(),
+            domain_suffixes: vec![SmolStr::new("tailnet.example")],
+        });
+        reg.upsert(Arc::new(AuthoritativeNxTsHandle { route }));
+
+        let ts_client = Arc::new(DnsClient::tailscale("ts-leak-guard", Arc::clone(&reg)));
+        let main_public = Arc::new(DnsClient::udp(canary_addr));
+        let fb_public = Arc::new(DnsClient::udp(fallback_addr));
+        let mut resolver = Resolver::from_clients(vec![ts_client, main_public], false);
+        resolver.fallback = Some(vec![fb_public]);
+        resolver.set_tailscale_registry(Arc::clone(&reg));
+
+        // 1. Unknown Tailnet host returns None (NXDOMAIN) and sends ZERO packets to
+        //    either parallel public main or public fallback!
+        assert_eq!(
+            resolver.resolve_ips("ghost.tailnet.example").await.unwrap(),
+            None
+        );
+        let generic_nx = resolver
+            .forward_generic(
+                "ghost.tailnet.example",
+                &Name::from_str("ghost.tailnet.example.").unwrap(),
+                RecordType::TXT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(generic_nx.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(
+            leaked_tailnet_queries.load(Ordering::SeqCst),
+            0,
+            "unknown internal Tailnet names must never leak to parallel or fallback public DNS"
+        );
+
+        // 2. Non-tailnet public domain still resolves normally via public main!
+        assert_eq!(
+            resolver.resolve_ips("public.example").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))])
+        );
+        assert!(public_queries.load(Ordering::SeqCst) >= 1);
+        assert_eq!(leaked_tailnet_queries.load(Ordering::SeqCst), 0);
+
+        t1.abort();
+        t2.abort();
     }
 }

@@ -95,6 +95,57 @@ mod enabled {
         host.trim().trim_end_matches('.').to_ascii_lowercase()
     }
 
+    /// Returns `true` when `norm` (already lowercase, without trailing dot) is a
+    /// reverse-DNS (`in-addr.arpa` / `ip6.arpa`) name inside Tailscale's CGNAT
+    /// (`100.64.0.0/10`) or ULA (`fd7a:115c:a1e0::/48`) virtual address space.
+    #[must_use]
+    pub fn is_tailscale_reverse_ptr_domain(norm: &str) -> bool {
+        if let Some(rest) = norm.strip_suffix(".in-addr.arpa") {
+            let mut parts = rest.split('.');
+            let (Some(d), Some(c), Some(b), Some(a), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                return false;
+            };
+            let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                a.parse::<u8>(),
+                b.parse::<u8>(),
+                c.parse::<u8>(),
+                d.parse::<u8>(),
+            ) else {
+                return false;
+            };
+            return is_tailscale_virtual_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+        }
+        if let Some(rest) = norm.strip_suffix(".ip6.arpa") {
+            let mut nibbles = [0u8; 32];
+            let mut count = 0usize;
+            for part in rest.split('.') {
+                if part.len() != 1 || count >= 32 {
+                    return false;
+                }
+                let Some(val) = part.chars().next().and_then(|ch| ch.to_digit(16)) else {
+                    return false;
+                };
+                nibbles[31 - count] = val as u8;
+                count += 1;
+            }
+            if count != 32 {
+                return false;
+            }
+            let mut bytes = [0u8; 16];
+            for i in 0..16 {
+                bytes[i] = (nibbles[i * 2] << 4) | nibbles[i * 2 + 1];
+            }
+            return is_tailscale_virtual_ip(IpAddr::V6(Ipv6Addr::from(bytes)));
+        }
+        false
+    }
+
     /// Immutable point-in-time snapshot of a Tailscale node's owned peer addresses,
     /// accepted subnet routes, and MagicDNS / Split-DNS domains.
     ///
@@ -134,6 +185,9 @@ mod enabled {
                 return false;
             }
             if self.exact_domains.contains(norm.as_str()) {
+                return true;
+            }
+            if self.ready && self.magic_dns && is_tailscale_reverse_ptr_domain(&norm) {
                 return true;
             }
             self.domain_suffixes.iter().any(|suffix| {
@@ -442,6 +496,18 @@ mod enabled {
                 .values()
                 .find(|node| node.route_handle().snapshot().magic_dns)
                 .cloned()
+        }
+
+        /// Return the names of all active nodes whose MagicDNS / Split-DNS domain
+        /// table claims `host` (`should_bypass_fake_ip(host)`).
+        #[must_use]
+        pub fn matching_magic_dns_nodes(&self, host: &str) -> Vec<SmolStr> {
+            self.nodes
+                .read()
+                .iter()
+                .filter(|(_, node)| node.route_handle().should_bypass_fake_ip(host))
+                .map(|(name, _)| name.clone())
+                .collect()
         }
 
         #[must_use]

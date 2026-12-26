@@ -28,54 +28,77 @@ pub(crate) type BuiltTailscaleLeaf = (
     Option<TailscaleCommitHook>,
 );
 
-/// Purely lexical `state-file` resolution (zero filesystem calls so `meow -t`
-/// and candidate config builds never touch disk).
+fn sanitize_tailscale_state_stem(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized.trim_matches('.').is_empty() {
+        String::from("node")
+    } else {
+        sanitized
+    }
+}
+
+fn resolve_tailscale_path_under_base(
+    name: &str,
+    key: &str,
+    raw: &str,
+    base: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Ok(normalize_lexical_path(rel));
+    }
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!(
+                        "tailscale '{name}': {key} '{raw}' must not traverse above the config home directory"
+                    ));
+                }
+                depth -= 1;
+            }
+        }
+    }
+    Ok(normalize_lexical_path(&base.join(rel)))
+}
+
+/// Purely lexical `state-file` / mihomo `state-dir` resolution (zero filesystem
+/// calls so `meow -t` and candidate config builds never touch disk).
 pub(crate) fn resolve_tailscale_state_file(
     name: &str,
     raw_state_file: Option<&str>,
+    raw_state_dir: Option<&str>,
     base_dir: Option<&Path>,
 ) -> std::result::Result<PathBuf, String> {
     let base = base_dir.map_or_else(meow_common::xdg_home_dir, Path::to_path_buf);
-    let raw = raw_state_file.map_or("", str::trim);
-    let candidate = if raw.is_empty() {
-        let sanitized: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let stem = if sanitized.is_empty() || sanitized.trim_matches('.').is_empty() {
-            String::from("node")
-        } else {
-            sanitized
-        };
-        base.join("tailscale").join(format!("{stem}.json"))
+    let raw_file = raw_state_file.map_or("", str::trim);
+    let raw_dir = raw_state_dir.map_or("", str::trim);
+    if !raw_file.is_empty() && !raw_dir.is_empty() {
+        return Err(format!(
+            "tailscale '{name}': cannot specify both `state-file` and `state-dir`"
+        ));
+    }
+    let candidate = if !raw_file.is_empty() {
+        resolve_tailscale_path_under_base(name, "state-file", raw_file, &base)?
+    } else if !raw_dir.is_empty() {
+        let stem = sanitize_tailscale_state_stem(name);
+        resolve_tailscale_path_under_base(name, "state-dir", raw_dir, &base)?
+            .join(format!("{stem}.json"))
     } else {
-        let rel = Path::new(raw);
-        if rel.is_absolute() {
-            normalize_lexical_path(rel)
-        } else {
-            let mut depth = 0usize;
-            for comp in rel.components() {
-                match comp {
-                    Component::Normal(_) => depth += 1,
-                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-                    Component::ParentDir => {
-                        if depth == 0 {
-                            return Err(format!(
-                                "tailscale '{name}': state-file '{raw}' must not traverse above the config home directory"
-                            ));
-                        }
-                        depth -= 1;
-                    }
-                }
-            }
-            normalize_lexical_path(&base.join(rel))
-        }
+        let stem = sanitize_tailscale_state_stem(name);
+        base.join("tailscale").join(format!("{stem}.json"))
     };
     Ok(normalize_lexical_path(&candidate))
 }
@@ -188,7 +211,13 @@ pub(crate) fn parse_tailscale_config(
         .map_err(|e| format!("tailscale '{name}': `control-url` invalid: {e}"))?;
 
     let raw_state = opt_string(config, "state-file", name)?;
-    let state_file = resolve_tailscale_state_file(name, raw_state.as_deref(), base_dir)?;
+    let raw_state_dir = opt_string(config, "state-dir", name)?;
+    let state_file = resolve_tailscale_state_file(
+        name,
+        raw_state.as_deref(),
+        raw_state_dir.as_deref(),
+        base_dir,
+    )?;
 
     let auth_key = opt_string(config, "auth-key", name)?.filter(|s| !s.is_empty());
     let oauth_client_secret =

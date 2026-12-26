@@ -118,11 +118,11 @@ pub use socket_protect::{
 };
 #[cfg(feature = "tailscale")]
 pub use tailscale::{
-    active_tailscale_registry, is_quad100, is_tailscale_virtual_ip, normalize_dns_name,
-    TailnetRouteHandle, TailnetRouteSnapshot, TailscaleControlHandle, TailscaleExitNodeRequest,
-    TailscaleInboundBridge, TailscaleInboundPacket, TailscaleLoginResponse, TailscaleNodeDetail,
-    TailscaleNodeSummary, TailscalePeerStatus, TailscalePingRequest, TailscalePingResult,
-    QUAD100_V4, QUAD100_V6,
+    active_tailscale_registry, is_quad100, is_tailscale_reverse_ptr_domain,
+    is_tailscale_virtual_ip, normalize_dns_name, TailnetRouteHandle, TailnetRouteSnapshot,
+    TailscaleControlHandle, TailscaleExitNodeRequest, TailscaleInboundBridge,
+    TailscaleInboundPacket, TailscaleLoginResponse, TailscaleNodeDetail, TailscaleNodeSummary,
+    TailscalePeerStatus, TailscalePingRequest, TailscalePingResult, QUAD100_V4, QUAD100_V6,
 };
 pub use tailscale::{
     global_tailscale_registry, with_tailscale_registry_scope, StagedTailscaleNodes,

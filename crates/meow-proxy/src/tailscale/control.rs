@@ -1,4 +1,4 @@
-//! TS2021 control-plane client: `/key?v=154` discovery, OAuth client-secret
+//! TS2021 control-plane client: `/key?v=151` discovery, OAuth client-secret
 //! exchange, `/ts2021` HTTP Upgrade over BoringSSL TLS or plain HTTP, optional
 //! `EarlyNoise` preamble handling, inner `h2c` `/machine/register`, and
 //! streaming `zstd` `/machine/map`.
@@ -160,7 +160,7 @@ pub async fn dial_control_stream(
 }
 
 /// Discover the control server's Noise `mkey:` static public key via
-/// `GET <base>/key?v=154`.
+/// `GET <base>/key?v=151`.
 pub async fn fetch_server_key(
     endpoint: &ControlEndpoint,
     dialer: &dyn TcpDialer,

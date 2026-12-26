@@ -1010,6 +1010,29 @@ impl DnsClient {
         }
     }
 
+    /// Returns the bound Tailscale node name when this upstream uses `ts://<node>`.
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn tailscale_node(&self) -> Option<&str> {
+        match &self.transport {
+            Transport::Tailscale { node } => Some(node.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this upstream directly targets Tailscale's Quad100
+    /// virtual MagicDNS address (`100.100.100.100:53` or `[fd7a:115c:a1e0::53]:53`).
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn is_quad100_client(&self) -> bool {
+        self.proxy.is_none()
+            && self.proxy_target.is_none()
+            && match &self.transport {
+                Transport::Udp { addr } | Transport::Tcp { addr } => {
+                    addr.port() == 53 && meow_common::is_quad100(addr.ip())
+                }
+                _ => false,
+            }
+    }
+
     /// DNS over TLS (RFC 7858).
     #[cfg(feature = "encrypted")]
     pub fn dot(addr: SocketAddr, sni: &str) -> Self {

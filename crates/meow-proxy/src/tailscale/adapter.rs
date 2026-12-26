@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use meow_common::{
     AdapterType, DnsMode, HostResolver, MeowError, Metadata, Network, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result,
+    ProxyHealth, ProxyPacketConn, Result, TailscaleControlHandle as _,
 };
 
 use super::node::TailscaleNode;
@@ -179,6 +179,128 @@ impl TailscaleAdapter {
     }
 }
 
+fn is_quad100_dns_endpoint(addr: SocketAddr) -> bool {
+    addr.port() == 53 && meow_common::is_quad100(addr.ip())
+}
+
+fn spawn_quad100_tcp_conn(node: Arc<TailscaleNode>) -> Box<dyn ProxyConn> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(async move {
+        let mut len_hdr = [0u8; 2];
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                server_end.read_exact(&mut len_hdr),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+            let qlen = usize::from(u16::from_be_bytes(len_hdr));
+            if qlen == 0 {
+                break;
+            }
+            let mut qbuf = vec![0u8; qlen];
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                server_end.read_exact(&mut qbuf),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            let Ok(resp) = node.query_dns(&qbuf).await else {
+                break;
+            };
+            let Ok(rlen) = u16::try_from(resp.len()) else {
+                break;
+            };
+            if server_end.write_all(&rlen.to_be_bytes()).await.is_err() {
+                break;
+            }
+            if server_end.write_all(&resp).await.is_err() {
+                break;
+            }
+            if server_end.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    crate::stream_conn::StreamConn::boxed(Box::new(client_end))
+}
+
+struct Quad100PacketConn {
+    node: Arc<TailscaleNode>,
+    inner: Box<dyn ProxyPacketConn>,
+    local_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    local_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+}
+
+impl Quad100PacketConn {
+    fn wrap(node: Arc<TailscaleNode>, inner: Box<dyn ProxyPacketConn>) -> Box<dyn ProxyPacketConn> {
+        let (local_tx, local_rx) = tokio::sync::mpsc::channel(32);
+        Box::new(Self {
+            node,
+            inner,
+            local_tx,
+            local_rx: tokio::sync::Mutex::new(local_rx),
+        })
+    }
+}
+
+#[async_trait]
+impl ProxyPacketConn for Quad100PacketConn {
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let mut rx = self.local_rx.lock().await;
+        tokio::select! {
+            Some((pkt, src)) = rx.recv() => {
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok((n, src))
+            }
+            res = self.inner.read_packet(buf) => res,
+        }
+    }
+
+    async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        let canon = meow_common::canonical_socket_addr(*addr);
+        if is_quad100_dns_endpoint(canon) {
+            let reply = self
+                .node
+                .query_dns(buf)
+                .await
+                .map_err(|e| MeowError::Dns(format!("quad100 query failed: {e}")))?;
+            let _ = self.local_tx.try_send((reply, canon));
+            return Ok(buf.len());
+        }
+        self.inner.write_packet(buf, addr).await
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn close(&self) -> Result<()> {
+        self.inner.close()
+    }
+
+    async fn writes_quiesced(&self) {
+        self.inner.writes_quiesced().await;
+    }
+
+    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        if is_quad100_dns_endpoint(requested) {
+            Some(meow_common::canonical_socket_addr(requested))
+        } else {
+            self.inner.local_udp_destination(requested)
+        }
+    }
+}
+
 struct PinnedTsPacketConn {
     inner: Box<dyn ProxyPacketConn>,
     peer: SocketAddr,
@@ -256,7 +378,12 @@ impl ProxyAdapter for TailscaleAdapter {
         };
         let mut last_err: Option<MeowError> = None;
         for addr in candidates {
-            match self.node.dial_tcp_addr(addr, display.clone()).await {
+            let canon = meow_common::canonical_socket_addr(addr);
+            if is_quad100_dns_endpoint(canon) {
+                self.node.ensure_started().await?;
+                return Ok(spawn_quad100_tcp_conn(Arc::clone(&self.node)));
+            }
+            match self.node.dial_tcp_addr(canon, display.clone()).await {
                 Ok(conn) => return Ok(conn),
                 Err(e) => last_err = Some(e),
             }
@@ -279,7 +406,8 @@ impl ProxyAdapter for TailscaleAdapter {
             let candidates = self.resolve_candidates(metadata).await?;
             let peer = meow_common::canonical_socket_addr(candidates[0]);
             let local_ip = self.node.local_tunnel_ip_for(peer.ip());
-            let inner = self.node.bind_udp_conn().await?;
+            let inner =
+                Quad100PacketConn::wrap(Arc::clone(&self.node), self.node.bind_udp_conn().await?);
             return Ok(Box::new(PinnedTsPacketConn {
                 inner,
                 peer,
@@ -287,7 +415,10 @@ impl ProxyAdapter for TailscaleAdapter {
             }));
         }
 
-        self.node.bind_udp_conn().await
+        Ok(Quad100PacketConn::wrap(
+            Arc::clone(&self.node),
+            self.node.bind_udp_conn().await?,
+        ))
     }
 
     fn reset_sessions(&self) {

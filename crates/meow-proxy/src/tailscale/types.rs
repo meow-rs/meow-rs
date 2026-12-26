@@ -8,9 +8,22 @@ use std::net::{IpAddr, SocketAddr};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
-/// TS2021 capability version spoken by `meow-rs` (compatible with Tailscale
-/// `v1.106+` and Headscale `v0.26+` where `MinSupportedCapabilityVersion = 123`).
-pub const CAPABILITY_VERSION: u16 = 154;
+/// TS2021 capability version spoken by `meow-rs`.
+///
+/// Pinned to `151` — immediately below `CapabilityVersion = 152` (where
+/// `tailscale.com/tailcfg` switches peers to post-quantum hybrid WireGuard
+/// handshakes) while well above Headscale's `MinSupportedCapabilityVersion = 113`,
+/// so official `tailscaled v1.106+` and Headscale `v0.25–v0.29+` negotiate
+/// classic WireGuard v1 (`Noise_IKpsk2`) handshakes cleanly.
+pub const CAPABILITY_VERSION: u16 = 151;
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
 
 pub const KEY_PREFIX_MACHINE: &str = "mkey:";
 pub const KEY_PREFIX_NODE: &str = "nodekey:";
@@ -49,6 +62,31 @@ pub struct PublicKeyResponse {
     pub legacy_public_key: String,
 }
 
+/// Minimal `tailcfg.NetInfo` announcing our active home DERP relay region so
+/// coordination servers populate `Node.HomeDERP` / `PeersChangedPatch.DERPRegion`
+/// for peers reaching us via DERP.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetInfoWire {
+    #[serde(
+        rename = "PreferredDERP",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preferred_derp: Option<u16>,
+    #[serde(
+        rename = "WorkingUDP",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub working_udp: Option<bool>,
+    #[serde(
+        rename = "WorkingIPv6",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub working_ipv6: Option<bool>,
+}
+
 /// Scrubbed `tailcfg.Hostinfo` payload (zero `FrontendLogID` / `BackendLogID`
 /// telemetry and zero host environment variable leakage).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,6 +103,8 @@ pub struct HostinfoWire {
     pub routable_ips: Vec<IpNet>,
     #[serde(rename = "RequestTags", default, skip_serializing_if = "Vec::is_empty")]
     pub request_tags: Vec<String>,
+    #[serde(rename = "NetInfo", default, skip_serializing_if = "Option::is_none")]
+    pub net_info: Option<NetInfoWire>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -125,6 +165,8 @@ pub struct MapRequestWire {
     pub stream: bool,
     #[serde(rename = "ReadOnly", skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    #[serde(rename = "OmitPeers", skip_serializing_if = "Option::is_none")]
+    pub omit_peers: Option<bool>,
     #[serde(rename = "Endpoints", default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<SocketAddr>,
     #[serde(
@@ -224,9 +266,9 @@ pub struct DerpMapWire {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortRangeWire {
-    #[serde(rename = "First")]
+    #[serde(rename = "First", default)]
     pub first: u16,
-    #[serde(rename = "Last")]
+    #[serde(rename = "Last", default)]
     pub last: u16,
 }
 
@@ -235,20 +277,20 @@ pub struct NetPortRangeWire {
     #[serde(rename = "IP", default)]
     pub ip: String,
     #[serde(rename = "Bits", default)]
-    pub bits: Option<u8>,
+    pub bits: Option<usize>,
     #[serde(rename = "Ports", default)]
     pub ports: PortRangeWire,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterRuleWire {
-    #[serde(rename = "SrcIPs", default)]
+    #[serde(rename = "SrcIPs", default, deserialize_with = "null_to_default")]
     pub src_ips: Vec<String>,
-    #[serde(rename = "SrcBits", default)]
-    pub src_bits: Vec<u8>,
-    #[serde(rename = "DstPorts", default)]
+    #[serde(rename = "SrcBits", default, deserialize_with = "null_to_default")]
+    pub src_bits: Vec<usize>,
+    #[serde(rename = "DstPorts", default, deserialize_with = "null_to_default")]
     pub dst_ports: Vec<NetPortRangeWire>,
-    #[serde(rename = "IPProto", default)]
+    #[serde(rename = "IPProto", default, deserialize_with = "null_to_default")]
     pub ip_proto: Vec<i32>,
 }
 
@@ -370,6 +412,32 @@ impl NodeWire {
             .iter()
             .any(|net| net.prefix_len() == 0)
     }
+
+    /// Whether the coordination server has marked this node key expired
+    /// (`Expired: true` or a non-zero `KeyExpiry` timestamp at or before
+    /// `now_unix_secs`).
+    #[must_use]
+    pub fn is_expired_at(&self, now_unix_secs: i64) -> bool {
+        if self.expired == Some(true) {
+            return true;
+        }
+        let Some(raw) = self
+            .key_expiry
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some((year, expiry_unix_secs)) = parse_rfc3339_unix_secs(raw) else {
+            return false;
+        };
+        // Go's zero `time.Time` (`0001-01-01T00:00:00Z`) means key expiry is disabled.
+        if year <= 1 {
+            return false;
+        }
+        expiry_unix_secs <= now_unix_secs
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +499,11 @@ pub struct MapResponseWire {
     /// `None` = omitted (`PacketFilter` unchanged); `Some(vec![])` = deny-all.
     #[serde(rename = "PacketFilter", default)]
     pub packet_filter: Option<Vec<FilterRuleWire>>,
+    /// Incremental named packet-filter chunks (`CapVer >= 81`, used by Headscale
+    /// v0.29+ and Tailscale control). `"*"` clears all previously stored chunks;
+    /// `None` or empty slice removes that named chunk.
+    #[serde(rename = "PacketFilters", default)]
+    pub packet_filters: Option<BTreeMap<String, Option<Vec<FilterRuleWire>>>>,
 }
 
 /// Accumulated control-plane network map state maintained across incremental
@@ -443,6 +516,7 @@ pub struct NetmapState {
     pub peers: BTreeMap<i64, NodeWire>,
     pub dns_config: Option<DnsConfigWire>,
     pub packet_filter: Vec<FilterRuleWire>,
+    pub packet_filter_chunks: BTreeMap<String, Vec<FilterRuleWire>>,
     pub has_received_map: bool,
 }
 
@@ -550,13 +624,166 @@ impl NetmapState {
             changed = true;
         }
 
+        let mut filter_dirty = false;
         if let Some(filter) = resp.packet_filter {
-            self.packet_filter = filter;
+            if filter.is_empty() && resp.packet_filters.is_none() {
+                self.packet_filter_chunks.clear();
+            } else if filter.is_empty() {
+                self.packet_filter_chunks.remove("base");
+            } else {
+                self.packet_filter_chunks
+                    .insert(String::from("base"), filter);
+            }
+            filter_dirty = true;
+        }
+        if let Some(chunks) = resp.packet_filters {
+            if chunks.contains_key("*") {
+                self.packet_filter_chunks.clear();
+            }
+            for (name, rules_opt) in chunks {
+                if name == "*" {
+                    continue;
+                }
+                match rules_opt {
+                    Some(rules) if !rules.is_empty() => {
+                        self.packet_filter_chunks.insert(name, rules);
+                    }
+                    _ => {
+                        self.packet_filter_chunks.remove(&name);
+                    }
+                }
+            }
+            filter_dirty = true;
+        }
+        if filter_dirty {
+            let mut merged = Vec::new();
+            for chunk in self.packet_filter_chunks.values() {
+                merged.extend(chunk.iter().cloned());
+            }
+            self.packet_filter = merged;
             changed = true;
         }
 
         changed
     }
+
+    /// Resolve the authoritative Tailnet MagicDNS suffix.
+    ///
+    /// Headscale sets `MapResponse.Domain` to the control server's host/IP
+    /// (e.g. `"10.77.0.1"`) while placing the actual Tailnet MagicDNS suffix in
+    /// `DNSConfig.Domains[0]` (and `Node.Name`). Prefer `DNSConfig.Domains[0]`,
+    /// then the parent domain of `self_node.name`, and fall back to `domain`
+    /// only when it is not an IP literal.
+    #[must_use]
+    pub fn effective_magic_dns_suffix(&self) -> Option<String> {
+        let is_valid_domain = |s: &str| !s.is_empty() && s.parse::<IpAddr>().is_err();
+
+        if let Some(dns_cfg) = &self.dns_config {
+            for dom in &dns_cfg.domains {
+                let clean = meow_common::normalize_dns_name(dom);
+                if is_valid_domain(&clean) {
+                    return Some(clean);
+                }
+            }
+        }
+        if let Some(me) = &self.self_node {
+            let fqdn = meow_common::normalize_dns_name(&me.name);
+            if let Some((_, parent)) = fqdn.split_once('.') {
+                if parent.contains('.') && is_valid_domain(parent) {
+                    return Some(parent.to_owned());
+                }
+            }
+        }
+        if let Some(dom) = &self.domain {
+            let clean = meow_common::normalize_dns_name(dom);
+            if is_valid_domain(&clean) {
+                return Some(clean);
+            }
+        }
+        None
+    }
+}
+
+/// Current UTC wall-clock timestamp in Unix epoch seconds.
+#[must_use]
+pub fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Zero-dependency RFC 3339 timestamp parser returning `(year, unix_epoch_secs)`.
+#[must_use]
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Option<(i32, i64)> {
+    let b = raw.trim().as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i32 = raw.get(0..4)?.parse().ok()?;
+    let month: u32 = raw.get(5..7)?.parse().ok()?;
+    let day: u32 = raw.get(8..10)?.parse().ok()?;
+    let hour: u32 = raw.get(11..13)?.parse().ok()?;
+    let minute: u32 = raw.get(14..16)?.parse().ok()?;
+    let second: u32 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let mut idx = 19;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+    let tz_offset_secs: i64 = match b.get(idx)? {
+        b'Z' | b'z' if idx + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if idx + 6 == b.len() && b[idx + 3] == b':' => {
+            let tz_h: i64 = raw.get(idx + 1..idx + 3)?.parse().ok()?;
+            let tz_m: i64 = raw.get(idx + 4..idx + 6)?.parse().ok()?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            let mag = tz_h * 3600 + tz_m * 60;
+            if *sign == b'+' {
+                mag
+            } else {
+                -mag
+            }
+        }
+        _ => return None,
+    };
+
+    // Howard Hinnant's civil-to-days algorithm relative to 1970-01-01.
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59)))
+        .saturating_sub(tz_offset_secs);
+    Some((year, secs))
 }
 
 #[cfg(test)]
@@ -652,5 +879,103 @@ mod tests {
         let clear_acl: MapResponseWire = serde_json::from_str(r#"{"PacketFilter":[]}"#).unwrap();
         assert!(state.apply_delta(clear_acl));
         assert!(state.packet_filter.is_empty());
+    }
+
+    #[test]
+    fn capability_version_stays_below_pq_hybrid_wg_threshold() {
+        assert_eq!(CAPABILITY_VERSION, 151);
+    }
+
+    #[test]
+    fn headscale_packet_filters_chunks_omitted_port_first_and_ip_domain_fallback() {
+        let mut state = NetmapState::default();
+        let initial: MapResponseWire = serde_json::from_str(
+            r#"{
+                "Domain": "10.77.0.1",
+                "Node": {
+                    "ID": 1,
+                    "Name": "meow1.tailnet.example.",
+                    "Addresses": ["100.64.0.1/32"],
+                    "KeyExpiry": "0001-01-01T00:00:00Z"
+                },
+                "DNSConfig": {
+                    "Domains": ["tailnet.example"],
+                    "Nameservers": ["100.100.100.100"]
+                },
+                "PacketFilters": {
+                    "*": null,
+                    "headscale": [
+                        {
+                            "SrcIPs": ["*"],
+                            "SrcBits": null,
+                            "DstPorts": [
+                                {
+                                    "IP": "*",
+                                    "Ports": {"Last": 65535}
+                                }
+                            ],
+                            "IPProto": [0]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(state.apply_delta(initial));
+        assert_eq!(
+            state.effective_magic_dns_suffix().as_deref(),
+            Some("tailnet.example"),
+            "IP-literal MapResponse.Domain must not overwrite DNSConfig.Domains[0]"
+        );
+        assert_eq!(state.packet_filter.len(), 1);
+        assert_eq!(state.packet_filter[0].dst_ports[0].ports.first, 0);
+        assert_eq!(state.packet_filter[0].dst_ports[0].ports.last, 65535);
+        assert_eq!(state.packet_filter[0].ip_proto, vec![0]);
+
+        // Go zero time.Time must NOT be treated as expired.
+        let me = state.self_node.as_ref().unwrap();
+        assert!(!me.is_expired_at(1_800_000_000));
+
+        // Named chunk addition + removal without "*" reset preserves sibling chunks.
+        let add_chunk: MapResponseWire = serde_json::from_str(
+            r#"{
+                "PacketFilters": {
+                    "extra": [
+                        {
+                            "SrcIPs": ["100.64.0.9"],
+                            "DstPorts": [{"IP": "100.64.0.1", "Ports": {"First": 22, "Last": 22}}]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(state.apply_delta(add_chunk));
+        assert_eq!(state.packet_filter.len(), 2);
+
+        let drop_chunk: MapResponseWire =
+            serde_json::from_str(r#"{"PacketFilters": {"extra": []}}"#).unwrap();
+        assert!(state.apply_delta(drop_chunk));
+        assert_eq!(state.packet_filter.len(), 1);
+    }
+
+    #[test]
+    fn rfc3339_key_expiry_handles_zero_time_offsets_and_past_timestamps() {
+        let mut node = NodeWire {
+            key_expiry: Some(String::from("0001-01-01T00:00:00Z")),
+            ..NodeWire::default()
+        };
+        let now = 1_798_368_000; // 2026-12-28T10:40:00Z
+        assert!(!node.is_expired_at(now));
+
+        node.key_expiry = Some(String::from("2026-12-29T00:00:00.123456Z"));
+        assert!(!node.is_expired_at(now));
+
+        node.key_expiry = Some(String::from("2026-12-26T18:00:00+08:00"));
+        assert!(node.is_expired_at(now));
+
+        node.key_expiry = None;
+        node.expired = Some(true);
+        assert!(node.is_expired_at(now));
     }
 }

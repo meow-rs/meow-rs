@@ -50,7 +50,7 @@ use super::router::{
 };
 use super::state::{credential_sha256, LoadedIdentity, PersistedNodeState, SecretKey32};
 use super::types::{
-    format_prefixed_key, HostinfoWire, MapRequestWire, NetmapState, RegisterAuthWire,
+    format_prefixed_key, HostinfoWire, MapRequestWire, NetInfoWire, NetmapState, RegisterAuthWire,
     RegisterRequestWire, CAPABILITY_VERSION, KEY_PREFIX_DISCO, KEY_PREFIX_NODE,
 };
 
@@ -1147,6 +1147,12 @@ fn build_hostinfo(shared: &NodeShared) -> HostinfoWire {
             routable_ips.push(v6_default);
         }
     }
+    let home_derp = shared.status.read().home_derp.filter(|&r| r > 0);
+    let net_info = home_derp.map(|region| NetInfoWire {
+        preferred_derp: Some(region),
+        working_udp: Some(true),
+        working_ipv6: Some(shared.config.ipv6),
+    });
     HostinfoWire {
         ipn_version: Some(format!("1.106.0-meow-{}", env!("CARGO_PKG_VERSION"))),
         os: Some(std::env::consts::OS.to_owned()),
@@ -1154,6 +1160,7 @@ fn build_hostinfo(shared: &NodeShared) -> HostinfoWire {
         app: Some(String::from("meow-rs")),
         routable_ips,
         request_tags: shared.config.advertise_tags.clone(),
+        net_info,
     }
 }
 
@@ -1380,6 +1387,36 @@ async fn control_connect_and_stream(
         .coalesce()
         .record();
         shared.ready_notify.notify_waiters();
+        if reg_resp.auth_url.is_empty() && *interactive_requested {
+            // Rotate the expired node key (preserving OldNodeKey so the server
+            // keeps our NodeID and Tailnet IP) and re-register for a fresh AuthURL.
+            identity.old_node_public_key = Some(node_pub);
+            identity.state.node_private_key = SecretKey32::generate();
+            if !shared.config.ephemeral {
+                let _ = identity.state.save_atomic(&shared.config.state_file);
+            }
+            let _ = dp_tx
+                .send(DataplaneCmd::ResetIdentity {
+                    node_secret: *identity.state.node_private_key.as_bytes(),
+                    disco_secret: *identity.disco_private_key.as_bytes(),
+                })
+                .await;
+            let rotated_pub = identity.state.node_private_key.public_key_bytes();
+            let retry_req = RegisterRequestWire {
+                version: CAPABILITY_VERSION,
+                node_key: format_prefixed_key(KEY_PREFIX_NODE, &rotated_pub),
+                old_node_key: Some(format_prefixed_key(KEY_PREFIX_NODE, &node_pub)),
+                auth: None,
+                expiry: None,
+                followup: None,
+                hostinfo: Some(build_hostinfo(shared)),
+                ephemeral: shared.config.ephemeral,
+            };
+            reg_resp = session
+                .register(&rotated_pub, &retry_req)
+                .await
+                .map_err(|e| format!("rotated /machine/register: {e}"))?;
+        }
     }
 
     if !reg_resp.machine_authorized && !reg_resp.auth_url.is_empty() {
@@ -1406,9 +1443,10 @@ async fn control_connect_and_stream(
             ));
         }
 
+        let active_node_pub = identity.state.node_private_key.public_key_bytes();
         let followup_req = RegisterRequestWire {
             version: CAPABILITY_VERSION,
-            node_key: format_prefixed_key(KEY_PREFIX_NODE, &node_pub),
+            node_key: format_prefixed_key(KEY_PREFIX_NODE, &active_node_pub),
             old_node_key: None,
             auth: None,
             expiry: None,
@@ -1418,7 +1456,7 @@ async fn control_connect_and_stream(
         };
 
         tokio::select! {
-            res = session.register(&node_pub, &followup_req) => {
+            res = session.register(&active_node_pub, &followup_req) => {
                 reg_resp = res.map_err(|e| format!("followup /machine/register: {e}"))?;
             }
             cmd = cmd_rx.recv() => {
@@ -1442,6 +1480,13 @@ async fn control_connect_and_stream(
         st.auth_url = None;
     }
 
+    let node_pub = identity.state.node_private_key.public_key_bytes();
+    if let Some(cached_derp) = identity.state.cached_derp_home_region.filter(|&r| r > 0) {
+        let mut st = shared.status.write();
+        if st.home_derp.is_none() {
+            st.home_derp = Some(cached_derp);
+        }
+    }
     let disco_pub = identity.disco_private_key.public_key_bytes();
     let (eps, ep_types) = current_endpoint_lists(shared);
     let map_req = MapRequestWire {
@@ -1452,6 +1497,7 @@ async fn control_connect_and_stream(
         disco_key: format_prefixed_key(KEY_PREFIX_DISCO, &disco_pub),
         stream: true,
         read_only: None,
+        omit_peers: None,
         endpoints: eps,
         endpoint_types: ep_types,
         hostinfo: Some(build_hostinfo(shared)),
@@ -1479,12 +1525,14 @@ async fn control_connect_and_stream(
                         *interactive_requested = true;
                     }
                     Some(ControlDirective::RefreshPrefs) => {
+                        persist_cached_home_derp(shared, identity);
                         send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
                     }
                     None => return Ok(()),
                 }
             }
             _ = shared.endpoint_update_notify.notified() => {
+                persist_cached_home_derp(shared, identity);
                 send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
             }
             frame = map_stream.next_response() => {
@@ -1494,6 +1542,15 @@ async fn control_connect_and_stream(
                 };
                 if !netmap.apply_delta(resp) {
                     continue;
+                }
+                if netmap
+                    .self_node
+                    .as_ref()
+                    .is_some_and(|me| me.is_expired_at(super::types::current_unix_secs()))
+                {
+                    handle_server_side_node_expiry(shared, identity, &netmap, dp_tx).await;
+                    *logged_out_hold = true;
+                    return Ok(());
                 }
                 apply_netmap_to_node(shared, identity, &netmap, dp_tx, &mut was_running).await;
             }
@@ -1512,6 +1569,67 @@ fn current_endpoint_lists(shared: &NodeShared) -> (Vec<SocketAddr>, Vec<i32>) {
     (eps, types)
 }
 
+fn persist_cached_home_derp(shared: &NodeShared, identity: &mut LoadedIdentity) {
+    if shared.config.ephemeral {
+        return;
+    }
+    let home = shared.status.read().home_derp.filter(|&r| r > 0);
+    if home.is_some() && identity.state.cached_derp_home_region != home {
+        identity.state.cached_derp_home_region = home;
+        let _ = identity.state.save_atomic(&shared.config.state_file);
+    }
+}
+
+async fn handle_server_side_node_expiry(
+    shared: &NodeShared,
+    identity: &mut LoadedIdentity,
+    netmap: &NetmapState,
+    dp_tx: &mpsc::Sender<DataplaneCmd>,
+) {
+    let key_expiry = netmap
+        .self_node
+        .as_ref()
+        .and_then(|me| me.key_expiry.clone());
+    // Rotate the expired node key while preserving `old_node_public_key` so a
+    // subsequent `POST /tailscale/{name}/login` keeps the same NodeID and IP.
+    identity.old_node_public_key = Some(identity.state.node_private_key.public_key_bytes());
+    identity.state.node_private_key = SecretKey32::generate();
+    identity.force_reauth = true;
+    if !shared.config.ephemeral {
+        let _ = identity.state.save_atomic(&shared.config.state_file);
+    }
+    *shared.magic_dns.write() = Arc::new(MagicDnsTable::default());
+    shared
+        .route_handle
+        .store(meow_common::TailnetRouteSnapshot::default());
+    let _ = dp_tx
+        .send(DataplaneCmd::ResetIdentity {
+            node_secret: *identity.state.node_private_key.as_bytes(),
+            disco_secret: *identity.disco_private_key.as_bytes(),
+        })
+        .await;
+    {
+        let mut st = shared.status.write();
+        st.backend_state = "NeedsLogin";
+        st.auth_url = None;
+        st.key_expiry = key_expiry;
+        st.last_error = Some(String::from("node key expired"));
+        st.tailnet_ips.clear();
+        st.self_v4 = None;
+        st.self_v6 = None;
+        st.peers.clear();
+    }
+    logbook::event(
+        logbook::kind::TAILSCALE_AUTH,
+        Level::Warning,
+        "Tailscale node key expired on coordination server; re-authentication required.",
+    )
+    .subject(shared.config.name.as_str())
+    .coalesce()
+    .record();
+    shared.ready_notify.notify_waiters();
+}
+
 async fn send_lite_map_update(
     session: &Ts2021Session,
     shared: &NodeShared,
@@ -1526,7 +1644,8 @@ async fn send_lite_map_update(
         node_key: format_prefixed_key(KEY_PREFIX_NODE, node_pub),
         disco_key: format_prefixed_key(KEY_PREFIX_DISCO, disco_pub),
         stream: false,
-        read_only: Some(false),
+        read_only: None,
+        omit_peers: Some(true),
         endpoints: eps,
         endpoint_types: ep_types,
         hostinfo: Some(build_hostinfo(shared)),
@@ -1591,14 +1710,16 @@ async fn apply_netmap_to_node(
         }
     }
 
+    let effective_suffix = netmap.effective_magic_dns_suffix();
+
     if !shared.config.ephemeral {
         let mut dirty = false;
         if node_id_opt.is_some() && identity.state.node_id != node_id_opt {
             identity.state.node_id = node_id_opt;
             dirty = true;
         }
-        if netmap.domain.is_some() && identity.state.tailnet_domain != netmap.domain {
-            identity.state.tailnet_domain.clone_from(&netmap.domain);
+        if effective_suffix.is_some() && identity.state.tailnet_domain != effective_suffix {
+            identity.state.tailnet_domain.clone_from(&effective_suffix);
             dirty = true;
         }
         if dirty {
@@ -1615,7 +1736,7 @@ async fn apply_netmap_to_node(
         st.tailnet_ips = self_ips;
         st.self_v4 = self_v4;
         st.self_v6 = self_v6;
-        st.magic_dns_suffix.clone_from(&netmap.domain);
+        st.magic_dns_suffix = effective_suffix;
         st.key_expiry = key_expiry;
         st.active_exit_node
             .clone_from(&router.active_exit_node_label);
@@ -2199,10 +2320,21 @@ fn sync_runtime_status_snapshot(state: &DataplaneState) {
         .peer_statuses(state.router.active_exit_node_id, Instant::now());
     let home = state.derp_pool.home_region();
     let rtts = state.derp_pool.rtt_map_ms();
-    let mut st = state.shared.status.write();
-    st.peers = peers;
-    st.home_derp = home;
-    st.derp_rtt_ms = rtts;
+    let mut home_changed = false;
+    {
+        let mut st = state.shared.status.write();
+        st.peers = peers;
+        if st.home_derp != home {
+            st.home_derp = home;
+            home_changed = home.is_some();
+        }
+        st.derp_rtt_ms = rtts;
+    }
+    if home_changed {
+        // Announce our selected `Hostinfo.NetInfo.PreferredDERP` to the control
+        // plane immediately so peers without direct UDP know our home DERP relay.
+        state.shared.endpoint_update_notify.notify_one();
+    }
 }
 
 fn route_egress_inner_packet(

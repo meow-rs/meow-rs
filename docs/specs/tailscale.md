@@ -105,7 +105,7 @@ flowchart TD
 - **`crates/meow-proxy/src/tailscale/`** (feature `tailscale`, keeping the 17-crate / 15-published-crate workspace topology intact):
   - `crypto.rs`: `controlbase` (`Noise_IK_25519_ChaChaPoly_BLAKE2s` with big-endian `u64` transport nonces + `AsyncRead`/`AsyncWrite` stream) and `nacl_box` (`X25519` + `HSalsa20` + `XSalsa20-Poly1305` `PrecomputedBox`, `#![forbid(unsafe_code)]`).
   - `state.rs`: Atomic `0600` persistent state store (`<home>/tailscale/<sanitized-name>.json`) holding `MachinePrivateKey`, `NodePrivateKey`, `NodeID`, `TailnetDomain`, `ControlUrl`, `AuthKeySha256`, and `CachedDerpHomeRegion` with redacted `Debug` and `ZeroizeOnDrop`.
-  - `control.rs`: TS2021 key discovery (`GET /key?v=154`), OAuth client-secret token exchange, `POST /ts2021` HTTP Upgrade over BoringSSL TLS 1.3 or plaintext HTTP, inner `h2c` client (`POST /machine/register`, `POST /machine/map`), zstd frame reader, and incremental `NetmapState` delta merger.
+  - `control.rs`: TS2021 key discovery (`GET /key?v=151`), OAuth client-secret token exchange, `POST /ts2021` HTTP Upgrade over BoringSSL TLS 1.3 or plaintext HTTP, inner `h2c` client (`POST /machine/register`, `POST /machine/map`), zstd frame reader, and incremental `NetmapState` delta merger.
   - `derp.rs`: DERP v2 client (`Upgrade: DERP`, `Derp-Fast-Start: 1`), home-region latency prober, secondary peer-region connection pool (60 s idle eviction), reconnection backoff, and `FrameRestarting` advisory handling.
   - `magicsock.rs`: Single per-family UDP socket created strictly through `meow_common` socket chokepoints (`OutboundBinding`, `SO_MARK`, Android `SocketProtector`), 3-way packet demux (STUN -> DISCO -> `meow-wireguard` `receiver_idx >> 8`), DISCO `Ping`/`Pong`/`CallMeMaybe` path state machine, and seamless DERP <-> direct UDP path upgrades/downgrades.
   - `router.rs`: Longest-prefix-match `AllowedIpsTable` (peer `/32` & `/128`, accepted subnet CIDRs, selected Exit Node `0.0.0.0/0` + `::/0`), `PacketFilter` inbound ACL compiler, and MagicDNS / Split-DNS handler.
@@ -139,10 +139,10 @@ cargo tree -p meow-proxy --no-default-features --features tailscale --edges norm
 
 ### 5.1 TS2021 Control Plane (`meow_proxy::tailscale::control`)
 
-Verified against `tailscale/tailscale@v1.106.7` (`CurrentCapabilityVersion = 154`) and `juanfont/headscale@v0.29.9` / `v0.30.0-beta.1` (`MinSupportedCapabilityVersion = 123`):
+Verified against `tailscale/tailscale@v1.106.6+` (`CAPABILITY_VERSION = 151`, immediately below `CapabilityVersion = 152` so peers negotiate classic WireGuard v1 `Noise_IKpsk2` handshakes rather than PQ hybrid handshakes) and `juanfont/headscale@v0.25.1`–`v0.29.9` (`MinSupportedCapabilityVersion = 113`):
 
 1. **Server Key Discovery**:
-   - Issue `GET <control_url>/key?v=154` through `control_dialer` (defaulting to `dialer-proxy` if configured, otherwise direct `TlsLayer` / TCP with `OutboundBinding`). Cap response body strictly at `64 KiB`.
+   - Issue `GET <control_url>/key?v=151` through `control_dialer` (defaulting to `dialer-proxy` if configured, otherwise direct `TlsLayer` / TCP with `OutboundBinding`). Cap response body strictly at `64 KiB`.
    - Parse JSON `{"publicKey":"mkey:<64-hex>","legacyPublicKey":"..."}` into the server's 32-byte X25519 `ControlStaticPublicKey`.
 2. **Outer Transport & HTTP Upgrade**:
    - **HTTPS Control Servers** (default control endpoint or custom `https` Headscale origin):
@@ -161,7 +161,7 @@ Verified against `tailscale/tailscale@v1.106.7` (`CurrentCapabilityVersion = 154
      Expect `HTTP/1.1 101 Switching Protocols` with `Upgrade: tailscale-control-protocol`. If the server consumed `X-Tailscale-Handshake`, read the 51-byte `responseMessage` from the upgraded byte stream; otherwise write the 101-byte `initiationMessage` first and read `responseMessage`.
 3. **`controlbase` Noise Handshake & Transport Framing**:
    - Pattern & suite: `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
-   - Prologue: ASCII `"Tailscale Control Protocol v154"` (matching `protocolVersion = 154` `u16`).
+   - Prologue: ASCII `"Tailscale Control Protocol v151"` (matching `protocolVersion = 151` `u16`).
    - Handshake AEAD nonce: all-zero 12-byte nonce (`[0u8; 12]`) for each single-key handshake step.
    - Key split: `HKDF-BLAKE2s(salt = chaining_key, ikm = &[]) -> (k_client_tx, k_client_rx)`.
    - **Transport AEAD Nonce Endianness (CRITICAL)**: Unlike WireGuard (`meow-wireguard`), which encodes its 64-bit counter in **little-endian** at `[4..12]`, TS2021 `controlbase` encodes its 64-bit counter in **BIG-ENDIAN** at `[4..12]` with `[0..4] = [0, 0, 0, 0]`:
@@ -174,18 +174,18 @@ Verified against `tailscale/tailscale@v1.106.7` (`CurrentCapabilityVersion = 154
      ```
      Reject `counter == u64::MAX` and trigger a fresh control handshake before wrap.
    - Wire frames:
-     - `initiationMessage` (`101 B`): `[u16 BE protocol_version (154)][0x01][u16 BE 96][32B e_pub][48B AEAD(machine_pub)][16B AEAD(&[])]`.
+     - `initiationMessage` (`101 B`): `[u16 BE protocol_version (151)][0x01][u16 BE 96][32B e_pub][48B AEAD(machine_pub)][16B AEAD(&[])]`.
      - `responseMessage` (`51 B`): `[0x02][u16 BE 48][32B server_e_pub][16B AEAD(&[])]`.
      - `msgTypeRecord` (`3 + len B`, max total frame `4096 B`, max ciphertext `4093 B`, max plaintext `4077 B`, `0 B` plaintext permitted): `[0x04][u16 BE ciphertext_len][ChaCha20Poly1305 ciphertext + 16B tag]`.
 4. **Inner `h2c` Session & Registration / Netmap RPCs**:
    - Drive `h2::client::handshake` directly over `ControlBaseStream` (`AsyncRead + AsyncWrite`). Set `:scheme = https`, `:authority = <control-host>`.
    - **Registration (`POST /machine/register`)**:
-     - Send `RegisterRequest` with `Version: 154`, `NodeKey`, `OldNodeKey` (if rotating), `Ephemeral`, `Hostinfo` (`OS`, `Hostname`, `RoutableIPs` for `advertise-routes` / `0.0.0.0/0`+`::/0` when `advertise-exit-node: true`, `RequestTags` for `advertise-tags`, **zero** telemetry/env leakage), and `Auth` (`AuthKey` or exchanged OAuth access token when `oauth-client-secret` is configured).
+     - Send `RegisterRequest` with `Version: 151`, `NodeKey`, `OldNodeKey` (if rotating), `Ephemeral`, `Hostinfo` (`OS`, `Hostname`, `RoutableIPs` for `advertise-routes` / `0.0.0.0/0`+`::/0` when `advertise-exit-node: true`, `RequestTags` for `advertise-tags`, **zero** telemetry/env leakage), and `Auth` (`AuthKey` or exchanged OAuth access token when `oauth-client-secret` is configured).
      - If `RegisterResponse.MachineAuthorized == true`: transition to `MapStream`.
      - If `RegisterResponse.AuthURL` is non-empty: store `pending_auth_url` in `TailscaleNodeStatus`, emit one `logbook` `tailscale.auth` (`Info`) event + `INFO` log containing the login URL, and open a long-poll `POST /machine/register` with `Followup = auth_url` until authorized or cancelled.
      - If `RegisterResponse.NodeKeyExpired == true`: transition node state to `NeedsLogin`, emit `logbook` `tailscale.auth` (`Error`), and halt data-plane forwarding cleanly until re-authenticated via `POST /tailscale/{name}/login` or updated `auth-key`.
    - **Streaming Netmap (`POST /machine/map`)**:
-     - Send `MapRequest` (`Version: 154`, `Compress: "zstd"`, `KeepAlive: true`, `Stream: true`, `NodeKey`, `DiscoKey`, `Endpoints`, `EndpointTypes`, `Hostinfo`).
+     - Send `MapRequest` (`Version: 151`, `Compress: "zstd"`, `KeepAlive: true`, `Stream: true`, `NodeKey`, `DiscoKey`, `Endpoints`, `EndpointTypes`, `Hostinfo` including `NetInfo.PreferredDERP`, plus lite `OmitPeers: true` updates when endpoints or home DERP change).
      - **Endpoint Hygiene Invariant (`sing-box#4477` Prevention)**: When collecting local UDP socket candidate `Endpoints`, strictly filter out loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), `meow-rs` FakeIP ranges (`fake-ip-range` / `198.18.0.0/15`), `meow-rs` TUN interface addresses, and Tailscale's own `100.64.0.0/10` / `fd7a:115c:a1e0::/48` virtual addresses.
      - Frame reader: loop reading `[u32 LE compressed_len][compressed_payload]`. Enforce defensive memory bounds (`compressed_len <= 16 MiB`, streaming zstd decode output cap `<= 64 MiB`). Reset `120 s` watchdog on every frame; fast-path `{"KeepAlive":true}` heartbeats.
      - **Incremental Delta Merge Rules**:
@@ -199,7 +199,7 @@ Verified against `tailscale/tailscale@v1.106.7` (`CurrentCapabilityVersion = 154
 
 ### 5.2 Durable Identity & Key State Store (`meow_proxy::tailscale::state`)
 
-- **Default Path**: `<home_dir>/tailscale/<sanitized_proxy_name>.json` (overridable via `state-file`).
+- **Default Path**: `<home_dir>/tailscale/<sanitized_proxy_name>.json` (overridable via `state-file`, or via mihomo-compatible `state-dir` which resolves to `<state_dir>/<sanitized_proxy_name>.json`; specifying both on the same node is rejected).
 - **Offline Validation Invariant**: Config validation (`meow -t` / `is_offline_validate()`) and throwaway `prefetch_proxy_map` passes **never** read or write state files, bind UDP sockets, or spawn background control tasks.
 - **Write Protocol**: Write JSON to `<path>.tmp.<pid>` with `0600` permissions on Unix (`OpenOptionsExt::mode(0o600)`), `sync_all`, and atomic `rename` over `<path>`.
 - **Schema**:
@@ -297,7 +297,7 @@ proxies:
     control-url: ""                                   # empty = official default control plane; or self-hosted Headscale origin
     auth-key: tskey-auth-example-redacted             # optional; omit for interactive AuthURL via API/CLI/logbook
     oauth-client-secret: ""                           # optional OAuth client secret
-    state-file: tailscale/ts-office.json              # relative to meow home dir; default tailscale/<name>.json
+    state-file: tailscale/ts-office.json              # relative to meow home dir (or use mihomo `state-dir: tailscale`)
     hostname: openwrt-gw                              # default: system hostname
     ephemeral: false
     advertise-tags: []                                # e.g. ["tag:router"]

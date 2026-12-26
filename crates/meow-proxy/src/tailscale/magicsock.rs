@@ -342,12 +342,14 @@ pub enum MagicsockAction {
     },
 }
 
+type SharedPingWaiter = Arc<parking_lot::Mutex<Option<oneshot::Sender<TailscalePingResult>>>>;
+
 struct PendingPing {
     slot: usize,
     sent_at: Instant,
     via_derp: bool,
     target_label: String,
-    waiter: Option<oneshot::Sender<TailscalePingResult>>,
+    waiter: Option<SharedPingWaiter>,
 }
 
 struct PeerSlot {
@@ -694,13 +696,15 @@ impl MagicsockEngine {
                                 }
                                 peer.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
                                 if let Some(waiter) = pending.waiter {
-                                    let _ = waiter.send(TailscalePingResult {
-                                        peer: pending.target_label,
-                                        ip: peer.ips.first().copied(),
-                                        path: "direct".into(),
-                                        endpoint: canonical_src.to_string(),
-                                        rtt_ms: rtt.as_secs_f64() * 1000.0,
-                                    });
+                                    if let Some(tx) = waiter.lock().take() {
+                                        let _ = tx.send(TailscalePingResult {
+                                            peer: pending.target_label,
+                                            ip: peer.ips.first().copied(),
+                                            path: "direct".into(),
+                                            endpoint: canonical_src.to_string(),
+                                            rtt_ms: rtt.as_secs_f64() * 1000.0,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -774,13 +778,15 @@ impl MagicsockEngine {
                                     peer.last_rtt = Some(rtt);
                                 }
                                 if let Some(waiter) = pending.waiter {
-                                    let _ = waiter.send(TailscalePingResult {
-                                        peer: pending.target_label,
-                                        ip: peer.ips.first().copied(),
-                                        path: "derp".into(),
-                                        endpoint: format!("derp-{region_id}"),
-                                        rtt_ms: rtt.as_secs_f64() * 1000.0,
-                                    });
+                                    if let Some(tx) = waiter.lock().take() {
+                                        let _ = tx.send(TailscalePingResult {
+                                            peer: pending.target_label,
+                                            ip: peer.ips.first().copied(),
+                                            path: "derp".into(),
+                                            endpoint: format!("derp-{region_id}"),
+                                            rtt_ms: rtt.as_secs_f64() * 1000.0,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -885,7 +891,14 @@ impl MagicsockEngine {
         let peer_pub = peer.node_pub;
         let candidates: Vec<SocketAddr> = peer.candidates.iter().copied().collect();
 
-        if !local_endpoints.is_empty() {
+        if candidates.is_empty() && region_id == 0 {
+            return Err(format!(
+                "peer '{}' has no reachable endpoints or DERP region",
+                peer.hostname
+            ));
+        }
+
+        if !local_endpoints.is_empty() && region_id > 0 {
             let cmm = encode_disco_packet(
                 &self.disco_pub_bytes,
                 &box_key,
@@ -900,7 +913,38 @@ impl MagicsockEngine {
             });
         }
 
-        if candidates.is_empty() {
+        // Share one completion channel across every UDP candidate and the DERP
+        // fallback probe so the first valid Pong wins without stranding multi-NIC
+        // peers whose first advertised candidate is unreachable.
+        let shared_waiter: SharedPingWaiter = Arc::new(parking_lot::Mutex::new(Some(tx)));
+
+        for addr in candidates {
+            let tx_id: [u8; 12] = rand::random();
+            self.pending_pings.insert(
+                tx_id,
+                PendingPing {
+                    slot: found_slot,
+                    sent_at: now,
+                    via_derp: false,
+                    target_label: label.clone(),
+                    waiter: Some(Arc::clone(&shared_waiter)),
+                },
+            );
+            let ping = encode_disco_packet(
+                &self.disco_pub_bytes,
+                &box_key,
+                &DiscoMessage::Ping {
+                    tx_id,
+                    node_key: self.node_pub_bytes,
+                },
+            );
+            actions.push(MagicsockAction::SendUdp {
+                dst: addr,
+                data: Bytes::from(ping),
+            });
+        }
+
+        if region_id > 0 {
             let tx_id: [u8; 12] = rand::random();
             self.pending_pings.insert(
                 tx_id,
@@ -909,7 +953,7 @@ impl MagicsockEngine {
                     sent_at: now,
                     via_derp: true,
                     target_label: label,
-                    waiter: Some(tx),
+                    waiter: Some(shared_waiter),
                 },
             );
             let ping = encode_disco_packet(
@@ -925,35 +969,6 @@ impl MagicsockEngine {
                 dst_key: peer_pub,
                 data: Bytes::from(ping),
             });
-        } else {
-            let mut waiter_opt = Some(tx);
-            for addr in candidates {
-                let tx_id: [u8; 12] = rand::random();
-                self.pending_pings.insert(
-                    tx_id,
-                    PendingPing {
-                        slot: found_slot,
-                        sent_at: now,
-                        via_derp: false,
-                        target_label: label.clone(),
-                        waiter: waiter_opt.take(),
-                    },
-                );
-                let ping = encode_disco_packet(
-                    &self.disco_pub_bytes,
-                    &box_key,
-                    &DiscoMessage::Ping {
-                        tx_id,
-                        node_key: self.node_pub_bytes,
-                    },
-                );
-                actions.push(MagicsockAction::SendUdp {
-                    dst: addr,
-                    data: Bytes::from(ping),
-                });
-            }
-            // If waiter wasn't attached (unreachable since candidates non-empty) or as fallback,
-            // also send a DERP ping if no direct reply arrives — handled if caller only has DERP.
         }
 
         Ok(rx)
@@ -1637,5 +1652,148 @@ mod tests {
         eng2.on_interface_handoff();
         assert_eq!(eng2.peer_statuses(None, now)[0].active_path, "derp");
         let _ = MapResponseWire::default();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_ping_shares_waiter_across_multiple_candidates_and_derp_fallback() {
+        let sk1 = StaticSecret::from([0x31; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x32; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x41; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x42; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let dead_ep: SocketAddr = "198.51.100.10:41641".parse().unwrap();
+        let live_ep: SocketAddr = "127.0.0.1:41642".parse().unwrap();
+        let addr1: SocketAddr = "127.0.0.1:41640".parse().unwrap();
+        let now = Instant::now();
+
+        let peer_wire =
+            |id: i64, name: &str, v4: &str, pk: [u8; 32], dpk: [u8; 32], eps: Vec<SocketAddr>| {
+                NodeWire {
+                    id,
+                    name: format!("{name}.tailnet.example."),
+                    key: format_prefixed_key(KEY_PREFIX_NODE, &pk),
+                    disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk)),
+                    addresses: vec![format!("{v4}/32").parse().unwrap()],
+                    endpoints: eps,
+                    home_derp: Some(7),
+                    online: Some(true),
+                    ..NodeWire::default()
+                }
+            };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(peer_wire(1, "n1", "100.64.0.1", pk1, dpk1, vec![addr1])),
+            ..NetmapState::default()
+        };
+        nm1.peers.insert(
+            2,
+            peer_wire(2, "n2", "100.64.0.2", pk2, dpk2, vec![dead_ep, live_ep]),
+        );
+
+        let mut nm2 = NetmapState {
+            self_node: Some(peer_wire(
+                2,
+                "n2",
+                "100.64.0.2",
+                pk2,
+                dpk2,
+                vec![dead_ep, live_ep],
+            )),
+            ..NetmapState::default()
+        };
+        nm2.peers
+            .insert(1, peer_wire(1, "n1", "100.64.0.1", pk1, dpk1, vec![addr1]));
+
+        let mut eng1 = MagicsockEngine::new(sk1, dsk1, true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+
+        // Case 1: Candidate #1 (dead_ep) drops packet, Candidate #2 (live_ep) answers Pong.
+        let mut acts = Vec::new();
+        let rx = eng1
+            .initiate_diagnostic_ping("n2", &[addr1], now, &mut acts)
+            .unwrap();
+        // Expect 2 direct UDP pings + 2 DERP frames (CallMeMaybe + DERP fallback Ping).
+        assert_eq!(
+            acts.iter()
+                .filter(|a| matches!(a, MagicsockAction::SendUdp { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            acts.iter()
+                .filter(|a| matches!(a, MagicsockAction::SendDerp { .. }))
+                .count(),
+            2
+        );
+
+        let mut acts2 = Vec::new();
+        for act in acts {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == live_ep {
+                    // Drop `dead_ep`, deliver only `live_ep`!
+                    eng2.handle_udp_datagram(addr1, &data, now, &mut acts2);
+                }
+            }
+        }
+        let mut acts1_reply = Vec::new();
+        for act in acts2 {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(
+                        live_ep,
+                        &data,
+                        now + Duration::from_millis(2),
+                        &mut acts1_reply,
+                    );
+                }
+            }
+        }
+        let res = rx
+            .await
+            .expect("second UDP candidate Pong must resolve shared waiter");
+        assert_eq!(res.path, "direct");
+        assert_eq!(res.endpoint, live_ep.to_string());
+
+        // Case 2: Both direct UDP candidates drop packets, DERP fallback answers Pong!
+        let mut acts_d = Vec::new();
+        let rx_derp = eng1
+            .initiate_diagnostic_ping("n2", &[addr1], now, &mut acts_d)
+            .unwrap();
+        let mut acts2_d = Vec::new();
+        for act in acts_d {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, now, &mut acts2_d);
+            }
+        }
+        let mut acts1_d_reply = Vec::new();
+        for act in acts2_d {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng1.handle_derp_packet(
+                    region_id,
+                    pk2,
+                    &data,
+                    now + Duration::from_millis(4),
+                    &mut acts1_d_reply,
+                );
+            }
+        }
+        let res_derp = rx_derp
+            .await
+            .expect("DERP fallback Pong must resolve shared waiter");
+        assert_eq!(res_derp.path, "derp");
+        assert_eq!(res_derp.endpoint, "derp-7");
     }
 }
