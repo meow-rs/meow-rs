@@ -493,6 +493,7 @@ pub struct Resolver {
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
     os_fallback: bool,
+    #[cfg(feature = "tailscale")]
     tailscale_registry: parking_lot::RwLock<Arc<meow_common::TailscaleRegistry>>,
 }
 
@@ -500,18 +501,23 @@ impl Resolver {
     /// Bind this resolver and every upstream `DnsClient` it owns to `registry`
     /// for `ts://<node>`, Quad100 interception, and FakeIP bypass.
     pub fn bind_tailscale_registry(&self, registry: Arc<meow_common::TailscaleRegistry>) {
-        let fallback = self.fallback.as_deref().unwrap_or_default();
-        let policy = self
-            .policy
-            .as_ref()
-            .map_or(&[][..], NameserverPolicy::clients);
-        for client in self.main.iter().chain(fallback).chain(policy) {
-            client.bind_tailscale_registry(&registry);
+        #[cfg(not(feature = "tailscale"))]
+        drop(registry);
+        #[cfg(feature = "tailscale")]
+        {
+            let fallback = self.fallback.as_deref().unwrap_or_default();
+            let policy = self
+                .policy
+                .as_ref()
+                .map_or(&[][..], NameserverPolicy::clients);
+            for client in self.main.iter().chain(fallback).chain(policy) {
+                client.bind_tailscale_registry(&registry);
+            }
+            if let Some(direct) = &self.direct {
+                direct.bind_tailscale_registry(Arc::clone(&registry));
+            }
+            *self.tailscale_registry.write() = registry;
         }
-        if let Some(direct) = &self.direct {
-            direct.bind_tailscale_registry(Arc::clone(&registry));
-        }
-        *self.tailscale_registry.write() = registry;
     }
 
     /// Override the Tailscale registry consulted for FakeIP bypass and
@@ -1195,6 +1201,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
@@ -1221,6 +1228,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
@@ -1254,6 +1262,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: true,
+            #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
@@ -1558,6 +1567,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         })
     }
@@ -1732,11 +1742,23 @@ impl Resolver {
                 return Ok(client);
             }
             NameServerUrl::Tailscale { node } => {
-                let client = DnsClient::tailscale(node, meow_common::active_tailscale_registry());
-                return Ok(match proxy {
-                    Some(p) => client.with_proxy(p),
-                    None => client,
-                });
+                #[cfg(feature = "tailscale")]
+                {
+                    let client =
+                        DnsClient::tailscale(node, meow_common::active_tailscale_registry());
+                    return Ok(match proxy {
+                        Some(p) => client.with_proxy(p),
+                        None => client,
+                    });
+                }
+                #[cfg(not(feature = "tailscale"))]
+                {
+                    let _ = (node, proxy);
+                    return Err(
+                        "nameserver uses scheme 'ts' which requires the 'tailscale'                         Cargo feature; rebuild with --features tailscale"
+                            .into(),
+                    );
+                }
             }
         };
         let label = encrypted_upstream_label(url);
@@ -2604,8 +2626,16 @@ impl Resolver {
         {
             return true;
         }
-        let reg = Arc::clone(&self.tailscale_registry.read());
-        reg.should_bypass_fake_ip(host)
+        #[cfg(feature = "tailscale")]
+        {
+            let reg = Arc::clone(&self.tailscale_registry.read());
+            reg.should_bypass_fake_ip(host)
+        }
+        #[cfg(not(feature = "tailscale"))]
+        {
+            let _ = host;
+            false
+        }
     }
 
     /// Keep only addresses a dial can actually use: the enabled address
@@ -7680,6 +7710,7 @@ mod bootstrap_transport_tests {
         server_task.abort();
     }
 
+    #[cfg(feature = "tailscale")]
     #[tokio::test]
     async fn tailscale_client_and_fakeip_bypass_work_in_memory() {
         use hickory_proto::op::{Message, MessageType, OpCode};

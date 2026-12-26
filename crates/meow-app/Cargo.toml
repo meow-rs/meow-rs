@@ -98,7 +98,16 @@ wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 masque = ["meow-config/masque", "meow-proxy/masque"]
 # Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`);
 # ships in `full` only and stays out of `minimal` (ADR-0007 binary-size caps).
-tailscale = ["wireguard", "meow-config/tailscale", "meow-proxy/tailscale"]
+tailscale = [
+    "wireguard",
+    "meow-common/tailscale",
+    "meow-dns/tailscale",
+    "meow-rules/tailscale",
+    "meow-tunnel/tailscale",
+    "meow-config/tailscale",
+    "meow-proxy/tailscale",
+    "meow-api/tailscale",
+]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]

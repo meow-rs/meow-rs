@@ -131,6 +131,8 @@ wireguard = [
 # Bundled into `meow-app/full`; excluded from `minimal` (ADR-0007).
 tailscale = [
     "wireguard",
+    "meow-common/tailscale",
+    "meow-dns/tailscale",
     "ipnet/serde",
     "dep:h2",
     "dep:hickory-proto",

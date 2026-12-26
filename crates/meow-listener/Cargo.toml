@@ -103,6 +103,8 @@ listener-vless = [
 # `ConnType::Tailscale` and `in_user = Some(peer_identity)`. Bundled into
 # `meow-app/full`; excluded from `minimal` (ADR-0007).
 listener-tailscale = [
+    "meow-common/tailscale",
+    "meow-tunnel/tailscale",
     "dep:meow-tunnel",
     "dep:meow-wgstack",
     "dep:smoltcp",

@@ -17042,6 +17042,7 @@ rules:
     assert!(inherit_lazy.health_check.as_ref().unwrap().lazy);
 }
 
+#[cfg(feature = "tailscale")]
 #[tokio::test]
 async fn tailscale_routes_and_hot_reload_stay_isolated_per_tunnel() {
     use meow_common::{

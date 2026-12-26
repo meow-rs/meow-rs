@@ -922,11 +922,11 @@ fn ensure_inbounds_supported(config: &meow_config::Config) -> anyhow::Result<()>
              rebuild with it or set tun.enable: false"
         );
     }
-    if !cfg!(feature = "listener-tailscale")
-        && config
-            .tailscale_nodes
-            .iter_nodes()
-            .any(|n| n.inline_inbound_config().is_some())
+    #[cfg(all(feature = "tailscale", not(feature = "listener-tailscale")))]
+    if config
+        .tailscale_nodes
+        .iter_nodes()
+        .any(|n| n.inline_inbound_config().is_some())
     {
         anyhow::bail!(
             "tailscale proxy sets `inbound: true` but this build lacks the \

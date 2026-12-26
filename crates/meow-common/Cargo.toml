@@ -42,6 +42,9 @@ logbook = ["dep:rusqlite"]
 # reduces hosts to registrable domains. Off, the API stays and records
 # nothing.
 traffic-ledger = ["dep:rusqlite", "dep:psl"]
+# Tailscale runtime registry, route snapshots, and REST/CLI DTOs. Off in
+# `minimal` (ADR-0007 binary-size caps), where zero-sized stubs stand in.
+tailscale = []
 
 [target.'cfg(not(any(target_os = "ios", target_os = "tvos")))'.dependencies]
 rusqlite = { version = "0.41", default-features = false, features = [

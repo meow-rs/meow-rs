@@ -32,6 +32,8 @@ quic-dns = ["encrypted", "dep:quiche", "dep:boring"]
 # `dns-server` historically gated hickory-server; the in-tree server now uses
 # only `hickory-proto`, so the feature is a no-op kept for API stability.
 dns-server = []
+# Tailscale MagicDNS / Split-DNS (`ts://<node>`, Quad100, FakeIP bypass).
+tailscale = ["meow-common/tailscale"]
 
 [dependencies]
 meow-common = { workspace = true }

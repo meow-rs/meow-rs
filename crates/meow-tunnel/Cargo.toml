@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# Per-tunnel Tailscale registry binding and inbound responder guard storage.
+tailscale = ["meow-common/tailscale", "meow-dns/tailscale", "meow-rules/tailscale"]
+
 [dependencies]
 meow-common = { workspace = true }
 meow-dns = { workspace = true, default-features = false }

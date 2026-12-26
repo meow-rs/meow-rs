@@ -2330,13 +2330,27 @@ pub async fn parse_dns_from_raw(
 /// Unregistered sentinel target for malformed `dialer-proxy` in lenient mode so dials fail loudly instead of bypassing direct.
 const MALFORMED_DIALER_PREFIX: &str = "__malformed_dialer_proxy__";
 
+#[cfg(feature = "tailscale")]
+type TailscaleSplitEdges = HashMap<usize, [Option<SmolStr>; 3]>;
+#[cfg(not(feature = "tailscale"))]
+struct TailscaleSplitEdges;
+
+#[cfg(feature = "tailscale")]
+fn new_tailscale_split_edges() -> TailscaleSplitEdges {
+    HashMap::new()
+}
+#[cfg(not(feature = "tailscale"))]
+fn new_tailscale_split_edges() -> TailscaleSplitEdges {
+    TailscaleSplitEdges
+}
+
 /// Collected upfront so each edged block builds once (avoiding double SIP003 plugin spawns).
 struct DialerEdges {
     declared: Vec<(SmolStr, SmolStr)>,
     /// Maps only the winning (last) block index per duplicate name so superseded duplicates don't spawn extra plugins or get chained.
     by_index: HashMap<usize, SmolStr>,
     /// Optional 3-way split dialer overrides (`control-dialer-proxy`, `derp-dialer-proxy`, `wg-dialer-proxy`) on `type: tailscale` leaves.
-    tailscale_split_by_index: HashMap<usize, [Option<SmolStr>; 3]>,
+    tailscale_split_by_index: TailscaleSplitEdges,
 }
 
 /// Single definition of bindable static leaf names shared across edge collection, leaf insertion, and declared-side mirrors.
@@ -2386,7 +2400,8 @@ fn collect_dialer_edges(
 ) -> Result<DialerEdges, anyhow::Error> {
     let mut declared: Vec<(SmolStr, SmolStr)> = Vec::new();
     let mut by_index: HashMap<usize, SmolStr> = HashMap::new();
-    let mut tailscale_split_by_index: HashMap<usize, [Option<SmolStr>; 3]> = HashMap::new();
+    #[cfg_attr(not(feature = "tailscale"), allow(unused_mut))]
+    let mut tailscale_split_by_index: TailscaleSplitEdges = new_tailscale_split_edges();
     let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate().rev() {
         let Some(name) = bindable_leaf_name(raw_proxy) else {
@@ -2435,6 +2450,7 @@ fn collect_dialer_edges(
             }
         }
 
+        #[cfg(feature = "tailscale")]
         if raw_proxy.get("type").and_then(|v| v.as_str()) == Some("tailscale") {
             let ctrl = parse_edge_field("control-dialer-proxy")?;
             let derp = parse_edge_field("derp-dialer-proxy")?;
@@ -2448,6 +2464,8 @@ fn collect_dialer_edges(
                 tailscale_split_by_index.insert(index, [ctrl, derp, wg]);
             }
         }
+        #[cfg(not(feature = "tailscale"))]
+        let _ = &mut tailscale_split_by_index;
     }
     reject_dialer_leaf_cycles(&declared)?;
 
@@ -2940,7 +2958,7 @@ fn insert_parsed_leaves(
     dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
-    let empty_split = HashMap::new();
+    let empty_split = new_tailscale_split_edges();
     let ts_reg = meow_common::TailscaleRegistry::new();
     insert_parsed_leaves_with_edges(
         proxies,
@@ -2988,7 +3006,9 @@ fn validate_tailscale_declarations(
     if winning_indices.is_empty() {
         return Ok(());
     }
-    if !cfg!(feature = "tailscale") {
+    #[cfg(not(feature = "tailscale"))]
+    {
+        let _ = base_dir;
         let first_idx = *winning_indices.last().expect("non-empty");
         let first_name = bindable_leaf_name(&raw_proxies[first_idx]).unwrap_or("<unnamed>");
         anyhow::bail!(
@@ -2996,29 +3016,32 @@ fn validate_tailscale_declarations(
              this build; rebuild with `--features full` (or `--features tailscale`)"
         );
     }
-    winning_indices.reverse();
-    let mut seen_state_files: HashMap<PathBuf, &str> =
-        HashMap::with_capacity(winning_indices.len());
-    for idx in winning_indices {
-        let raw_proxy = &raw_proxies[idx];
-        let name = bindable_leaf_name(raw_proxy).unwrap_or("<unnamed>");
-        let raw_state = match raw_proxy.get("state-file") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(s)) => Some(s.as_str()),
-            Some(_) => anyhow::bail!("proxies[{idx}] '{name}': `state-file` must be a string"),
-        };
-        let resolved =
-            proxy_parser::tailscale::resolve_tailscale_state_file(name, raw_state, base_dir)
-                .map_err(|e| anyhow::anyhow!("proxies[{idx}]: {e}"))?;
-        if let Some(prev) = seen_state_files.insert(resolved.clone(), name) {
-            anyhow::bail!(
-                "proxies[{idx}] '{name}': Tailscale `state-file` '{}' is already used by \
-                 Tailscale proxy '{prev}' (each active node requires a distinct state-file)",
-                resolved.display()
-            );
+    #[cfg(feature = "tailscale")]
+    {
+        winning_indices.reverse();
+        let mut seen_state_files: HashMap<PathBuf, &str> =
+            HashMap::with_capacity(winning_indices.len());
+        for idx in winning_indices {
+            let raw_proxy = &raw_proxies[idx];
+            let name = bindable_leaf_name(raw_proxy).unwrap_or("<unnamed>");
+            let raw_state = match raw_proxy.get("state-file") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(_) => anyhow::bail!("proxies[{idx}] '{name}': `state-file` must be a string"),
+            };
+            let resolved =
+                proxy_parser::tailscale::resolve_tailscale_state_file(name, raw_state, base_dir)
+                    .map_err(|e| anyhow::anyhow!("proxies[{idx}]: {e}"))?;
+            if let Some(prev) = seen_state_files.insert(resolved.clone(), name) {
+                anyhow::bail!(
+                    "proxies[{idx}] '{name}': Tailscale `state-file` '{}' is already used by \
+                     Tailscale proxy '{prev}' (each active node requires a distinct state-file)",
+                    resolved.display()
+                );
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3031,7 +3054,7 @@ fn insert_parsed_leaves_with_edges(
     strict: bool,
     registry: &meow_proxy::dialer::ProxyRegistry,
     dialer_edges: &HashMap<usize, SmolStr>,
-    tailscale_split_edges: &HashMap<usize, [Option<SmolStr>; 3]>,
+    tailscale_split_edges: &TailscaleSplitEdges,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
     direct_policy: &meow_common::DirectPolicyCell,
@@ -3048,6 +3071,7 @@ fn insert_parsed_leaves_with_edges(
     );
     let mut placeholder_names = std::collections::HashSet::new();
     let mut effective_edges: Vec<(SmolStr, SmolStr)> = Vec::new();
+    #[cfg_attr(not(feature = "tailscale"), allow(unused_mut))]
     let mut tailscale_nodes = meow_common::StagedTailscaleNodes::default();
     let replace_winning_edges =
         |edges: &mut Vec<(SmolStr, SmolStr)>, key: &SmolStr, new_targets: &[SmolStr]| {
@@ -3261,6 +3285,7 @@ fn insert_parsed_leaves_with_edges(
             }
             // Unmark before overwriting a placeholder so later edged duplicates don't treat the live binding as one.
             placeholder_names.remove(&key);
+            #[cfg(feature = "tailscale")]
             tailscale_nodes.remove_by_name(&key);
             if let Some(dialer) = dialer_edges.get(&index) {
                 replace_winning_edges(&mut effective_edges, &key, std::slice::from_ref(dialer));
@@ -4172,6 +4197,7 @@ fn rebuild_from_raw_impl(
         }
     }
 
+    #[cfg(feature = "tailscale")]
     validate_tailscale_rule_targets(&rules, &sub_rules, &proxies)?;
     validate_listener_proxy_targets_with_tailscale(
         raw,
@@ -6998,43 +7024,41 @@ pub fn listener_proxy_target_err(
         .then(|| format!("'{name}' does not name a built proxy or proxy group"))
 }
 
+#[cfg(feature = "tailscale")]
 fn validate_tailscale_rule_targets(
     rules: &[Box<dyn Rule>],
     sub_rules: &sub_rules_parser::SubRuleBlocks,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
 ) -> Result<(), anyhow::Error> {
-    let check = |r: &dyn Rule| -> Result<(), anyhow::Error> {
-        if r.rule_type() == meow_common::RuleType::Tailscale {
-            if !cfg!(feature = "tailscale") {
-                anyhow::bail!(
-                    "TAILSCALE rule requires a build with the 'tailscale' feature; \
-                     this binary was built without it"
-                );
+    {
+        let check = |r: &dyn Rule| -> Result<(), anyhow::Error> {
+            if r.rule_type() == meow_common::RuleType::Tailscale {
+                let node_name = r.payload();
+                match proxies.get(node_name) {
+                    Some(p) if p.adapter_type() == AdapterType::Tailscale => {}
+                    Some(_) => anyhow::bail!(
+                        "TAILSCALE rule references '{node_name}', which is not a `type: tailscale` proxy"
+                    ),
+                    None => anyhow::bail!(
+                        "TAILSCALE rule references unknown Tailscale proxy '{node_name}'"
+                    ),
+                }
             }
-            let node_name = r.payload();
-            match proxies.get(node_name) {
-                Some(p) if p.adapter_type() == AdapterType::Tailscale => {}
-                Some(_) => anyhow::bail!(
-                    "TAILSCALE rule references '{node_name}', which is not a `type: tailscale` proxy"
-                ),
-                None => anyhow::bail!(
-                    "TAILSCALE rule references unknown Tailscale proxy '{node_name}'"
-                ),
+            Ok(())
+        };
+        for r in rules {
+            check(r.as_ref())?;
+        }
+        for block in sub_rules.values() {
+            for r in block.iter() {
+                check(r.as_ref())?;
             }
         }
         Ok(())
-    };
-    for r in rules {
-        check(r.as_ref())?;
     }
-    for block in sub_rules.values() {
-        for r in block.iter() {
-            check(r.as_ref())?;
-        }
-    }
-    Ok(())
 }
 
+#[cfg(feature = "tailscale")]
 fn tailscale_listener_node_and_route(l: &raw::RawListener) -> (Option<&str>, Option<&str>) {
     if let Some(node_val) = l.extra.get("node") {
         let node_str = node_val.0.as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -7069,16 +7093,31 @@ fn validate_listener_proxy_targets_with_tailscale(
     proxy_providers: &HashMap<String, Arc<ProxyProvider>>,
     tailscale_nodes: &meow_common::StagedTailscaleNodes,
 ) -> Result<(), anyhow::Error> {
-    let mut claimed_ts_inbound: HashMap<&str, String> = HashMap::new();
-    for node in tailscale_nodes.iter_nodes() {
-        if node.inline_inbound_config().is_some() {
-            claimed_ts_inbound.insert(
-                node.name(),
-                format!("proxies[name={}].inbound", node.name()),
+    #[cfg(not(feature = "tailscale"))]
+    let _ = tailscale_nodes;
+    #[cfg(feature = "tailscale")]
+    let mut claimed_ts_inbound: HashMap<&str, String> = {
+        let mut map = HashMap::new();
+        for node in tailscale_nodes.iter_nodes() {
+            if node.inline_inbound_config().is_some() {
+                map.insert(
+                    node.name(),
+                    format!("proxies[name={}].inbound", node.name()),
+                );
+            }
+        }
+        map
+    };
+    for l in raw.listeners.as_deref().unwrap_or(&[]) {
+        #[cfg(not(feature = "tailscale"))]
+        if l.listener_type.eq_ignore_ascii_case("tailscale") {
+            anyhow::bail!(
+                "listeners[{}]: listener type 'tailscale' is not compiled into this build; \
+                 rebuild with `--features full` (or `--features tailscale`)",
+                l.name
             );
         }
-    }
-    for l in raw.listeners.as_deref().unwrap_or(&[]) {
+        #[cfg(feature = "tailscale")]
         if l.listener_type.eq_ignore_ascii_case("tailscale") {
             let (node_opt, forced_route) = tailscale_listener_node_and_route(l);
             let Some(node_name) = node_opt else {
@@ -7127,6 +7166,15 @@ fn validate_listener_proxy_targets_with_tailscale(
 /// Document-local shape check so `PUT /configs?force=true` rejects undeclared `listeners[].proxy` names.
 pub fn listener_proxy_target_shape_err(raw: &raw::RawConfig) -> Option<String> {
     for l in raw.listeners.as_deref().unwrap_or(&[]) {
+        #[cfg(not(feature = "tailscale"))]
+        if l.listener_type.eq_ignore_ascii_case("tailscale") {
+            return Some(format!(
+                "listeners[{}]: listener type 'tailscale' is not compiled into this build; \
+                 rebuild with `--features full` (or `--features tailscale`)",
+                l.name
+            ));
+        }
+        #[cfg(feature = "tailscale")]
         if l.listener_type.eq_ignore_ascii_case("tailscale") {
             let (node_opt, forced_route) = tailscale_listener_node_and_route(l);
             let Some(node_name) = node_opt else {
@@ -8157,14 +8205,16 @@ fn build_named_listeners(
             )?;
             continue;
         }
+        #[cfg(not(feature = "tailscale"))]
         if raw_l.listener_type.eq_ignore_ascii_case("tailscale") {
-            if !cfg!(feature = "tailscale") {
-                anyhow::bail!(
-                    "listeners[{}]: listener type 'tailscale' is not compiled into this build; \
-                     rebuild with `--features full` (or `--features tailscale`)",
-                    raw_l.name
-                );
-            }
+            anyhow::bail!(
+                "listeners[{}]: listener type 'tailscale' is not compiled into this build; \
+                 rebuild with `--features full` (or `--features tailscale`)",
+                raw_l.name
+            );
+        }
+        #[cfg(feature = "tailscale")]
+        if raw_l.listener_type.eq_ignore_ascii_case("tailscale") {
             for (key, present) in [
                 ("enable", raw_l.enable.is_some()),
                 ("listen", raw_l.listen.is_some()),

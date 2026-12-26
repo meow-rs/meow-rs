@@ -772,7 +772,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_rule_provider).put(refresh_rule_provider),
         )
         // Listeners (read-only list)
-        .route("/listeners", get(get_listeners))
+        .route("/listeners", get(get_listeners));
+    #[cfg(feature = "tailscale")]
+    let api = api
         // Tailscale / Headscale control & status
         .route("/tailscale", get(tailscale::list_nodes))
         .route("/tailscale/{name}", get(tailscale::get_node))
