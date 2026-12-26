@@ -621,6 +621,7 @@ pub async fn spawn_httpupgrade_server(
 // ─── WebSocket loopback server ────────────────────────────────────────────────
 
 /// Metadata captured from the WebSocket upgrade request.
+#[cfg(feature = "ws")]
 #[derive(Debug, Default)]
 pub struct WsConnInfo {
     /// Value of the `Host` header sent by the client.
@@ -638,6 +639,7 @@ pub struct WsConnInfo {
 /// 2. Performs the WebSocket handshake, capturing upgrade-request headers.
 /// 3. Sends [`WsConnInfo`] through the oneshot channel.
 /// 4. Drains the connection until EOF.
+#[cfg(feature = "ws")]
 pub async fn spawn_ws_server() -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Receiver<WsConnInfo>,
