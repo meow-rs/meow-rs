@@ -317,10 +317,13 @@ impl VlessAdapter {
         phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let stream = if shared {
-            let stream = self.transport.connect_shared(stream).await?;
+            let stream = self
+                .transport
+                .connect_shared_with_internal(stream, internal)
+                .await?;
             self.encrypt(stream).await?
         } else {
-            self.wrap_stream(stream).await?
+            self.wrap_stream(stream, internal).await?
         };
         phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
         Ok((stream, phases))
@@ -344,8 +347,12 @@ impl VlessAdapter {
     async fn wrap_stream(
         &self,
         stream: Box<dyn meow_transport::Stream>,
+        internal: bool,
     ) -> Result<Box<dyn meow_transport::Stream>> {
-        let stream = self.transport.connect(stream).await?;
+        let stream = self
+            .transport
+            .connect_with_internal(stream, internal)
+            .await?;
         self.encrypt(stream).await
     }
 
@@ -513,8 +520,17 @@ impl ProxyAdapter for VlessAdapter {
         if self.mux.is_some() {
             debug!("VLESS mux bypassed on relay-supplied stream (single-use)");
         }
+        if !self.transport.relay_stream_compatible() {
+            return Err(MeowError::NotSupported(
+                "vless: xhttp HTTP/1.1 split modes open an upload connection outside the \
+                 relay-supplied stream"
+                    .into(),
+            ));
+        }
         let t0 = Instant::now();
-        let stream = self.wrap_stream(Box::new(stream)).await?;
+        let stream = self
+            .wrap_stream(Box::new(stream), metadata.is_internal())
+            .await?;
         let t1 = Instant::now();
         let conn = self.handshake_tcp(stream, metadata).await?;
         debug!(
@@ -804,5 +820,104 @@ mod tests {
     fn vless_vision_udp_unsupported_without_muxcool() {
         assert!(!make_adapter(Some(VlessFlow::XtlsRprxVision), true).support_udp());
         assert!(make_adapter(None, true).support_udp());
+    }
+
+    // ─── F: relay stream compatibility ──────────────────────────────────────
+
+    struct NullStream;
+
+    impl tokio::io::AsyncRead for NullStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for NullStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct CountingDialer {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dialer::TcpDialer for CountingDialer {
+        async fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+            _internal: bool,
+        ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::other("TCP dial must be skipped"))
+        }
+    }
+
+    #[tokio::test]
+    async fn vless_connect_over_rejects_out_of_band_split_transport() {
+        struct SplitTransport;
+        #[async_trait::async_trait]
+        impl meow_transport::Transport for SplitTransport {
+            async fn connect(
+                &self,
+                _inner: Box<dyn meow_transport::Stream>,
+            ) -> meow_transport::Result<Box<dyn meow_transport::Stream>> {
+                unreachable!("connect_over must reject before wrapping")
+            }
+
+            fn relay_stream_compatible(&self) -> bool {
+                false
+            }
+        }
+
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut chain = TransportChain::empty();
+        chain.push(Box::new(SplitTransport));
+        let adapter = VlessAdapter::new(
+            "split-relay",
+            "127.0.0.1",
+            443,
+            [0u8; 16],
+            None,
+            false,
+            chain,
+            Arc::new(CountingDialer {
+                dials: Arc::clone(&dials),
+            }),
+        );
+        let relay: Box<dyn meow_common::ProxyConn> =
+            Box::new(crate::stream_conn::StreamConn(Box::new(NullStream)));
+        let Err(error) = adapter.connect_over(relay, &Metadata::default()).await else {
+            panic!("split transport needs out-of-band upload connection");
+        };
+        assert!(
+            matches!(error, MeowError::NotSupported(ref message) if message.contains("relay-supplied stream")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

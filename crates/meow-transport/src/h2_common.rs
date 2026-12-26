@@ -107,6 +107,9 @@ pub struct RecvState {
     timeout: Option<Pin<Box<tokio::time::Sleep>>>,
     status: StatusPolicy,
     label: &'static str,
+    /// True once response headers arrived (even if the status was rejected),
+    /// so callers can credit peer liveness before dropping the stream.
+    response_seen: bool,
 }
 
 impl RecvState {
@@ -124,6 +127,7 @@ impl RecvState {
             timeout: None,
             status,
             label,
+            response_seen: false,
         }
     }
 
@@ -138,6 +142,7 @@ impl RecvState {
             timeout: Some(Box::pin(tokio::time::sleep(timeout))),
             status,
             label,
+            response_seen: false,
         }
     }
 
@@ -162,6 +167,7 @@ impl RecvState {
             RecvInner::Pending(future) => match Pin::new(future).poll(cx) {
                 Poll::Pending => {}
                 Poll::Ready(Ok(response)) => {
+                    self.response_seen = true;
                     let status = response.status();
                     if !self.accepts(status) {
                         self.inner = RecvInner::Failed;
@@ -193,6 +199,10 @@ impl RecvState {
         Poll::Pending
     }
 
+    pub(crate) fn response_seen(&self) -> bool {
+        self.response_seen
+    }
+
     pub fn stream(&mut self) -> Option<&mut h2::RecvStream> {
         match &mut self.inner {
             RecvInner::Ready(stream) => Some(stream),
@@ -200,24 +210,20 @@ impl RecvState {
         }
     }
 
-    async fn drain(mut self) {
-        if std::future::poll_fn(|cx| self.poll_ready(cx))
-            .await
-            .is_err()
-        {
-            return;
-        }
+    pub(crate) async fn drain(mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_ready(cx)).await?;
         let Some(stream) = self.stream() else {
-            return;
+            return Ok(());
         };
         while let Some(item) = stream.data().await {
             match item {
                 Ok(bytes) => {
                     let _ = stream.flow_control().release_capacity(bytes.len());
                 }
-                Err(_) => return,
+                Err(error) => return Err(h2_to_io(error)),
             }
         }
+        Ok(())
     }
 }
 
@@ -228,7 +234,7 @@ impl RecvState {
 /// stash bounds every copy to one window's worth.  64 KiB is chosen to
 /// exceed h2's default 65535-byte initial window, so writes that fit the
 /// default window keep their single-poll behaviour.
-const WRITE_STASH_CAP: usize = 64 * 1024;
+pub(crate) const WRITE_STASH_CAP: usize = 64 * 1024;
 
 // ─── Shared client connection (gRPC, XHTTP) ───────────────────
 // Only the multiplexing layers pool one h2 connection per proxy; the h2
@@ -386,20 +392,23 @@ impl Drop for ConnDriver {
 pub(crate) struct SharedH2 {
     h2: h2::client::SendRequest<Bytes>,
     driver: Arc<ConnDriver>,
-    /// Tunnels open on the connection ([`StreamLease`]s alive), checked
-    /// against the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` so a full
-    /// connection is passed over at once rather than after a ready timeout.
+    /// Open streams on the connection ([`StreamLease`]s alive, one per actual
+    /// h2 request stream), checked atomically against the peer's
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS`.
     open: Arc<std::sync::atomic::AtomicUsize>,
+    /// Signalled whenever a stream finishes, waking waiters for a slot.
+    room: Arc<tokio::sync::Notify>,
     ping: Arc<tokio::sync::Mutex<Option<h2::PingPong>>>,
     born: Instant,
 }
 
-/// A tunnel's hold on a [`SharedH2`] connection: keeps the driver alive
-/// and counts as one open stream until dropped.
+/// A stream's hold on a [`SharedH2`] connection: keeps the driver alive,
+/// counts as one open h2 stream, and releases a slot waiter on drop.
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
 pub(crate) struct StreamLease {
     driver: Arc<ConnDriver>,
     open: Arc<std::sync::atomic::AtomicUsize>,
+    room: Arc<tokio::sync::Notify>,
     /// This stream saw response headers or body. A lease dropped without
     /// it marks the connection [`ConnDriver::suspect`] — an early stream
     /// failure is how a silently-dead connection first shows itself.
@@ -416,6 +425,13 @@ impl StreamLease {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.driver.note_recv();
     }
+
+    /// Release a lease whose stream never reached h2 (send-request failure):
+    /// it must not mark the connection suspect.
+    pub(crate) fn disarm(&self) {
+        self.received
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
@@ -431,6 +447,29 @@ impl Drop for StreamLease {
             self.driver
                 .suspect
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.room.notify_waiters();
+    }
+}
+
+/// Disarms a freshly acquired lease unless the request is actually submitted
+/// to h2; cancellation or `ready()` failure must not mark the connection
+/// suspect even though no stream was ever created.
+#[cfg(any(feature = "grpc", feature = "xhttp"))]
+struct PendingLease(Option<StreamLease>);
+
+#[cfg(any(feature = "grpc", feature = "xhttp"))]
+impl PendingLease {
+    fn take(mut self) -> StreamLease {
+        self.0.take().expect("lease taken once")
+    }
+}
+
+#[cfg(any(feature = "grpc", feature = "xhttp"))]
+impl Drop for PendingLease {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            lease.disarm();
         }
     }
 }
@@ -459,52 +498,107 @@ impl SharedH2 {
                 suspect: std::sync::atomic::AtomicBool::new(false),
             }),
             open: Arc::default(),
+            room: Arc::new(tokio::sync::Notify::new()),
             ping: Arc::new(tokio::sync::Mutex::new(ping)),
             born: Instant::now(),
         }
     }
 
-    /// The hold a stream opened on the connection keeps on it.
-    pub(crate) fn lease(&self) -> StreamLease {
-        self.open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        StreamLease {
-            driver: Arc::clone(&self.driver),
-            open: Arc::clone(&self.open),
-            received: std::sync::atomic::AtomicBool::new(false),
+    /// Atomically reserve one h2 stream slot, failing when the peer's
+    /// concurrent-stream limit is reached.
+    fn try_lease(&self) -> Option<StreamLease> {
+        let max = self.h2.current_max_send_streams();
+        let mut current = self.open.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match self.open.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(StreamLease {
+                        driver: Arc::clone(&self.driver),
+                        open: Arc::clone(&self.open),
+                        room: Arc::clone(&self.room),
+                        received: std::sync::atomic::AtomicBool::new(false),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
         }
     }
 
-    /// Whether the peer's concurrent-stream limit leaves room for one more.
-    fn has_room(&self) -> bool {
-        self.open.load(std::sync::atomic::Ordering::Relaxed) < self.h2.current_max_send_streams()
+    /// Reserve a stream slot. `wait` bounds how long to wait for a slot on a
+    /// saturated connection (matching the send-readiness timeouts); without
+    /// it a full connection fails immediately so callers can dial fresh.
+    async fn acquire_lease(
+        &self,
+        wait: bool,
+        tag: fn(String) -> TransportError,
+    ) -> Result<StreamLease, TransportError> {
+        if let Some(lease) = self.try_lease() {
+            return Ok(lease);
+        }
+        if !wait {
+            return Err(tag("connection full".into()));
+        }
+        let wait_for_room = async {
+            loop {
+                let notified = self.room.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(lease) = self.try_lease() {
+                    return lease;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(OPEN_TIMEOUT, wait_for_room)
+            .await
+            .map_err(|_| tag("timed out waiting for a stream slot".into()))
     }
 
-    /// Open a request stream. `wait` — a fresh connection's first stream —
-    /// bounds send readiness by [`OPEN_TIMEOUT`]; otherwise by
+    /// Open a request stream and return its stream lease with it. `wait`
+    /// bounds slot and send readiness by [`OPEN_TIMEOUT`]; otherwise by
     /// [`REUSE_READY_TIMEOUT`] so a saturated connection is replaced.
+    /// `end_stream` finishes the request body immediately (bodyless GET).
     pub(crate) async fn send_request(
         &self,
         request: http::Request<()>,
         wait: bool,
+        end_stream: bool,
         tag: fn(String) -> TransportError,
-    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), TransportError> {
-        if !wait && !self.has_room() {
-            return Err(tag("connection full".into()));
-        }
+    ) -> Result<
+        (
+            h2::client::ResponseFuture,
+            h2::SendStream<Bytes>,
+            StreamLease,
+        ),
+        TransportError,
+    > {
+        let lease = PendingLease(Some(self.acquire_lease(wait, tag).await?));
         let ready = self.h2.clone().ready();
-        let mut h2 = if wait {
-            tokio::time::timeout(OPEN_TIMEOUT, ready)
-                .await
-                .map_err(|_| tag("timed out waiting for send readiness".into()))?
-                .map_err(|e| h2_to_transport(e, tag))?
+        let (timeout, timeout_msg) = if wait {
+            (
+                OPEN_TIMEOUT,
+                "timed out waiting for send readiness".to_string(),
+            )
         } else {
-            tokio::time::timeout(REUSE_READY_TIMEOUT, ready)
-                .await
-                .map_err(|_| tag("connection busy".into()))?
-                .map_err(|e| h2_to_transport(e, tag))?
+            (REUSE_READY_TIMEOUT, "connection busy".to_string())
         };
-        h2.send_request(request, false)
-            .map_err(|e| h2_to_transport(e, tag))
+        let mut h2 = match tokio::time::timeout(timeout, ready).await {
+            Ok(Ok(h2)) => h2,
+            Ok(Err(e)) => return Err(h2_to_transport(e, tag)),
+            Err(_) => return Err(tag(timeout_msg)),
+        };
+        match h2.send_request(request, end_stream) {
+            Ok((response, send)) => Ok((response, send, lease.take())),
+            Err(e) => Err(h2_to_transport(e, tag)),
+        }
     }
 
     /// False when the connection ended, is too old to take new streams, or
@@ -752,7 +846,7 @@ impl Drop for H2Stream {
             let finish = async {
                 let drain = async {
                     if let Some(recv) = recv {
-                        recv.drain().await;
+                        let _ = recv.drain().await;
                     }
                 };
                 let _ = tokio::join!(drain, &mut driver);

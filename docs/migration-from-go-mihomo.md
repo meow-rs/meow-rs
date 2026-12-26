@@ -291,7 +291,7 @@ proxies:
     skip-cert-verify: false
     flow: ""                    # "" (plain) | xtls-rprx-vision (network: tcp only)
     encryption: ""              # "" / none, or mlkem768x25519plus.native.0rtt.<key>
-    network: ws                 # tcp | ws | grpc | h2 | httpupgrade
+    network: ws                 # tcp | ws | grpc | h2 | httpupgrade | xhttp
     ws-opts:
       path: /vless
       headers:
@@ -1138,7 +1138,7 @@ These have been tested against a real subscription and confirmed working:
 - Rule-based routing with DOMAIN, DOMAIN-SUFFIX, IP-CIDR, GEOIP rules
 - Shadowsocks AEAD proxies with selector group + url-test health check
 - Trojan with TLS + WebSocket transport
-- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade transports
+- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade/XHTTP transports (XHTTP split modes over HTTP/1.1 and HTTP/2; HTTP/3 unsupported)
 - VMess AEAD TCP/WebSocket outbound
 - Snell v3/v4/v5/v6 outbound with UDP-over-TCP
 - Hysteria2 TCP/UDP with Docker integration coverage

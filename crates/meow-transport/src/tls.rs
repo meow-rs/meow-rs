@@ -149,15 +149,27 @@ pub struct TlsLayer {
 
 impl TlsLayer {
     pub fn new(config: &TlsConfig) -> Result<Self> {
-        Self::from_config(config, false)
+        Self::from_config(config, false, true)
     }
 
     /// Like [`Self::new`], adding a process-lifetime snapshot of the OS trust store.
     pub fn with_system_roots(config: &TlsConfig) -> Result<Self> {
-        Self::from_config(config, true)
+        Self::from_config(config, true, true)
     }
 
-    fn from_config(config: &TlsConfig, include_system_roots: bool) -> Result<Self> {
+    /// Companion layer sharing config with an already-built [`Self`], without
+    /// repeating its configuration warnings (used for the XHTTP HTTP/1.1
+    /// extra-connection layer).
+    #[doc(hidden)]
+    pub fn new_quiet(config: &TlsConfig) -> Result<Self> {
+        Self::from_config(config, false, false)
+    }
+
+    fn from_config(
+        config: &TlsConfig,
+        include_system_roots: bool,
+        warn_skip_verify: bool,
+    ) -> Result<Self> {
         #[cfg(not(feature = "reality"))]
         if config.reality.is_some() {
             return Err(crate::TransportError::Config(
@@ -182,7 +194,7 @@ impl TlsLayer {
         }
 
         // Warn once per proxy here so cached SSL_CTX sharing does not suppress it.
-        if config.skip_cert_verify {
+        if config.skip_cert_verify && warn_skip_verify {
             warn!(
                 sni = ?config.sni,
                 "skip-cert-verify=true: TLS certificate verification is disabled; \

@@ -424,6 +424,7 @@ jobs:
             --test grpc_test \
             --test h2_test \
             --test xhttp_test \
+            --test xhttp_h1_test \
             --test httpupgrade_test --retries 2 --no-fail-fast
 
   test-protocols:
