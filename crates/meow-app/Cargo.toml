@@ -96,6 +96,9 @@ wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 # Cloudflare WARP MASQUE outbound (issue #1043): opt-in like wireguard,
 # ships in the `full` bundle only (ADR-0007 size caps).
 masque = ["meow-config/masque", "meow-proxy/masque"]
+# Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`);
+# ships in `full` only and stays out of `minimal` (ADR-0007 binary-size caps).
+tailscale = ["wireguard", "meow-config/tailscale", "meow-proxy/tailscale"]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]
@@ -148,16 +151,23 @@ listener-anytls = ["meow-listener/listener-anytls"]
 # standard TLS 1.3 or REALITY outer termination, UUID auth and TCP tunnel
 # routing. In `full`; `minimal` leaves it out (ADR-0007).
 listener-vless = ["meow-listener/listener-vless"]
+# Tailscale AnyIP inbound responder (`listeners: - type: tailscale` and
+# `proxies: - { type: tailscale, inbound: true }`). In `full`; never `minimal`.
+listener-tailscale = [
+    "tailscale",
+    "meow-listener/listener-tailscale",
+    "meow-api/listener-tailscale",
+]
 
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
     "surge-module",
-    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "tailscale", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
-    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
+    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless", "listener-tailscale",
     "api-tls",
     "external-ui-download",
     "logbook",

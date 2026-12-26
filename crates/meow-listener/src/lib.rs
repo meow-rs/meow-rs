@@ -53,6 +53,8 @@ pub mod shadowsocks;
 pub mod socks5;
 #[cfg(feature = "listener-socks5")]
 mod socks5_udp;
+#[cfg(feature = "listener-tailscale")]
+pub mod tailscale;
 #[cfg(feature = "listener-tproxy")]
 pub mod tproxy;
 #[cfg(feature = "listener-tun")]
@@ -67,6 +69,7 @@ pub(crate) mod udp_assoc;
     all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-tun",
     feature = "listener-wireguard",
+    feature = "listener-tailscale",
 ))]
 pub(crate) mod udp_guard;
 #[cfg(any(feature = "listener-socks5", feature = "listener-tun"))]
@@ -81,9 +84,13 @@ pub(crate) mod vless_xudp;
 pub mod wireguard;
 
 /// First-payload sniff window shared by the userspace-stack inbounds
-/// (TUN lwIP, WireGuard smoltcp): the client's opening bytes double as
-/// the relay prefix after a TLS/HTTP sniff pass.
-#[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
+/// (TUN lwIP, WireGuard smoltcp, Tailscale smoltcp): the client's opening
+/// bytes double as the relay prefix after a TLS/HTTP sniff pass.
+#[cfg(any(
+    feature = "listener-tun",
+    feature = "listener-wireguard",
+    feature = "listener-tailscale",
+))]
 pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-anytls")]
@@ -95,6 +102,8 @@ pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMod
 pub use sniffer::SnifferRuntime;
 #[cfg(feature = "listener-tun")]
 pub(crate) mod sniffer_quic;
+#[cfg(feature = "listener-tailscale")]
+pub use tailscale::{TailscaleListener, TailscaleListenerGuard, TailscaleListenerSpec};
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
 #[cfg(feature = "listener-tun")]

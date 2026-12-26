@@ -910,6 +910,7 @@ fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static st
         S::Tun(_) => (!cfg!(feature = "listener-tun")).then_some("listener-tun"),
         S::Anytls(_) => (!cfg!(feature = "listener-anytls")).then_some("listener-anytls"),
         S::Vless(_) => (!cfg!(feature = "listener-vless")).then_some("listener-vless"),
+        S::Tailscale(_) => (!cfg!(feature = "listener-tailscale")).then_some("listener-tailscale"),
     }
 }
 
@@ -919,6 +920,17 @@ fn ensure_inbounds_supported(config: &meow_config::Config) -> anyhow::Result<()>
         anyhow::bail!(
             "tun.enable is set but this build lacks the '{feature}' feature — \
              rebuild with it or set tun.enable: false"
+        );
+    }
+    if !cfg!(feature = "listener-tailscale")
+        && config
+            .tailscale_nodes
+            .iter_nodes()
+            .any(|n| n.inline_inbound_config().is_some())
+    {
+        anyhow::bail!(
+            "tailscale proxy sets `inbound: true` but this build lacks the \
+             'listener-tailscale' feature — rebuild with it or set `inbound: false`"
         );
     }
     Ok(())
@@ -1137,6 +1149,7 @@ async fn run(
         config.direct_policy.clone(),
     );
     tunnel.set_selection_backing(Arc::clone(&config.selection));
+    tunnel.set_tailscale_registry(Arc::clone(meow_common::global_tailscale_registry()));
     // Holds Weak<Tunnel> to avoid shutdown drop cycles; started after TUN settles.
     let ntp_supervisor = Arc::new(ntp::NtpSupervisor::new(&tunnel));
     meow_tunnel::nftset::install(
@@ -1742,10 +1755,16 @@ async fn run(
                     return Err(fail_listener_feature(&nl.name, "vless", "listener-vless"));
                 }
             }
-            ListenerSpec::Tun(_) => {}
+            ListenerSpec::Tun(_) | ListenerSpec::Tailscale(_) => {}
         }
         named_listeners.push(nl);
     }
+
+    meow_api::routes::tailscale::commit_tailscale_generation(
+        &tunnel,
+        &config.raw,
+        config.tailscale_nodes,
+    );
 
     let mut controller_file = None;
     // Declared outside the API block so the Unix socket file stays cleaned up until shutdown.
@@ -2067,6 +2086,8 @@ async fn run(
             }
         }
     }
+    meow_api::routes::tailscale::shutdown_tailscale_runtime(&tunnel).await;
+
     // Global host-resolver hook holds an Arc to this resolver, so FileStore
     // Drop would not run before process exit. Freeze + persist explicitly on
     // the blocking pool and surface write failures.

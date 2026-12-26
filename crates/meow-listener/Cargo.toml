@@ -96,6 +96,19 @@ listener-vless = [
     # feature is a meow-proxy-side follow-up.
     "meow-proxy/mux",
 ]
+# Tailscale userspace inbound (`listeners: - type: tailscale` or proxy
+# `inbound: true`): attaches to an active `TailscaleNode` via
+# `TailscaleControlHandle::attach_inbound()`, terminates inner TCP in an
+# AnyIP smoltcp listen pool and inner UDP via per-flow `dial_udp`, stamping
+# `ConnType::Tailscale` and `in_user = Some(peer_identity)`. Bundled into
+# `meow-app/full`; excluded from `minimal` (ADR-0007).
+listener-tailscale = [
+    "dep:meow-tunnel",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:bytes",
+    "dep:rand",
+]
 
 [dependencies]
 meow-common = { workspace = true }

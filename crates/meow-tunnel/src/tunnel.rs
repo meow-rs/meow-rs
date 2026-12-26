@@ -236,6 +236,13 @@ pub struct TunnelInner {
     /// Handle to the running TUN listener (if any). Abort + await it to
     /// stop TUN. Stored so `put_configs` can start/stop TUN at runtime.
     pub tun_handle: RwLock<Option<TunHandle>>,
+    /// Per-tunnel Tailscale node registry. Production installs
+    /// [`meow_common::global_tailscale_registry`] at startup; tests/embedders
+    /// lazily allocate an isolated registry so concurrent routers never clobber
+    /// each other on `PUT /configs`.
+    tailscale_registry: std::sync::OnceLock<Arc<meow_common::TailscaleRegistry>>,
+    /// Per-tunnel active Tailscale inbound responder map owned by `meow-api`.
+    tailscale_inbounds: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// Health-check task set keyed by group name; reconciled on every
     /// config commit so checks appear/disappear/respawn with the config
     /// (issue #514).
@@ -1983,6 +1990,8 @@ impl Tunnel {
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
                 tun_handle: RwLock::new(None),
+                tailscale_registry: std::sync::OnceLock::new(),
+                tailscale_inbounds: Mutex::new(None),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 direct_policy,
@@ -2644,9 +2653,35 @@ impl Tunnel {
     /// leaf's SERVFAIL-on-disabled verdict flips atomically with the
     /// resolver it would have used (issue #974).
     pub fn set_resolver(&self, resolver: Arc<Resolver>, enabled: bool) {
+        if let Some(reg) = self.inner.tailscale_registry.get() {
+            resolver.bind_tailscale_registry(Arc::clone(reg));
+        }
         // One write updates the routing snapshot, `inner.direct`, and every
         // rebuilt `DIRECT` — they all share this slot.
         *self.inner.resolver.write() = meow_dns::ResolverGen { resolver, enabled };
+    }
+
+    /// Install an explicit [`meow_common::TailscaleRegistry`] for this tunnel
+    /// (daemon startup passes [`meow_common::global_tailscale_registry`]).
+    pub fn set_tailscale_registry(&self, registry: Arc<meow_common::TailscaleRegistry>) {
+        self.resolver()
+            .bind_tailscale_registry(Arc::clone(&registry));
+        let _ = self.inner.tailscale_registry.set(registry);
+    }
+
+    /// Return this tunnel's [`meow_common::TailscaleRegistry`], lazily creating
+    /// an isolated instance when none was explicitly installed.
+    pub fn tailscale_registry(&self) -> &Arc<meow_common::TailscaleRegistry> {
+        self.inner.tailscale_registry.get_or_init(|| {
+            let reg = meow_common::TailscaleRegistry::new();
+            self.resolver().bind_tailscale_registry(Arc::clone(&reg));
+            reg
+        })
+    }
+
+    /// Per-tunnel storage slot for active Tailscale inbound responder guards.
+    pub fn tailscale_inbounds(&self) -> &Mutex<Option<Box<dyn std::any::Any + Send>>> {
+        &self.inner.tailscale_inbounds
     }
 
     /// Snapshot of the current route table (rules + domain index + proxies).

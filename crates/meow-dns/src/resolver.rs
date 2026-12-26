@@ -493,9 +493,32 @@ pub struct Resolver {
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
     os_fallback: bool,
+    tailscale_registry: parking_lot::RwLock<Arc<meow_common::TailscaleRegistry>>,
 }
 
 impl Resolver {
+    /// Bind this resolver and every upstream `DnsClient` it owns to `registry`
+    /// for `ts://<node>`, Quad100 interception, and FakeIP bypass.
+    pub fn bind_tailscale_registry(&self, registry: Arc<meow_common::TailscaleRegistry>) {
+        let fallback = self.fallback.as_deref().unwrap_or_default();
+        let policy = self
+            .policy
+            .as_ref()
+            .map_or(&[][..], NameserverPolicy::clients);
+        for client in self.main.iter().chain(fallback).chain(policy) {
+            client.bind_tailscale_registry(&registry);
+        }
+        if let Some(direct) = &self.direct {
+            direct.bind_tailscale_registry(Arc::clone(&registry));
+        }
+        *self.tailscale_registry.write() = registry;
+    }
+
+    /// Override the Tailscale registry consulted for FakeIP bypass and
+    /// `ts://<node>` / Quad100 queries.
+    pub fn set_tailscale_registry(&mut self, registry: Arc<meow_common::TailscaleRegistry>) {
+        self.bind_tailscale_registry(registry);
+    }
     /// Install wire-response rules after configuring the fake-IP pools.
     pub fn set_response_rules(&mut self, rules: Vec<ResponseRule>) -> Result<(), &'static str> {
         if rules
@@ -1172,6 +1195,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1197,6 +1221,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1229,6 +1254,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: true,
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         }
     }
 
@@ -1532,6 +1558,7 @@ impl Resolver {
             ipv6,
             direct: None,
             os_fallback: false,
+            tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
         })
     }
 
@@ -1635,7 +1662,8 @@ impl Resolver {
             NameServerUrl::Udp { .. }
             | NameServerUrl::Tcp { .. }
             | NameServerUrl::System
-            | NameServerUrl::RCode { .. } => {}
+            | NameServerUrl::RCode { .. }
+            | NameServerUrl::Tailscale { .. } => {}
         }
         Ok(())
     }
@@ -1703,6 +1731,13 @@ impl Resolver {
                 };
                 return Ok(client);
             }
+            NameServerUrl::Tailscale { node } => {
+                let client = DnsClient::tailscale(node, meow_common::active_tailscale_registry());
+                return Ok(match proxy {
+                    Some(p) => client.with_proxy(p),
+                    None => client,
+                });
+            }
         };
         let label = encrypted_upstream_label(url);
         let client = match url {
@@ -1769,7 +1804,9 @@ impl Resolver {
                     );
                 }
             }
-            NameServerUrl::System | NameServerUrl::RCode { .. } => {
+            NameServerUrl::System
+            | NameServerUrl::RCode { .. }
+            | NameServerUrl::Tailscale { .. } => {
                 unreachable!("address-free nameservers return before socket client construction")
             }
         };
@@ -2560,9 +2597,15 @@ impl Resolver {
     }
 
     fn skipper_bypasses(&self, host: &str) -> bool {
-        self.fakeip_skipper
+        if self
+            .fakeip_skipper
             .as_ref()
             .is_some_and(|s| s.should_skip(host))
+        {
+            return true;
+        }
+        let reg = Arc::clone(&self.tailscale_registry.read());
+        reg.should_bypass_fake_ip(host)
     }
 
     /// Keep only addresses a dial can actually use: the enabled address
@@ -7635,5 +7678,172 @@ mod bootstrap_transport_tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_client_and_fakeip_bypass_work_in_memory() {
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+        use hickory_proto::serialize::binary::{BinDecodable as _, BinEncodable as _};
+        use meow_common::{
+            TailnetRouteHandle, TailnetRouteSnapshot, TailscaleControlHandle,
+            TailscaleInboundBridge, TailscaleLoginResponse, TailscaleNodeDetail,
+            TailscaleNodeSummary, TailscalePingResult, TailscaleRegistry,
+        };
+        use smol_str::SmolStr;
+
+        struct MockTsHandle {
+            route: TailnetRouteHandle,
+        }
+
+        #[async_trait::async_trait]
+        impl TailscaleControlHandle for MockTsHandle {
+            fn name(&self) -> &str {
+                "ts-unit"
+            }
+            fn identity_fingerprint(&self) -> [u8; 32] {
+                [0x42; 32]
+            }
+            fn route_handle(&self) -> TailnetRouteHandle {
+                self.route.clone()
+            }
+            fn summary(&self) -> TailscaleNodeSummary {
+                TailscaleNodeSummary {
+                    name: "ts-unit".into(),
+                    backend_state: "Running".into(),
+                    tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                    magic_dns_suffix: Some("tailnet.example".into()),
+                    home_derp: Some(1),
+                    auth_url: None,
+                    exit_node: None,
+                    online_peers: 1,
+                    total_peers: 1,
+                }
+            }
+            fn detail(&self) -> TailscaleNodeDetail {
+                TailscaleNodeDetail {
+                    name: "ts-unit".into(),
+                    backend_state: "Running".into(),
+                    control_url: String::new(),
+                    hostname: "meow-unit".into(),
+                    tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                    magic_dns_suffix: Some("tailnet.example".into()),
+                    key_expiry: None,
+                    auth_url: None,
+                    home_derp: Some(1),
+                    derp_rtt_ms: std::collections::BTreeMap::new(),
+                    exit_node: None,
+                    accept_routes: true,
+                    inbound_enabled: false,
+                    last_error: None,
+                    peers: Vec::new(),
+                }
+            }
+            fn attach_inbound(&self) -> Option<TailscaleInboundBridge> {
+                None
+            }
+            async fn query_dns(&self, wire_query: &[u8]) -> Result<Vec<u8>, String> {
+                let req = Message::from_bytes(wire_query).map_err(|e| e.to_string())?;
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == hickory_proto::rr::RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(100, 64, 0, 42))),
+                        ));
+                    }
+                }
+                resp.to_bytes().map_err(|e| e.to_string())
+            }
+            async fn resolve_host(&self, _host: &str, _ipv6: bool) -> Result<Vec<IpAddr>, String> {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42))])
+            }
+            async fn login(&self) -> Result<TailscaleLoginResponse, String> {
+                Err("unused".into())
+            }
+            async fn logout(&self) -> Result<TailscaleLoginResponse, String> {
+                Err("unused".into())
+            }
+            async fn set_exit_node(
+                &self,
+                _exit_node: &str,
+            ) -> Result<TailscaleNodeSummary, String> {
+                Err("unused".into())
+            }
+            async fn ping(&self, _target: &str) -> Result<TailscalePingResult, String> {
+                Err("unused".into())
+            }
+            async fn shutdown(&self) {}
+        }
+
+        let reg = TailscaleRegistry::new();
+        let route = reg.route_handle_for("ts-unit");
+        let mut exact = std::collections::HashSet::new();
+        exact.insert(SmolStr::new("nas"));
+        route.store(TailnetRouteSnapshot {
+            ready: true,
+            magic_dns: true,
+            self_ips: vec!["100.64.0.1".parse().unwrap()],
+            routed_nets: vec!["100.64.0.42/32".parse().unwrap()],
+            exact_domains: exact,
+            domain_suffixes: vec![
+                SmolStr::new("tailnet.example"),
+                SmolStr::new("corp.example"),
+            ],
+        });
+        reg.upsert(Arc::new(MockTsHandle { route }));
+
+        let ts_client = Arc::new(DnsClient::tailscale("ts-unit", Arc::clone(&reg)));
+        let pool_v4 = Arc::new(
+            crate::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(crate::fakeip::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        let mut resolver = Resolver::from_clients(vec![ts_client], false);
+        resolver.mode = DnsMode::FakeIp;
+        resolver.set_fakeip_v4(pool_v4);
+        resolver.set_fakeip_ttl(Duration::from_secs(1));
+        resolver.set_tailscale_registry(Arc::clone(&reg));
+
+        // MagicDNS and Split-DNS suffixes bypass FakeIP and resolve real tailnet IPs!
+        let magic_ips = resolver
+            .resolve_ips("nas.tailnet.example")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(magic_ips, vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42))]);
+
+        let short_ips = resolver.resolve_ips("nas").await.unwrap().unwrap();
+        assert_eq!(short_ips, vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42))]);
+
+        let split_ips = resolver
+            .resolve_ips("db.corp.example")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(split_ips, vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42))]);
+
+        // MagicDNS and Split-DNS suffixes bypass FakeIP synthesis (`fake_ip_active_for` == false),
+        // while non-tailnet domains synthesize a 198.18.x.y FakeIP via `lookup_ipv4`.
+        assert!(!resolver.fake_ip_active_for("nas.tailnet.example"));
+        assert!(!resolver.fake_ip_active_for("nas"));
+        assert!(!resolver.fake_ip_active_for("db.corp.example"));
+        assert!(resolver.fake_ip_active_for("public.example"));
+
+        let magic_ip = resolver.lookup_ipv4("nas.tailnet.example").await.unwrap();
+        assert_eq!(magic_ip, IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42)));
+
+        let public_ip = resolver.lookup_ipv4("public.example").await.unwrap();
+        assert!(matches!(
+            public_ip,
+            IpAddr::V4(v4) if v4.octets()[0] == 198 && v4.octets()[1] == 18
+        ));
     }
 }

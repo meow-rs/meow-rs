@@ -772,7 +772,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_rule_provider).put(refresh_rule_provider),
         )
         // Listeners (read-only list)
-        .route("/listeners", get(get_listeners));
+        .route("/listeners", get(get_listeners))
+        // Tailscale / Headscale control & status
+        .route("/tailscale", get(tailscale::list_nodes))
+        .route("/tailscale/{name}", get(tailscale::get_node))
+        .route("/tailscale/{name}/login", post(tailscale::login_node))
+        .route("/tailscale/{name}/logout", post(tailscale::logout_node))
+        .route("/tailscale/{name}/exit-node", put(tailscale::put_exit_node))
+        .route("/tailscale/{name}/ping", post(tailscale::ping_peer));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
@@ -2462,6 +2469,7 @@ async fn apply_raw_to_tunnel(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         state.tunnel.direct_policy_cell(),
+        Arc::clone(state.tunnel.tailscale_registry()),
         None,
     )
     .await
@@ -2476,6 +2484,7 @@ async fn apply_raw_to_tunnel(
         proxy_providers,
         prefetched_payloads,
         dropped_providers,
+        tailscale_nodes,
     } = result;
     if let Some(missing) = expected_groups
         .iter()
@@ -2547,6 +2556,7 @@ async fn apply_raw_to_tunnel(
                 store_selected: meow_config::resolve_profile(&raw).store_selected,
                 strict: raw.strict.unwrap_or(false),
                 raw_proxy_providers: raw.proxy_providers,
+                tailscale_nodes,
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
@@ -3526,6 +3536,7 @@ async fn rebuild_from_raw_runtime_async(
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
     direct_policy: meow_common::DirectPolicyCell,
+    tailscale_registry: Arc<meow_common::TailscaleRegistry>,
     rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
@@ -3538,17 +3549,19 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime_with_policy(
-                &raw,
-                Some(&resolver_slot),
-                &providers,
-                cache_dir.as_deref(),
-                &provider_dialer_registry,
-                &selection,
-                &provider_dns_cell,
-                Some(&direct_policy),
-                rule_admission_override,
-            )
+            meow_common::with_tailscale_registry_scope(&tailscale_registry, || {
+                meow_config::rebuild_from_raw_runtime_with_policy(
+                    &raw,
+                    Some(&resolver_slot),
+                    &providers,
+                    cache_dir.as_deref(),
+                    &provider_dialer_registry,
+                    &selection,
+                    &provider_dns_cell,
+                    Some(&direct_policy),
+                    rule_admission_override,
+                )
+            })
         })
     })
     .await
@@ -3560,6 +3573,7 @@ mod delay;
 mod observability;
 mod providers;
 mod subscriptions;
+pub mod tailscale;
 #[cfg(test)]
 mod tests;
 

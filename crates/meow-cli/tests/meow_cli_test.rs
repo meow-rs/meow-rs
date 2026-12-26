@@ -719,3 +719,173 @@ listeners:\n\
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn tailscale_commands_roundtrip_against_live_api_router() {
+    use async_trait::async_trait;
+    use meow_common::{
+        TailnetRouteHandle, TailscaleControlHandle, TailscaleInboundBridge, TailscaleLoginResponse,
+        TailscaleNodeDetail, TailscaleNodeSummary, TailscalePeerStatus, TailscalePingResult,
+    };
+    use std::collections::BTreeMap;
+
+    struct FakeTsNode {
+        exit: RwLock<Option<String>>,
+        route: TailnetRouteHandle,
+    }
+
+    #[async_trait]
+    impl TailscaleControlHandle for FakeTsNode {
+        fn name(&self) -> &str {
+            "ts-office"
+        }
+        fn identity_fingerprint(&self) -> [u8; 32] {
+            [7u8; 32]
+        }
+        fn route_handle(&self) -> TailnetRouteHandle {
+            self.route.clone()
+        }
+        fn summary(&self) -> TailscaleNodeSummary {
+            TailscaleNodeSummary {
+                name: "ts-office".into(),
+                backend_state: "Running".into(),
+                tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                magic_dns_suffix: Some("tailnet.example".into()),
+                home_derp: Some(1),
+                auth_url: None,
+                exit_node: self.exit.read().clone(),
+                online_peers: 1,
+                total_peers: 1,
+            }
+        }
+        fn detail(&self) -> TailscaleNodeDetail {
+            let mut rtts = BTreeMap::new();
+            rtts.insert(1, 11.5);
+            TailscaleNodeDetail {
+                name: "ts-office".into(),
+                backend_state: "Running".into(),
+                control_url: format!("{}://hs.corp.example:8080", "http"),
+                hostname: "meow-gw".into(),
+                tailnet_ips: vec!["100.64.0.1".parse().unwrap()],
+                magic_dns_suffix: Some("tailnet.example".into()),
+                key_expiry: None,
+                auth_url: None,
+                home_derp: Some(1),
+                derp_rtt_ms: rtts,
+                exit_node: self.exit.read().clone(),
+                accept_routes: true,
+                inbound_enabled: true,
+                last_error: None,
+                peers: vec![TailscalePeerStatus {
+                    node_id: 2,
+                    hostname: "exit-us".into(),
+                    dns_name: "exit-us.tailnet.example".into(),
+                    ips: vec!["100.64.0.2".parse().unwrap()],
+                    online: Some(true),
+                    active_path: "direct 203.0.113.10:41641".into(),
+                    endpoint: Some("203.0.113.10:41641".into()),
+                    derp_region: Some(1),
+                    rtt_ms: Some(4.2),
+                    rx_bytes: 2048,
+                    tx_bytes: 4096,
+                    exit_node_option: true,
+                    exit_node_active: self.exit.read().as_deref() == Some("exit-us"),
+                    primary_routes: vec!["192.168.50.0/24".into()],
+                }],
+            }
+        }
+        fn attach_inbound(&self) -> Option<TailscaleInboundBridge> {
+            None
+        }
+        async fn query_dns(&self, _wire_query: &[u8]) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+        async fn resolve_host(
+            &self,
+            _host: &str,
+            _ipv6: bool,
+        ) -> Result<Vec<std::net::IpAddr>, String> {
+            Ok(Vec::new())
+        }
+        async fn login(&self) -> Result<TailscaleLoginResponse, String> {
+            Ok(TailscaleLoginResponse {
+                state: "NeedsLogin".into(),
+                auth_url: Some(format!("{}://hs.corp.example:8080/a/1234", "http")),
+            })
+        }
+        async fn logout(&self) -> Result<TailscaleLoginResponse, String> {
+            Ok(TailscaleLoginResponse {
+                state: "Stopped".into(),
+                auth_url: None,
+            })
+        }
+        async fn set_exit_node(&self, exit_node: &str) -> Result<TailscaleNodeSummary, String> {
+            *self.exit.write() = (!exit_node.is_empty()).then(|| exit_node.to_owned());
+            Ok(self.summary())
+        }
+        async fn ping(&self, target: &str) -> Result<TailscalePingResult, String> {
+            Ok(TailscalePingResult {
+                peer: target.to_owned(),
+                ip: Some("100.64.0.2".parse().unwrap()),
+                path: "direct".into(),
+                endpoint: "203.0.113.10:41641".into(),
+                rtt_ms: 3.75,
+            })
+        }
+        async fn shutdown(&self) {}
+    }
+
+    let meow = Meow::start().await;
+    let node: Arc<dyn TailscaleControlHandle> = Arc::new(FakeTsNode {
+        exit: RwLock::new(None),
+        route: TailnetRouteHandle::new(),
+    });
+    let _ = meow.state.tunnel.tailscale_registry().reconcile(vec![node]);
+
+    let list_out = meow.run(&["tailscale", "status"]).await;
+    assert!(
+        list_out.contains("Running")
+            && list_out.contains("100.64.0.1")
+            && list_out.contains("derp-1")
+            && list_out.contains("ts-office"),
+        "{list_out}"
+    );
+
+    let detail_out = meow.run(&["ts", "status", "ts-office"]).await;
+    assert!(
+        detail_out.contains("exit-us.tailnet.example") && detail_out.contains("4.2ms"),
+        "{detail_out}"
+    );
+
+    let login_out = meow.run(&["tailscale", "login", "ts-office"]).await;
+    assert!(
+        login_out.contains("NeedsLogin") && login_out.contains("hs.corp.example:8080/a/1234"),
+        "{login_out}"
+    );
+
+    let set_exit = meow
+        .run(&["tailscale", "exit-node", "ts-office", "exit-us"])
+        .await;
+    assert!(set_exit.contains("exit-us"), "{set_exit}");
+
+    let clear_exit = meow
+        .run(&["tailscale", "exit-node", "ts-office", "--clear"])
+        .await;
+    assert!(clear_exit.contains("cleared"), "{clear_exit}");
+
+    let ping_out = meow
+        .run(&["tailscale", "ping", "ts-office", "100.64.0.2"])
+        .await;
+    assert!(
+        ping_out.contains("pong from 100.64.0.2") && ping_out.contains("3.75ms"),
+        "{ping_out}"
+    );
+
+    let logout_out = meow.run(&["tailscale", "logout", "ts-office"]).await;
+    assert!(
+        logout_out.contains("logged out 'ts-office'"),
+        "{logout_out}"
+    );
+
+    let _ = meow.state.tunnel.tailscale_registry().reconcile(Vec::new());
+}

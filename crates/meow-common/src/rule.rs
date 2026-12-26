@@ -40,6 +40,7 @@ pub enum RuleType {
     InType,
     InUser,
     RematchName,
+    Tailscale,
 }
 
 impl RuleType {
@@ -81,6 +82,7 @@ impl RuleType {
             RuleType::InType => "IN-TYPE",
             RuleType::InUser => "IN-USER",
             RuleType::RematchName => "REMATCH-NAME",
+            RuleType::Tailscale => "TAILSCALE",
         }
     }
 
@@ -125,6 +127,7 @@ impl RuleType {
             RuleType::Or => "OR",
             RuleType::Not => "NOT",
             RuleType::RematchName => "RematchName",
+            RuleType::Tailscale => "Tailscale",
         }
     }
 
@@ -168,6 +171,7 @@ impl RuleType {
             "OR" => RuleType::Or,
             "NOT" => RuleType::Not,
             "RematchName" => RuleType::RematchName,
+            "Tailscale" => RuleType::Tailscale,
             _ => return None,
         })
     }
@@ -212,6 +216,7 @@ impl fmt::Display for RuleType {
             RuleType::InType => write!(f, "IN-TYPE"),
             RuleType::InUser => write!(f, "IN-USER"),
             RuleType::RematchName => write!(f, "REMATCH-NAME"),
+            RuleType::Tailscale => write!(f, "TAILSCALE"),
         }
     }
 }

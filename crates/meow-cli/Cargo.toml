@@ -32,6 +32,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 # meow_cli_test serves the real meow-api router to the built binary.
+async-trait = { workspace = true }
 axum = { workspace = true }
 dashmap = { workspace = true }
 meow-api = { workspace = true }

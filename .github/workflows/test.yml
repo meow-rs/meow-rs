@@ -571,6 +571,27 @@ jobs:
           fi
           cargo nextest run -p meow-listener --features listener-wireguard --lib --test wireguard_listener --retries 2 --no-fail-fast
 
+      # Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`
+      # and `listeners: - type: tailscale`) is opt-in behind `tailscale` and
+      # `listener-tailscale` (`full` only, never `minimal`).
+      - name: Tailscale & Headscale opt-in protocol, inbound listener, and configuration tests
+        run: |
+          cargo clippy -p meow-proxy --no-default-features --features tailscale --all-targets -- -D warnings
+          cargo clippy -p meow-listener --no-default-features --features listener-tailscale --all-targets -- -D warnings
+          tsdeps="$(cargo tree -p meow-proxy --no-default-features --features tailscale --edges normal)"
+          if grep -E '(^| )(ring|ring_compat|aws-lc|aws-lc-rs|rustls|tokio-rustls) v' <<<"$tsdeps"; then
+            echo "::error::non-BoringSSL TLS or ring-family dep crept into meow-proxy tailscale"
+            exit 1
+          fi
+          cargo nextest run -p meow-proxy --no-default-features --features tailscale \
+            --lib --test tailscale_e2e \
+            -E 'kind(test) | (kind(lib) & test(tailscale))' --retries 2 --no-fail-fast
+          cargo nextest run -p meow-listener --no-default-features --features listener-tailscale \
+            --lib -E 'test(tailscale)' --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --features tailscale --test tailscale_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --no-default-features --test tailscale_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-api --features listener-tailscale --test api_test tailscale --retries 2 --no-fail-fast
+
       # The QUIC DNS transports live behind meow-dns's `quic-dns` feature
       # (meow-app's `dns-quic` forwards it, and `full` carries that), so no
       # default-features invocation compiles them. The peer is an in-process
