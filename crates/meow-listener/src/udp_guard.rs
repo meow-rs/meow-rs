@@ -15,6 +15,7 @@ impl Drop for ConnGuard {
     feature = "listener-shadowsocks",
     all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-wireguard",
+    feature = "listener-tailscale",
 ))]
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 
@@ -23,6 +24,7 @@ pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
     feature = "listener-shadowsocks",
     all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-wireguard",
+    feature = "listener-tailscale",
 ))]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

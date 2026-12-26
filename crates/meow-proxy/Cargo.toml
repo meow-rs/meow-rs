@@ -125,6 +125,30 @@ wireguard = [
     "dep:smoltcp",
     "dep:ipnet",
 ]
+# Native userspace Tailscale / Headscale mesh engine (`type: tailscale`):
+# TS2021 Noise_IK + h2c control plane, DERP v2 relay pool, STUN + DISCO P2P
+# hole-punching, multi-peer WireGuard over smoltcp, and MagicDNS/Split-DNS.
+# Bundled into `meow-app/full`; excluded from `minimal` (ADR-0007).
+tailscale = [
+    "wireguard",
+    "ipnet/serde",
+    "dep:h2",
+    "dep:hickory-proto",
+    "dep:tokio-util",
+    "dep:zeroize",
+    "dep:blake2",
+    "dep:blake3",
+    "dep:hmac",
+    "dep:x25519-dalek",
+    "dep:chacha20poly1305",
+    "dep:poly1305",
+    "dep:subtle",
+    "dep:zstd",
+    "dep:url",
+    "dep:serde",
+    "dep:httparse",
+    "dep:hex",
+]
 
 [dependencies]
 meow-common = { workspace = true }
@@ -167,15 +191,23 @@ rand = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
 http = { workspace = true }
+hickory-proto = { workspace = true, optional = true }
+httparse = { workspace = true, optional = true }
 thiserror = { workspace = true }
 md-5 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+poly1305 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 crc32fast = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 ml-kem = { workspace = true, optional = true }

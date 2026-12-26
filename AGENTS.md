@@ -155,14 +155,14 @@ The workspace has 20 crates:
 | `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
 | `meow-transport` | Composable stream transports — BoringSSL TLS/ECH/uTLS, REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
-| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, process, logic composition) |
+| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
+| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, Tailscale, process, logic composition) |
 | `meow-module` | Surge module and script declaration parser |
 | `meow-quickjs` | Vendored QuickJS-NG engine and Rust standard-library wrapper for Linux script hooks |
 | `meow-http` | Host-scoped HTTPS processing, header rewrites and HTTP hooks (QuickJS-NG on Linux, JavaScriptCore on macOS and iOS) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, compiled rule IR dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir, plus feature-gated TUN, Shadowsocks, WireGuard, AnyTLS, and VLESS Vision/REALITY server inbounds) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir, plus feature-gated TUN, Shadowsocks, WireGuard, Tailscale, AnyTLS, and VLESS Vision/REALITY server inbounds) |
 | `meow-config` | YAML configuration parsing, validation, subscriptions, and proxy/rule providers |
 | `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query, and embedded UI |
 | `meow-app` | Daemon entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |

@@ -40,6 +40,7 @@ pub mod rule_set_rule;
 pub mod src_geoip;
 pub mod sub_rule;
 pub mod sub_rule_cond;
+pub mod tailscale;
 pub mod uid;
 
 pub use domain_key::{

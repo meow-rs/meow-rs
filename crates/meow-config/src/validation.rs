@@ -501,6 +501,38 @@ const MASQUE_NODE_KEYS: &[&str] = &[
     "cwnd",
 ];
 
+const TAILSCALE_NODE_KEYS: &[&str] = &[
+    "control-url",
+    "login-server",
+    "auth-key",
+    "oauth-client-secret",
+    "state-file",
+    "hostname",
+    "ephemeral",
+    "advertise-tags",
+    "skip-cert-verify",
+    "udp",
+    "ipv6",
+    "mtu",
+    "accept-routes",
+    "exit-node",
+    "exit-node-allow-lan-access",
+    "magic-dns",
+    "accept-search-domain",
+    "listen-port",
+    "port",
+    "control-dialer-proxy",
+    "derp-dialer-proxy",
+    "wg-dialer-proxy",
+    "on-demand",
+    "inbound",
+    "allow-inbound-lan",
+    "allow-inbound-loopback",
+    "advertise-routes",
+    "advertise-exit-node",
+    "allow-loopback-endpoints",
+];
+
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`
 /// when the type is unrecognized (the leaf parse reports that separately;
 /// warning on every key would bury it).
@@ -522,6 +554,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
         "masque" => MASQUE_NODE_KEYS,
+        "tailscale" => TAILSCALE_NODE_KEYS,
         _ => return None,
     };
     Some(per_type)

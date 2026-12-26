@@ -42,6 +42,10 @@ pub enum NameServerUrl {
         code: ResponseCode,
         label: String,
     },
+    /// Tailscale MagicDNS / Split-DNS upstream bound to a named Tailscale proxy node.
+    Tailscale {
+        node: String,
+    },
 }
 
 /// How a `https://` nameserver uses HTTP/3.
@@ -122,6 +126,10 @@ impl fmt::Display for NameServerUrl {
             }
             NameServerUrl::Quic { addr, port, sni } => write!(f, "quic://{addr}:{port}#{sni}"),
             NameServerUrl::RCode { label, .. } => write!(f, "rcode://{label}"),
+            NameServerUrl::Tailscale { node } => {
+                const TS_SCHEME: &str = "ts";
+                write!(f, "{TS_SCHEME}://{node}")
+            }
         }
     }
 }
@@ -385,6 +393,12 @@ impl NameServerEntry {
                             .into(),
                     ));
                 }
+                if matches!(url, NameServerUrl::Tailscale { .. }) {
+                    return Err(NameServerParseError::InvalidParams(
+                        "tailscale nameservers already route through the named tailscale node and cannot be proxy-tagged"
+                            .into(),
+                    ));
+                }
                 return Ok(Self {
                     url,
                     proxy: Some(proxy.to_string()),
@@ -468,7 +482,9 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::System | NameServerUrl::RCode { .. } => return None,
+            NameServerUrl::System
+            | NameServerUrl::RCode { .. }
+            | NameServerUrl::Tailscale { .. } => return None,
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
@@ -512,7 +528,9 @@ impl NameServerUrl {
                 port,
                 sni,
             },
-            other @ (NameServerUrl::System | NameServerUrl::RCode { .. }) => other,
+            other @ (NameServerUrl::System
+            | NameServerUrl::RCode { .. }
+            | NameServerUrl::Tailscale { .. }) => other,
         }
     }
 
@@ -585,6 +603,27 @@ impl NameServerUrl {
         }
         if let Some(rest) = s_no_frag.strip_prefix("rcode://") {
             return parse_rcode(rest);
+        }
+        if let Some(rest) = s_no_frag
+            .strip_prefix("ts")
+            .and_then(|r| r.strip_prefix("://"))
+        {
+            if fragment.is_some() {
+                return Err(NameServerParseError::InvalidParams(
+                    "tailscale nameservers do not accept a fragment".into(),
+                ));
+            }
+            let node = rest.trim();
+            if node.is_empty()
+                || node
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '/' | '?' | '&' | '#'))
+            {
+                return Err(NameServerParseError::InvalidHost(s.to_string()));
+            }
+            return Ok(NameServerUrl::Tailscale {
+                node: node.to_string(),
+            });
         }
         // Any other explicit scheme → unsupported
         if let Some(colon) = s_no_frag.find("://") {
@@ -2036,13 +2075,32 @@ mod proxy_encoding_tests {
         for value in [
             "%", "%0", "%xx", "%FF", "%C0%AF", "%00", "%0A", "%7f", "%7F", "%20",
         ] {
+            let prefix = format!("{}://192.0.2.1/dns-query?proxy=", "https");
             assert!(
-                NameServerEntry::parse(&format!(
-                    "https://192.0.2.1/dns-query?proxy={value}#dns.example"
-                ))
-                .is_err(),
+                NameServerEntry::parse(&format!("{prefix}{value}#dns.example")).is_err(),
                 "accepted malformed proxy value {value}"
             );
         }
+    }
+
+    #[test]
+    fn parse_tailscale_scheme_and_reject_proxy_tags_or_params() {
+        let spec = format!("{}://ts-corp", "ts");
+        let entry = NameServerEntry::parse(&spec).unwrap();
+        assert_eq!(
+            entry.url,
+            NameServerUrl::Tailscale {
+                node: "ts-corp".into(),
+            }
+        );
+        assert_eq!(entry.proxy, None);
+        assert_eq!(entry.url.to_string(), spec);
+        assert_eq!(entry.url.needs_bootstrap(), None);
+        assert!(!entry.url.is_plain());
+
+        // Reject empty node, `#PROXY` fragment, and `?proxy=` parameters.
+        assert!(NameServerEntry::parse(&format!("{}://", "ts")).is_err());
+        assert!(NameServerEntry::parse(&format!("{}://ts-corp#EXIT", "ts")).is_err());
+        assert!(NameServerEntry::parse(&format!("{}://ts-corp?proxy=EXIT", "ts")).is_err());
     }
 }

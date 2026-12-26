@@ -273,6 +273,7 @@ pub async fn run_loop(
                                 proxy_providers: new_proxy_providers,
                                 prefetched_payloads: new_prefetched_payloads,
                                 dropped_providers,
+                                tailscale_nodes,
                             } = result;
                             // Same guard as `apply_raw_to_tunnel`: a group
                             // warn-dropped under lenient parsing must not
@@ -427,6 +428,11 @@ pub async fn run_loop(
                                 &proxy_provider_refresh,
                             );
                             dropped_providers.record();
+                            meow_api::routes::tailscale::commit_tailscale_generation(
+                                &tunnel,
+                                &candidate,
+                                tailscale_nodes,
+                            );
                             // Commit raw + routing together inside the lane:
                             // the on-disk/dashboard view and the running
                             // router can no longer diverge on failure.

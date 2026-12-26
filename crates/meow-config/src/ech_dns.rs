@@ -192,6 +192,7 @@ fn is_non_ech_proxy_type(kind: &str) -> bool {
             | "pass"
             | "compatible"
             | "wireguard"
+            | "tailscale"
             | "snell"
             | "masque"
             | "rematch"

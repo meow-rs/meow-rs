@@ -32,6 +32,7 @@ use crate::rematch_name::RematchNameRule;
 use crate::rule_set::RuleSet;
 use crate::rule_set_rule::RuleSetRule;
 use crate::src_geoip::SrcGeoIpRule;
+use crate::tailscale::TailscaleRule;
 use crate::uid::UidRule;
 
 /// Shared context for `parse_rule` — carries resources that context-requiring
@@ -71,6 +72,8 @@ impl std::fmt::Debug for ParserContext {
             .finish()
     }
 }
+
+pub use meow_common::with_tailscale_registry_scope as with_tailscale_registry;
 
 impl ParserContext {
     pub fn empty() -> Self {
@@ -423,6 +426,13 @@ fn parse_rule_depth(
             Ok(Box::new(IpAsnRule::new(
                 asn, payload, adapter, ranges, true, true,
             )))
+        }
+        "TAILSCALE" => {
+            let flags = parse_rule_flags(extra);
+            let reg = meow_common::active_tailscale_registry();
+            let handle = reg.route_handle_for(payload.trim());
+            TailscaleRule::new(payload, adapter, handle, flags.no_resolve)
+                .map(|r| Box::new(r) as Box<dyn Rule>)
         }
         _ => Err(format!("unknown rule type: {rule_type}")),
     }

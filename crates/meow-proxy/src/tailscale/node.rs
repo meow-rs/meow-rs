@@ -1,0 +1,2489 @@
+//! `TailscaleNode` runtime supervisor coordinating persistent node identity,
+//! TS2021 control-plane registration and streaming `MapResponse` delta sync,
+//! `Magicsock` + DERP v2 transport actors, `meow-wgstack` userspace L3/L4
+//! netstack, MagicDNS / Split-DNS resolution, and `TailscaleControlHandle`
+//! REST / CLI operations.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::serialize::binary::{BinDecodable as _, BinEncodable as _};
+use meow_common::logbook::{self, Level};
+use meow_common::{
+    MeowError, ProxyConn, ProxyHealth, ProxyPacketConn, Result, TailnetRouteHandle,
+    TailscaleControlHandle, TailscaleInboundBridge, TailscaleInboundPacket, TailscaleLoginResponse,
+    TailscaleNodeDetail, TailscaleNodeSummary, TailscalePeerStatus, TailscalePingResult,
+};
+use meow_wgstack::outbound::{OutboundConfig, OutboundStack, TcpDialReply};
+use meow_wgstack::{
+    enlarge_recv_buffer, enlarge_send_buffer, BridgedEndpoint, ChannelDevice, CHAINED_TCP_SOCK_BUF,
+    TCP_SOCKET_BUF, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+};
+use parking_lot::{Mutex, RwLock};
+use sha2::{Digest, Sha256};
+use smoltcp::iface::{Config as IfaceConfig, Interface};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::{mpsc, oneshot, Notify};
+
+use crate::dialer::{DirectDialer, TcpDialer, UdpTarget};
+
+use super::control::{exchange_oauth_secret, fetch_server_key, ControlEndpoint, Ts2021Session};
+use super::derp::{DerpEvent, DerpPool};
+use super::magicsock::{
+    collect_clean_local_endpoints, is_clean_underlay_ip, MagicsockAction, MagicsockEngine,
+    ENDPOINT_TYPE_LOCAL, ENDPOINT_TYPE_STUN,
+};
+use super::router::{
+    extract_dst_ip, parse_inner_ip_tuple, AllowedIpsTable, CompiledPacketFilter, MagicDnsLookup,
+    MagicDnsTable, RouteDecision,
+};
+use super::state::{credential_sha256, LoadedIdentity, PersistedNodeState, SecretKey32};
+use super::types::{
+    format_prefixed_key, HostinfoWire, MapRequestWire, NetmapState, RegisterAuthWire,
+    RegisterRequestWire, CAPABILITY_VERSION, KEY_PREFIX_DISCO, KEY_PREFIX_NODE,
+};
+
+const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(4);
+const DIAGNOSTIC_PING_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_ACTOR_SLEEP: Duration = Duration::from_millis(40);
+const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Mutable routing preferences that can be updated in-place across hot reloads
+/// or `PUT /tailscale/{name}/exit-node` without tearing down WireGuard sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailscaleMutablePrefs {
+    pub exit_node: String,
+    pub exit_node_allow_lan_access: bool,
+    pub advertise_routes: Vec<ipnet::IpNet>,
+    pub advertise_exit_node: bool,
+    pub allow_inbound_lan: bool,
+    pub allow_inbound_loopback: bool,
+}
+
+/// Configuration for a single `type: tailscale` node.
+#[derive(Debug, Clone)]
+pub struct TailscaleConfig {
+    pub name: String,
+    pub state_file: PathBuf,
+    pub control_url: String,
+    pub auth_key: Option<String>,
+    pub oauth_client_secret: Option<String>,
+    pub hostname: String,
+    pub ephemeral: bool,
+    pub advertise_tags: Vec<String>,
+    pub listen_port: u16,
+    pub mtu: u16,
+    pub udp: bool,
+    pub ipv6: bool,
+    pub accept_routes: bool,
+    pub magic_dns: bool,
+    pub accept_search_domain: bool,
+    pub inbound: bool,
+    pub on_demand: bool,
+    pub skip_cert_verify: bool,
+    pub allow_loopback_endpoints: bool,
+    pub node_dialer_opts: meow_common::NodeDialerOpts,
+    pub detour_chain_names: [String; 3],
+    pub prefs: TailscaleMutablePrefs,
+}
+
+impl TailscaleConfig {
+    /// Compute a canonical 32-byte SHA-256 fingerprint over identity-bearing
+    /// fields so `PUT /configs` reuses live nodes whose identity did not change.
+    #[must_use]
+    pub fn identity_fingerprint_with_url(&self, canonical_control_url: &str) -> [u8; 32] {
+        let mut h = Sha256::new();
+        let write_field = |hasher: &mut Sha256, bytes: &[u8]| {
+            hasher.update((bytes.len() as u32).to_le_bytes());
+            hasher.update(bytes);
+        };
+        write_field(&mut h, self.name.as_bytes());
+        write_field(&mut h, self.state_file.to_string_lossy().as_bytes());
+        write_field(&mut h, canonical_control_url.as_bytes());
+        let auth_sha = self
+            .auth_key
+            .as_deref()
+            .and_then(credential_sha256)
+            .unwrap_or_default();
+        write_field(&mut h, auth_sha.as_bytes());
+        let oauth_sha = self
+            .oauth_client_secret
+            .as_deref()
+            .and_then(credential_sha256)
+            .unwrap_or_default();
+        write_field(&mut h, oauth_sha.as_bytes());
+        h.update((self.advertise_tags.len() as u32).to_le_bytes());
+        for tag in &self.advertise_tags {
+            write_field(&mut h, tag.as_bytes());
+        }
+        write_field(
+            &mut h,
+            self.node_dialer_opts
+                .interface_name
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        h.update(
+            self.node_dialer_opts
+                .routing_mark
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for detour in &self.detour_chain_names {
+            write_field(&mut h, detour.as_bytes());
+        }
+        h.update([
+            u8::from(self.ephemeral),
+            u8::from(self.ipv6),
+            u8::from(self.inbound),
+            u8::from(self.skip_cert_verify),
+            u8::from(self.udp),
+        ]);
+        h.update(self.listen_port.to_le_bytes());
+        h.update(self.mtu.to_le_bytes());
+        h.finalize().into()
+    }
+}
+
+/// 3-way split underlay dialers (`control-dialer-proxy`, `derp-dialer-proxy`,
+/// `wg-dialer-proxy`, each falling back to `dialer-proxy` or `DirectDialer`).
+#[derive(Clone)]
+pub struct TailscaleDialers {
+    pub control: Arc<dyn TcpDialer>,
+    pub derp: Arc<dyn TcpDialer>,
+    pub wg: Arc<dyn TcpDialer>,
+}
+
+impl TailscaleDialers {
+    #[must_use]
+    pub fn direct() -> Self {
+        let direct: Arc<dyn TcpDialer> = Arc::new(DirectDialer);
+        Self {
+            control: Arc::clone(&direct),
+            derp: Arc::clone(&direct),
+            wg: direct,
+        }
+    }
+}
+
+impl Default for TailscaleDialers {
+    fn default() -> Self {
+        Self::direct()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MutableNodeSettings {
+    hostname: String,
+    accept_routes: bool,
+    magic_dns: bool,
+    accept_search_domain: bool,
+    prefs: TailscaleMutablePrefs,
+}
+
+#[derive(Debug, Clone)]
+struct NodeRuntimeStatus {
+    backend_state: &'static str,
+    tailnet_ips: Vec<IpAddr>,
+    self_v4: Option<Ipv4Addr>,
+    self_v6: Option<Ipv6Addr>,
+    magic_dns_suffix: Option<String>,
+    key_expiry: Option<String>,
+    auth_url: Option<String>,
+    home_derp: Option<u16>,
+    derp_rtt_ms: BTreeMap<u16, f64>,
+    active_exit_node: Option<String>,
+    inbound_attached: bool,
+    last_error: Option<String>,
+    peers: Vec<TailscalePeerStatus>,
+}
+
+impl Default for NodeRuntimeStatus {
+    fn default() -> Self {
+        Self {
+            backend_state: "NoState",
+            tailnet_ips: Vec::new(),
+            self_v4: None,
+            self_v6: None,
+            magic_dns_suffix: None,
+            key_expiry: None,
+            auth_url: None,
+            home_derp: None,
+            derp_rtt_ms: BTreeMap::new(),
+            active_exit_node: None,
+            inbound_attached: false,
+            last_error: None,
+            peers: Vec::new(),
+        }
+    }
+}
+
+enum DataplaneCmd {
+    DialTcp {
+        remote: SocketAddr,
+        display: String,
+        reply: TcpDialReply,
+    },
+    BindUdp {
+        reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
+    },
+    SyncNetmap {
+        netmap: Box<NetmapState>,
+        router: AllowedIpsTable,
+        filter: CompiledPacketFilter,
+        cached_home_derp: Option<u16>,
+    },
+    Ping {
+        target: String,
+        reply: oneshot::Sender<std::result::Result<TailscalePingResult, String>>,
+    },
+    InterfaceHandoff,
+    ResetIdentity {
+        node_secret: [u8; 32],
+        disco_secret: [u8; 32],
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlDirective {
+    RefreshPrefs,
+    ForceInteractiveLogin,
+    LogoutAndRotate,
+}
+
+struct RuntimeHandles {
+    dataplane_tx: mpsc::Sender<DataplaneCmd>,
+    control_cmd_tx: mpsc::Sender<ControlDirective>,
+    dataplane_task: tokio::task::JoinHandle<()>,
+    control_task: tokio::task::JoinHandle<()>,
+}
+
+struct NodeShared {
+    config: TailscaleConfig,
+    control_endpoint: ControlEndpoint,
+    fingerprint: [u8; 32],
+    dialers: TailscaleDialers,
+    mutable: RwLock<MutableNodeSettings>,
+    route_handle: TailnetRouteHandle,
+    magic_dns: RwLock<Arc<MagicDnsTable>>,
+    netmap_cache: RwLock<NetmapState>,
+    status: RwLock<NodeRuntimeStatus>,
+    discovered_endpoints: RwLock<Vec<(SocketAddr, i32)>>,
+    endpoint_update_notify: Notify,
+    ready_notify: Notify,
+    stopping: AtomicBool,
+    inbound_pkt_tx: RwLock<Option<mpsc::Sender<TailscaleInboundPacket>>>,
+    inbound_reply_tx: mpsc::Sender<Bytes>,
+    inbound_reply_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
+    start_gate: tokio::sync::Mutex<Option<RuntimeHandles>>,
+}
+
+/// Shared Tailscale / Headscale mesh node backing [`super::TailscaleAdapter`],
+/// `ts` DNS upstreams, `TAILSCALE,<name>` rules, `listeners: - type: tailscale`,
+/// and `/tailscale/*` REST endpoints.
+pub struct TailscaleNode {
+    shared: Arc<NodeShared>,
+    health: ProxyHealth,
+}
+
+impl TailscaleNode {
+    /// Construct a `TailscaleNode` with zero disk or network side effects.
+    ///
+    /// Disk state (`state-file`), UDP sockets, `OutboundStack`, and TS2021
+    /// control-plane tasks start lazily on [`Self::ensure_started`] or
+    /// [`Self::start`] so offline config validation (`meow -t`) never touches
+    /// the filesystem or network.
+    pub fn new(
+        config: TailscaleConfig,
+        dialers: TailscaleDialers,
+    ) -> std::result::Result<Arc<Self>, String> {
+        Self::with_route_handle(config, dialers, TailnetRouteHandle::new())
+    }
+
+    pub fn with_route_handle(
+        config: TailscaleConfig,
+        dialers: TailscaleDialers,
+        route_handle: TailnetRouteHandle,
+    ) -> std::result::Result<Arc<Self>, String> {
+        let control_endpoint = ControlEndpoint::parse(&config.control_url)?;
+        let fingerprint = config.identity_fingerprint_with_url(&control_endpoint.canonical_url);
+        let mutable = MutableNodeSettings {
+            hostname: config.hostname.clone(),
+            accept_routes: config.accept_routes,
+            magic_dns: config.magic_dns,
+            accept_search_domain: config.accept_search_domain,
+            prefs: config.prefs.clone(),
+        };
+        let (inbound_reply_tx, inbound_reply_rx) = mpsc::channel(512);
+        let inbound_initial = config.inbound;
+
+        let shared = Arc::new(NodeShared {
+            config,
+            control_endpoint,
+            fingerprint,
+            dialers,
+            mutable: RwLock::new(mutable),
+            route_handle,
+            magic_dns: RwLock::new(Arc::new(MagicDnsTable::default())),
+            netmap_cache: RwLock::new(NetmapState::default()),
+            status: RwLock::new(NodeRuntimeStatus {
+                inbound_attached: inbound_initial,
+                ..NodeRuntimeStatus::default()
+            }),
+            discovered_endpoints: RwLock::new(Vec::new()),
+            endpoint_update_notify: Notify::new(),
+            ready_notify: Notify::new(),
+            stopping: AtomicBool::new(false),
+            inbound_pkt_tx: RwLock::new(None),
+            inbound_reply_tx,
+            inbound_reply_rx: Mutex::new(Some(inbound_reply_rx)),
+            start_gate: tokio::sync::Mutex::new(None),
+        });
+
+        Ok(Arc::new(Self {
+            shared,
+            health: ProxyHealth::new(),
+        }))
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &TailscaleConfig {
+        &self.shared.config
+    }
+
+    #[must_use]
+    pub fn control_endpoint(&self) -> &ControlEndpoint {
+        &self.shared.control_endpoint
+    }
+
+    #[must_use]
+    pub fn name_str(&self) -> &str {
+        &self.shared.config.name
+    }
+
+    #[must_use]
+    pub fn route_handle(&self) -> TailnetRouteHandle {
+        self.shared.route_handle.clone()
+    }
+
+    #[must_use]
+    pub fn health(&self) -> &ProxyHealth {
+        &self.health
+    }
+
+    #[must_use]
+    pub fn local_tunnel_ip_for(&self, dst: IpAddr) -> Option<IpAddr> {
+        let st = self.shared.status.read();
+        match dst.to_canonical() {
+            IpAddr::V4(_) => st.self_v4.map(IpAddr::V4),
+            IpAddr::V6(_) => st.self_v6.map(IpAddr::V6),
+        }
+    }
+
+    /// Update mutable routing and DNS preferences on a live reused node
+    /// during `PUT /configs` without dropping WireGuard sessions.
+    pub async fn apply_reloaded_config(&self, next: &TailscaleConfig) {
+        {
+            let mut m = self.shared.mutable.write();
+            m.hostname.clone_from(&next.hostname);
+            m.accept_routes = next.accept_routes;
+            m.magic_dns = next.magic_dns;
+            m.accept_search_domain = next.accept_search_domain;
+            m.prefs = next.prefs.clone();
+        }
+        self.recompute_tables_from_cached_netmap().await;
+        if let Some(handles) = self.shared.start_gate.lock().await.as_ref() {
+            let _ = handles
+                .control_cmd_tx
+                .try_send(ControlDirective::RefreshPrefs);
+        }
+    }
+
+    /// Synchronous variant used by synchronous config-layer proxy construction
+    /// when reusing a fingerprint-matched live node across hot reloads.
+    pub fn apply_reloaded_config_sync(&self, next: &TailscaleConfig) {
+        {
+            let mut m = self.shared.mutable.write();
+            m.hostname.clone_from(&next.hostname);
+            m.accept_routes = next.accept_routes;
+            m.magic_dns = next.magic_dns;
+            m.accept_search_domain = next.accept_search_domain;
+            m.prefs = next.prefs.clone();
+        }
+        let nm = self.shared.netmap_cache.read().clone();
+        if nm.has_received_map {
+            let (accept_routes, magic_dns_on, accept_search, prefs) = {
+                let m = self.shared.mutable.read();
+                (
+                    m.accept_routes,
+                    m.magic_dns,
+                    m.accept_search_domain,
+                    m.prefs.clone(),
+                )
+            };
+            let router = AllowedIpsTable::build(
+                &nm,
+                accept_routes,
+                &prefs.exit_node,
+                prefs.exit_node_allow_lan_access,
+            );
+            let filter = CompiledPacketFilter::compile(&nm.packet_filter);
+            let (dns_table, route_snap) = MagicDnsTable::build_with_route_snapshot(
+                &nm,
+                magic_dns_on,
+                accept_search,
+                accept_routes,
+            );
+            *self.shared.magic_dns.write() = Arc::new(dns_table);
+            self.shared.route_handle.store(route_snap);
+            self.shared
+                .status
+                .write()
+                .active_exit_node
+                .clone_from(&router.active_exit_node_label);
+            if let Ok(guard) = self.shared.start_gate.try_lock() {
+                if let Some(handles) = guard.as_ref() {
+                    let cached_home = self.shared.status.read().home_derp;
+                    let _ = handles.dataplane_tx.try_send(DataplaneCmd::SyncNetmap {
+                        netmap: Box::new(nm),
+                        router,
+                        filter,
+                        cached_home_derp: cached_home,
+                    });
+                    let _ = handles
+                        .control_cmd_tx
+                        .try_send(ControlDirective::RefreshPrefs);
+                }
+            }
+        } else if let Ok(guard) = self.shared.start_gate.try_lock() {
+            if let Some(handles) = guard.as_ref() {
+                let _ = handles
+                    .control_cmd_tx
+                    .try_send(ControlDirective::RefreshPrefs);
+            }
+        }
+    }
+
+    /// Launch background dataplane and control-plane actors if not yet running,
+    /// without blocking for the initial `MapResponse`.
+    pub async fn start(&self) -> Result<()> {
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return Err(MeowError::Proxy(format!(
+                "tailscale {}: node is shutting down",
+                self.name_str()
+            )));
+        }
+        let mut guard = self.shared.start_gate.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let loaded = PersistedNodeState::load_or_init(
+            &self.shared.config.state_file,
+            &self.shared.control_endpoint.canonical_url,
+            self.shared.config.auth_key.as_deref(),
+            self.shared.config.ephemeral,
+        )
+        .map_err(MeowError::Io)?;
+
+        {
+            let mut st = self.shared.status.write();
+            st.backend_state = "Starting";
+            st.last_error = None;
+        }
+
+        let (dp_tx, dp_rx) = mpsc::channel::<DataplaneCmd>(512);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlDirective>(32);
+
+        let inbound_reply_rx = self
+            .shared
+            .inbound_reply_rx
+            .lock()
+            .take()
+            .unwrap_or_else(|| {
+                let (_tx, rx) = mpsc::channel(1);
+                rx
+            });
+
+        let effective_opts = meow_common::DialerOpts::resolve(
+            &self.shared.config.node_dialer_opts,
+            &meow_common::global_dialer_opts(),
+        );
+        let dp_opts = effective_opts.clone();
+        let dp_shared = Arc::clone(&self.shared);
+        let node_sk_bytes = *loaded.state.node_private_key.as_bytes();
+        let disco_sk_bytes = *loaded.disco_private_key.as_bytes();
+        let dataplane_task = tokio::spawn(meow_common::dialer_opts_scope(dp_opts, async move {
+            run_dataplane_actor(
+                dp_shared,
+                node_sk_bytes,
+                disco_sk_bytes,
+                dp_rx,
+                inbound_reply_rx,
+            )
+            .await;
+        }));
+
+        let ctrl_shared = Arc::clone(&self.shared);
+        let ctrl_dp_tx = dp_tx.clone();
+        let control_task =
+            tokio::spawn(meow_common::dialer_opts_scope(effective_opts, async move {
+                run_control_supervisor(ctrl_shared, loaded, ctrl_dp_tx, ctrl_rx).await;
+            }));
+
+        *guard = Some(RuntimeHandles {
+            dataplane_tx: dp_tx,
+            control_cmd_tx: ctrl_tx,
+            dataplane_task,
+            control_task,
+        });
+        Ok(())
+    }
+
+    /// Ensure the node is started and wait up to `STARTUP_READY_TIMEOUT` for
+    /// the initial `MapResponse` to program Tailnet addresses (failing fast on
+    /// `NeedsLogin` or fatal auth rejection).
+    pub async fn ensure_started(&self) -> Result<()> {
+        // Register the notified waiter BEFORE checking `snapshot().ready` so we
+        // cannot miss a concurrent `ready_notify.notify_waiters()` transition.
+        let notified = self.shared.ready_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        self.start().await?;
+
+        if self.shared.route_handle.snapshot().ready {
+            return Ok(());
+        }
+        {
+            let st = self.shared.status.read();
+            if st.backend_state == "NeedsLogin" {
+                let hint = st
+                    .auth_url
+                    .as_deref()
+                    .unwrap_or("run meow-cli tailscale login");
+                return Err(MeowError::Proxy(format!(
+                    "tailscale {}: interactive login required ({hint})",
+                    self.name_str()
+                )));
+            }
+        }
+
+        let wait_res = tokio::time::timeout(STARTUP_READY_TIMEOUT, notified).await;
+        if self.shared.route_handle.snapshot().ready {
+            return Ok(());
+        }
+        let st = self.shared.status.read();
+        if st.backend_state == "NeedsLogin" {
+            let hint = st
+                .auth_url
+                .as_deref()
+                .unwrap_or("run meow-cli tailscale login");
+            return Err(MeowError::Proxy(format!(
+                "tailscale {}: interactive login required ({hint})",
+                self.name_str()
+            )));
+        }
+        if let Some(err) = &st.last_error {
+            return Err(MeowError::Proxy(format!(
+                "tailscale {}: {err}",
+                self.name_str()
+            )));
+        }
+        if wait_res.is_err() {
+            return Err(MeowError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "tailscale {}: timed out waiting for control netmap",
+                    self.name_str()
+                ),
+            )));
+        }
+        Err(MeowError::Proxy(format!(
+            "tailscale {}: node not ready (state={})",
+            self.name_str(),
+            st.backend_state
+        )))
+    }
+
+    pub async fn dial_tcp_addr(
+        &self,
+        addr: SocketAddr,
+        display: String,
+    ) -> Result<Box<dyn ProxyConn>> {
+        self.ensure_started().await?;
+        let dp_tx = self.dataplane_sender().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        dp_tx
+            .send(DataplaneCmd::DialTcp {
+                remote: meow_common::canonical_socket_addr(addr),
+                display,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                MeowError::Proxy(format!("tailscale {}: dataplane closed", self.name_str()))
+            })?;
+        reply_rx.await.map_err(|_| {
+            MeowError::Proxy(format!("tailscale {}: tcp dial cancelled", self.name_str()))
+        })?
+    }
+
+    pub async fn bind_udp_conn(&self) -> Result<Box<dyn ProxyPacketConn>> {
+        self.ensure_started().await?;
+        let dp_tx = self.dataplane_sender().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        dp_tx
+            .send(DataplaneCmd::BindUdp { reply: reply_tx })
+            .await
+            .map_err(|_| {
+                MeowError::Proxy(format!("tailscale {}: dataplane closed", self.name_str()))
+            })?;
+        reply_rx.await.map_err(|_| {
+            MeowError::Proxy(format!("tailscale {}: udp bind cancelled", self.name_str()))
+        })?
+    }
+
+    pub fn trigger_interface_handoff(&self) {
+        if let Ok(guard) = self.shared.start_gate.try_lock() {
+            if let Some(handles) = guard.as_ref() {
+                let _ = handles
+                    .dataplane_tx
+                    .try_send(DataplaneCmd::InterfaceHandoff);
+            }
+        }
+    }
+
+    /// Resolve a Tailnet or Split-DNS hostname to IP addresses.
+    pub async fn resolve_tailnet_host(
+        &self,
+        host: &str,
+        include_ipv6: bool,
+    ) -> std::result::Result<Vec<IpAddr>, String> {
+        self.ensure_started().await.map_err(|e| e.to_string())?;
+
+        let table = Arc::clone(&self.shared.magic_dns.read());
+        if let Some(local_ips) = table.resolve_local_ips(host, include_ipv6) {
+            return Ok(local_ips);
+        }
+
+        let Some(upstreams) = table.split_upstreams_for(host).map(<[SocketAddr]>::to_vec) else {
+            return Ok(Vec::new());
+        };
+
+        let mut out = Vec::new();
+        let q_v4 = build_dns_wire_query(host, RecordType::A)?;
+        if let Ok(wire_resp) = self.forward_split_dns(&q_v4, &upstreams).await {
+            parse_dns_answer_ips(&wire_resp, false, &mut out);
+        }
+        if include_ipv6 {
+            let q_v6 = build_dns_wire_query(host, RecordType::AAAA)?;
+            if let Ok(wire_resp) = self.forward_split_dns(&q_v6, &upstreams).await {
+                parse_dns_answer_ips(&wire_resp, true, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn forward_split_dns(
+        &self,
+        wire_query: &[u8],
+        upstreams: &[SocketAddr],
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut last_err = String::from("no split-dns upstreams available");
+        for &upstream in upstreams {
+            if self.shared.config.udp {
+                if let Ok(udp_conn) = self.bind_udp_conn().await {
+                    let expected_peer = meow_common::canonical_socket_addr(upstream);
+                    let udp_attempt = tokio::time::timeout(DNS_FORWARD_TIMEOUT, async {
+                        udp_conn
+                            .write_packet(wire_query, &expected_peer)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let mut buf = vec![0u8; 4096];
+                        loop {
+                            let (n, from) = udp_conn
+                                .read_packet(&mut buf)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if meow_common::canonical_socket_addr(from) != expected_peer {
+                                continue;
+                            }
+                            if wire_query.len() >= 2 && (n < 2 || buf[0..2] != wire_query[0..2]) {
+                                continue;
+                            }
+                            buf.truncate(n);
+                            return Ok::<Vec<u8>, String>(buf);
+                        }
+                    })
+                    .await;
+                    let _ = udp_conn.close();
+
+                    match udp_attempt {
+                        Ok(Ok(resp)) => {
+                            let truncated =
+                                Message::from_bytes(&resp).is_ok_and(|m| m.metadata.truncation);
+                            if !truncated {
+                                return Ok(resp);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(upstream = %upstream, error = %e, "split-dns UDP failed; retrying over TCP");
+                        }
+                        Err(_) => {
+                            tracing::debug!(upstream = %upstream, "split-dns UDP timed out; retrying over TCP");
+                        }
+                    }
+                }
+            }
+
+            // RFC 7766 2-byte big-endian length-prefixed DNS-over-TCP fallback
+            // inside the Tailscale tunnel (handles TC=1 or `udp: false`).
+            let tcp_attempt = tokio::time::timeout(DNS_FORWARD_TIMEOUT, async {
+                let mut stream = self
+                    .dial_tcp_addr(upstream, upstream.to_string())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let len = u16::try_from(wire_query.len())
+                    .map_err(|_| String::from("DNS query exceeds 65535 bytes"))?;
+                let mut framed = Vec::with_capacity(2 + wire_query.len());
+                framed.extend_from_slice(&len.to_be_bytes());
+                framed.extend_from_slice(wire_query);
+                stream.write_all(&framed).await.map_err(|e| e.to_string())?;
+                stream.flush().await.map_err(|e| e.to_string())?;
+
+                let mut len_hdr = [0u8; 2];
+                stream
+                    .read_exact(&mut len_hdr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let resp_len = u16::from_be_bytes(len_hdr) as usize;
+                let mut body = vec![0u8; resp_len];
+                stream
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<Vec<u8>, String>(body)
+            })
+            .await;
+
+            match tcp_attempt {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(e)) => last_err = e,
+                Err(_) => last_err = format!("split-dns TCP {upstream} timed out"),
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn dataplane_sender(&self) -> Result<mpsc::Sender<DataplaneCmd>> {
+        let guard = self.shared.start_gate.lock().await;
+        guard
+            .as_ref()
+            .map(|h| h.dataplane_tx.clone())
+            .ok_or_else(|| {
+                MeowError::Proxy(format!(
+                    "tailscale {}: runtime not running",
+                    self.name_str()
+                ))
+            })
+    }
+
+    async fn recompute_tables_from_cached_netmap(&self) {
+        let nm = self.shared.netmap_cache.read().clone();
+        if !nm.has_received_map {
+            return;
+        }
+        let (accept_routes, magic_dns_on, accept_search, prefs) = {
+            let m = self.shared.mutable.read();
+            (
+                m.accept_routes,
+                m.magic_dns,
+                m.accept_search_domain,
+                m.prefs.clone(),
+            )
+        };
+        let router = AllowedIpsTable::build(
+            &nm,
+            accept_routes,
+            &prefs.exit_node,
+            prefs.exit_node_allow_lan_access,
+        );
+        if router.exit_node_unresolved() {
+            logbook::event(
+                logbook::kind::TAILSCALE_STATE,
+                Level::Warning,
+                format!(
+                    "Configured exit-node '{}' was not found in tailnet peers; routing without exit node.",
+                    prefs.exit_node
+                ),
+            )
+            .subject(self.name_str())
+            .coalesce()
+            .record();
+        }
+        let filter = CompiledPacketFilter::compile(&nm.packet_filter);
+        let (dns_table, route_snap) = MagicDnsTable::build_with_route_snapshot(
+            &nm,
+            magic_dns_on,
+            accept_search,
+            accept_routes,
+        );
+        *self.shared.magic_dns.write() = Arc::new(dns_table);
+        self.shared.route_handle.store(route_snap);
+        {
+            let mut st = self.shared.status.write();
+            st.active_exit_node
+                .clone_from(&router.active_exit_node_label);
+        }
+
+        if let Some(handles) = self.shared.start_gate.lock().await.as_ref() {
+            let cached_home = self.shared.status.read().home_derp;
+            let _ = handles
+                .dataplane_tx
+                .send(DataplaneCmd::SyncNetmap {
+                    netmap: Box::new(nm),
+                    router,
+                    filter,
+                    cached_home_derp: cached_home,
+                })
+                .await;
+        }
+    }
+}
+
+#[async_trait]
+impl TailscaleControlHandle for TailscaleNode {
+    fn name(&self) -> &str {
+        self.name_str()
+    }
+
+    fn identity_fingerprint(&self) -> [u8; 32] {
+        self.shared.fingerprint
+    }
+
+    fn route_handle(&self) -> TailnetRouteHandle {
+        self.shared.route_handle.clone()
+    }
+
+    fn summary(&self) -> TailscaleNodeSummary {
+        let st = self.shared.status.read();
+        let online_peers = st.peers.iter().filter(|p| p.online != Some(false)).count();
+        TailscaleNodeSummary {
+            name: self.shared.config.name.clone(),
+            backend_state: st.backend_state.to_owned(),
+            tailnet_ips: st.tailnet_ips.clone(),
+            magic_dns_suffix: st.magic_dns_suffix.clone(),
+            home_derp: st.home_derp,
+            auth_url: st.auth_url.clone(),
+            exit_node: st.active_exit_node.clone(),
+            online_peers,
+            total_peers: st.peers.len(),
+        }
+    }
+
+    fn detail(&self) -> TailscaleNodeDetail {
+        let st = self.shared.status.read();
+        let m = self.shared.mutable.read();
+        TailscaleNodeDetail {
+            name: self.shared.config.name.clone(),
+            backend_state: st.backend_state.to_owned(),
+            control_url: self.shared.control_endpoint.canonical_url.clone(),
+            hostname: m.hostname.clone(),
+            tailnet_ips: st.tailnet_ips.clone(),
+            magic_dns_suffix: st.magic_dns_suffix.clone(),
+            key_expiry: st.key_expiry.clone(),
+            auth_url: st.auth_url.clone(),
+            home_derp: st.home_derp,
+            derp_rtt_ms: st.derp_rtt_ms.clone(),
+            exit_node: st.active_exit_node.clone(),
+            accept_routes: m.accept_routes,
+            inbound_enabled: st.inbound_attached,
+            last_error: st.last_error.clone(),
+            peers: st.peers.clone(),
+        }
+    }
+
+    fn is_on_demand(&self) -> bool {
+        self.shared.config.on_demand
+    }
+
+    fn inline_inbound_config(&self) -> Option<(u16, bool)> {
+        self.shared
+            .config
+            .inbound
+            .then_some((self.shared.config.mtu, self.shared.config.udp))
+    }
+
+    fn attach_inbound(&self) -> Option<TailscaleInboundBridge> {
+        let (pkt_tx, pkt_rx) = mpsc::channel(512);
+        *self.shared.inbound_pkt_tx.write() = Some(pkt_tx);
+        self.shared.status.write().inbound_attached = true;
+        Some(TailscaleInboundBridge {
+            rx: pkt_rx,
+            tx: self.shared.inbound_reply_tx.clone(),
+        })
+    }
+
+    fn detach_inbound(&self) {
+        *self.shared.inbound_pkt_tx.write() = None;
+        self.shared.status.write().inbound_attached = false;
+    }
+
+    async fn start_background(&self) -> std::result::Result<(), String> {
+        self.start().await.map_err(|e| e.to_string())
+    }
+
+    async fn query_dns(&self, wire_query: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        self.ensure_started().await.map_err(|e| e.to_string())?;
+        let lookup = {
+            let table = Arc::clone(&self.shared.magic_dns.read());
+            table.handle_wire_query(wire_query)?
+        };
+        match lookup {
+            MagicDnsLookup::LocalAnswer(bytes) => Ok(bytes),
+            MagicDnsLookup::ForwardTo(upstreams) => {
+                self.forward_split_dns(wire_query, &upstreams).await
+            }
+        }
+    }
+
+    async fn resolve_host(
+        &self,
+        host: &str,
+        ipv6: bool,
+    ) -> std::result::Result<Vec<IpAddr>, String> {
+        self.resolve_tailnet_host(host, ipv6).await
+    }
+
+    async fn login(&self) -> std::result::Result<TailscaleLoginResponse, String> {
+        let notified = self.shared.ready_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        self.start().await.map_err(|e| e.to_string())?;
+        {
+            let st = self.shared.status.read();
+            if st.backend_state == "Running" {
+                return Ok(TailscaleLoginResponse {
+                    state: "Running".into(),
+                    auth_url: None,
+                });
+            }
+            if st.backend_state == "NeedsLogin" && st.auth_url.is_some() {
+                return Ok(TailscaleLoginResponse {
+                    state: "NeedsLogin".into(),
+                    auth_url: st.auth_url.clone(),
+                });
+            }
+        }
+
+        if let Some(handles) = self.shared.start_gate.lock().await.as_ref() {
+            let _ = handles
+                .control_cmd_tx
+                .send(ControlDirective::ForceInteractiveLogin)
+                .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), notified).await;
+        let st = self.shared.status.read();
+        Ok(TailscaleLoginResponse {
+            state: st.backend_state.to_owned(),
+            auth_url: st.auth_url.clone(),
+        })
+    }
+
+    async fn logout(&self) -> std::result::Result<TailscaleLoginResponse, String> {
+        let notified = self.shared.ready_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        self.start().await.map_err(|e| e.to_string())?;
+        if let Some(handles) = self.shared.start_gate.lock().await.as_ref() {
+            let _ = handles
+                .control_cmd_tx
+                .send(ControlDirective::LogoutAndRotate)
+                .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        let st = self.shared.status.read();
+        Ok(TailscaleLoginResponse {
+            state: st.backend_state.to_owned(),
+            auth_url: st.auth_url.clone(),
+        })
+    }
+
+    async fn set_exit_node(
+        &self,
+        exit_node: &str,
+    ) -> std::result::Result<TailscaleNodeSummary, String> {
+        self.ensure_started().await.map_err(|e| e.to_string())?;
+        let trimmed = exit_node.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+            let nm = self.shared.netmap_cache.read();
+            let resolved = super::router::resolve_exit_node_peer(&nm, trimmed);
+            let Some(peer) = resolved else {
+                return Err(format!(
+                    "exit-node '{trimmed}' does not match any live tailnet peer"
+                ));
+            };
+            if !peer.is_exit_node_option() {
+                return Err(format!(
+                    "peer '{}' does not advertise exit-node default routes (0.0.0.0/0)",
+                    peer.hostname_label()
+                ));
+            }
+        }
+        {
+            let mut m = self.shared.mutable.write();
+            if trimmed.eq_ignore_ascii_case("none") {
+                m.prefs.exit_node.clear();
+            } else {
+                m.prefs.exit_node = trimmed.to_owned();
+            }
+        }
+        self.recompute_tables_from_cached_netmap().await;
+        Ok(self.summary())
+    }
+
+    async fn ping(&self, target: &str) -> std::result::Result<TailscalePingResult, String> {
+        self.ensure_started().await.map_err(|e| e.to_string())?;
+        let dp_tx = self.dataplane_sender().await.map_err(|e| e.to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        dp_tx
+            .send(DataplaneCmd::Ping {
+                target: target.to_owned(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| String::from("tailscale dataplane closed"))?;
+        match tokio::time::timeout(DIAGNOSTIC_PING_TIMEOUT, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(String::from("diagnostic ping cancelled")),
+            Err(_) => Err(format!("ping to '{target}' timed out")),
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        let handles = self.shared.start_gate.lock().await.take();
+        if let Some(h) = handles {
+            let _ = h.dataplane_tx.try_send(DataplaneCmd::Shutdown);
+            h.control_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), h.dataplane_task).await;
+        }
+        self.shared.status.write().backend_state = "Stopped";
+        self.shared.ready_notify.notify_waiters();
+    }
+}
+
+fn build_dns_wire_query(host: &str, qtype: RecordType) -> std::result::Result<Vec<u8>, String> {
+    let fqdn = format!("{}.", meow_common::normalize_dns_name(host));
+    let name = Name::from_ascii(&fqdn).map_err(|e| format!("invalid DNS name '{host}': {e}"))?;
+    let mut msg = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(name, qtype));
+    msg.to_bytes()
+        .map_err(|e| format!("failed to encode DNS query for '{host}': {e}"))
+}
+
+fn parse_dns_answer_ips(wire_resp: &[u8], ipv6: bool, out: &mut Vec<IpAddr>) {
+    let Ok(msg) = Message::from_bytes(wire_resp) else {
+        return;
+    };
+    for rec in &msg.answers {
+        match &rec.data {
+            RData::A(a) if !ipv6 => {
+                let ip = IpAddr::V4(a.0);
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+            RData::AAAA(aaaa) if ipv6 => {
+                let ip = IpAddr::V6(aaaa.0);
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_hostinfo(shared: &NodeShared) -> HostinfoWire {
+    let (hostname, mut routable_ips, advertise_exit) = {
+        let m = shared.mutable.read();
+        (
+            m.hostname.clone(),
+            m.prefs.advertise_routes.clone(),
+            m.prefs.advertise_exit_node,
+        )
+    };
+    if advertise_exit {
+        let v4_default: ipnet::IpNet = ipnet::Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0)
+            .expect("0/0 valid")
+            .into();
+        let v6_default: ipnet::IpNet = ipnet::Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0)
+            .expect("::/0 valid")
+            .into();
+        if !routable_ips.contains(&v4_default) {
+            routable_ips.push(v4_default);
+        }
+        if !routable_ips.contains(&v6_default) {
+            routable_ips.push(v6_default);
+        }
+    }
+    HostinfoWire {
+        ipn_version: Some(format!("1.106.0-meow-{}", env!("CARGO_PKG_VERSION"))),
+        os: Some(std::env::consts::OS.to_owned()),
+        hostname: (!hostname.trim().is_empty()).then_some(hostname),
+        app: Some(String::from("meow-rs")),
+        routable_ips,
+        request_tags: shared.config.advertise_tags.clone(),
+    }
+}
+
+async fn run_control_supervisor(
+    shared: Arc<NodeShared>,
+    mut identity: LoadedIdentity,
+    dp_tx: mpsc::Sender<DataplaneCmd>,
+    mut cmd_rx: mpsc::Receiver<ControlDirective>,
+) {
+    let mut backoff = Duration::from_millis(500);
+    let mut interactive_requested =
+        shared.config.auth_key.is_none() && shared.config.oauth_client_secret.is_none();
+    let mut logged_out_hold = false;
+
+    while !shared.stopping.load(Ordering::Acquire) {
+        if logged_out_hold {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(ControlDirective::ForceInteractiveLogin) => {
+                            logged_out_hold = false;
+                            interactive_requested = true;
+                        }
+                        Some(ControlDirective::LogoutAndRotate) | Some(ControlDirective::RefreshPrefs) => {}
+                        None => break,
+                    }
+                }
+            }
+            continue;
+        }
+
+        let attempt = control_connect_and_stream(
+            &shared,
+            &mut identity,
+            &dp_tx,
+            &mut cmd_rx,
+            &mut interactive_requested,
+            &mut logged_out_hold,
+        )
+        .await;
+
+        if shared.stopping.load(Ordering::Acquire) {
+            break;
+        }
+
+        match attempt {
+            Ok(()) => {
+                backoff = Duration::from_millis(500);
+            }
+            Err(err_msg) => {
+                tracing::warn!(
+                    "tailscale {}: control session interrupted: {err_msg}",
+                    shared.config.name
+                );
+                {
+                    let mut st = shared.status.write();
+                    st.last_error = Some(err_msg.clone());
+                    if st.backend_state == "Starting" {
+                        st.backend_state = "Disconnected";
+                    }
+                }
+                logbook::event(
+                    logbook::kind::TAILSCALE_STATE,
+                    Level::Warning,
+                    format!("Control connection lost: {err_msg}"),
+                )
+                .subject(shared.config.name.as_str())
+                .coalesce()
+                .record();
+                shared.ready_notify.notify_waiters();
+
+                let jitter_ms = rand::random::<u64>() % 250;
+                let sleep_for = backoff + Duration::from_millis(jitter_ms);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(ControlDirective::ForceInteractiveLogin) => {
+                                interactive_requested = true;
+                                logged_out_hold = false;
+                                backoff = Duration::from_millis(250);
+                            }
+                            Some(ControlDirective::LogoutAndRotate) => {
+                                rotate_identity_on_logout(&shared, &mut identity, &dp_tx).await;
+                                logged_out_hold = true;
+                            }
+                            Some(ControlDirective::RefreshPrefs) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn rotate_identity_on_logout(
+    shared: &NodeShared,
+    identity: &mut LoadedIdentity,
+    dp_tx: &mpsc::Sender<DataplaneCmd>,
+) {
+    identity.old_node_public_key = Some(identity.state.node_private_key.public_key_bytes());
+    identity.state.node_private_key = SecretKey32::generate();
+    identity.state.node_id = None;
+    identity.disco_private_key = SecretKey32::generate();
+    if !shared.config.ephemeral {
+        let _ = identity.state.save_atomic(&shared.config.state_file);
+    }
+    let _ = dp_tx
+        .send(DataplaneCmd::ResetIdentity {
+            node_secret: *identity.state.node_private_key.as_bytes(),
+            disco_secret: *identity.disco_private_key.as_bytes(),
+        })
+        .await;
+    shared
+        .route_handle
+        .store(meow_common::TailnetRouteSnapshot::default());
+    {
+        let mut st = shared.status.write();
+        st.backend_state = "NeedsLogin";
+        st.auth_url = None;
+        st.tailnet_ips.clear();
+        st.self_v4 = None;
+        st.self_v6 = None;
+        st.peers.clear();
+    }
+    logbook::event(
+        logbook::kind::TAILSCALE_AUTH,
+        Level::Info,
+        "Logged out and rotated Tailscale node key.",
+    )
+    .subject(shared.config.name.as_str())
+    .record();
+    shared.ready_notify.notify_waiters();
+}
+
+async fn control_connect_and_stream(
+    shared: &Arc<NodeShared>,
+    identity: &mut LoadedIdentity,
+    dp_tx: &mpsc::Sender<DataplaneCmd>,
+    cmd_rx: &mut mpsc::Receiver<ControlDirective>,
+    interactive_requested: &mut bool,
+    logged_out_hold: &mut bool,
+) -> std::result::Result<(), String> {
+    let server_pub = fetch_server_key(
+        &shared.control_endpoint,
+        shared.dialers.control.as_ref(),
+        shared.config.skip_cert_verify,
+    )
+    .await
+    .map_err(|e| format!("fetch /key: {e}"))?;
+
+    let mut effective_auth_key: Option<String> = None;
+    if let Some(oauth_secret) = shared
+        .config
+        .oauth_client_secret
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let token = exchange_oauth_secret(
+            &shared.control_endpoint,
+            shared.dialers.control.as_ref(),
+            shared.config.skip_cert_verify,
+            oauth_secret,
+        )
+        .await
+        .map_err(|e| format!("oauth token exchange: {e}"))?;
+        effective_auth_key = Some(token);
+    } else if let Some(ak) = shared
+        .config
+        .auth_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if identity.force_reauth || identity.state.node_id.is_none() {
+            effective_auth_key = Some(ak.to_owned());
+        }
+    }
+
+    let session = Ts2021Session::connect(
+        &shared.control_endpoint,
+        shared.dialers.control.as_ref(),
+        shared.config.skip_cert_verify,
+        identity.state.machine_private_key.to_static_secret(),
+        &server_pub,
+    )
+    .await
+    .map_err(|e| format!("ts2021 noise upgrade: {e}"))?;
+
+    let node_pub = identity.state.node_private_key.public_key_bytes();
+    let reg_req = RegisterRequestWire {
+        version: CAPABILITY_VERSION,
+        node_key: format_prefixed_key(KEY_PREFIX_NODE, &node_pub),
+        old_node_key: identity
+            .old_node_public_key
+            .map(|old| format_prefixed_key(KEY_PREFIX_NODE, &old)),
+        auth: effective_auth_key.map(|k| RegisterAuthWire { auth_key: Some(k) }),
+        expiry: None,
+        followup: None,
+        hostinfo: Some(build_hostinfo(shared)),
+        ephemeral: shared.config.ephemeral,
+    };
+
+    let mut reg_resp = session
+        .register(&node_pub, &reg_req)
+        .await
+        .map_err(|e| format!("/machine/register: {e}"))?;
+
+    if reg_resp.node_key_expired {
+        {
+            let mut st = shared.status.write();
+            st.backend_state = "NeedsLogin";
+            st.last_error = Some(String::from("node key expired"));
+        }
+        logbook::event(
+            logbook::kind::TAILSCALE_AUTH,
+            Level::Error,
+            "Tailscale node key expired; re-authentication required.",
+        )
+        .subject(shared.config.name.as_str())
+        .coalesce()
+        .record();
+        shared.ready_notify.notify_waiters();
+    }
+
+    if !reg_resp.machine_authorized && !reg_resp.auth_url.is_empty() {
+        let auth_url = reg_resp.auth_url.clone();
+        {
+            let mut st = shared.status.write();
+            st.backend_state = "NeedsLogin";
+            st.auth_url = Some(auth_url.clone());
+        }
+        logbook::event(
+            logbook::kind::TAILSCALE_AUTH,
+            Level::Warning,
+            "Interactive Tailscale login required; approve this node via auth_url.",
+        )
+        .subject(shared.config.name.as_str())
+        .field("auth_url", auth_url.as_str())
+        .coalesce()
+        .record();
+        shared.ready_notify.notify_waiters();
+
+        if !*interactive_requested && shared.config.auth_key.is_some() {
+            return Err(String::from(
+                "control server rejected auth-key and requested interactive login",
+            ));
+        }
+
+        let followup_req = RegisterRequestWire {
+            version: CAPABILITY_VERSION,
+            node_key: format_prefixed_key(KEY_PREFIX_NODE, &node_pub),
+            old_node_key: None,
+            auth: None,
+            expiry: None,
+            followup: Some(auth_url),
+            hostinfo: Some(build_hostinfo(shared)),
+            ephemeral: shared.config.ephemeral,
+        };
+
+        tokio::select! {
+            res = session.register(&node_pub, &followup_req) => {
+                reg_resp = res.map_err(|e| format!("followup /machine/register: {e}"))?;
+            }
+            cmd = cmd_rx.recv() => {
+                if let Some(ControlDirective::LogoutAndRotate) = cmd {
+                    rotate_identity_on_logout(shared, identity, dp_tx).await;
+                    *logged_out_hold = true;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    if !reg_resp.machine_authorized && reg_resp.node_key_expired {
+        return Err(String::from("node key expired and unauthorized"));
+    }
+
+    identity.force_reauth = false;
+    identity.old_node_public_key = None;
+    {
+        let mut st = shared.status.write();
+        st.auth_url = None;
+    }
+
+    let disco_pub = identity.disco_private_key.public_key_bytes();
+    let (eps, ep_types) = current_endpoint_lists(shared);
+    let map_req = MapRequestWire {
+        version: CAPABILITY_VERSION,
+        compress: String::from("zstd"),
+        keep_alive: true,
+        node_key: format_prefixed_key(KEY_PREFIX_NODE, &node_pub),
+        disco_key: format_prefixed_key(KEY_PREFIX_DISCO, &disco_pub),
+        stream: true,
+        read_only: None,
+        endpoints: eps,
+        endpoint_types: ep_types,
+        hostinfo: Some(build_hostinfo(shared)),
+    };
+
+    let mut map_stream = session
+        .open_map_stream(&node_pub, &map_req)
+        .await
+        .map_err(|e| format!("/machine/map open: {e}"))?;
+
+    let mut netmap = NetmapState::default();
+    let mut was_running = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(ControlDirective::LogoutAndRotate) => {
+                        rotate_identity_on_logout(shared, identity, dp_tx).await;
+                        *logged_out_hold = true;
+                        return Ok(());
+                    }
+                    Some(ControlDirective::ForceInteractiveLogin) => {
+                        *interactive_requested = true;
+                    }
+                    Some(ControlDirective::RefreshPrefs) => {
+                        send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
+                    }
+                    None => return Ok(()),
+                }
+            }
+            _ = shared.endpoint_update_notify.notified() => {
+                send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
+            }
+            frame = map_stream.next_response() => {
+                let resp = frame.map_err(|e| format!("/machine/map stream: {e}"))?;
+                let Some(resp) = resp else {
+                    return Err(String::from("control closed /machine/map stream"));
+                };
+                if !netmap.apply_delta(resp) {
+                    continue;
+                }
+                apply_netmap_to_node(shared, identity, &netmap, dp_tx, &mut was_running).await;
+            }
+        }
+    }
+}
+
+fn current_endpoint_lists(shared: &NodeShared) -> (Vec<SocketAddr>, Vec<i32>) {
+    let list = shared.discovered_endpoints.read().clone();
+    let mut eps = Vec::with_capacity(list.len());
+    let mut types = Vec::with_capacity(list.len());
+    for (addr, kind) in list {
+        eps.push(addr);
+        types.push(kind);
+    }
+    (eps, types)
+}
+
+async fn send_lite_map_update(
+    session: &Ts2021Session,
+    shared: &NodeShared,
+    node_pub: &[u8; 32],
+    disco_pub: &[u8; 32],
+) {
+    let (eps, ep_types) = current_endpoint_lists(shared);
+    let lite = MapRequestWire {
+        version: CAPABILITY_VERSION,
+        compress: String::from("zstd"),
+        keep_alive: false,
+        node_key: format_prefixed_key(KEY_PREFIX_NODE, node_pub),
+        disco_key: format_prefixed_key(KEY_PREFIX_DISCO, disco_pub),
+        stream: false,
+        read_only: Some(false),
+        endpoints: eps,
+        endpoint_types: ep_types,
+        hostinfo: Some(build_hostinfo(shared)),
+    };
+    if let Ok(mut reader) = session.open_map_stream(node_pub, &lite).await {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(_)) = reader.next_response().await {}
+        })
+        .await;
+    }
+}
+
+async fn apply_netmap_to_node(
+    shared: &Arc<NodeShared>,
+    identity: &mut LoadedIdentity,
+    netmap: &NetmapState,
+    dp_tx: &mpsc::Sender<DataplaneCmd>,
+    was_running: &mut bool,
+) {
+    *shared.netmap_cache.write() = netmap.clone();
+
+    let (accept_routes, magic_dns_on, accept_search, prefs) = {
+        let m = shared.mutable.read();
+        (
+            m.accept_routes,
+            m.magic_dns,
+            m.accept_search_domain,
+            m.prefs.clone(),
+        )
+    };
+
+    let router = AllowedIpsTable::build(
+        netmap,
+        accept_routes,
+        &prefs.exit_node,
+        prefs.exit_node_allow_lan_access,
+    );
+    let filter = CompiledPacketFilter::compile(&netmap.packet_filter);
+    let (dns_table, route_snap) = MagicDnsTable::build_with_route_snapshot(
+        netmap,
+        magic_dns_on,
+        accept_search,
+        accept_routes,
+    );
+
+    let mut self_ips = Vec::new();
+    let mut self_v4 = None;
+    let mut self_v6 = None;
+    let mut key_expiry = None;
+    let mut node_id_opt = None;
+    if let Some(me) = &netmap.self_node {
+        node_id_opt = (me.id != 0).then_some(me.id);
+        key_expiry.clone_from(&me.key_expiry);
+        for prefix in &me.addresses {
+            let ip = prefix.addr().to_canonical();
+            self_ips.push(ip);
+            match ip {
+                IpAddr::V4(v4) if self_v4.is_none() => self_v4 = Some(v4),
+                IpAddr::V6(v6) if shared.config.ipv6 && self_v6.is_none() => self_v6 = Some(v6),
+                _ => {}
+            }
+        }
+    }
+
+    if !shared.config.ephemeral {
+        let mut dirty = false;
+        if node_id_opt.is_some() && identity.state.node_id != node_id_opt {
+            identity.state.node_id = node_id_opt;
+            dirty = true;
+        }
+        if netmap.domain.is_some() && identity.state.tailnet_domain != netmap.domain {
+            identity.state.tailnet_domain.clone_from(&netmap.domain);
+            dirty = true;
+        }
+        if dirty {
+            let _ = identity.state.save_atomic(&shared.config.state_file);
+        }
+    }
+
+    *shared.magic_dns.write() = Arc::new(dns_table);
+    shared.route_handle.store(route_snap);
+
+    {
+        let mut st = shared.status.write();
+        st.backend_state = "Running";
+        st.tailnet_ips = self_ips;
+        st.self_v4 = self_v4;
+        st.self_v6 = self_v6;
+        st.magic_dns_suffix.clone_from(&netmap.domain);
+        st.key_expiry = key_expiry;
+        st.active_exit_node
+            .clone_from(&router.active_exit_node_label);
+        st.last_error = None;
+    }
+
+    let _ = dp_tx
+        .send(DataplaneCmd::SyncNetmap {
+            netmap: Box::new(netmap.clone()),
+            router,
+            filter,
+            cached_home_derp: identity.state.cached_derp_home_region,
+        })
+        .await;
+
+    if !*was_running {
+        *was_running = true;
+        logbook::event(
+            logbook::kind::TAILSCALE_STATE,
+            Level::Info,
+            "Tailscale node connected and synchronized network map.",
+        )
+        .subject(shared.config.name.as_str())
+        .coalesce()
+        .record();
+    }
+    shared.ready_notify.notify_waiters();
+}
+
+struct DataplaneState {
+    shared: Arc<NodeShared>,
+    device: ChannelDevice,
+    stack: OutboundStack,
+    magicsock: MagicsockEngine,
+    derp_pool: DerpPool,
+    derp_rx: mpsc::Receiver<DerpEvent>,
+    derp_tx: mpsc::Sender<DerpEvent>,
+    router: AllowedIpsTable,
+    filter: CompiledPacketFilter,
+    netmap: NetmapState,
+    udp_v4: Option<BridgedEndpoint>,
+    udp_v6: Option<BridgedEndpoint>,
+    chained_udp_assocs: HashMap<SocketAddr, mpsc::Sender<Bytes>>,
+    chained_udp_rx: mpsc::Receiver<(SocketAddr, Bytes)>,
+    chained_udp_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+    local_endpoints: Vec<SocketAddr>,
+    stun_reflexive: HashSet<SocketAddr>,
+    last_stun_at: Option<Instant>,
+    last_timer_at: Instant,
+}
+
+async fn bind_underlay_sockets(
+    cfg: &TailscaleConfig,
+    is_proxied_wg: bool,
+) -> (Option<BridgedEndpoint>, Option<BridgedEndpoint>) {
+    if is_proxied_wg {
+        return (None, None);
+    }
+    let mut v4_ep = None;
+    let bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.listen_port);
+    match meow_common::bind_udp(bind_v4).await {
+        Ok(sock) => {
+            enlarge_recv_buffer(&sock);
+            enlarge_send_buffer(&sock);
+            v4_ep = Some(BridgedEndpoint::unconnected(sock));
+        }
+        Err(e) => {
+            tracing::warn!(
+                "tailscale {}: IPv4 UDP bind {bind_v4} failed: {e}",
+                cfg.name
+            );
+        }
+    }
+
+    let mut v6_ep = None;
+    if cfg.ipv6 {
+        let v6_port = cfg.listen_port;
+        let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6_port);
+        if let Ok(sock) = meow_common::bind_udp(bind_v6).await {
+            enlarge_recv_buffer(&sock);
+            enlarge_send_buffer(&sock);
+            v6_ep = Some(BridgedEndpoint::unconnected(sock));
+        } else if v6_port != 0 {
+            let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+            if let Ok(sock) = meow_common::bind_udp(fallback).await {
+                enlarge_recv_buffer(&sock);
+                enlarge_send_buffer(&sock);
+                v6_ep = Some(BridgedEndpoint::unconnected(sock));
+            }
+        }
+    }
+    (v4_ep, v6_ep)
+}
+
+async fn run_dataplane_actor(
+    shared: Arc<NodeShared>,
+    node_secret_bytes: [u8; 32],
+    disco_secret_bytes: [u8; 32],
+    mut cmd_rx: mpsc::Receiver<DataplaneCmd>,
+    mut inbound_reply_rx: mpsc::Receiver<Bytes>,
+) {
+    let inner_mtu = usize::from(shared.config.mtu).clamp(1280, 9000);
+    let mut device = ChannelDevice::new(inner_mtu);
+    let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
+    iface_cfg.random_seed = rand::random();
+    let iface = Interface::new(iface_cfg, &mut device, SmolInstant::now());
+
+    let is_chained = shared.dialers.derp.is_proxy() || shared.dialers.wg.is_proxy();
+    let tcp_buf = if is_chained {
+        CHAINED_TCP_SOCK_BUF
+    } else {
+        TCP_SOCKET_BUF
+    };
+    let stack = OutboundStack::new(
+        iface,
+        OutboundConfig {
+            label: "tailscale",
+            name: shared.config.name.clone(),
+            tcp_socket_buf: tcp_buf,
+            inner_mtu,
+            src_v4: None,
+            src_v6: None,
+            max_tcp: None,
+            max_udp: None,
+            udp_max_payload_v4: None,
+            udp_max_payload_v6: None,
+            udp_close_reaps: true,
+        },
+    );
+    let stack_wake = stack.wake();
+
+    let magicsock = MagicsockEngine::new(
+        meow_wireguard::x25519::StaticSecret::from(node_secret_bytes),
+        meow_wireguard::x25519::StaticSecret::from(disco_secret_bytes),
+        shared.config.allow_loopback_endpoints,
+    );
+
+    let (derp_tx, derp_rx) = mpsc::channel::<DerpEvent>(512);
+    let derp_pool = DerpPool::new(
+        Arc::clone(&shared.dialers.derp),
+        x25519_dalek::StaticSecret::from(node_secret_bytes),
+        shared.config.skip_cert_verify,
+        !shared.control_endpoint.is_https,
+        derp_tx.clone(),
+    );
+
+    let (udp_v4, udp_v6) =
+        bind_underlay_sockets(&shared.config, shared.dialers.wg.is_proxy()).await;
+    let (chained_udp_tx, chained_udp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(512);
+
+    let mut state = DataplaneState {
+        shared,
+        device,
+        stack,
+        magicsock,
+        derp_pool,
+        derp_rx,
+        derp_tx,
+        router: AllowedIpsTable::default(),
+        filter: CompiledPacketFilter::default(),
+        netmap: NetmapState::default(),
+        udp_v4,
+        udp_v6,
+        chained_udp_assocs: HashMap::new(),
+        chained_udp_rx,
+        chained_udp_tx,
+        local_endpoints: Vec::new(),
+        stun_reflexive: HashSet::new(),
+        last_stun_at: None,
+        last_timer_at: Instant::now(),
+    };
+
+    refresh_local_endpoints(&mut state);
+
+    let mut recv_v4_buf = vec![0u8; 65536];
+    let mut recv_v6_buf = vec![0u8; 65536];
+    let mut actions = Vec::with_capacity(64);
+
+    loop {
+        service_dataplane_pass(&mut state, &mut actions).await;
+
+        let sleep_dur = compute_dataplane_delay(&mut state);
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                if handle_dataplane_cmd(&mut state, cmd, &mut actions).await {
+                    break;
+                }
+            }
+            reply_pkt = inbound_reply_rx.recv() => {
+                if let Some(pkt) = reply_pkt {
+                    route_egress_inner_packet(&mut state, &pkt, &mut actions);
+                    while let Ok(more) = inbound_reply_rx.try_recv() {
+                        route_egress_inner_packet(&mut state, &more, &mut actions);
+                    }
+                    dispatch_magicsock_actions(&mut state, &mut actions).await;
+                }
+            }
+            derp_ev = state.derp_rx.recv() => {
+                if let Some(ev) = derp_ev {
+                    handle_derp_event(&mut state, ev, &mut actions);
+                    while let Ok(more) = state.derp_rx.try_recv() {
+                        handle_derp_event(&mut state, more, &mut actions);
+                    }
+                    dispatch_magicsock_actions(&mut state, &mut actions).await;
+                }
+            }
+            res4 = async {
+                match state.udp_v4.as_mut() {
+                    Some(ep) => ep.recv_from(&mut recv_v4_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, src)) = res4 {
+                    let now = Instant::now();
+                    state.magicsock.handle_udp_datagram(src, &recv_v4_buf[..n], now, &mut actions);
+                    drain_nonblocking_udp_v4(&mut state, &mut recv_v4_buf, now, &mut actions);
+                    dispatch_magicsock_actions(&mut state, &mut actions).await;
+                }
+            }
+            res6 = async {
+                match state.udp_v6.as_mut() {
+                    Some(ep) => ep.recv_from(&mut recv_v6_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, src)) = res6 {
+                    let now = Instant::now();
+                    state.magicsock.handle_udp_datagram(src, &recv_v6_buf[..n], now, &mut actions);
+                    drain_nonblocking_udp_v6(&mut state, &mut recv_v6_buf, now, &mut actions);
+                    dispatch_magicsock_actions(&mut state, &mut actions).await;
+                }
+            }
+            proxied_dgram = state.chained_udp_rx.recv() => {
+                if let Some((src, data)) = proxied_dgram {
+                    let now = Instant::now();
+                    state.magicsock.handle_udp_datagram(src, &data, now, &mut actions);
+                    while let Ok((msrc, mdata)) = state.chained_udp_rx.try_recv() {
+                        state.magicsock.handle_udp_datagram(msrc, &mdata, now, &mut actions);
+                    }
+                    dispatch_magicsock_actions(&mut state, &mut actions).await;
+                }
+            }
+            _ = stack_wake.notified() => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+
+    state.derp_pool.shutdown_all();
+    state.chained_udp_assocs.clear();
+}
+
+fn drain_nonblocking_udp_v4(
+    state: &mut DataplaneState,
+    buf: &mut [u8],
+    now: Instant,
+    actions: &mut Vec<MagicsockAction>,
+) {
+    let Some(ep) = state.udp_v4.as_mut() else {
+        return;
+    };
+    for _ in 0..WIRE_DRAIN_BUDGET {
+        match ep.try_recv_from(buf) {
+            Ok((n, src)) => state
+                .magicsock
+                .handle_udp_datagram(src, &buf[..n], now, actions),
+            Err(_) => break,
+        }
+    }
+}
+
+fn drain_nonblocking_udp_v6(
+    state: &mut DataplaneState,
+    buf: &mut [u8],
+    now: Instant,
+    actions: &mut Vec<MagicsockAction>,
+) {
+    let Some(ep) = state.udp_v6.as_mut() else {
+        return;
+    };
+    for _ in 0..WIRE_DRAIN_BUDGET {
+        match ep.try_recv_from(buf) {
+            Ok((n, src)) => state
+                .magicsock
+                .handle_udp_datagram(src, &buf[..n], now, actions),
+            Err(_) => break,
+        }
+    }
+}
+
+fn refresh_local_endpoints(state: &mut DataplaneState) {
+    let p4 = state
+        .udp_v4
+        .as_ref()
+        .and_then(|e| e.local_addr().ok())
+        .map(|a| a.port());
+    let p6 = state
+        .udp_v6
+        .as_ref()
+        .and_then(|e| e.local_addr().ok())
+        .map(|a| a.port());
+
+    let pairs =
+        collect_clean_local_endpoints(p4, p6, state.shared.config.allow_loopback_endpoints, &[]);
+    state.local_endpoints = pairs.iter().map(|&(sa, _)| sa).collect();
+    publish_combined_endpoints(state);
+}
+
+fn publish_combined_endpoints(state: &DataplaneState) {
+    let mut combined: Vec<(SocketAddr, i32)> = Vec::new();
+    let mut seen = HashSet::new();
+    for &sa in &state.stun_reflexive {
+        if seen.insert(sa) {
+            combined.push((sa, ENDPOINT_TYPE_STUN));
+        }
+    }
+    for &sa in &state.local_endpoints {
+        if seen.insert(sa) {
+            combined.push((sa, ENDPOINT_TYPE_LOCAL));
+        }
+    }
+    let mut guard = state.shared.discovered_endpoints.write();
+    if *guard != combined {
+        *guard = combined;
+        drop(guard);
+        state.shared.endpoint_update_notify.notify_one();
+    }
+}
+
+fn advertised_endpoints_vec(state: &DataplaneState) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = state.stun_reflexive.iter().copied().collect();
+    for &loc in &state.local_endpoints {
+        if !out.contains(&loc) {
+            out.push(loc);
+        }
+    }
+    out
+}
+
+fn program_stack_addresses(
+    stack: &mut OutboundStack,
+    self_v4: Option<Ipv4Addr>,
+    self_v6: Option<Ipv6Addr>,
+) {
+    let smol_v4 = self_v4.map(IpAddress::Ipv4);
+    let smol_v6 = self_v6.map(IpAddress::Ipv6);
+    if stack.src_v4 == smol_v4 && stack.src_v6 == smol_v6 {
+        return;
+    }
+    stack.src_v4 = smol_v4;
+    stack.src_v6 = smol_v6;
+    stack.iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        if let Some(v4) = smol_v4 {
+            let _ = addrs.push(IpCidr::new(v4, 32));
+        }
+        if let Some(v6) = smol_v6 {
+            let _ = addrs.push(IpCidr::new(v6, 128));
+        }
+    });
+    stack.iface.routes_mut().remove_default_ipv4_route();
+    stack.iface.routes_mut().remove_default_ipv6_route();
+    if let Some(v4) = self_v4 {
+        let _ = stack.iface.routes_mut().add_default_ipv4_route(v4);
+    }
+    if let Some(v6) = self_v6 {
+        let _ = stack.iface.routes_mut().add_default_ipv6_route(v6);
+    }
+}
+
+async fn handle_dataplane_cmd(
+    state: &mut DataplaneState,
+    cmd: DataplaneCmd,
+    actions: &mut Vec<MagicsockAction>,
+) -> bool {
+    match cmd {
+        DataplaneCmd::DialTcp {
+            remote,
+            display,
+            reply,
+        } => {
+            state.stack.dial_tcp(remote, display, reply);
+        }
+        DataplaneCmd::BindUdp { reply } => {
+            let has_v4 = state.stack.src_v4.is_some();
+            let has_v6 = state.stack.src_v6.is_some();
+            state
+                .stack
+                .udp_bind(state.router.allowed_nets(), has_v4, has_v6, reply);
+        }
+        DataplaneCmd::SyncNetmap {
+            netmap,
+            router,
+            filter,
+            cached_home_derp,
+        } => {
+            let (self_v4, self_v6) = {
+                let st = state.shared.status.read();
+                (st.self_v4, st.self_v6)
+            };
+            program_stack_addresses(&mut state.stack, self_v4, self_v6);
+            state.router = router;
+            state.filter = filter;
+            state.magicsock.sync_netmap(&netmap);
+            state.netmap = *netmap;
+
+            if !state.netmap.derp_map.regions.is_empty() {
+                let _ = state
+                    .derp_pool
+                    .update_map(state.netmap.derp_map.clone(), cached_home_derp)
+                    .await;
+                maybe_fire_stun_probes(state, actions);
+                dispatch_magicsock_actions(state, actions).await;
+            }
+            sync_runtime_status_snapshot(state);
+        }
+        DataplaneCmd::Ping { target, reply } => {
+            let eps = advertised_endpoints_vec(state);
+            match state
+                .magicsock
+                .initiate_diagnostic_ping(&target, &eps, Instant::now(), actions)
+            {
+                Ok(waiter) => {
+                    dispatch_magicsock_actions(state, actions).await;
+                    tokio::spawn(async move {
+                        let res = waiter
+                            .await
+                            .map_err(|_| format!("ping to '{target}' dropped"));
+                        let _ = reply.send(res);
+                    });
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        }
+        DataplaneCmd::InterfaceHandoff => {
+            state.magicsock.on_interface_handoff();
+            state.stun_reflexive.clear();
+            state.chained_udp_assocs.clear();
+            if !state.shared.dialers.wg.is_proxy() {
+                let (v4, v6) = bind_underlay_sockets(&state.shared.config, false).await;
+                state.udp_v4 = v4;
+                state.udp_v6 = v6;
+            }
+            refresh_local_endpoints(state);
+            maybe_fire_stun_probes(state, actions);
+            dispatch_magicsock_actions(state, actions).await;
+        }
+        DataplaneCmd::ResetIdentity {
+            node_secret,
+            disco_secret,
+        } => {
+            state.derp_pool.shutdown_all();
+            state.derp_pool = DerpPool::new(
+                Arc::clone(&state.shared.dialers.derp),
+                x25519_dalek::StaticSecret::from(node_secret),
+                state.shared.config.skip_cert_verify,
+                !state.shared.control_endpoint.is_https,
+                state.derp_tx.clone(),
+            );
+            state.magicsock = MagicsockEngine::new(
+                meow_wireguard::x25519::StaticSecret::from(node_secret),
+                meow_wireguard::x25519::StaticSecret::from(disco_secret),
+                state.shared.config.allow_loopback_endpoints,
+            );
+            state.router = AllowedIpsTable::default();
+            state.filter = CompiledPacketFilter::default();
+            state.netmap = NetmapState::default();
+            program_stack_addresses(&mut state.stack, None, None);
+        }
+        DataplaneCmd::Shutdown => return true,
+    }
+    false
+}
+
+fn maybe_fire_stun_probes(state: &mut DataplaneState, actions: &mut Vec<MagicsockAction>) {
+    let now = Instant::now();
+    if let Some(last) = state.last_stun_at {
+        if now.saturating_duration_since(last) < STUN_REFRESH_INTERVAL {
+            return;
+        }
+    }
+    state.last_stun_at = Some(now);
+
+    for region in state.netmap.derp_map.regions.values().filter(|r| !r.avoid) {
+        for node in region.nodes.iter().take(1) {
+            let port = node.effective_stun_port();
+            if port == 0 {
+                continue;
+            }
+            if let Ok(ip) = node.ipv4.trim().parse::<IpAddr>() {
+                if is_clean_underlay_ip(ip, state.shared.config.allow_loopback_endpoints, &[]) {
+                    let target = SocketAddr::new(ip, port);
+                    let pkt = state.magicsock.start_stun_probe(target, now);
+                    actions.push(MagicsockAction::SendUdp {
+                        dst: target,
+                        data: Bytes::copy_from_slice(&pkt),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn handle_derp_event(
+    state: &mut DataplaneState,
+    ev: DerpEvent,
+    actions: &mut Vec<MagicsockAction>,
+) {
+    match ev {
+        DerpEvent::RecvPacket {
+            region_id,
+            src_key,
+            data,
+        } => {
+            state
+                .magicsock
+                .handle_derp_packet(region_id, src_key, &data, Instant::now(), actions);
+        }
+        DerpEvent::PeerGone { .. } | DerpEvent::Restarting { .. } => {}
+        DerpEvent::Health { region_id, problem } => {
+            if let Some(prob) = problem {
+                tracing::debug!(
+                    "tailscale {}: DERP region {region_id} reported health problem: {prob}",
+                    state.shared.config.name
+                );
+            }
+        }
+    }
+}
+
+async fn service_dataplane_pass(state: &mut DataplaneState, actions: &mut Vec<MagicsockAction>) {
+    let mut service_bytes = 0usize;
+    let mut noop_hb = |_: &mut ChannelDevice| {};
+
+    state.stack.service_sockets(
+        &mut state.device,
+        TCP_CONNECT_TIMEOUT,
+        &mut service_bytes,
+        &mut noop_hb,
+    );
+    state.stack.scan_udp_offered(&state.device);
+    state
+        .stack
+        .poll_stack(&mut state.device, SmolInstant::now(), &mut noop_hb);
+    state.stack.account_udp_drops(&state.device);
+    state.stack.service_sockets(
+        &mut state.device,
+        TCP_CONNECT_TIMEOUT,
+        &mut service_bytes,
+        &mut noop_hb,
+    );
+
+    let eps = advertised_endpoints_vec(state);
+    let now = Instant::now();
+    for _ in 0..TX_DRAIN_BUDGET {
+        let Some(pkt_vec) = state.device.tx_queue.pop_front() else {
+            break;
+        };
+        route_egress_inner_slice(state, &pkt_vec, &eps, now, actions);
+        state.device.return_tx_buf(pkt_vec);
+    }
+
+    if state.last_timer_at.elapsed() >= WG_TIMER_INTERVAL {
+        state.last_timer_at = now;
+        state.magicsock.tick(&eps, now, actions);
+        state.derp_pool.tick_maintenance().await;
+        maybe_fire_stun_probes(state, actions);
+        sync_runtime_status_snapshot(state);
+    }
+
+    dispatch_magicsock_actions(state, actions).await;
+    state.stack.log_socket_stats();
+}
+
+fn sync_runtime_status_snapshot(state: &DataplaneState) {
+    let peers = state
+        .magicsock
+        .peer_statuses(state.router.active_exit_node_id, Instant::now());
+    let home = state.derp_pool.home_region();
+    let rtts = state.derp_pool.rtt_map_ms();
+    let mut st = state.shared.status.write();
+    st.peers = peers;
+    st.home_derp = home;
+    st.derp_rtt_ms = rtts;
+}
+
+fn route_egress_inner_packet(
+    state: &mut DataplaneState,
+    pkt: &[u8],
+    actions: &mut Vec<MagicsockAction>,
+) {
+    let eps = advertised_endpoints_vec(state);
+    route_egress_inner_slice(state, pkt, &eps, Instant::now(), actions);
+}
+
+fn route_egress_inner_slice(
+    state: &mut DataplaneState,
+    pkt: &[u8],
+    eps: &[SocketAddr],
+    now: Instant,
+    actions: &mut Vec<MagicsockAction>,
+) {
+    let Some(dst_ip) = extract_dst_ip(pkt) else {
+        return;
+    };
+    match state.router.lookup(dst_ip) {
+        RouteDecision::Peer { node_id } => {
+            state
+                .magicsock
+                .encapsulate_to_peer(node_id, pkt, eps, now, actions);
+        }
+        RouteDecision::LocalSelf => {
+            state.device.push_rx(Bytes::copy_from_slice(pkt));
+        }
+        RouteDecision::Unreachable => {}
+    }
+}
+
+async fn dispatch_magicsock_actions(
+    state: &mut DataplaneState,
+    actions: &mut Vec<MagicsockAction>,
+) {
+    if actions.is_empty() {
+        return;
+    }
+    for act in std::mem::take(actions) {
+        match act {
+            MagicsockAction::SendUdp { dst, data } => {
+                send_underlay_udp(state, dst, data).await;
+            }
+            MagicsockAction::SendDerp {
+                region_id,
+                dst_key,
+                data,
+            } => {
+                let _ = state.derp_pool.send_packet(region_id, dst_key, data).await;
+            }
+            MagicsockAction::DeliverInner {
+                peer_identity,
+                packet,
+                ..
+            } => {
+                deliver_inner_packet(state, peer_identity, packet);
+            }
+            MagicsockAction::StunEndpointDiscovered { reflexive, .. } => {
+                if state.stun_reflexive.insert(reflexive) {
+                    publish_combined_endpoints(state);
+                }
+            }
+        }
+    }
+}
+
+async fn send_underlay_udp(state: &mut DataplaneState, dst: SocketAddr, data: Bytes) {
+    let canonical = meow_common::canonical_socket_addr(dst);
+    if !state.shared.dialers.wg.is_proxy() {
+        match canonical {
+            SocketAddr::V4(_) => {
+                if let Some(ep) = &state.udp_v4 {
+                    let _ = ep.try_send_to(&data, canonical);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if let Some(ep) = &state.udp_v6 {
+                    let _ = ep.try_send_to(&data, canonical);
+                }
+            }
+        }
+        return;
+    }
+
+    if !state.shared.dialers.wg.supports_udp() {
+        return;
+    }
+
+    if let Some(tx) = state.chained_udp_assocs.get(&canonical) {
+        if tx.try_send(data.clone()).is_ok() {
+            return;
+        }
+        state.chained_udp_assocs.remove(&canonical);
+    }
+
+    let wg_dialer = Arc::clone(&state.shared.dialers.wg);
+    let rx_forward = state.chained_udp_tx.clone();
+    let (tx, mut rx) = mpsc::channel::<Bytes>(128);
+    let _ = tx.try_send(data);
+    state.chained_udp_assocs.insert(canonical, tx);
+
+    tokio::spawn(async move {
+        let Ok(conn) = wg_dialer
+            .dial_udp_conn(UdpTarget::Addr(canonical), true)
+            .await
+        else {
+            return;
+        };
+        let reader = Arc::clone(&conn);
+        let read_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, _)) = reader.read_packet(&mut buf).await {
+                if rx_forward
+                    .send((canonical, Bytes::copy_from_slice(&buf[..n])))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        while let Some(pkt) = rx.recv().await {
+            if conn.write_packet(&pkt, &canonical).await.is_err() {
+                break;
+            }
+        }
+        read_task.abort();
+        let _ = conn.close();
+    });
+}
+
+fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00 || v6.is_unicast_link_local(),
+    }
+}
+
+fn deliver_inner_packet(
+    state: &mut DataplaneState,
+    peer_identity: smol_str::SmolStr,
+    packet: Bytes,
+) {
+    let mut dst_is_self = false;
+    let mut parsed_dst_ip = None;
+    if let Some((_, dst_ip, proto, dst_port)) = parse_inner_ip_tuple(&packet) {
+        let canon = dst_ip.to_canonical();
+        parsed_dst_ip = Some(canon);
+        dst_is_self = match canon {
+            IpAddr::V4(v4) => state.stack.src_v4 == Some(IpAddress::Ipv4(v4)),
+            IpAddr::V6(v6) => state.stack.src_v6 == Some(IpAddress::Ipv6(v6)),
+        };
+
+        // Stateful return traffic for TCP/UDP sockets opened by our own
+        // `OutboundStack` bypasses inbound `PacketFilter` checks.
+        if dst_is_self && matches!(proto, 6 | 17) && state.stack.used_ports.contains(&dst_port) {
+            state.device.push_rx(packet);
+            return;
+        }
+    }
+
+    // Inbound peer-initiated traffic must pass `MapResponse.PacketFilter`
+    // (default-deny when empty).
+    if !state.filter.allows_packet(&packet) {
+        return;
+    }
+
+    if let Some(dst_ip) = parsed_dst_ip {
+        if !dst_is_self {
+            let m = state.shared.mutable.read();
+            if dst_ip.is_loopback() && !m.prefs.allow_inbound_loopback {
+                return;
+            }
+            let explicitly_advertised = m
+                .prefs
+                .advertise_routes
+                .iter()
+                .any(|net| net.contains(&dst_ip));
+            if is_private_lan_ip(dst_ip) && !m.prefs.allow_inbound_lan && !explicitly_advertised {
+                return;
+            }
+            if !explicitly_advertised
+                && !m.prefs.advertise_exit_node
+                && !m.prefs.allow_inbound_lan
+                && !(dst_ip.is_loopback() && m.prefs.allow_inbound_loopback)
+            {
+                return;
+            }
+        }
+    }
+
+    if let Some(tx) = state.shared.inbound_pkt_tx.read().as_ref() {
+        let _ = tx.try_send(TailscaleInboundPacket {
+            peer_identity,
+            packet,
+        });
+        return;
+    }
+
+    // When `PacketFilter` admits the packet (e.g. ICMP echo or probe to a
+    // closed port when no inbound listener is attached), let `OutboundStack`
+    // generate standard ICMP Echo Reply / TCP RST responses.
+    state.device.push_rx(packet);
+}
+
+fn compute_dataplane_delay(state: &mut DataplaneState) -> Duration {
+    if !state.device.rx_queue.is_empty()
+        || !state.device.rx_hold.is_empty()
+        || !state.device.tx_queue.is_empty()
+    {
+        return Duration::ZERO;
+    }
+    let smol_delay = state
+        .stack
+        .poll_delay(SmolInstant::now())
+        .unwrap_or(IDLE_ACTOR_SLEEP);
+    let wg_due = WG_TIMER_INTERVAL
+        .checked_sub(state.last_timer_at.elapsed())
+        .unwrap_or(Duration::ZERO);
+    smol_delay.min(wg_due).min(IDLE_ACTOR_SLEEP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config(state_file: PathBuf) -> TailscaleConfig {
+        TailscaleConfig {
+            name: String::from("ts-corp"),
+            state_file,
+            control_url: format!("{}://hs.corp.example:8080", "http"),
+            auth_key: Some(String::from("tskey-auth-secret")),
+            oauth_client_secret: None,
+            hostname: String::from("meow-gw"),
+            ephemeral: false,
+            advertise_tags: Vec::new(),
+            listen_port: 0,
+            mtu: 1280,
+            udp: true,
+            ipv6: true,
+            accept_routes: true,
+            magic_dns: true,
+            accept_search_domain: true,
+            inbound: false,
+            on_demand: false,
+            skip_cert_verify: false,
+            allow_loopback_endpoints: true,
+            node_dialer_opts: meow_common::NodeDialerOpts::default(),
+            detour_chain_names: [String::new(), String::new(), String::new()],
+            prefs: TailscaleMutablePrefs::default(),
+        }
+    }
+
+    #[test]
+    fn node_new_performs_zero_disk_io_and_tracks_identity_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("tailscale/ts-corp.json");
+        let cfg1 = sample_config(state_path.clone());
+        let node1 = TailscaleNode::new(cfg1.clone(), TailscaleDialers::direct()).unwrap();
+
+        assert!(
+            !state_path.exists(),
+            "TailscaleNode::new must not touch disk during offline config validation"
+        );
+
+        // Changing mutable preferences (hostname, exit-node, accept-routes) keeps
+        // the exact same identity_fingerprint for hot-reload session reuse!
+        let mut cfg_mutable_changed = cfg1.clone();
+        cfg_mutable_changed.hostname = String::from("meow-gw-renamed");
+        cfg_mutable_changed.accept_routes = false;
+        cfg_mutable_changed.prefs.exit_node = String::from("tokyo-exit");
+        let node2 = TailscaleNode::new(cfg_mutable_changed, TailscaleDialers::direct()).unwrap();
+        assert_eq!(node1.identity_fingerprint(), node2.identity_fingerprint());
+
+        // Changing auth-key or control-url produces a distinct identity_fingerprint.
+        let mut cfg_auth_changed = cfg1;
+        cfg_auth_changed.auth_key = Some(String::from("tskey-auth-rotated"));
+        let node3 = TailscaleNode::new(cfg_auth_changed, TailscaleDialers::direct()).unwrap();
+        assert_ne!(node1.identity_fingerprint(), node3.identity_fingerprint());
+    }
+}
