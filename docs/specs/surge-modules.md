@@ -1,0 +1,250 @@
+# Surge modules
+
+The `surge-module` Cargo feature ships in `meow-app/full`. Embedders can enable
+`meow-config/surge-module` and use `build_config` to load the sources. The
+daemon runs `meow_app::module_refresh::run_loop` for periodic HTTP refresh.
+Embedders pass `config.https` to `Tunnel::update_routing_with_https` along
+with the proxies, rules, sub-rules and registry from the same build.
+
+## Module and script lists
+
+`module` loads whole `.sgmodule` files. Each can contribute rules, HTTPS
+directives and any number of script declarations. `script` accepts individual
+named Surge script declarations. Either key can appear alone or alongside
+the other. On macOS and iOS, Meow runs HTTP scripts through JavaScriptCore
+for hosts selected by the active `mitm` policy.
+
+```yaml
+module:
+  - https://example.org/first.sgmodule
+  - https://example.org/second.sgmodule
+script:
+  - 'inspect = type=http-request, pattern=^https://api\.example\.org/, script-path=inspect.js'
+  - 'inspect = type=http-response, pattern=^https://api\.example\.org/, script-path=reply.js, requires-body=true'
+```
+
+The local profile also accepts a `[Module]` URL list and a pasted `[Script]`
+section from a Surge expanded profile. Keep one declaration per line. A
+literal block or a quoted YAML item preserves the `#!FROM-MODULE:` comment.
+
+```yaml
+module: |
+  [Module]
+  https://example.org/first.sgmodule
+  https://example.org/second.sgmodule
+script: |
+  [Script]
+  inspect = type=http-response, pattern=^https://api\.example\.org/, script-path=reply.js, requires-body=true #!FROM-MODULE:Example
+```
+
+The `module` list accepts HTTP(S) URLs and named sources in the same sequence.
+Each bare URL uses a stable digest as its name. Use named entries for
+different arguments on the same URL. The earlier `surge-modules` key is
+accepted as an alias. Saving emits a `module` sequence and preserves the
+standalone `script` source. Expanded scripts stay out of the saved profile.
+
+## Named sources
+
+```yaml
+module:
+  - name: Local blocklist
+    type: inline
+    arguments:
+      policy: REJECT
+    content: |
+      #!name=Local rules
+      #!arguments=policy:DIRECT
+      [Rule]
+      DOMAIN-SUFFIX,ads.example.org,{{{policy}}}
+  - name: Office
+    type: file
+    path: modules/office.sgmodule
+    enabled: false
+  - name: Remote
+    type: http
+    url: https://example.org/remote.sgmodule
+    interval: 86400
+    enabled: false
+rules:
+  - MATCH,DIRECT
+```
+
+Each name must be unique. Enabled entries (the default) contribute rules in
+list order before the profile's `rules`. The first matching rule wins.
+`GET /rules` shows the effective order and hit counts. Use those indexes to
+edit, delete or reorder base rules. Edit module rules in their source and
+reload with `PUT /configs`. The saved YAML keeps the declarations and base
+rules.
+
+## Supported syntax
+
+- `#!arguments` provides comma-separated names and optional defaults.
+  References such as `{{{policy}}}` are case-sensitive. Policies must already
+  exist in Meow.
+- `#!system=mac` selects macOS. `#!requirement=SYSTEM=='iOS'` and leading
+  or trailing `#!REQUIREMENT` checks support `=`, `==` and `!=` on SYSTEM.
+  Other expressions, including CORE_VERSION checks, fail validation.
+- `[Rule]` supports `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
+  `IP-CIDR` and `IP-CIDR6` (optional `no-resolve`), `SRC-IP`, `SRC-IP-CIDR`,
+  `PROCESS-NAME`, `DEST-PORT`, `SRC-PORT`, `IN-PORT` and `PROTOCOL` for TCP
+  and UDP. Meow maps `DEST-PORT` to `DST-PORT` and `PROTOCOL` to `NETWORK`.
+
+### Script declarations
+
+Inside a module, each named `[Script]` entry adds one item to
+`meow_module::Module::scripts`. After preparation, `RawConfig::scripts()`
+iterates enabled modules in profile order and then standalone scripts.
+`Entry::scripts()` exposes one module. Both preserve declaration order
+and repeated names. `Script::from_module` reports the expanded profile's
+`#!FROM-MODULE:` label, falling back to the module's `#!name` or entry name.
+Standalone declarations without a label have no module attribution.
+Module expansion ends at configuration load or refresh. The tunnel receives
+the merged routing rules and an HTTPS policy with hostname matchers, header
+rewrites and ordered request and response hooks. Scripts from either source
+use the same execution path.
+Each phase executes its first matching script after header rewrites.
+Patterns use Rust regex syntax. A request script can change the path and
+query within the routed HTTPS origin. Response matching uses the resulting URL.
+
+```ini
+[Script]
+request = type=http-request, pattern=^https://api\.example\.org/, requires-body=1, max-size=0, debug=1, script-path=https://example.org/request.js
+reply = type=http-response, pattern=^https://api\.example\.org/, script-path=https://example.org/reply.js
+```
+
+### Standalone script example
+
+Set `mitm.hostname` to supply the initial list before module patches.
+The script below runs on matched HTTP/1.1 responses after TLS termination.
+
+```yaml
+mitm:
+  ca-p12-file: private/ca.p12
+  ca-passphrase-file: private/ca.pass
+  hostname:
+    - api.example.org
+script:
+  - 'inspect = type=http-response, pattern=^https://api\.example\.org/probe, script-path=reply.js, requires-body=true, argument=verified'
+rules:
+  - MATCH,DIRECT
+```
+
+Save the following as `reply.js` in the profile directory.
+
+```js
+const data = JSON.parse($response.body);
+data.probe = $argument;
+$done({body: JSON.stringify(data)});
+```
+
+- Each invocation has a new JavaScriptCore context. The request and response
+  hooks share `$request.id`. Inputs include `$request`, `$response` on replies,
+  optional `$argument`, `$script` and `$environment.system`.
+- `$done()` passes the message through. Return `headers` to replace editable
+  fields, `body` to replace buffered content, `url` on requests or numeric
+  `status` on replies. Meow owns Host and HTTP framing fields. A request can
+  return `{response: {status: 200, body: "ok"}}` to skip the upstream HTTP
+  request after TLS setup. `{abort: true}` terminates the connection.
+- `requires-body=true` buffers text as UTF-8 or a `Uint8Array` with
+  `binary-body-mode=true`. Meow requests identity encoding and can decode
+  gzip and deflate. Other encodings skip the body hook. `full-header-mode=true`
+  uses an array of `{field, value}` entries to retain duplicate fields.
+- `max-size` bounds buffered input including decompression. The hard limit
+  is 1 MiB on iOS and 10 MiB on macOS, also used for 0, -1 or an omitted
+  limit. Oversized requests fail and oversized responses stream through.
+  The worker limit is two on iOS and four on macOS. `timeout` defaults to
+  five seconds and accepts up to 30 seconds. Exceptions, missing completion
+  and timeouts leave the message intact. Meow uses the WebKit
+  `JSContextGroupSetExecutionTimeLimit` SPI to interrupt synchronous loops.
+  Body and concurrency limits do not bound the JavaScript heap.
+- `$persistentStore.read(key)` and `.write(data, key)` use private files
+  under `surge-store`. The default key identifies the script path.
+  Explicit keys are shared within the profile directory. Values are capped
+  at 4 MiB and writing null removes an entry.
+- `$httpClient.get` and `.post` accept a URL or options with `url`, `headers`,
+  `body`, `timeout`, `binary-mode` and `full-header-mode`. Callbacks receive
+  `(error, response, data)`. These direct HTTP(S) calls use the host resolver
+  and socket protector, verify TLS, and return redirects to the callback.
+  Each run permits up to 16 calls, dispatched serially.
+- `console.log` uses debug tracing. `$notification.post(title, subtitle, body)`
+  emits an event for `meow_http::script::subscribe_notifications()`.
+  The embedding app handles presentation.
+
+### Native HTTPS processing
+
+Configure the local signing identity to enable HTTPS processing. The first
+file holds a binary PKCS#12 CA and private key. The second holds its
+UTF-8 passphrase with an optional trailing newline. Clients must trust the
+CA. An optional `upstream-ca-file` adds PEM roots for private origins.
+Meow also accepts `surge-mitm` on input and saves the section as `mitm`.
+
+```yaml
+mitm:
+  ca-p12-file: private/ca.p12
+  ca-passphrase-file: private/ca.pass
+module:
+  - name: Example
+    type: inline
+    content: |
+      [MITM]
+      hostname = %APPEND% api.example.org, dev.example.org:8443
+      [Header Rewrite]
+      http-request ^https://api\.example\.org/probe header-add X-Probe meow
+      http-response ^https://api\.example\.org/probe header-del X-Internal
+rules:
+  - MATCH,DIRECT
+```
+
+- Only the local profile selects key files and upstream trust. A profile
+  without `mitm` keeps ordinary TCP forwarding and warns about
+  inactive HTTPS directives.
+- `hostname` replaces the list. `%APPEND%` adds entries at the end and
+  `%INSERT%` adds them at the front. The first matching entry wins.
+  A leading `-` excludes a host. DNS names support `*`, `?`, an optional
+  port (default 443) and `:0` for any port.
+- After routing, Meow signs a per-host leaf, terminates client TLS and
+  verifies the origin chain and hostname through the selected adapter.
+  Each request must target the same authority. A failed handshake closes
+  the connection. The handler supports HTTP/1.1 and streams request and
+  response bodies. The handshake budget is 15 seconds. Each policy permits
+  32 concurrent sessions and each signing identity caches up to 64 leaves.
+- Header rules use Rust regexes against full HTTPS URLs in declaration
+  order. `header-add` appends a value, `header-replace` replaces an existing
+  field, and `header-del` removes the field. The default phase is
+  `http-request`. Admission rejects edits to routing and framing headers.
+
+## Resources and updates
+
+Files follow Meow's safe-path policy under `-d` or the config directory.
+HTTP(S) sources use direct downloads and an on-disk cache when a directory
+is available. Startup and reload prefer cached data. The default refresh
+interval is 86400 seconds. Zero disables periodic updates. Offline
+validation (`meow -t`) reads the cache and reports uncached sources as
+skipped. Each module is limited to 4 MiB of UTF-8 input, 64 KiB per line
+and 4 MiB of expanded directives.
+
+Local script paths follow the same directory policy. Reload the profile to
+pick up edits, including scripts with `debug=1`. Relative script references in
+downloaded modules resolve against the module URL. Remote JavaScript is
+cached in `surge-scripts`; `script-update-interval` defaults to 86400 seconds,
+and 0 disables periodic refresh. A script file is limited to 4 MiB and
+the combined source budget is 16 MiB. Syntax checks run before activation.
+Scripts can see matched decrypted traffic, issue direct requests and write
+to the profile store. Use trusted sources.
+
+A refresh must pass rule and policy validation before publication. A failed
+fetch, a response that empties a previously populated rule, HTTPS or script
+list, or a response for a superseded configuration leaves the last admitted
+snapshot in use.
+
+## Divergences from upstream
+
+This is a Meow extension for [Surge modules](https://manual.nssurge.com/profile/module.html).
+The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
+
+| Case | Class | Behavior |
+| --- | --- | --- |
+| Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
+| HTTPS directives | A | Process selected DNS destinations over TLS and HTTP/1.1. Unsupported MITM keys and header operations fail validation when HTTPS processing is enabled. |
+| `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on macOS and iOS. Retain other script types as declarations. |
+| Other sections, including `[URL Rewrite]`, `[Body Rewrite]` and `[Map Local]` | A | Report the ignored section and source line. |

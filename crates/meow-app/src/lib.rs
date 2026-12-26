@@ -10,6 +10,8 @@ pub mod arp;
 pub mod geodata_fetch;
 pub mod log_sanitizer;
 pub mod memory_reclaim;
+#[cfg(feature = "surge-module")]
+pub mod module_refresh;
 pub mod subscription_refresh;
 
 /// launchd label for the macOS user agent plist.

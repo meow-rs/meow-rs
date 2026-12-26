@@ -253,7 +253,7 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test socks5_udp_user --test ss_listener_integration --test host_validation \
   --test direct_udp_binding --test socket_factory_snapshot --test linux_dns_reply \
   --test common_test --test dns_cache_test --test dns_response_rules \
-  --test proxy_routed_dns --test config_test \
+  --test proxy_routed_dns --test config_test --test surge_module_test \
   --test tun_config_test --test sniffer_config_test --test dialer_proxy_group \
   --test statistics_test --test rule_target_missing_falls_back_visibly --test rules_test \
   --test api_test --test api_endpoint_test --test api_logs_ws_test --test meow_cli_test \

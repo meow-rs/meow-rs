@@ -145,6 +145,7 @@ pub(super) struct PendingPublish {
 }
 
 pub(super) struct PendingRouting {
+    pub(super) https: meow_common::conn::HttpsPolicy,
     pub(super) proxies: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
     pub(super) rules: Vec<Box<dyn meow_common::Rule>>,
     pub(super) sub_rules: meow_config::sub_rules_parser::SubRuleBlocks,
@@ -485,21 +486,23 @@ pub(super) async fn swap_config_and_reconcile_tun(
                 .commit(routing.store_selected);
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
-                    state.tunnel.update_routing(
+                    state.tunnel.update_routing_with_https(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         routing.dialer_registry,
+                        routing.https,
                     );
                     0
                 }
                 RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing(
+                    let n = state.tunnel.reload_routing_with_https(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         mode,
                         routing.dialer_registry,
+                        routing.https,
                     );
                     if n > 0 {
                         tracing::warn!(
@@ -1053,6 +1056,14 @@ pub(super) async fn put_configs(
     // Clamp claims to surviving entries and drop ambiguous duplicates so feed leniency doesn't leak.
     meow_config::subscription::reconcile_contribution_claims(&mut raw_config, &prior_rules);
 
+    let module_cache =
+        match meow_config::surge_modules::prepare(&mut raw_config, reload_cache_dir.as_deref())
+            .await
+        {
+            Ok(cache) => cache,
+            Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
+
     let resolver_slot = state.tunnel.resolver_slot();
     let providers: std::collections::HashMap<_, _> = state
         .proxy_providers
@@ -1181,6 +1192,19 @@ pub(super) async fn put_configs(
         // Force fallback keeps prior routing/DNS; reject if candidate changes live-applied policies it can't rebuild.
         let ntp_candidate = {
             let committed = state.raw_config.read();
+            if committed.mitm != raw_config.mitm
+                || committed.module != raw_config.module
+                || committed.script != raw_config.script
+            {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    "forced fallback cannot publish module changes without routing",
+                );
+            }
+            // Equal declarations can point to different file contents. Keep
+            // the snapshots and refresh timers that belong to the live route.
+            raw_config.mitm.clone_from(&committed.mitm);
+            raw_config.module.clone_from(&committed.module);
             let profile_changed = meow_config::resolve_profile(&committed)
                 != meow_config::resolve_profile(&raw_config);
             let keepalive_changed = match (
@@ -1448,6 +1472,7 @@ pub(super) async fn put_configs(
         return StatusCode::NO_CONTENT.into_response();
     };
     let meow_config::RebuildResult {
+        https,
         proxies,
         rules,
         sub_rules,
@@ -1583,6 +1608,7 @@ pub(super) async fn put_configs(
     );
     let publish = PendingPublish {
         routing: Some(PendingRouting {
+            https,
             proxies,
             rules,
             sub_rules,
@@ -1606,7 +1632,7 @@ pub(super) async fn put_configs(
         lan_acl: Some(resolved_lan_acl),
     };
     let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
-        swap_config_and_reconcile_tun(
+        let result = swap_config_and_reconcile_tun(
             &state,
             raw_config,
             publish,
@@ -1615,7 +1641,12 @@ pub(super) async fn put_configs(
             TrackedTcp::AlreadyCancelled,
             None,
         )
-        .await
+        .await;
+        if result.is_ok() {
+            module_cache.commit().await;
+            CONFIG_RELOADED.notify_waiters();
+        }
+        result
     })
     .await;
     let receipt = match receipt {

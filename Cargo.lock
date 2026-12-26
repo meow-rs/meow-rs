@@ -2024,6 +2024,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "javascriptcore-sys"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cb51ed1fdf76de7e841e8e934700f9587ee827285696d50357262209dcc5850"
+dependencies = [
+ "pkg-config",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2507,6 +2516,8 @@ dependencies = [
  "maxminddb",
  "meow-common",
  "meow-dns",
+ "meow-http",
+ "meow-module",
  "meow-proxy",
  "meow-rules",
  "meow-transport",
@@ -2524,6 +2535,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "x25519-dalek",
+ "zeroize",
  "zip",
 ]
 
@@ -2563,6 +2575,38 @@ dependencies = [
  "tokio-boring",
  "tracing",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "meow-http"
+version = "0.33.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boring",
+ "boring-sys",
+ "bytes",
+ "flate2",
+ "foreign-types",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "javascriptcore-sys",
+ "lru 0.18.5",
+ "meow-common",
+ "meow-module",
+ "meow-transport",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-boring",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2630,6 +2674,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "meow-module"
+version = "0.33.3"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

@@ -1,0 +1,42 @@
+[package]
+name = "meow-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Opt-in HTTPS processing for the meow-rs proxy kernel."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+meow-common = { workspace = true }
+meow-module = { workspace = true }
+meow-transport = { workspace = true, features = ["tls"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+boring = { workspace = true }
+boring-sys = { workspace = true }
+foreign-types = { workspace = true }
+http = { workspace = true }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+tokio-boring = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+bytes = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+javascriptcore-sys = "0.0.6"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

@@ -850,6 +850,20 @@ pub struct RawConfig {
     pub proxy_providers: Option<HashMap<String, RawProxyProvider>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<String>>,
+    #[serde(
+        default,
+        alias = "surge-modules",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(
+        feature = "surge-module",
+        serde(deserialize_with = "crate::surge_modules::deserialize_entries")
+    )]
+    pub module: Option<Vec<crate::surge_modules::Entry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<crate::surge_modules::ScriptList>,
+    #[serde(alias = "surge-mitm", skip_serializing_if = "Option::is_none")]
+    pub mitm: Option<crate::surge_modules::Mitm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_providers: Option<HashMap<String, RawRuleProvider>>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -267,6 +267,7 @@ pub async fn run_loop(
                                 proxies: new_proxies,
                                 rules: new_rules,
                                 sub_rules: new_sub_rules,
+                                https,
                                 dialer_registry: new_registry,
                                 rule_providers: new_rule_providers,
                                 proxy_providers: new_proxy_providers,
@@ -397,11 +398,12 @@ pub async fn run_loop(
                                     dns,
                                 );
                             }
-                            tunnel.update_routing(
+                            tunnel.update_routing_with_https(
                                 new_proxies,
                                 new_rules,
                                 new_sub_rules,
                                 new_registry,
+                                https,
                             );
                             // `dns.respect-rules`: publish after the route
                             // swap so a rule-routed upstream dial can never

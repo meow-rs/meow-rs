@@ -93,6 +93,26 @@ impl ConnWriteHalf for Box<dyn AsyncWrite + Unpin + Send> {}
 /// Independent read and write halves returned by [`ProxyConn::into_split`].
 pub type SplitConn = (Box<dyn ConnReadHalf>, Box<dyn ConnWriteHalf>);
 
+/// A listener may lend its stream to the handler for just this connection.
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ClientStream for T {}
+
+/// An optional HTTPS processor published with the route that picked the outbound.
+#[async_trait::async_trait]
+pub trait HttpsHandler: Send + Sync {
+    fn matches(&self, host: &str, port: u16) -> bool;
+
+    async fn serve(
+        &self,
+        host: &str,
+        port: u16,
+        client: &mut dyn ClientStream,
+        remote: Box<dyn ProxyConn>,
+    ) -> std::io::Result<()>;
+}
+
+pub type HttpsPolicy = Option<Arc<dyn HttpsHandler>>;
+
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn remote_destination(&self) -> String {
         String::new()

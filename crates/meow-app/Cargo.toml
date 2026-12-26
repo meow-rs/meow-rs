@@ -25,6 +25,8 @@ boring-tls = []
 # In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
 external-ui-download = ["meow-config/external-ui-download", "meow-api/external-ui-download"]
+# Surge modules, scripts and optional HTTPS processing.
+surge-module = ["meow-config/surge-module"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
 # `minimal` (ADR-0007 binary-size caps), where `GET /logbook` reports it off.
 logbook = ["meow-common/logbook"]
@@ -149,6 +151,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
+    "surge-module",
     "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",

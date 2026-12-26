@@ -14,6 +14,8 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+mod https;
+
 /// RAII wrapper around `Statistics::track_connection` /
 /// `close_connection`. The previous implementation called
 /// `close_connection` on the last line of `handle_tcp`, which is
@@ -590,6 +592,11 @@ async fn route_inbound_tcp_scoped<C>(
         rule_payload,
         route,
     } = target;
+    let https = route
+        .https
+        .as_ref()
+        .filter(|handler| handler.matches(metadata.rule_host(), metadata.dst_port))
+        .map(Arc::clone);
     let mut route = Some(route);
 
     // Track the connection — guard drops it on every exit path, including
@@ -630,6 +637,28 @@ async fn route_inbound_tcp_scoped<C>(
                 Ok(mut remote) => {
                     drop(pick);
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
+                    if let Some(handler) = https {
+                        // Buffered ClientHello bytes belong to the downstream TLS
+                        // session. Never replay them to the origin on an error.
+                        let result = Box::pin(https::run(
+                            handler.as_ref(),
+                            conn,
+                            prefix,
+                            remote,
+                            &metadata,
+                            inner,
+                            guard.counters(),
+                        ))
+                        .await;
+                        if let Err(error) = result {
+                            debug!(
+                                "{} HTTPS processing failed: {error}",
+                                metadata.remote_address()
+                            );
+                            conn_note!(Relay, "HTTPS processing failed: {error}");
+                        }
+                        return;
+                    }
                     // Re-emit any bytes the listener already read past the handshake
                     // (e.g. pipelined TLS ClientHello after a CONNECT 200). Counted
                     // as upload so the connection stats stay accurate. A failure

@@ -359,6 +359,9 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
     drain_retired_dns().await;
 }
 
+/// Wake resource schedulers after a successful full profile replacement.
+pub static CONFIG_RELOADED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// The API server owns one raw/runtime configuration, so all mutation
 /// endpoints share one commit lane. Reads remain independent.
 ///
@@ -2464,6 +2467,7 @@ async fn apply_raw_to_tunnel(
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let meow_config::RebuildResult {
+        https,
         proxies,
         rules,
         sub_rules,
@@ -2525,6 +2529,7 @@ async fn apply_raw_to_tunnel(
     Ok((
         PendingPublish {
             routing: Some(PendingRouting {
+                https,
                 proxies,
                 rules,
                 sub_rules,

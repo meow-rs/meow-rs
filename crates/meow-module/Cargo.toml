@@ -1,0 +1,15 @@
+[package]
+name = "meow-module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Surge module parsing and rule translation for the meow-rs proxy kernel."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

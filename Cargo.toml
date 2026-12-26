@@ -9,6 +9,8 @@ members = [
     "crates/meow-wgstack",
     "crates/meow-dns",
     "crates/meow-rules",
+    "crates/meow-module",
+    "crates/meow-http",
     "crates/meow-transport",
     "crates/meow-proxy",
     "crates/meow-tunnel",
@@ -367,6 +369,8 @@ meow-wireguard = { path = "crates/meow-wireguard", version = "0.33.3" }
 meow-wgstack = { path = "crates/meow-wgstack", version = "0.33.3" }
 meow-dns = { path = "crates/meow-dns", version = "0.33.3", default-features = false }
 meow-rules = { path = "crates/meow-rules", version = "0.33.3" }
+meow-module = { path = "crates/meow-module", version = "0.33.3" }
+meow-http = { path = "crates/meow-http", version = "0.33.3" }
 # default-features = false so each consumer names the layers it needs
 # (meow-dns wants only `tls`; meow-listener only `simple-obfs`).
 meow-transport = { path = "crates/meow-transport", version = "0.33.3", default-features = false }

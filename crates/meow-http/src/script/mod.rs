@@ -1,0 +1,397 @@
+//! Compiled HTTP hooks. Module expansion, source resolution and cache
+//! admission are finished before the policy enters the tunnel.
+mod body;
+mod host;
+mod jsc;
+#[cfg(test)]
+mod tests;
+
+pub use host::{subscribe_notifications, Notification};
+
+use super::policy::{check_headers, protected};
+use super::PolicyBuilder;
+use anyhow::{ensure, Context, Result};
+use body::{body_text, BodyValue};
+use bytes::Bytes;
+use http::{
+    header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+};
+use http_body_util::combinators::UnsyncBoxBody;
+use meow_module::Script;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+pub(crate) type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
+const MAX_BODY: usize = if cfg!(target_os = "ios") {
+    1024 * 1024
+} else {
+    10 * 1024 * 1024
+};
+const MAX_MESSAGE: usize = 2 * MAX_BODY + 128 * 1024;
+static SLOTS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 2 } else { 4 });
+
+/// Keys are scoped and resolved by the host. The guest never sees a path.
+pub trait Storage: Send + Sync {
+    fn read(&self, key: Option<&str>) -> Option<String>;
+    fn write(&self, key: Option<&str>, data: Option<&str>) -> bool;
+}
+
+#[derive(Default)]
+pub(crate) struct Scripts {
+    requests: Vec<Arc<Hook>>,
+    responses: Vec<Arc<Hook>>,
+}
+
+struct Hook {
+    pattern: Regex,
+    name: String,
+    argument: Option<String>,
+    limit: Option<usize>,
+    timeout: Duration,
+    binary: bool,
+    full: bool,
+    source: Arc<str>,
+    storage: Arc<dyn Storage>,
+}
+
+impl PolicyBuilder {
+    pub fn add_script(
+        &mut self,
+        script: &Script,
+        source: Arc<str>,
+        storage: Arc<dyn Storage>,
+    ) -> Result<()> {
+        let hooks = match script.kind.as_str() {
+            "http-request" => &mut self.scripts.requests,
+            "http-response" => &mut self.scripts.responses,
+            _ => anyhow::bail!("expected an HTTP script"),
+        };
+        ensure!(hooks.len() < 256, "too many HTTP scripts");
+        let flag = |key| match script.options.get(key).map(String::as_str) {
+            Some("1" | "true") => Ok(true),
+            None | Some("0" | "false") => Ok(false),
+            _ => anyhow::bail!("invalid {key} flag"),
+        };
+        let timeout = script
+            .options
+            .get("timeout")
+            .map(|s| s.parse::<f64>())
+            .transpose()?
+            .unwrap_or(5.0);
+        ensure!(
+            timeout > 0.0 && timeout <= 30.0,
+            "script timeout outside (0, 30]"
+        );
+        let timeout = Duration::try_from_secs_f64(timeout)?;
+        ensure!(!timeout.is_zero(), "script timeout too short");
+        let pattern = script
+            .pattern
+            .as_deref()
+            .context("missing script URL pattern")?;
+        let pattern = regex::RegexBuilder::new(pattern)
+            .size_limit(512 * 1024)
+            .build()
+            .map_err(|_| anyhow::anyhow!("invalid or oversized script URL pattern"))?;
+        let limit = script
+            .requires_body
+            .unwrap_or(false)
+            .then(|| match script.max_size {
+                Some(limit) if limit > 0 => limit.min(MAX_BODY as u64) as usize,
+                _ => MAX_BODY,
+            });
+        jsc::validate(&source)?;
+        hooks.push(Arc::new(Hook {
+            pattern,
+            name: script.name.clone(),
+            argument: script.options.get("argument").cloned(),
+            limit,
+            timeout,
+            binary: flag("binary-body-mode")?,
+            full: flag("full-header-mode")?,
+            source,
+            storage,
+        }));
+        Ok(())
+    }
+}
+
+fn headers(headers: &HeaderMap, full: bool) -> Value {
+    let fields = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())));
+    if full {
+        Value::Array(
+            fields
+                .map(|(field, value)| json!({ "field": field, "value": value }))
+                .collect(),
+        )
+    } else {
+        Value::Object(
+            fields
+                .map(|(name, value)| (name.to_owned(), Value::String(value.into_owned())))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct Field {
+    field: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Fields {
+    Map(std::collections::BTreeMap<String, String>),
+    List(Vec<Field>),
+}
+
+impl Fields {
+    fn replace(self, headers: &mut HeaderMap) -> Result<()> {
+        let mut next = HeaderMap::new();
+        for (name, value) in headers.iter().filter(|(name, _)| protected(name.as_str())) {
+            next.try_append(name.clone(), value.clone())?;
+        }
+        let fields = match self {
+            Self::Map(map) => map
+                .into_iter()
+                .map(|(field, value)| Field { field, value })
+                .collect(),
+            Self::List(fields) => fields,
+        };
+        for field in fields {
+            let name: HeaderName = field.field.parse()?;
+            if !protected(name.as_str()) {
+                next.try_append(name, HeaderValue::from_str(&field.value)?)?;
+            }
+        }
+        check_headers(&next)?;
+        *headers = next;
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct Output {
+    #[serde(default)]
+    abort: bool,
+    url: Option<String>,
+    response: Option<Changes>,
+    #[serde(flatten)]
+    changes: Changes,
+}
+
+#[derive(Default, Deserialize)]
+struct Changes {
+    status: Option<u16>,
+    headers: Option<Fields>,
+    body: Option<BodyValue>,
+}
+
+impl Changes {
+    fn apply(self, headers: &mut HeaderMap, body: &mut HttpBody, allow_body: bool) -> Result<()> {
+        if let Some(fields) = self.headers {
+            fields.replace(headers)?;
+        }
+        if let Some(value) = self.body {
+            ensure!(allow_body, "script body requires requires-body=true");
+            let bytes = value.bytes()?;
+            body::replace(headers, body, bytes);
+        }
+        Ok(())
+    }
+
+    fn response(
+        self,
+        response: &mut Response<HttpBody>,
+        allow_body: bool,
+        head: bool,
+    ) -> Result<()> {
+        if let Some(status) = self.status {
+            let status = StatusCode::from_u16(status)?;
+            ensure!(!status.is_informational(), "invalid script response status");
+            *response.status_mut() = status;
+        }
+        let mut body = std::mem::replace(response.body_mut(), body::full(Bytes::new()));
+        self.apply(response.headers_mut(), &mut body, allow_body)?;
+        if head || matches!(response.status().as_u16(), 204 | 205 | 304) {
+            response.headers_mut().remove(header::TRANSFER_ENCODING);
+            if matches!(response.status().as_u16(), 204 | 205) {
+                response.headers_mut().remove(header::CONTENT_LENGTH);
+            }
+        } else {
+            *response.body_mut() = body;
+        }
+        Ok(())
+    }
+}
+
+impl Hook {
+    fn request_data(&self, request: &Request<HttpBody>, url: &str, id: &str) -> Value {
+        json!({ "url": url, "method": request.method().as_str(), "id": id,
+                "headers": headers(request.headers(), self.full) })
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        mut request: Value,
+        mut response: Option<Value>,
+        fields: &HeaderMap,
+        body: &mut HttpBody,
+    ) -> Result<Output> {
+        let permit = SLOTS.acquire().await?;
+        let kind = if response.is_some() {
+            "http-response"
+        } else {
+            "http-request"
+        };
+        if let Some(limit) = self.limit {
+            let Some(text) =
+                body::read(body, fields, limit, self.binary, response.is_some()).await?
+            else {
+                return Ok(Output::default());
+            };
+            if !text.is_empty() {
+                response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
+            }
+        }
+        let deadline = Instant::now() + self.timeout;
+        let hook = Arc::clone(self);
+        let worker = tokio::task::spawn_blocking(move || -> Result<Output> {
+            let _permit = permit;
+            #[derive(serde::Serialize)]
+            struct Input<'a> {
+                request: Value,
+                response: Option<Value>,
+                argument: Option<&'a str>,
+                system: &'static str,
+                script: Value,
+            }
+            let input = serde_json::to_string(&Input {
+                request,
+                response,
+                argument: hook.argument.as_deref(),
+                system: if cfg!(target_os = "ios") {
+                    "iOS"
+                } else {
+                    "macOS"
+                },
+                script: json!({ "name": hook.name, "type": kind, "binaryBodyMode": hook.binary,
+                    "sessionID": Uuid::new_v4().simple().to_string() }),
+            })?;
+            let session = host::Session {
+                deadline,
+                storage: Arc::clone(&hook.storage),
+                calls: 0,
+                requests: 0,
+            };
+            let result = jsc::run(&hook.source, &input, session)?;
+            Ok(serde_json::from_str(&result)?)
+        });
+        let Ok(Ok(Ok(output))) = tokio::time::timeout_at(deadline.into(), worker).await else {
+            tracing::warn!(
+                kind,
+                "script timed out, threw or returned an invalid result"
+            );
+            return Ok(Output::default());
+        };
+        ensure!(!output.abort, "request aborted by script");
+        Ok(output)
+    }
+}
+
+impl Scripts {
+    pub(crate) fn request_id(&self) -> String {
+        if self.requests.is_empty() && self.responses.is_empty() {
+            String::new()
+        } else {
+            Uuid::new_v4().simple().to_string()
+        }
+    }
+
+    pub(crate) async fn request(
+        &self,
+        request: &mut Request<HttpBody>,
+        url: &mut String,
+        id: &str,
+    ) -> Result<Option<Response<HttpBody>>> {
+        let Some(hook) = self.requests.iter().find(|hook| hook.pattern.is_match(url)) else {
+            return Ok(None);
+        };
+        let data = hook.request_data(request, url, id);
+        let mut body = std::mem::replace(request.body_mut(), body::full(Bytes::new()));
+        let output = hook.run(data, None, request.headers(), &mut body).await?;
+        if let Some(local) = output.response {
+            let mut response = Response::new(body::full(Bytes::new()));
+            local.response(&mut response, true, request.method() == Method::HEAD)?;
+            return Ok(Some(response));
+        }
+        if let Some(target) = output.url {
+            let original: Uri = url.parse()?;
+            let target: Uri = target.parse()?;
+            ensure!(
+                target.scheme_str() == Some("https") && original.authority() == target.authority(),
+                "script URL outside routed origin"
+            );
+            *request.uri_mut() = Uri::builder()
+                .path_and_query(target.path_and_query().context("missing URL path")?.clone())
+                .build()?;
+            *url = target.to_string();
+        }
+        output
+            .changes
+            .apply(request.headers_mut(), &mut body, hook.limit.is_some())?;
+        *request.body_mut() = body;
+        Ok(None)
+    }
+
+    pub(crate) fn response_hook<'a>(
+        &'a self,
+        url: &str,
+        id: &str,
+        request: &mut Request<HttpBody>,
+    ) -> Option<ResponseHook<'a>> {
+        let hook = self
+            .responses
+            .iter()
+            .find(|hook| hook.pattern.is_match(url))?;
+        if hook.limit.is_some() {
+            request.headers_mut().insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+        Some(ResponseHook {
+            hook,
+            head: request.method() == Method::HEAD,
+            request: hook.request_data(request, url, id),
+        })
+    }
+}
+
+pub(crate) struct ResponseHook<'a> {
+    hook: &'a Arc<Hook>,
+    head: bool,
+    request: Value,
+}
+
+impl ResponseHook<'_> {
+    pub(crate) async fn apply(self, response: &mut Response<HttpBody>) -> Result<()> {
+        let data = json!({ "status": response.status().as_u16(), "headers": headers(response.headers(), self.hook.full) });
+        let mut body = std::mem::replace(response.body_mut(), body::full(Bytes::new()));
+        let output = self
+            .hook
+            .run(self.request, Some(data), response.headers(), &mut body)
+            .await?;
+        *response.body_mut() = body;
+        output
+            .changes
+            .response(response, self.hook.limit.is_some(), self.head)
+    }
+}

@@ -21,6 +21,8 @@ const PUBLISHABLE: &[&str] = &[
     "meow-wgstack",
     "meow-transport",
     "meow-rules",
+    "meow-module",
+    "meow-http",
     "meow-dns",
     "meow-proxy",
     "meow-config",

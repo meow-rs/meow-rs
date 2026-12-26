@@ -526,6 +526,15 @@ pub(super) struct UpdateRuleRequest {
     rule: String,
 }
 
+fn editable_rule_index(
+    state: &AppState,
+    raw: &RawConfig,
+    index: usize,
+) -> Result<usize, (StatusCode, String)> {
+    raw.base_rule_index(index, state.tunnel.route_snapshot().rules.len())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 pub(super) async fn update_rule_at_index(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UpdateRuleRequest>,
@@ -544,12 +553,9 @@ pub(super) async fn update_rule_at_index(
                 ));
             }
         }
+        let index = editable_rule_index(&state, &raw, body.index)?;
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.index >= rules.len() {
-            return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules[body.index] = body.rule;
+        raw.rules.get_or_insert_with(Vec::new)[index] = body.rule;
         meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
@@ -680,12 +686,9 @@ pub(super) async fn delete_rule(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let target = editable_rule_index(&state, &raw, index)?;
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if index >= rules.len() {
-            return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules.remove(index);
+        raw.rules.get_or_insert_with(Vec::new).remove(target);
         meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
@@ -707,12 +710,11 @@ pub(super) async fn reorder_rules(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let from = editable_rule_index(&state, &raw, body.from)?;
+        let to = editable_rule_index(&state, &raw, body.to)?;
         let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.from >= rules.len() || body.to >= rules.len() {
-            return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        let rule = rules.remove(body.from);
-        rules.insert(body.to, rule);
+        let rule = rules.remove(from);
+        rules.insert(to, rule);
         raw
     };
     let change = config_change(format!("Moved rule {} to {}", body.from, body.to))
