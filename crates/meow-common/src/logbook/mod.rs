@@ -121,6 +121,12 @@ pub mod kind {
     /// its `dialer-proxy` group tried, or passed again. Subject: the
     /// chained outbound.
     pub const DIALER_PROXY_CHECK: &str = "dialer-proxy.check";
+    /// Interactive login URL issued or completed, node key nearing expiry,
+    /// or node key expired / registration failed. Subject: the tailscale node.
+    pub const TAILSCALE_AUTH: &str = "tailscale.auth";
+    /// Control-plane or DERP relay state transition, recovery, or
+    /// connectivity degradation. Subject: the tailscale node.
+    pub const TAILSCALE_STATE: &str = "tailscale.state";
 }
 
 /// Severity of an event, which is also its outcome: a failed reload is an

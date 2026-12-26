@@ -88,6 +88,9 @@ meow-cli logbook --level warning --limit 20
 meow-cli logbook --kind config       # config.reload, config.change
 meow-cli stats                       # bytes each proxy carried since meow started
 meow-cli listeners
+meow-cli tailscale status            # Tailscale nodes: state, IPs, DERP, peer counts
+meow-cli tailscale status ts-office  # one node's details, auth URL and peer table
+meow-cli tailscale ping ts-office 100.64.0.2
 meow-cli log --level warning --count 50   # follow the log; --count makes it stop
 meow-cli traffic --count 5                # one sample per second
 ```
@@ -183,6 +186,10 @@ meow-cli reload /etc/meow/config.yaml
 meow-cli reload --force              # only when the user asks for it, see below
 meow-cli log-level debug
 meow-cli tun on
+meow-cli tailscale login ts-office
+meow-cli tailscale exit-node ts-office exit-us
+meow-cli tailscale exit-node ts-office --clear
+meow-cli tailscale logout ts-office
 meow-cli logbook clear
 ```
 

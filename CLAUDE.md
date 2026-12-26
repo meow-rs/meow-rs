@@ -75,11 +75,11 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meow-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
 | `meow-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade) — protocol-agnostic, no dep on other meow-rs crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
-| `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
+| `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
+| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, Tailscale, process, logic composition) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, Tailscale behind `listener-tailscale`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
 | `meow-config` | YAML configuration parsing into typed structs |
 | `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
 | `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API → health checks → subscription refresh |
@@ -231,6 +231,19 @@ cargo tree -p meow-wgstack --edges normal | grep -wE 'ring|ring_compat|aws-lc'
 cargo test -p meow-listener --features listener-wireguard --lib --test wireguard_listener
 cargo test -p meow-config --features wireguard --test wireguard_listener_config_test
 cargo test -p meow-config --no-default-features --test wireguard_listener_config_test
+
+# Native pure-Rust Tailscale & Headscale (`type: tailscale` + `listeners: - type: tailscale`,
+# spec `docs/specs/tailscale.md`) is opt-in behind `tailscale` and `listener-tailscale`
+# (`full` only, never `minimal`). The `cargo tree` grep must print nothing.
+cargo clippy -p meow-proxy --no-default-features --features tailscale --all-targets -- -D warnings
+cargo clippy -p meow-listener --no-default-features --features listener-tailscale --all-targets -- -D warnings
+cargo tree -p meow-proxy --no-default-features --features tailscale --edges normal | grep -E '(^| )(ring|ring_compat|aws-lc|aws-lc-rs|rustls|tokio-rustls) v'
+cargo test -p meow-proxy --no-default-features --features tailscale --lib tailscale
+cargo test -p meow-proxy --no-default-features --features tailscale --test tailscale_e2e
+cargo test -p meow-listener --no-default-features --features listener-tailscale --lib tailscale
+cargo test -p meow-config --features tailscale --test tailscale_config_test
+cargo test -p meow-config --no-default-features --test tailscale_config_test
+cargo test -p meow-api --features listener-tailscale --test api_test tailscale
 
 # The official TrustTunnel test peer is required for the e2e target.
 # Fetch with `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meow-tt-peer`,

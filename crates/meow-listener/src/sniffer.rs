@@ -113,7 +113,11 @@ impl SnifferRuntime {
     }
 
     /// Keep every consumed byte in the relay prefix, including on timeout or EOF.
-    #[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
+    #[cfg(any(
+        feature = "listener-tun",
+        feature = "listener-wireguard",
+        feature = "listener-tailscale",
+    ))]
     pub(crate) async fn sniff_stream<R: tokio::io::AsyncRead + Unpin>(
         &self,
         stream: &mut R,

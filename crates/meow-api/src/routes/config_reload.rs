@@ -160,6 +160,7 @@ pub(super) struct PendingRouting {
     pub(super) store_selected: bool,
     pub(super) strict: bool,
     pub(super) raw_proxy_providers: Option<HashMap<String, meow_config::raw::RawProxyProvider>>,
+    pub(super) tailscale_nodes: meow_common::StagedTailscaleNodes,
     pub(super) install: RouteInstall,
 }
 
@@ -256,13 +257,17 @@ pub(super) async fn swap_config_and_reconcile_tun(
                     || raw.tproxy_port.unwrap_or(0) != 0
             };
             let projection = |raw: &meow_config::raw::RawConfig| {
-                let list = meow_config::resolve_named_listeners(raw).ok()?;
+                let mut list = meow_config::resolve_named_listeners(raw).ok()?;
+                if cfg!(feature = "listener-tailscale") {
+                    list.retain(|l| !matches!(l.spec, meow_config::ListenerSpec::Tailscale(_)));
+                }
                 let has_tcp_listener = has_top_level_tcp_inbound(raw)
                     || list.iter().any(|l| {
                         !matches!(
                             l.spec,
                             meow_config::ListenerSpec::WireGuard(_)
                                 | meow_config::ListenerSpec::Tun(_)
+                                | meow_config::ListenerSpec::Tailscale(_)
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
@@ -530,6 +535,11 @@ pub(super) async fn swap_config_and_reconcile_tun(
                 &state.proxy_provider_refresh,
             );
             routing.dropped_providers.record();
+            super::tailscale::commit_tailscale_generation(
+                &state.tunnel,
+                &final_doc,
+                routing.tailscale_nodes,
+            );
         } else if let Some(dns) = &dns {
             publish_respect_rules(dns, &state.tunnel);
         }
@@ -1086,6 +1096,7 @@ pub(super) async fn put_configs(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         state.tunnel.direct_policy_cell(),
+        Arc::clone(state.tunnel.tailscale_registry()),
         None,
     )
     .await
@@ -1133,6 +1144,7 @@ pub(super) async fn put_configs(
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
                     state.tunnel.direct_policy_cell(),
+                    Arc::clone(state.tunnel.tailscale_registry()),
                     Some(meow_config::RuleAdmissionOverride {
                         strict: meow_config::effective_rule_strict(raw_config.strict),
                         strict_key_present: raw_config.strict.is_some(),
@@ -1481,6 +1493,7 @@ pub(super) async fn put_configs(
         proxy_providers,
         prefetched_payloads,
         dropped_providers,
+        tailscale_nodes,
     } = result;
 
     if let Err(e) = meow_config::sniffer_config_from_raw(&raw_config) {
@@ -1626,6 +1639,7 @@ pub(super) async fn put_configs(
             store_selected: meow_config::resolve_profile(&raw_config).store_selected,
             strict: raw_config.strict.unwrap_or(false),
             raw_proxy_providers: raw_config.proxy_providers.clone(),
+            tailscale_nodes,
             install: RouteInstall::CancelTrackedTcp { mode },
         }),
         dns,

@@ -78,16 +78,19 @@ pub async fn run_loop(
                 .collect();
             let live_rulesets = rule_providers.read().clone();
             let root = dir.clone();
+            let ts_registry = Arc::clone(tunnel.tailscale_registry());
             let result = tokio::task::spawn_blocking(move || {
-                let rebuilt = meow_config::rebuild_from_raw_with_resolver(
-                    &snapshot,
-                    Some(&resolver),
-                    root.as_deref(),
-                    &proxies,
-                    Some(live_rulesets),
-                    &selection,
-                )?;
-                Ok::<_, anyhow::Error>((snapshot.module, snapshot.mitm, rebuilt))
+                meow_common::with_tailscale_registry_scope(&ts_registry, || {
+                    let rebuilt = meow_config::rebuild_from_raw_with_resolver(
+                        &snapshot,
+                        Some(&resolver),
+                        root.as_deref(),
+                        &proxies,
+                        Some(live_rulesets),
+                        &selection,
+                    )?;
+                    Ok::<_, anyhow::Error>((snapshot.module, snapshot.mitm, rebuilt))
+                })
             })
             .await;
             match result {

@@ -246,6 +246,8 @@ struct InTypeMask {
     tproxy: bool,
     inner: bool,
     anytls: bool,
+    vless: bool,
+    tailscale: bool,
 }
 
 struct MatchInput<'a> {
@@ -1323,13 +1325,15 @@ fn dedup_fingerprint(payload: &str, op: &RuleOp) -> Option<String> {
         RuleOp::Uid(uid) => Some(uid.to_string()),
         RuleOp::Network(network) => Some(format!("{network:?}")),
         RuleOp::InType(mask) => Some(format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}",
             u8::from(mask.http),
             u8::from(mask.https),
             u8::from(mask.socks5),
             u8::from(mask.tproxy),
             u8::from(mask.inner),
-            u8::from(mask.anytls)
+            u8::from(mask.anytls),
+            u8::from(mask.vless),
+            u8::from(mask.tailscale),
         )),
         // Shared-state handles: pointer identity means the same immutable
         // trie/set, so the predicates are interchangeable. GEOSITE also keys
@@ -1715,7 +1719,8 @@ fn compile_op(rule_type: RuleType, payload: &str) -> Option<RuleOp> {
         | RuleType::ProcessPathRegex
         | RuleType::ProcessNameWildcard
         | RuleType::ProcessPathWildcard
-        | RuleType::SubRule => None,
+        | RuleType::SubRule
+        | RuleType::Tailscale => None,
     }
 }
 
@@ -2206,6 +2211,8 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
         tproxy: false,
         inner: false,
         anytls: false,
+        vless: false,
+        tailscale: false,
     };
     match payload.to_ascii_uppercase().as_str() {
         "HTTP" => {
@@ -2217,6 +2224,8 @@ fn compile_in_type(payload: &str) -> Option<InTypeMask> {
         "TPROXY" => mask.tproxy = true,
         "INNER" => mask.inner = true,
         "ANYTLS" => mask.anytls = true,
+        "VLESS" => mask.vless = true,
+        "TAILSCALE" => mask.tailscale = true,
         _ => return None,
     }
     Some(mask)
@@ -2230,6 +2239,8 @@ fn in_type_matches(mask: InTypeMask, conn_type: ConnType) -> bool {
         ConnType::TProxy => mask.tproxy,
         ConnType::Inner => mask.inner,
         ConnType::Anytls => mask.anytls,
+        ConnType::Vless => mask.vless,
+        ConnType::Tailscale => mask.tailscale,
         _ => false,
     }
 }

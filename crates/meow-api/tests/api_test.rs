@@ -17041,3 +17041,123 @@ rules:
     assert!(!Arc::ptr_eq(&inherit_eager, &inherit_lazy));
     assert!(inherit_lazy.health_check.as_ref().unwrap().lazy);
 }
+
+#[cfg(feature = "tailscale")]
+#[tokio::test]
+async fn tailscale_routes_and_hot_reload_stay_isolated_per_tunnel() {
+    use meow_common::{
+        TailnetRouteHandle, TailscaleControlHandle, TailscaleInboundBridge, TailscaleLoginResponse,
+        TailscaleNodeDetail, TailscaleNodeSummary, TailscalePingResult,
+    };
+
+    struct StubTsNode(TailnetRouteHandle);
+
+    #[async_trait::async_trait]
+    impl TailscaleControlHandle for StubTsNode {
+        fn name(&self) -> &str {
+            "ts-isolated"
+        }
+        fn identity_fingerprint(&self) -> [u8; 32] {
+            [0x42; 32]
+        }
+        fn route_handle(&self) -> TailnetRouteHandle {
+            self.0.clone()
+        }
+        fn summary(&self) -> TailscaleNodeSummary {
+            TailscaleNodeSummary {
+                name: "ts-isolated".into(),
+                backend_state: "Running".into(),
+                tailnet_ips: vec!["100.64.0.7".parse().unwrap()],
+                magic_dns_suffix: Some("tailnet.example".into()),
+                home_derp: Some(1),
+                auth_url: None,
+                exit_node: None,
+                online_peers: 0,
+                total_peers: 0,
+            }
+        }
+        fn detail(&self) -> TailscaleNodeDetail {
+            TailscaleNodeDetail {
+                name: "ts-isolated".into(),
+                backend_state: "Running".into(),
+                control_url: format!("{}://hs.corp.example:8080", "http"),
+                hostname: "gw".into(),
+                tailnet_ips: vec!["100.64.0.7".parse().unwrap()],
+                magic_dns_suffix: Some("tailnet.example".into()),
+                key_expiry: None,
+                auth_url: None,
+                home_derp: Some(1),
+                derp_rtt_ms: Default::default(),
+                exit_node: None,
+                accept_routes: true,
+                inbound_enabled: false,
+                last_error: None,
+                peers: Vec::new(),
+            }
+        }
+        fn attach_inbound(&self) -> Option<TailscaleInboundBridge> {
+            None
+        }
+        async fn query_dns(&self, _wire_query: &[u8]) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+        async fn resolve_host(
+            &self,
+            _host: &str,
+            _ipv6: bool,
+        ) -> Result<Vec<std::net::IpAddr>, String> {
+            Ok(Vec::new())
+        }
+        async fn login(&self) -> Result<TailscaleLoginResponse, String> {
+            Ok(TailscaleLoginResponse {
+                state: "Running".into(),
+                auth_url: None,
+            })
+        }
+        async fn logout(&self) -> Result<TailscaleLoginResponse, String> {
+            Ok(TailscaleLoginResponse {
+                state: "Stopped".into(),
+                auth_url: None,
+            })
+        }
+        async fn set_exit_node(&self, _exit_node: &str) -> Result<TailscaleNodeSummary, String> {
+            Ok(self.summary())
+        }
+        async fn ping(&self, target: &str) -> Result<TailscalePingResult, String> {
+            Ok(TailscalePingResult {
+                peer: target.to_owned(),
+                ip: Some("100.64.0.7".parse().unwrap()),
+                path: "direct".into(),
+                endpoint: "203.0.113.7:41641".into(),
+                rtt_ms: 1.5,
+            })
+        }
+        async fn shutdown(&self) {}
+    }
+
+    let state_a = test_state_default();
+    let state_b = test_state_default();
+    let _ = state_a
+        .tunnel
+        .tailscale_registry()
+        .reconcile(vec![Arc::new(StubTsNode(TailnetRouteHandle::new()))]);
+
+    // A full `PUT /configs` reload on `state_b` must never wipe `state_a`'s
+    // active Tailscale registry.
+    let reload_yaml = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+    assert_eq!(
+        put_configs_payload(&state_b, reload_yaml, "")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let (status_a, list_a) = get_json(&state_a, "/tailscale").await;
+    assert_eq!(status_a, StatusCode::OK);
+    assert_eq!(list_a["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(list_a["nodes"][0]["name"], "ts-isolated");
+
+    let (status_b, list_b) = get_json(&state_b, "/tailscale").await;
+    assert_eq!(status_b, StatusCode::OK);
+    assert!(list_b["nodes"].as_array().unwrap().is_empty());
+}

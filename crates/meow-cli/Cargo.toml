@@ -23,7 +23,7 @@ http-body-util = { workspace = true }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Only for `controller_file`, which meow writes and meow-cli reads.
-meow-common = { workspace = true }
+meow-common = { workspace = true, features = ["tailscale"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
@@ -32,9 +32,10 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 # meow_cli_test serves the real meow-api router to the built binary.
+async-trait = { workspace = true }
 axum = { workspace = true }
 dashmap = { workspace = true }
-meow-api = { workspace = true }
+meow-api = { workspace = true, features = ["tailscale"] }
 meow-config = { workspace = true, default-features = false }
 meow-dns = { workspace = true, default-features = false }
 meow-trie = { workspace = true }

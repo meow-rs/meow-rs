@@ -56,6 +56,8 @@ once released, because clients filter, label and translate by kind.
 | `network.interface` | info | | The interface outbound sockets bind to (TUN `auto-route: global`) changed, or they no longer bind to one. Recorded for a binding once its TUN listener is up: a reload candidate's binding, installed for the validation's dials, records nothing until then, and nothing at all when the candidate is rejected |
 | `dialer-proxy.switch` | info | chained outbound | The member of a `dialer-proxy` group carrying the outbound's chains to its server changed (`group`, `from`, `to`; `reason` when `from` is blocked for that server, or `down` when a chain probe took over from it while its group had it down) |
 | `dialer-proxy.check` | info / error | chained outbound | A health check of the outbound failed through every member of its `dialer-proxy` group tried (`group`, `reason`, `tried`); a group's dial failures took the outbound down between health checks (`group`, `reason`, `member`, the group dialling it as `by`); or it passed a health check again, or a chain probe of its `dialer-proxy` group reached its server again (`group`, `member`) |
+| `tailscale.auth` | info / warning / error | tailscale node | Interactive `AuthURL` issued or completed, node key nearing expiry, or node key expired / registration failed |
+| `tailscale.state` | info / warning / error | tailscale node | Control-plane or DERP relay state transition, recovery, or connectivity degradation |
 
 Failure reasons in these entries come from a fixed vocabulary
 (`timed out`, `connection refused`, `closed before any reply`, ...), not

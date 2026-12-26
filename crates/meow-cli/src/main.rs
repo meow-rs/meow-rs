@@ -14,6 +14,7 @@ mod events;
 mod format;
 mod providers;
 mod proxies;
+mod tailscale;
 
 use std::io::Write as _;
 use std::num::NonZeroUsize;
@@ -116,6 +117,9 @@ enum Command {
     Stats,
     /// Configured named listeners
     Listeners,
+    /// Tailscale and Headscale mesh nodes, login, exit-node and peer ping
+    #[command(subcommand, visible_alias = "ts")]
+    Tailscale(tailscale::TailscaleCommand),
     /// Reload the config from a file
     Reload {
         /// Config to load [default: --config, else the one the running meow
@@ -492,6 +496,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Traffic { count } => events::traffic(&ctx, count).await,
         Command::Stats => events::stats(&ctx).await,
         Command::Listeners => engine::listeners(&ctx).await,
+        Command::Tailscale(command) => tailscale::dispatch(&ctx, command).await,
         Command::Reload { path, force } => {
             let path = path
                 .or(config)
