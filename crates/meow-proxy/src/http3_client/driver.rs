@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 /// `dialer-proxy` front's UDP association bridged by `PacketConnSocket`,
 /// whose peer is implicit: `send` ignores `dest`, `recv` reports the
 /// association's bound peer.
-pub(super) enum Socket {
+pub(crate) enum Socket {
     Raw(UdpSocket),
     Io {
         io: Box<dyn SocketIo>,
@@ -51,7 +51,7 @@ impl Socket {
     /// Await one datagram. `Raw` reports the real source; `Io` reports the
     /// association's bound peer — its reads are connected-mode and carry
     /// no source address.
-    pub(super) async fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    pub(crate) async fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Raw(socket) => socket.recv_from(buf).await,
             Self::Io { io, peer } => {
@@ -64,7 +64,7 @@ impl Socket {
 
     /// Non-blocking companion to [`Self::recv_from`], for the drain pass
     /// after the select arm's awaited read. `Ok(None)` ends the batch.
-    pub(super) fn try_recv_from(
+    pub(crate) fn try_recv_from(
         &mut self,
         buf: &mut [u8],
     ) -> io::Result<Option<(usize, SocketAddr)>> {
@@ -86,7 +86,7 @@ impl Socket {
     /// One datagram out. `Io` ignores `dest` — the endpoint is bound to the
     /// association's peer, so `debug_assert` it matches what quiche asked
     /// for rather than silently routing elsewhere.
-    pub(super) async fn send_to(&mut self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
+    pub(crate) async fn send_to(&mut self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         match self {
             Self::Raw(socket) => socket.send_to(buf, dest).await,
             Self::Io { io, peer } => {
@@ -143,9 +143,13 @@ const ACK_TIMER_PARKED: Duration = Duration::from_secs(86400);
 /// test holds `delay` open for a whole transfer, leaving [`ACK_COALESCE_PKTS`]
 /// the only hold-ender and the measured ACK ratio independent of how fast
 /// the runner's timer is. Production always takes `Self::default()`.
-pub(super) struct AckCoalesce {
-    pub(super) pkts: u32,
-    pub(super) delay: Duration,
+pub(crate) struct AckCoalesce {
+    pub(crate) pkts: u32,
+    pub(crate) delay: Duration,
+    /// Optional client PING interval. XHTTP needs it to keep long-lived idle
+    /// tunnels inside the QUIC idle timeout; TrustTunnel pools its
+    /// connections and re-dials, so it leaves this `None`.
+    pub(crate) keepalive: Option<Duration>,
 }
 
 impl Default for AckCoalesce {
@@ -153,16 +157,40 @@ impl Default for AckCoalesce {
         Self {
             pkts: ACK_COALESCE_PKTS,
             delay: ACK_COALESCE_DELAY,
+            keepalive: None,
         }
     }
 }
 
 /// Pool → driver commands.
-pub(super) enum Cmd {
+pub(crate) enum Cmd {
+    /// Open a request stream and deliver `(status, stream)` once the
+    /// response headers arrive (TrustTunnel CONNECT, XHTTP GET).
+    #[cfg_attr(
+        not(feature = "trusttunnel-h3"),
+        allow(
+            dead_code,
+            reason = "only TrustTunnel's H3 transport uses buffered opens"
+        )
+    )]
     Open {
         headers: Vec<h3::Header>,
         fin: bool,
         reply: oneshot::Sender<io::Result<(StatusCode, H3Stream)>>,
+    },
+    /// Open a request stream whose body the caller streams immediately while
+    /// response headers are awaited separately. The stream handle is
+    /// delivered as soon as the request HEADERS are queued; the status
+    /// settles once the response headers arrive.
+    #[cfg_attr(
+        not(feature = "xhttp-h3"),
+        allow(dead_code, reason = "only XHTTP's HTTP/3 layer uses streaming opens")
+    )]
+    OpenStreaming {
+        headers: Vec<h3::Header>,
+        fin: bool,
+        stream_reply: oneshot::Sender<io::Result<H3Stream>>,
+        status_reply: oneshot::Sender<io::Result<StatusCode>>,
     },
     Write {
         id: u64,
@@ -171,32 +199,87 @@ pub(super) enum Cmd {
     },
 }
 
-/// A CONNECT waiting for stream credit.
+enum OpenKind {
+    Buffered(oneshot::Sender<io::Result<(StatusCode, H3Stream)>>),
+    Streaming {
+        stream_reply: oneshot::Sender<io::Result<H3Stream>>,
+        status_reply: oneshot::Sender<io::Result<StatusCode>>,
+    },
+}
+
+impl OpenKind {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Buffered(reply) => reply.is_closed(),
+            Self::Streaming {
+                stream_reply,
+                status_reply,
+            } => stream_reply.is_closed() || status_reply.is_closed(),
+        }
+    }
+
+    fn send_err(self, kind: io::ErrorKind, message: String) {
+        match self {
+            Self::Buffered(reply) => {
+                let _ = reply.send(Err(io::Error::new(kind, message)));
+            }
+            Self::Streaming {
+                stream_reply,
+                status_reply,
+            } => {
+                let _ = stream_reply.send(Err(io::Error::new(kind, message.clone())));
+                let _ = status_reply.send(Err(io::Error::new(kind, message)));
+            }
+        }
+    }
+
+    fn send_io_error(self, error: &io::Error) {
+        match self {
+            Self::Buffered(reply) => {
+                let _ = reply.send(Err(clone_error(error)));
+            }
+            Self::Streaming {
+                stream_reply,
+                status_reply,
+            } => {
+                let _ = stream_reply.send(Err(clone_error(error)));
+                let _ = status_reply.send(Err(clone_error(error)));
+            }
+        }
+    }
+}
+
+enum OpenReply {
+    Buffered(oneshot::Sender<io::Result<(StatusCode, H3Stream)>>),
+    Streaming(oneshot::Sender<io::Result<StatusCode>>),
+}
+
+/// An open request waiting for stream credit.
 struct PendingOpen {
     headers: Vec<h3::Header>,
     fin: bool,
-    reply: oneshot::Sender<io::Result<(StatusCode, H3Stream)>>,
+    kind: OpenKind,
 }
 
 /// Driver → [`H3Stream`] read items.
-pub(super) enum ReadItem {
+pub(crate) enum ReadItem {
     Data(Vec<u8>),
     Eof,
     Err(io::ErrorKind),
 }
 
 /// What the pool can learn about a live connection without asking the driver.
-pub(super) struct Shared {
+pub(crate) struct Shared {
     /// Streams already open plus the peer's remaining credit: how many
     /// streams this connection could carry in total, right now. The pool
     /// compares its own lease count against it, so a connection whose credit
     /// has run out stops attracting dials and the pool spreads instead.
-    pub(super) ceiling: AtomicUsize,
+    pub(crate) ceiling: AtomicUsize,
     /// The peer's remaining bidirectional stream credit.
-    pub(super) credit: AtomicUsize,
-    pub(super) closed: AtomicBool,
+    pub(crate) credit: AtomicUsize,
+    pub(crate) closed: AtomicBool,
     /// Sticky admission state: stream credit cannot undo a GOAWAY.
-    pub(super) accepting: AtomicBool,
+    pub(crate) accepting: AtomicBool,
 }
 
 struct WriteChunk {
@@ -210,15 +293,17 @@ struct StreamState {
     read_tx: mpsc::Sender<ReadItem>,
     out: VecDeque<WriteChunk>,
     capacity: Arc<Semaphore>,
-    /// The CONNECT's reply, and the handle that goes with it. Both are taken
-    /// when the response headers arrive: until then the caller is still
-    /// awaiting, and nothing has been written to the stream.
-    reply: Option<oneshot::Sender<io::Result<(StatusCode, H3Stream)>>>,
+    /// Buffered: the `(status, stream)` reply, taken when response headers
+    /// arrive. Streaming: the status reply, with the handle already handed
+    /// out at request time (so `handle` is `None`).
+    reply: Option<OpenReply>,
     handle: Option<H3Stream>,
     /// Set to tell the app the write half is done; the FIN itself is sent by
     /// the driver, since only it may touch quiche.
     shutdown: Arc<AtomicBool>,
     fin_sent: bool,
+    /// True once a final (non-1xx) response status was delivered.
+    final_response: bool,
     /// The peer has body bytes for us that `recv_body` has not drained yet.
     body_readable: bool,
     inbound: VecDeque<Vec<u8>>,
@@ -232,10 +317,15 @@ impl StreamState {
     fn abandoned(&self) -> bool {
         match (&self.reply, &self.handle) {
             // Still awaiting the response: the caller giving up (a timeout,
-            // or a cancelled dial) is the only way out.
-            (Some(reply), _) => reply.is_closed(),
-            // Handed out, then dropped: the stream is over once our own FIN
-            // is out, or if the app never asked for one.
+            // a cancelled dial, or an aborted status watch) is the way out.
+            // For a streaming open the stream handle may already have been
+            // dropped once its write half finished — the response status is
+            // still owed to the live status receiver.
+            (Some(OpenReply::Buffered(reply)), _) => reply.is_closed(),
+            (Some(OpenReply::Streaming(reply)), _) => reply.is_closed(),
+            // Streaming opens have already handed out the stream handle, so
+            // abandonment follows the reader closing just like a delivered
+            // buffered stream.
             _ => {
                 self.read_tx.is_closed()
                     && (!self.shutdown.load(Ordering::Acquire) || self.fin_sent)
@@ -260,7 +350,15 @@ impl StreamState {
         self.eof_pending = true;
         if let Some(reply) = self.reply.take() {
             self.handle = None;
-            let _ = reply.send(Err(io::Error::new(kind, reason)));
+            let message = reason.to_string();
+            match reply {
+                OpenReply::Buffered(reply) => {
+                    let _ = reply.send(Err(io::Error::new(kind, message)));
+                }
+                OpenReply::Streaming(status_reply) => {
+                    let _ = status_reply.send(Err(io::Error::new(kind, message)));
+                }
+            }
         }
     }
 }
@@ -292,7 +390,7 @@ struct State {
 /// Dial state through to a connection the pool can use: resolves once the
 /// QUIC handshake completes, HTTP/3 is negotiated and its control streams are
 /// up. Everything the connection owns stops when `cancel` fires.
-pub(super) async fn spawn(
+pub(crate) async fn spawn(
     socket: Socket,
     local: SocketAddr,
     conn: quiche::Connection,
@@ -320,7 +418,7 @@ pub(super) async fn spawn(
     let (ready_tx, ready_rx) = oneshot::channel();
     let driving = Arc::clone(&shared);
     let canceled = cancel.clone();
-    super::super::spawn_scoped(async move {
+    super::spawn_scoped(async move {
         tokio::select! {
             () = canceled.cancelled() => {}
             () = run(state, conn, ready_tx) => {}
@@ -334,7 +432,7 @@ pub(super) async fn spawn(
         Ok(Err(error)) => Err(error),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            "TrustTunnel H3 driver stopped before the handshake completed",
+            "HTTP/3 driver stopped before the handshake completed",
         )),
     }
 }
@@ -384,9 +482,10 @@ async fn run(
     tokio::pin!(ack_timer);
     // `None` means no application command yet — the app counts as quiet.
     let mut last_app_cmd: Option<tokio::time::Instant> = None;
-    // No keep-alive arm: an idle pooled connection is meant to die to the
-    // negotiated QUIC idle timeout (the pool reaps it and dials fresh), and
-    // `_check` runs per session at the pool — neither is this driver's work.
+    let ka_interval = st.coalesce.keepalive;
+    let ka_timer = tokio::time::sleep(ACK_TIMER_PARKED);
+    tokio::pin!(ka_timer);
+    let mut ka_armed = false;
 
     if let Err(error) = flush_send(&mut st, &mut conn, &mut send_buf).await {
         settle(&mut ready_tx, error);
@@ -394,6 +493,15 @@ async fn run(
     }
 
     let exit: io::Error = 'driver: loop {
+        if let Some(interval) = ka_interval {
+            let want = !st.streams.is_empty();
+            if want != ka_armed {
+                ka_armed = want;
+                ka_timer.as_mut().reset(
+                    tokio::time::Instant::now() + if want { interval } else { ACK_TIMER_PARKED },
+                );
+            }
+        }
         let deadline = conn.timeout_instant();
         if deadline != armed {
             if let Some(after) = conn.timeout() {
@@ -404,6 +512,7 @@ async fn run(
         let mut received = 0u32;
         let mut woke_on_cmd = false;
         let mut woke_on_notify = false;
+        let mut keepalive_fired = false;
         tokio::select! {
             result = st.socket.recv_from(&mut recv_buf) => match result {
                 Ok((n, from)) => {
@@ -412,14 +521,14 @@ async fn run(
                         Ok(more) => received += more,
                         Err(error) if crate::dialer::is_transient_udp_recv_error(&error) => {
                             tracing::debug!(
-                                "trusttunnel-h3 transient UDP recv error ignored: {error}"
+                                "HTTP/3 transient UDP recv error ignored: {error}"
                             );
                         }
                         Err(error) => break 'driver error,
                     }
                 }
                 Err(error) if crate::dialer::is_transient_udp_recv_error(&error) => {
-                    tracing::debug!("trusttunnel-h3 transient UDP recv error ignored: {error}");
+                    tracing::debug!("HTTP/3 transient UDP recv error ignored: {error}");
                 }
                 Err(error) => break 'driver error,
             },
@@ -447,6 +556,13 @@ async fn run(
                 conn.on_timeout();
             }
             () = &mut ack_timer, if ack_since.is_some() => {}
+            () = &mut ka_timer, if ka_interval.is_some() && ka_armed => {
+                keepalive_fired = true;
+                if let Some(interval) = ka_interval {
+                    ka_timer.as_mut().reset(tokio::time::Instant::now() + interval);
+                    let _ = conn.send_ack_eliciting();
+                }
+            }
             _ = st.read_notify.notified() => { woke_on_notify = true; }
         }
 
@@ -504,8 +620,11 @@ async fn run(
         // most `coalesce.delay` plus the OS timer tick (see
         // [`ACK_COALESCE_DELAY`]).
         let now = tokio::time::Instant::now();
-        if woke_on_cmd {
+        if woke_on_cmd || keepalive_fired {
             last_app_cmd = Some(now);
+        }
+        if keepalive_fired {
+            queued = true;
         }
         if settings_done
             && last_app_cmd.is_none_or(|t| now.duration_since(t) >= ACK_COALESCE_APP_QUIET)
@@ -552,10 +671,10 @@ async fn run(
     // Only a received FIN is a clean EOF; anything still queued here learns
     // the connection failed, after whatever payload already reached it.
     for (_, mut stream) in st.streams.drain() {
-        stream.fail(exit.kind(), "TrustTunnel H3 connection closed");
+        stream.fail(exit.kind(), "HTTP/3 connection closed");
     }
     for open in st.queued.drain(..) {
-        let _ = open.reply.send(Err(clone_error(&exit)));
+        open.kind.send_io_error(&exit);
     }
 }
 
@@ -565,13 +684,12 @@ fn establish(conn: &mut quiche::Connection) -> io::Result<h3::Connection> {
     if conn.application_proto() != super::tls::ALPN_H3 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "TrustTunnel endpoint did not negotiate h3",
+            "endpoint did not negotiate h3",
         ));
     }
-    let config =
-        h3::Config::new().map_err(|e| io::Error::other(format!("TrustTunnel H3 config: {e}")))?;
+    let config = h3::Config::new().map_err(|e| io::Error::other(format!("HTTP/3 config: {e}")))?;
     h3::Connection::with_transport(conn, &config)
-        .map_err(|e| io::Error::other(format!("TrustTunnel H3 handshake: {e}")))
+        .map_err(|e| io::Error::other(format!("HTTP/3 handshake: {e}")))
 }
 
 /// Drain HTTP/3 events. An error here is connection-fatal; per-stream
@@ -593,14 +711,21 @@ fn poll_events(
                 delivered |= respond(st, id, &list);
             }
             Ok((id, h3::Event::Data)) => {
-                if let Some(stream) = st.streams.get_mut(&id) {
-                    // Only marks readability — `pump_bodies` counts the
-                    // bytes it actually moves, so a backpressured stream
-                    // (full read channel) does not feed the ACK hold.
-                    stream.body_readable = true;
+                if st
+                    .streams
+                    .get(&id)
+                    .is_some_and(|stream| stream.final_response)
+                {
+                    if let Some(stream) = st.streams.get_mut(&id) {
+                        // Only marks readability — `pump_bodies` counts the
+                        // bytes it actually moves, so a backpressured stream
+                        // (full read channel) does not feed the ACK hold.
+                        stream.body_readable = true;
+                    }
                 } else {
-                    // A stream we have already reaped; drain it so HTTP/3's
-                    // own flow control keeps moving.
+                    // A stream without final response headers (or one we have
+                    // already reaped) must not leak DATA to the application;
+                    // drain it so HTTP/3's own flow control keeps moving.
                     while http3.recv_body(conn, id, body_buf).is_ok() {}
                 }
             }
@@ -610,7 +735,7 @@ fn poll_events(
                     if stream.reply.is_some() {
                         stream.fail(
                             io::ErrorKind::UnexpectedEof,
-                            "TrustTunnel CONNECT ended without a response",
+                            "HTTP/3 request ended without a response",
                         );
                     } else {
                         stream.eof_pending = true;
@@ -621,28 +746,36 @@ fn poll_events(
                 if let Some(stream) = st.streams.get_mut(&id) {
                     stream.fail(
                         io::ErrorKind::ConnectionReset,
-                        "TrustTunnel endpoint reset the stream",
+                        "HTTP/3 endpoint reset the stream",
                     );
-                    tracing::debug!(id, code, "TrustTunnel H3 stream reset by the endpoint");
+                    tracing::debug!(id, code, "HTTP/3 stream reset by the endpoint");
                 }
             }
-            Ok((_, h3::Event::GoAway)) => {
-                // No new request may be sent after a GOAWAY. Established
-                // streams keep running; the pool stops electing this
-                // connection as soon as it sees no credit.
+            Ok((goaway_id, h3::Event::GoAway)) => {
+                // No new request may be sent after a GOAWAY. For a client the
+                // event id is the largest stream the peer processed; streams
+                // above it were not handled and must fail instead of hanging.
                 st.shared.accepting.store(false, Ordering::Release);
                 st.shared.credit.store(0, Ordering::Relaxed);
                 st.shared.ceiling.store(0, Ordering::Relaxed);
+                for (&id, stream) in &mut st.streams {
+                    if id > goaway_id {
+                        stream.fail(
+                            io::ErrorKind::ConnectionAborted,
+                            "HTTP/3 GOAWAY: request not processed",
+                        );
+                    }
+                }
                 for open in st.queued.drain(..) {
-                    let _ = open.reply.send(Err(io::Error::new(
+                    open.kind.send_err(
                         io::ErrorKind::ConnectionAborted,
-                        "TrustTunnel endpoint is going away",
-                    )));
+                        "HTTP/3 endpoint is going away".into(),
+                    );
                 }
             }
             Ok((_, h3::Event::PriorityUpdate)) => {}
             Err(h3::Error::Done) => return Ok(delivered),
-            Err(error) => return Err(io::Error::other(format!("TrustTunnel H3 failed: {error}"))),
+            Err(error) => return Err(io::Error::other(format!("HTTP/3 failed: {error}"))),
         }
     }
 }
@@ -654,25 +787,44 @@ fn respond(st: &mut State, id: u64, list: &[h3::Header]) -> bool {
     let Some(stream) = st.streams.get_mut(&id) else {
         return false;
     };
+    // Once the final response has been delivered, a later HEADERS event is
+    // the trailing field section (trailers carry no `:status`). Ignore it
+    // rather than failing an otherwise healthy stream.
+    if stream.reply.is_none() {
+        return true;
+    }
     let status = match status_of(list) {
         Ok(status) => status,
         Err(error) => {
             let kind = error.kind();
-            stream.fail(kind, "TrustTunnel H3 response was malformed");
+            stream.fail(kind, "HTTP/3 response was malformed");
             return true;
         }
     };
-    // An informational response is not the answer to the CONNECT; the final
+    // An informational response is not the answer to the request; the final
     // one is still coming.
     if status.is_informational() {
         return true;
     }
-    let (Some(reply), Some(handle)) = (stream.reply.take(), stream.handle.take()) else {
-        // A second final response on the same stream is a protocol error on
-        // the endpoint's part, not something to act on.
+    let Some(reply) = stream.reply.take() else {
         return true;
     };
-    let _ = reply.send(Ok((status, handle)));
+    stream.final_response = true;
+    match reply {
+        OpenReply::Buffered(reply) => {
+            if let Some(handle) = stream.handle.take() {
+                let _ = reply.send(Ok((status, handle)));
+            } else {
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "HTTP/3 response stream handle missing",
+                )));
+            }
+        }
+        OpenReply::Streaming(reply) => {
+            let _ = reply.send(Ok(status));
+        }
+    }
     true
 }
 
@@ -680,18 +832,31 @@ fn status_of(list: &[h3::Header]) -> io::Result<StatusCode> {
     let malformed = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "TrustTunnel H3 response has no usable :status",
+            "HTTP/3 response has no usable :status",
         )
     };
-    let raw = list
-        .iter()
-        .find(|header| header.name() == b":status")
-        .ok_or_else(malformed)?;
-    std::str::from_utf8(raw.value())
+    let mut statuses = list.iter().filter(|header| header.name() == b":status");
+    let raw = statuses.next().ok_or_else(malformed)?;
+    if statuses.next().is_some() {
+        return Err(malformed());
+    }
+    let value = raw.value();
+    if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
+        return Err(malformed());
+    }
+    std::str::from_utf8(value)
         .ok()
         .and_then(|text| text.parse::<u16>().ok())
         .and_then(|code| StatusCode::from_u16(code).ok())
         .ok_or_else(malformed)
+}
+
+/// Cancel a request stream that was never handed to a caller: both the
+/// request direction and the peer's response direction, so the endpoint stops
+/// sending (and stops consuming flow control for) an unread response.
+fn discard_stream(conn: &mut quiche::Connection, id: u64) {
+    let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, H3_REQUEST_CANCELLED);
+    let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, H3_REQUEST_CANCELLED);
 }
 
 /// Start the CONNECTs that are waiting for stream credit. Returns `true`
@@ -699,13 +864,8 @@ fn status_of(list: &[h3::Header]) -> io::Result<StatusCode> {
 /// is then not ACK-only and must not be held back.
 fn start_queued(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::Connection) -> bool {
     let mut queued = false;
-    while let Some(PendingOpen {
-        headers,
-        fin,
-        reply,
-    }) = st.queued.pop_front()
-    {
-        if reply.is_closed() {
+    while let Some(PendingOpen { headers, fin, kind }) = st.queued.pop_front() {
+        if kind.is_closed() {
             continue;
         }
         // Every strong `cmd_tx` is gone — the driver is draining. Refuse
@@ -716,15 +876,15 @@ fn start_queued(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::C
         // waiting out the drain (3×PTO) for the post-loop teardown to
         // answer the rest of the queue.
         let Some(cmd_tx) = st.cmd_tx.upgrade() else {
-            let closed = || {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "TrustTunnel H3 connection closed",
-                )
-            };
-            let _ = reply.send(Err(closed()));
+            kind.send_err(
+                io::ErrorKind::ConnectionAborted,
+                "HTTP/3 connection closed".into(),
+            );
             for open in st.queued.drain(..) {
-                let _ = open.reply.send(Err(closed()));
+                open.kind.send_err(
+                    io::ErrorKind::ConnectionAborted,
+                    "HTTP/3 connection closed".into(),
+                );
             }
             return queued;
         };
@@ -742,18 +902,44 @@ fn start_queued(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::C
                     Arc::clone(&capacity),
                     Arc::clone(&shutdown),
                 );
+                let (reply, stored_handle) = match kind {
+                    OpenKind::Buffered(reply) => (Some(OpenReply::Buffered(reply)), Some(handle)),
+                    OpenKind::Streaming {
+                        stream_reply,
+                        status_reply,
+                    } => {
+                        if stream_reply.is_closed() {
+                            discard_stream(conn, id);
+                            let _ = status_reply.send(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "HTTP/3 stream handle dropped",
+                            )));
+                            continue;
+                        }
+                        if stream_reply.send(Ok(handle)).is_err() {
+                            discard_stream(conn, id);
+                            let _ = status_reply.send(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "HTTP/3 stream handle dropped",
+                            )));
+                            continue;
+                        }
+                        (Some(OpenReply::Streaming(status_reply)), None)
+                    }
+                };
                 st.streams.insert(
                     id,
                     StreamState {
                         read_tx,
                         out: VecDeque::new(),
                         capacity,
-                        reply: Some(reply),
-                        handle: Some(handle),
+                        reply,
+                        handle: stored_handle,
                         shutdown,
                         // A `_check` CONNECT is sent with its FIN already
                         // set, so the driver owes no further one.
                         fin_sent: fin,
+                        final_response: false,
                         body_readable: false,
                         inbound: VecDeque::new(),
                         eof_pending: false,
@@ -770,24 +956,21 @@ fn start_queued(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::C
                 h3::Error::StreamBlocked
                 | h3::Error::TransportError(quiche::Error::StreamLimit | quiche::Error::Done),
             ) => {
-                st.queued.push_front(PendingOpen {
-                    headers,
-                    fin,
-                    reply,
-                });
+                st.queued.push_front(PendingOpen { headers, fin, kind });
                 return queued;
             }
             // After a GOAWAY quiche refuses new requests outright.
             Err(h3::Error::FrameUnexpected) => {
-                let _ = reply.send(Err(io::Error::new(
+                kind.send_err(
                     io::ErrorKind::ConnectionAborted,
-                    "TrustTunnel endpoint is going away",
-                )));
+                    "HTTP/3 endpoint is going away".into(),
+                );
             }
             Err(error) => {
-                let _ = reply.send(Err(io::Error::other(format!(
-                    "TrustTunnel CONNECT could not be sent: {error}"
-                ))));
+                kind.send_err(
+                    io::ErrorKind::Other,
+                    format!("HTTP/3 request could not be sent: {error}"),
+                );
             }
         }
     }
@@ -812,11 +995,8 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::Co
                     }
                 }
                 Err(error) => {
-                    tracing::debug!(id, %error, "TrustTunnel H3 stream write failed");
-                    stream.fail(
-                        io::ErrorKind::BrokenPipe,
-                        "TrustTunnel H3 stream write failed",
-                    );
+                    tracing::debug!(id, %error, "HTTP/3 stream write failed");
+                    stream.fail(io::ErrorKind::BrokenPipe, "HTTP/3 stream write failed");
                     break;
                 }
             }
@@ -829,10 +1009,10 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection, http3: &mut h3::Co
                 }
                 Err(h3::Error::Done | h3::Error::StreamBlocked) => {}
                 Err(error) => {
-                    tracing::debug!(id, %error, "TrustTunnel H3 stream finish failed");
+                    tracing::debug!(id, %error, "HTTP/3 stream finish failed");
                     stream.fail(
                         io::ErrorKind::BrokenPipe,
-                        "TrustTunnel H3 stream could not be finished",
+                        "HTTP/3 stream could not be finished",
                     );
                 }
             }
@@ -878,11 +1058,8 @@ fn pump_bodies(
                     break;
                 }
                 Err(error) => {
-                    tracing::debug!(id, %error, "TrustTunnel H3 stream read failed");
-                    stream.fail(
-                        io::ErrorKind::ConnectionReset,
-                        "TrustTunnel H3 stream read failed",
-                    );
+                    tracing::debug!(id, %error, "HTTP/3 stream read failed");
+                    stream.fail(io::ErrorKind::ConnectionReset, "HTTP/3 stream read failed");
                     break;
                 }
             }
@@ -941,7 +1118,20 @@ fn handle_cmd(st: &mut State, cmd: Cmd) {
         } => st.queued.push_back(PendingOpen {
             headers,
             fin,
-            reply,
+            kind: OpenKind::Buffered(reply),
+        }),
+        Cmd::OpenStreaming {
+            headers,
+            fin,
+            stream_reply,
+            status_reply,
+        } => st.queued.push_back(PendingOpen {
+            headers,
+            fin,
+            kind: OpenKind::Streaming {
+                stream_reply,
+                status_reply,
+            },
         }),
     }
 }
@@ -1004,7 +1194,7 @@ fn accept(st: &State, conn: &mut quiche::Connection, pkt: &mut [u8], from: Socke
     match conn.recv(pkt, info) {
         Ok(_) => 1,
         Err(error) => {
-            tracing::debug!(%error, "TrustTunnel H3 dropped a QUIC packet");
+            tracing::debug!(%error, "HTTP/3 dropped a QUIC packet");
             0
         }
     }
@@ -1052,14 +1242,14 @@ async fn flush_send(
         let (written, info) = match conn.send(out) {
             Ok(value) => value,
             Err(quiche::Error::Done) => return Ok(()),
-            Err(error) => return Err(io::Error::other(format!("TrustTunnel QUIC send: {error}"))),
+            Err(error) => return Err(io::Error::other(format!("HTTP/3 QUIC send: {error}"))),
         };
         if let Err(err) = st.socket.send_to(&out[..written], info.to).await {
             if is_transient_udp_send_error(&err) {
                 tracing::debug!(
                     bytes = written,
                     %err,
-                    "TrustTunnel QUIC send dropped datagram (transient/PMTU error)"
+                    "HTTP/3 QUIC send dropped datagram (transient/PMTU error)"
                 );
                 continue;
             }
@@ -1078,7 +1268,7 @@ fn handshake_failed(conn: &quiche::Connection) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "TrustTunnel QUIC handshake failed (error {:#x})",
+            "HTTP/3 QUIC handshake failed (error {:#x})",
             error.error_code
         ),
     )
@@ -1089,20 +1279,14 @@ fn handshake_failed(conn: &quiche::Connection) -> io::Error {
 fn closed_reason(conn: &quiche::Connection) -> io::Error {
     if let Some(error) = conn.peer_error() {
         return io::Error::other(format!(
-            "TrustTunnel endpoint closed the connection (error {:#x})",
+            "HTTP/3 endpoint closed the connection (error {:#x})",
             error.error_code
         ));
     }
     if conn.is_timed_out() {
-        return io::Error::new(
-            io::ErrorKind::TimedOut,
-            "TrustTunnel H3 connection timed out",
-        );
+        return io::Error::new(io::ErrorKind::TimedOut, "HTTP/3 connection timed out");
     }
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "TrustTunnel H3 connection closed",
-    )
+    io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP/3 connection closed")
 }
 
 /// `io::Error` is not `Clone`; the dial reply and the stream teardown both
@@ -1117,5 +1301,32 @@ fn clone_error(error: &io::Error) -> io::Error {
 fn settle(ready_tx: &mut Option<oneshot::Sender<io::Result<()>>>, error: io::Error) {
     if let Some(ready) = ready_tx.take() {
         let _ = ready.send(Err(error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_of;
+    use quiche::h3::Header;
+
+    #[test]
+    fn status_of_rejects_duplicate_and_noncanonical_status() {
+        assert_eq!(
+            status_of(&[Header::new(b":status", b"200")]).unwrap(),
+            http::StatusCode::OK
+        );
+        for headers in [
+            vec![],
+            vec![Header::new(b":status", b"20")],
+            vec![Header::new(b":status", b"0200")],
+            vec![Header::new(b":status", b"+200")],
+            vec![Header::new(b":status", b"2xx")],
+            vec![
+                Header::new(b":status", b"200"),
+                Header::new(b":status", b"403"),
+            ],
+        ] {
+            assert!(status_of(&headers).is_err(), "{headers:?}");
+        }
     }
 }

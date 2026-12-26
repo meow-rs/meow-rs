@@ -424,7 +424,21 @@ jobs:
             --test grpc_test \
             --test h2_test \
             --test xhttp_test \
+            --test xhttp_h1_test \
             --test httpupgrade_test --retries 2 --no-fail-fast
+
+      - name: XHTTP HTTP/3 transport tests
+        run: |
+          # Standalone feature compile: xhttp-h3 must not depend on the default
+          # feature set (the dialer/driver cfg gates failed exactly here once).
+          cargo check -p meow-proxy --no-default-features --features xhttp-h3 --lib
+          cargo check -p meow-config --no-default-features --features xhttp-h3 --lib
+          cargo clippy -p meow-proxy --no-default-features --features xhttp-h3 --lib -- -D warnings
+          cargo nextest run -p meow-proxy --features xhttp-h3 --test xhttp_h3_test --retries 2 --no-fail-fast
+          cargo test -p meow-proxy --no-default-features --features xhttp-h3 --lib xhttp_h3
+          cargo test -p meow-proxy --no-default-features --features xhttp-h3 --lib http3_client
+          cargo test -p meow-config --features xhttp-h3 --test vless_config_test xhttp
+          cargo test -p meow-config --no-default-features --features vless --test vless_config_test parse_vless_xhttp_h3_requires_feature
 
   test-protocols:
     runs-on: ubuntu-latest
@@ -544,7 +558,7 @@ jobs:
           cargo nextest run -p meow-config --no-default-features --test tuic_config_test --retries 2 --no-fail-fast
           tqmdeps="$(cargo tree -p meow-app --no-default-features --features minimal --edges normal)"
           if grep -wE 'quiche' <<<"$tqmdeps"; then
-            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE)"
+            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE/XHTTP H3)"
             exit 1
           fi
 

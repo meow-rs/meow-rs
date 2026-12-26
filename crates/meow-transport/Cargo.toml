@@ -293,5 +293,9 @@ required-features = ["restls"]
 name = "xhttp_test"
 required-features = ["xhttp"]
 
+[[test]]
+name = "xhttp_h1_test"
+required-features = ["xhttp", "tls"]
+
 [lints]
 workspace = true

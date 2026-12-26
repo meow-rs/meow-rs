@@ -61,6 +61,9 @@ trusttunnel-h3 = [
     "meow-config/trusttunnel-h3",
     "meow-proxy/trusttunnel-h3",
 ]
+# VLESS XHTTP over HTTP/3 (`network: xhttp` with `alpn: ["h3"]`): quiche on
+# the shared BoringSSL stack; in `full`, not `minimal` (ADR-0007).
+xhttp-h3 = ["meow-config/xhttp-h3", "meow-proxy/xhttp-h3"]
 ech-tls-tunnel = [
     "ss",
     "meow-config/ech-tls-tunnel",
@@ -146,7 +149,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "xhttp-h3", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",

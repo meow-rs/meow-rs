@@ -1715,6 +1715,26 @@ proxies:
     );
 }
 
+#[tokio::test]
+async fn parse_vless_overlong_multibyte_server_does_not_panic() {
+    let server = format!("{}é{}", "a".repeat(19), "b".repeat(240));
+    assert!(server.len() > 255);
+    let yaml = format!(
+        r#"
+proxies:
+  - name: v
+    type: vless
+    server: "{server}"
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+"#
+    );
+    let config = load_config_from_str(&yaml)
+        .await
+        .expect("config load must skip the bad node without panicking");
+    assert!(!config.proxies.get("v").is_some_and(|p| p.alive()));
+}
+
 // ─── XHTTP (SplitHTTP) transport config tests ────────────────────────────────
 
 #[tokio::test]
@@ -1761,9 +1781,7 @@ proxies:
 }
 #[tokio::test]
 async fn parse_vless_xhttp_unsupported_mode_skipped() {
-    // `stream-up` is a named XHTTP mode meow does not implement, so it hits
-    // the generic "unsupported xhttp mode" rejection — `auto` no longer
-    // reaches that branch (it resolves like Xray first).
+    // An unknown mode hits the generic "unsupported xhttp mode" rejection.
     let yaml = r#"
 proxies:
   - name: vless-xhttp-bad-mode
@@ -1774,7 +1792,7 @@ proxies:
     tls: true
     network: xhttp
     xhttp-opts:
-      mode: stream-up
+      mode: stream-down
 "#;
     let config = load_config_from_str(yaml)
         .await
@@ -1786,6 +1804,38 @@ proxies:
             .is_some_and(|p| p.alive()),
         "proxy with unsupported xhttp mode must be skipped"
     );
+}
+
+#[tokio::test]
+async fn parse_vless_xhttp_split_modes_ok() {
+    for mode in ["stream-up", "packet-up", "auto"] {
+        let yaml = format!(
+            r#"
+proxies:
+  - name: vless-xhttp-split
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      mode: {mode}
+      sc-max-each-post-bytes: 1000-2000
+      sc-min-posts-interval-ms: 10-40
+"#
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert!(
+            config
+                .proxies
+                .get("vless-xhttp-split")
+                .is_some_and(|p| p.alive()),
+            "{mode} must load"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2118,4 +2168,130 @@ proxies:
             .is_some_and(|p| p.alive()),
         "reserved WebSocket header override must be rejected"
     );
+}
+
+#[tokio::test]
+async fn parse_vless_xhttp_http_versions_accepted() {
+    for (alpn_line, tls_line, expected_name) in [
+        ("", "tls: false", "h1c"),
+        ("alpn: [http/1.1]", "tls: true", "h1-tls"),
+        ("alpn: [h2]", "tls: true", "h2-tls"),
+        ("alpn: [h2, http/1.1]", "tls: true", "auto-alpn"),
+    ] {
+        let yaml = format!(
+            "proxies:\n  - name: {expected_name}\n    type: vless\n    server: 127.0.0.1\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    network: xhttp\n    {tls_line}\n    {alpn_line}\n    xhttp-opts:\n      path: /x\n"
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{expected_name}: {e}"));
+        assert!(
+            config.proxies.get(expected_name).is_some_and(|p| p.alive()),
+            "{expected_name} must load"
+        );
+    }
+}
+
+#[cfg(feature = "xhttp-h3")]
+#[tokio::test]
+async fn parse_vless_xhttp_h3_alpn_loads() {
+    let yaml = "proxies:
+  - name: vless-h3
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: xhttp
+    tls: true
+    alpn: [h3]
+    xhttp-opts:
+      path: /x
+      mode: packet-up
+";
+    let config = load_config_from_str(yaml).await.expect("h3 config loads");
+    assert!(config.proxies.get("vless-h3").is_some_and(|p| p.alive()));
+}
+
+#[cfg(feature = "xhttp-h3")]
+#[tokio::test]
+async fn parse_vless_xhttp_h3_rejects_unsupported_policies() {
+    let cases = [
+        (
+            "fingerprint",
+            "    tls: true\n    alpn: [h3]\n    client-fingerprint: chrome\n",
+        ),
+        (
+            "ech",
+            "    tls: true\n    alpn: [h3]\n    ech-opts:\n      enable: true\n",
+        ),
+        (
+            "mixed-alpn",
+            "    tls: true\n    alpn: [h3, h2]\n",
+        ),
+        (
+            "reality-alpn",
+            "    tls: true\n    alpn: [http/1.1]\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: sBmK1B0x7n2xg7gxH2h0XG5Yf1Q8a1f3c4bF5s6d7e8\n      short-id: abcd1234\n",
+        ),
+    ];
+    for (name, extra) in cases {
+        let yaml = format!(
+            "proxies:\n  - name: bad-{name}\n    type: vless\n    server: 127.0.0.1\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    network: xhttp\n{extra}"
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: load failed: {e}"));
+        assert!(
+            !config
+                .proxies
+                .get(format!("bad-{name}").as_str())
+                .is_some_and(|proxy| proxy.alive()),
+            "{name} must be rejected and the proxy not load"
+        );
+    }
+}
+
+#[cfg(not(feature = "xhttp-h3"))]
+#[tokio::test]
+async fn parse_vless_xhttp_h3_requires_feature() {
+    let yaml = "proxies:
+  - name: vless-h3
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: xhttp
+    tls: true
+    alpn: [h3]
+";
+    let config = load_config_from_str(yaml).await.expect("load succeeds");
+    assert!(!config
+        .proxies
+        .get("vless-h3")
+        .is_some_and(|proxy| proxy.alive()));
+}
+
+#[tokio::test]
+async fn parse_vless_xhttp_rejects_malformed_alpn_and_invalid_xhttp_config() {
+    let base = "proxies:\n  - name: bad\n    type: vless\n    server: 127.0.0.1\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    network: xhttp\n";
+    for (label, extra) in [
+        ("alpn-string", "    tls: true\n    alpn: h3\n"),
+        ("alpn-nonstring", "    tls: true\n    alpn: [h3, 42]\n"),
+        ("alpn-empty-entry", "    tls: true\n    alpn: ['', h3]\n"),
+        ("path-no-slash", "    xhttp-opts:\n      path: no-slash\n"),
+        (
+            "host-invalid",
+            "    xhttp-opts:\n      host: 'user@example.com'\n",
+        ),
+        (
+            "header-framing",
+            "    xhttp-opts:\n      headers:\n        Connection: close\n",
+        ),
+    ] {
+        let config = load_config_from_str(&format!("{base}{extra}"))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: load failed: {e}"));
+        assert!(
+            !config.proxies.get("bad").is_some_and(|proxy| proxy.alive()),
+            "{label} must be rejected at config load"
+        );
+    }
 }

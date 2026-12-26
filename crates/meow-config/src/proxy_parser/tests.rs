@@ -877,20 +877,98 @@ fn xhttp_config_resolves_fields_and_fallbacks() {
     assert_eq!(parsed.hosts, ["xhttp.example.com"]);
     assert_eq!(parsed.scheme, "https");
     assert_eq!(parsed.mode, "stream-one");
+    assert_eq!(
+        parsed.http_version,
+        meow_transport::xhttp::XhttpHttpVersion::Http2,
+        "parser helper leaves version selection to parse_vless"
+    );
     assert!(parsed.no_grpc_header);
     assert_eq!(parsed.x_padding_bytes, Some((200, 800)));
     assert_eq!(parsed.extra_headers, [("X-Custom".into(), "Hello".into())]);
+    assert_eq!(
+        parsed.sc_max_each_post_bytes,
+        (
+            meow_transport::xhttp::DEFAULT_SC_MAX_EACH_POST_BYTES,
+            meow_transport::xhttp::DEFAULT_SC_MAX_EACH_POST_BYTES
+        )
+    );
+    assert_eq!(
+        parsed.sc_min_posts_interval_ms,
+        (
+            meow_transport::xhttp::DEFAULT_SC_MIN_POSTS_INTERVAL_MS,
+            meow_transport::xhttp::DEFAULT_SC_MIN_POSTS_INTERVAL_MS
+        )
+    );
 
     let fallback = proxy_config("xhttp-opts:\n  path: /fallback\n");
     let parsed = parse_vless_xhttp_config(&fallback, "203.0.113.7", "cdn.example.com", true)
         .expect("fallback xhttp config");
     assert_eq!(parsed.hosts, ["cdn.example.com"]);
     assert_eq!(parsed.x_padding_bytes, Some((100, 1000)));
+    assert_eq!(parsed.mode, "packet-up", "absent mode resolves like auto");
 
     let parsed = parse_vless_xhttp_config(&HashMap::new(), "2001:db8::1", "", false)
         .expect("h2c xhttp config");
     assert_eq!(parsed.hosts, ["2001:db8::1"]);
     assert_eq!(parsed.scheme, "http");
+    assert_eq!(parsed.mode, "packet-up");
+
+    // Plaintext Xray ignores tlsConfig.ServerName for the default Host;
+    // only TLS uses the SNI as the fallback authority.
+    let plain = proxy_config("servername: cdn.example.com\nnetwork: xhttp\n");
+    let parsed = parse_vless_xhttp_config(&plain, "203.0.113.7", "cdn.example.com", false)
+        .expect("plaintext servername fallback");
+    assert_eq!(parsed.hosts, ["203.0.113.7"]);
+    let tls_hosts = parse_vless_xhttp_config(&plain, "203.0.113.7", "cdn.example.com", true)
+        .expect("tls servername fallback");
+    assert_eq!(tls_hosts.hosts, ["cdn.example.com"]);
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_http_version_resolution() {
+    use meow_transport::xhttp::XhttpHttpVersion;
+    let alpn = |list: &[&str]| -> Vec<String> { list.iter().map(ToString::to_string).collect() };
+    let resolve =
+        |tls, list: &[&str], reality| resolve_xhttp_http_version(tls, &alpn(list), reality);
+    assert_eq!(resolve(false, &[], false).unwrap(), XhttpHttpVersion::Http1);
+    assert_eq!(
+        resolve(false, &["h3"], false).unwrap(),
+        XhttpHttpVersion::Http1
+    );
+    assert_eq!(resolve(true, &[], false).unwrap(), XhttpHttpVersion::Http2);
+    assert_eq!(
+        resolve(true, &["h2"], false).unwrap(),
+        XhttpHttpVersion::Http2
+    );
+    assert_eq!(
+        resolve(true, &["h3"], false).unwrap(),
+        XhttpHttpVersion::Http3
+    );
+    assert_eq!(
+        resolve(true, &["http/1.1"], false).unwrap(),
+        XhttpHttpVersion::Http1
+    );
+    assert_eq!(
+        resolve(true, &["h2", "http/1.1"], false).unwrap(),
+        XhttpHttpVersion::Auto,
+        "mixed h2 + http/1.1 dispatches on the negotiated ALPN"
+    );
+    assert_eq!(
+        resolve(true, &["http/1.1", "http/2"], false).unwrap(),
+        XhttpHttpVersion::Http1,
+        "h2 is not offered, only http/1.1 is a known protocol"
+    );
+    let err = resolve(true, &["h3", "h2"], false).expect_err("mixed h3 ALPN rejected");
+    assert!(err.contains("h3"), "{err}");
+
+    assert_eq!(resolve(true, &[], true).unwrap(), XhttpHttpVersion::Http2);
+    assert_eq!(
+        resolve(true, &["h2"], true).unwrap(),
+        XhttpHttpVersion::Http2
+    );
+    assert!(resolve(true, &["h3"], true).is_err());
+    assert!(resolve(true, &["http/1.1"], true).is_err());
 }
 
 #[cfg(feature = "vless")]
@@ -906,37 +984,161 @@ fn xhttp_auto_mode_resolves_like_xray() {
         "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings:\n    path: /d\n",
     );
     let err = parse_vless_xhttp_config(&split, "203.0.113.7", "cdn.example.com", true)
-        .expect_err("auto + download-settings is stream-up");
-    assert!(err.contains("stream-up"), "{err}");
+        .expect_err("download-settings is fail-closed");
+    assert!(err.contains("download-settings"), "{err}");
+    assert!(err.contains("not implemented"), "{err}");
 
     for edge in [
         "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: ''\n",
         "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  download-settings: null\n",
+        "reality-opts:\n  public-key: k\nxhttp-opts:\n  path: /x\n",
     ] {
         let parsed =
             parse_vless_xhttp_config(&proxy_config(edge), "203.0.113.7", "cdn.example.com", true)
-                .expect("empty mode / null download-settings is stream-one");
+                .expect("empty/absent mode with REALITY is stream-one");
         assert_eq!(parsed.mode, "stream-one");
     }
     let camel = proxy_config(
         "reality-opts:\n  public-key: k\nxhttp-opts:\n  mode: auto\n  downloadSettings:\n    path: /d\n",
     );
-    assert!(
-        parse_vless_xhttp_config(&camel, "203.0.113.7", "cdn.example.com", true).is_err(),
-        "camelCase downloadSettings is stream-up"
+    let err = parse_vless_xhttp_config(&camel, "203.0.113.7", "cdn.example.com", true)
+        .expect_err("camelCase downloadSettings is fail-closed");
+    assert!(err.contains("download-settings"), "{err}");
+
+    for (opts, expected) in [
+        ("xhttp-opts:\n  mode: auto\n", "packet-up"),
+        ("xhttp-opts:\n  mode: ''\n", "packet-up"),
+        ("xhttp-opts:\n  path: /x\n", "packet-up"),
+        ("xhttp-opts:\n  mode: packet-up\n", "packet-up"),
+        ("xhttp-opts:\n  mode: stream-up\n", "stream-up"),
+        ("xhttp-opts:\n  mode: stream-one\n", "stream-one"),
+    ] {
+        let parsed =
+            parse_vless_xhttp_config(&proxy_config(opts), "203.0.113.7", "cdn.example.com", true)
+                .unwrap_or_else(|e| panic!("{opts:?}: {e}"));
+        assert_eq!(parsed.mode, expected, "{opts:?}");
+    }
+
+    let bogus = proxy_config("xhttp-opts:\n  mode: stream-down\n");
+    let err = parse_vless_xhttp_config(&bogus, "203.0.113.7", "cdn.example.com", true)
+        .expect_err("unknown mode rejected");
+    assert!(err.contains("unsupported xhttp mode"), "{err}");
+
+    let packet_with_download =
+        proxy_config("xhttp-opts:\n  mode: packet-up\n  download-settings:\n    path: /d\n");
+    let err = parse_vless_xhttp_config(
+        &packet_with_download,
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect_err("download-settings rejected in every mode");
+    assert!(err.contains("download-settings"), "{err}");
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_post_ranges_parse_and_bound() {
+    let defaults = parse_vless_xhttp_config(
+        &proxy_config("xhttp-opts:\n  path: /x\n"),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("defaults");
+    assert_eq!(
+        defaults.sc_max_each_post_bytes,
+        (1_000_000, 1_000_000),
+        "Xray default"
     );
+    assert_eq!(defaults.sc_min_posts_interval_ms, (30, 30), "Xray default");
 
-    let tls = proxy_config("xhttp-opts:\n  mode: auto\n");
-    let err = parse_vless_xhttp_config(&tls, "203.0.113.7", "cdn.example.com", true)
-        .expect_err("auto without REALITY is packet-up");
-    assert!(err.contains("packet-up"), "{err}");
+    let parsed = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  sc-max-each-post-bytes: 1000-2000\n  sc-min-posts-interval-ms: 50\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("range forms");
+    assert_eq!(parsed.sc_max_each_post_bytes, (1000, 2000));
+    assert_eq!(parsed.sc_min_posts_interval_ms, (50, 50));
 
-    let empty = proxy_config("xhttp-opts:\n  mode: ''\n");
-    let err = parse_vless_xhttp_config(&empty, "203.0.113.7", "cdn.example.com", true)
-        .expect_err("empty mode without REALITY is packet-up");
-    assert!(err.contains("mode '' (treated as 'auto')"), "{err}");
-    assert!(err.contains("packet-up"), "{err}");
-    assert!(!err.contains("mode 'auto'"), "{err}");
+    let parsed = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  sc-max-each-post-bytes: 4096\n  sc-min-posts-interval-ms: [10, 40]\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("int and array forms");
+    assert_eq!(parsed.sc_max_each_post_bytes, (4096, 4096));
+    assert_eq!(parsed.sc_min_posts_interval_ms, (10, 40));
+
+    let zero_min = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  sc-max-each-post-bytes: 1000-1048576\n  sc-min-posts-interval-ms: 0-50\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("interval 0-50 disables the pacing delay");
+    assert_eq!(zero_min.sc_min_posts_interval_ms, (0, 50));
+
+    let object_forms = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  sc-max-each-post-bytes: {from: 1024, to: 2048}\n  sc-min-posts-interval-ms: {from: 10, to: 20}\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("Xray {from,to} range objects");
+    assert_eq!(object_forms.sc_max_each_post_bytes, (1024, 2048));
+    assert_eq!(object_forms.sc_min_posts_interval_ms, (10, 20));
+
+    let null_ranges = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  sc-max-each-post-bytes: null\n  sc-min-posts-interval-ms: null\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("null ranges behave as absent");
+    assert_eq!(null_ranges.sc_max_each_post_bytes, (1_000_000, 1_000_000));
+    assert_eq!(null_ranges.sc_min_posts_interval_ms, (30, 30));
+
+    let zero_interval = parse_vless_xhttp_config(
+        &proxy_config("xhttp-opts:\n  path: /x\n  sc-min-posts-interval-ms: 0\n"),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("scalar 0 interval disables pacing as in Xray/mihomo");
+    assert_eq!(zero_interval.sc_min_posts_interval_ms, (0, 0));
+
+    for opts in [
+        "sc-max-each-post-bytes: 0",
+        "sc-max-each-post-bytes: 0-100",
+        "sc-max-each-post-bytes: 100-0",
+        "sc-max-each-post-bytes: 200-100",
+        "sc-max-each-post-bytes: 20000000",
+        "sc-max-each-post-bytes: [100, 20000000]",
+        "sc-max-each-post-bytes: [1, 2, 3]",
+        "sc-max-each-post-bytes: true",
+        "sc-max-each-post-bytes: abc",
+        "sc-min-posts-interval-ms: 100-50",
+        "sc-min-posts-interval-ms: 70000",
+        "sc-min-posts-interval-ms: [-1, 5]",
+    ] {
+        let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n  {opts}\n"));
+        let result = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true);
+        assert!(result.is_err(), "{opts:?} must be rejected");
+    }
 }
 
 #[cfg(feature = "vless")]
@@ -4551,5 +4753,154 @@ fn non_ss_parsers_fail_closed_on_tls_policies_and_non_bools() {
             parse_proxy(&anytls).is_err(),
             "excessive min-idle-session must error"
         );
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_rejects_invalid_types_and_unsupported_wire_options() {
+    let parse = |opts: &str| {
+        let cfg = proxy_config(&format!("xhttp-opts:\n{opts}"));
+        parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true)
+    };
+
+    let non_mapping = proxy_config("xhttp-opts: [1, 2]\n");
+    let err = parse_vless_xhttp_config(&non_mapping, "203.0.113.7", "cdn.example.com", true)
+        .expect_err("non-mapping xhttp-opts must be rejected");
+    assert!(err.contains("xhttp-opts must be a mapping"), "{err}");
+
+    let null_opts = proxy_config("xhttp-opts: null\n");
+    let parsed = parse_vless_xhttp_config(&null_opts, "203.0.113.7", "cdn.example.com", true)
+        .expect("null xhttp-opts behaves as absent");
+    assert_eq!(parsed.mode, "packet-up");
+
+    for (opts, expected) in [
+        ("  path: [a]\n", "path must be a string"),
+        ("  mode: 5\n", "mode must be a string"),
+        (
+            "  no-grpc-header: \"yes\"\n",
+            "no-grpc-header must be a boolean",
+        ),
+        ("  headers: [a]\n", "headers must be a mapping"),
+        ("  headers:\n    X-Num: 1\n", "must be a string"),
+        (
+            "  session-placement: header\n",
+            "session-placement 'header' is not implemented",
+        ),
+        (
+            "  sessionIDPlacement: query\n",
+            "session-placement 'query' is not implemented",
+        ),
+        (
+            "  seq-placement: header\n",
+            "seq-placement 'header' is not implemented",
+        ),
+        (
+            "  seqPlacement: cookie\n",
+            "seq-placement 'cookie' is not implemented",
+        ),
+        (
+            "  uplink-data-placement: header\n",
+            "uplink-data-placement 'header' is not implemented",
+        ),
+        (
+            "  uplinkDataPlacement: cookie\n",
+            "uplink-data-placement 'cookie' is not implemented",
+        ),
+        (
+            "  uplink-http-method: GET\n",
+            "uplink-http-method 'GET' is not implemented",
+        ),
+        (
+            "  x-padding-obfs-mode: true\n",
+            "x-padding-obfs-mode is not implemented",
+        ),
+        (
+            "  xPaddingObfsMode: \"yes\"\n",
+            "x-padding-obfs-mode must be a boolean",
+        ),
+        (
+            "  download-settings: {}\n",
+            "download-settings is not implemented",
+        ),
+    ] {
+        let err = parse(opts).expect_err(opts);
+        assert!(
+            err.contains(expected),
+            "{opts:?}: expected {expected:?}, got {err:?}"
+        );
+    }
+
+    for opts in [
+        "",
+        "  path: /x\n",
+        "  mode: \" PACKET-UP \"\n",
+        "  session-placement: path\n  seq-placement: path\n",
+        "  uplink-data-placement: body\n",
+        "  uplink-data-placement: auto\n",
+        "  uplink-http-method: POST\n",
+        "  x-padding-obfs-mode: false\n",
+        "  download-settings: null\n",
+        "  no-grpc-header: null\n",
+        "  headers: null\n",
+    ] {
+        let parsed = parse(opts).unwrap_or_else(|e| panic!("{opts:?} must be accepted: {e}"));
+        assert_eq!(parsed.mode, "packet-up", "{opts:?}");
+    }
+    let upper = parse("  mode: STREAM-ONE\n").expect("case-insensitive mode");
+    assert_eq!(upper.mode, "stream-one");
+    let padded = parse("  mode: \" stream-up \"\n").expect("trimmed mode");
+    assert_eq!(padded.mode, "stream-up");
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_post_ranges_accept_exact_caps() {
+    for (opts, ok) in [
+        ("sc-max-each-post-bytes: 16777216", true),
+        ("sc-max-each-post-bytes: 16777217", false),
+        ("sc-max-each-post-bytes: [1, 16777216]", true),
+        ("sc-max-each-post-bytes: [1, 16777217]", false),
+        ("sc-min-posts-interval-ms: 60000", true),
+        ("sc-min-posts-interval-ms: 60001", false),
+        ("sc-min-posts-interval-ms: [1, 60000]", true),
+        ("sc-min-posts-interval-ms: [1, 60001]", false),
+    ] {
+        let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n  {opts}\n"));
+        let result = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true);
+        assert_eq!(result.is_ok(), ok, "{opts:?}: {result:?}");
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_alias_and_session_shape_options() {
+    let camel = parse_vless_xhttp_config(
+        &proxy_config(
+            "xhttp-opts:\n  path: /x\n  mode: packet-up\n  noGRPCHeader: true\n  scMaxEachPostBytes: 2048\n  scMinPostsIntervalMs: 5\n  xPaddingBytes: {from: 10, to: 20}\n  headers:\n    X-A: b\n",
+        ),
+        "203.0.113.7",
+        "cdn.example.com",
+        true,
+    )
+    .expect("camelCase Xray options must be honored, not ignored");
+    assert!(camel.no_grpc_header);
+    assert_eq!(camel.sc_max_each_post_bytes, (2048, 2048));
+    assert_eq!(camel.sc_min_posts_interval_ms, (5, 5));
+    assert_eq!(camel.x_padding_bytes, Some((10, 20)));
+    assert_eq!(camel.extra_headers, [("X-A".into(), "b".into())]);
+
+    for opts in [
+        "  session-id-table: hex\n",
+        "  sessionIDTable: HEX\n",
+        "  session-id-length: 16\n",
+        "  sessionIDLength: 16-32\n",
+        "  session-table: hex\n",
+        "  session-length: 16\n",
+    ] {
+        let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n{opts}"));
+        let err =
+            parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true).expect_err(opts);
+        assert!(err.contains("not implemented"), "{opts:?}: {err}");
     }
 }

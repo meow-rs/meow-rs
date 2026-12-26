@@ -1,0 +1,824 @@
+//! XHTTP `packet-up` upload engine: a bounded byte pipe fed by
+//! `poll_write`, and a serial worker that drains it into sequence-numbered
+//! POST requests (`GET <base>/{session}` downlink + `POST <base>/{session}/{seq}`).
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{ready, Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncWrite;
+use tokio::sync::oneshot;
+use tokio::task::{coop, JoinHandle, JoinSet};
+
+use super::request::RequestFactory;
+use super::split::{FailureState, SendHalf, XhttpReadHalf};
+use super::{draw_range, XhttpConfig};
+use crate::h2_common::{RecvState, SharedH2, StatusPolicy};
+use crate::{Stream, TransportError};
+
+pub(super) const POST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound on writing one packet-up POST body (a server that accepts the
+/// request then stops reading must not wedge the upload worker forever).
+const POST_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap on concurrently in-flight POST response monitors. Xray/mihomo servers
+/// answer packet-up POSTs immediately, so this only bounds the pipeline when
+/// a slow CDN path delays responses (xray-rust uses the same shape).
+const PACKET_RESPONSE_CAP: usize = 64;
+
+/// One in-flight packet-up request's response future. Resolves `Ok(())` once
+/// the server answered `200 OK`, or the transport/status error.
+pub type XhttpPacketResponse = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// Transport that can emit one packet-up POST. Implemented for shared HTTP/2
+/// inside this module and for HTTP/1.1 / HTTP/3 by their layers.
+#[async_trait::async_trait]
+pub trait XhttpPacketSender: Send + Sync {
+    /// Issue one `POST` carrying `body`; return the future that settles when
+    /// its response is accepted (the body is written before this resolves).
+    async fn send_packet(
+        &self,
+        request: http::Request<()>,
+        body: &[u8],
+    ) -> io::Result<XhttpPacketResponse>;
+}
+
+struct H2PacketSender {
+    session: SharedH2,
+    failure: Arc<FailureState>,
+}
+
+#[async_trait::async_trait]
+impl XhttpPacketSender for H2PacketSender {
+    async fn send_packet(
+        &self,
+        request: http::Request<()>,
+        body: &[u8],
+    ) -> io::Result<XhttpPacketResponse> {
+        // `wait = true`: when the shared h2 connection is briefly out of
+        // concurrent-stream slots, wait for one instead of killing the tunnel.
+        let (response, send, lease) = self
+            .session
+            .send_request(request, true, false, TransportError::Xhttp)
+            .await
+            .map_err(|error| io::Error::other(format!("xhttp packet send: {error}")))?;
+        let mut upload = SendHalf::new(send);
+        let mut recv =
+            RecvState::with_status(response, StatusPolicy::Exact(http::StatusCode::OK), "xhttp");
+        let mut response_done = false;
+        {
+            let write_all = tokio::io::AsyncWriteExt::write_all(&mut upload, body);
+            tokio::pin!(write_all);
+            loop {
+                tokio::select! {
+                    result = write_all.as_mut() => {
+                        result?;
+                        break;
+                    }
+                    result = std::future::poll_fn(|cx| recv.poll_ready(cx)), if !response_done => {
+                        // Early status headers: a non-200 rejects immediately
+                        // even while the server is not reading the body; a 200
+                        // means the server accepted early, keep streaming.
+                        lease.note_recv();
+                        result?;
+                        response_done = true;
+                    }
+                    error = self.failure.wait_failed() => return Err(error),
+                }
+            }
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut upload).await?;
+        let drain_failure = Arc::clone(&self.failure);
+        if response_done {
+            lease.note_recv();
+            tokio::spawn(async move {
+                if let Err(error) = recv.drain().await {
+                    drain_failure.set(&error);
+                }
+                drop(lease);
+            });
+            return Ok(Box::pin(async { Ok(()) }));
+        }
+        Ok(Box::pin(async move {
+            let result = std::future::poll_fn(|cx| recv.poll_ready(cx)).await;
+            if result.is_ok() {
+                lease.note_recv();
+                tokio::spawn(async move {
+                    if let Err(error) = recv.drain().await {
+                        drain_failure.set(&error);
+                    }
+                    drop(lease);
+                });
+            }
+            result
+        }))
+    }
+}
+
+fn lock(shared: &Mutex<PipeState>) -> MutexGuard<'_, PipeState> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remember(slot: &mut Option<Waker>, waker: &Waker) {
+    match slot {
+        Some(current) if current.will_wake(waker) => {}
+        _ => *slot = Some(waker.clone()),
+    }
+}
+
+/// Idle pipes drop buffers with capacity above this, so a tunnel that once
+/// posted a maximum-size chunk does not pin two max-size buffers forever.
+const IDLE_BUF_RETAIN: usize = 64 * 1024;
+
+struct PipeState {
+    buf: Vec<u8>,
+    /// Emptied body buffer handed back after a POST: alternate between two
+    /// buffers so a steady upload does not allocate one per POST.
+    spare: Option<Vec<u8>>,
+    capacity: usize,
+    writer_closed: bool,
+    reader_closed: bool,
+    error: Option<(io::ErrorKind, String)>,
+    writer_waker: Option<Waker>,
+    reader_waker: Option<Waker>,
+    close_waker: Option<Waker>,
+}
+
+impl PipeState {
+    fn take_error(&self) -> io::Result<()> {
+        match &self.error {
+            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn record_error(&mut self, error: &io::Error) {
+        if self.error.is_none() {
+            self.error = Some((error.kind(), error.to_string()));
+        }
+    }
+}
+
+/// A pipe that holds at most `capacity` bytes. The writer side is
+/// backpressured once full; the worker side drains whatever has gathered as
+/// one POST body.
+pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReader) {
+    let shared = Arc::new(Mutex::new(PipeState {
+        buf: Vec::new(),
+        spare: None,
+        capacity: capacity.max(1),
+        writer_closed: false,
+        reader_closed: false,
+        error: None,
+        writer_waker: None,
+        reader_waker: None,
+        close_waker: None,
+    }));
+    (
+        PacketPipeWriter {
+            shared: Arc::clone(&shared),
+        },
+        PacketPipeReader { shared },
+    )
+}
+
+pub(super) struct PacketPipeWriter {
+    shared: Arc<Mutex<PipeState>>,
+}
+
+impl PacketPipeWriter {
+    pub(super) fn close(&self) {
+        let (reader_waker, close_waker) = {
+            let mut state = lock(&self.shared);
+            if state.writer_closed {
+                return;
+            }
+            state.writer_closed = true;
+            (state.reader_waker.take(), state.close_waker.take())
+        };
+        if let Some(waker) = reader_waker {
+            waker.wake();
+        }
+        if let Some(waker) = close_waker {
+            waker.wake();
+        }
+    }
+}
+
+impl AsyncWrite for PacketPipeWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // As `tokio::io::duplex` does: a flow that never finds the pipe full
+        // still yields to the tasks it shares a thread with.
+        let coop = ready!(coop::poll_proceed(cx));
+        let mut state = lock(&self.shared);
+        if let Err(error) = state.take_error() {
+            coop.made_progress();
+            return Poll::Ready(Err(error));
+        }
+        if state.writer_closed || state.reader_closed {
+            coop.made_progress();
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if input.is_empty() {
+            coop.made_progress();
+            return Poll::Ready(Ok(0));
+        }
+        let space = state.capacity - state.buf.len();
+        if space == 0 {
+            remember(&mut state.writer_waker, cx.waker());
+            return Poll::Pending;
+        }
+        coop.made_progress();
+        let accepted = input.len().min(space);
+        state.buf.extend_from_slice(&input[..accepted]);
+        let reader_waker = state.reader_waker.take();
+        drop(state);
+        if let Some(waker) = reader_waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(accepted))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for PacketPipeWriter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub(super) struct PacketPipeReader {
+    shared: Arc<Mutex<PipeState>>,
+}
+
+impl PacketPipeReader {
+    fn poll_has_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut state = lock(&self.shared);
+        if let Err(error) = state.take_error() {
+            return Poll::Ready(Err(error));
+        }
+        if !state.buf.is_empty() {
+            return Poll::Ready(Ok(true));
+        }
+        if state.writer_closed {
+            return Poll::Ready(Ok(false));
+        }
+        // Idle: release a large spent-body buffer and an oversized empty
+        // write buffer instead of pinning 2×cap for the tunnel lifetime.
+        if state.buf.capacity() > IDLE_BUF_RETAIN {
+            state.buf = Vec::new();
+        }
+        state.spare = None;
+        remember(&mut state.reader_waker, cx.waker());
+        Poll::Pending
+    }
+
+    async fn wait_has_data(&mut self) -> io::Result<bool> {
+        std::future::poll_fn(|cx| self.poll_has_data(cx)).await
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut state = lock(&self.shared);
+        if let Err(error) = state.take_error() {
+            return Poll::Ready(Err(error));
+        }
+        if state.writer_closed {
+            return Poll::Ready(Ok(()));
+        }
+        remember(&mut state.close_waker, cx.waker());
+        Poll::Pending
+    }
+
+    async fn wait_closed(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_closed(cx)).await
+    }
+
+    fn writer_closed(&self) -> bool {
+        lock(&self.shared).writer_closed
+    }
+
+    fn take(&mut self) -> io::Result<Vec<u8>> {
+        let (body, writer_waker) = {
+            let mut state = lock(&self.shared);
+            state.take_error()?;
+            let next = state.spare.take().unwrap_or_default();
+            let body = std::mem::replace(&mut state.buf, next);
+            (body, state.writer_waker.take())
+        };
+        if let Some(waker) = writer_waker {
+            waker.wake();
+        }
+        Ok(body)
+    }
+
+    fn recycle(&mut self, mut spent: Vec<u8>) {
+        spent.clear();
+        let mut state = lock(&self.shared);
+        if state.spare.is_none() {
+            state.spare = Some(spent);
+        }
+    }
+
+    fn fail(&self, error: &io::Error) {
+        let (writer_waker, reader_waker, close_waker) = {
+            let mut state = lock(&self.shared);
+            state.record_error(error);
+            state.reader_closed = true;
+            (
+                state.writer_waker.take(),
+                state.reader_waker.take(),
+                state.close_waker.take(),
+            )
+        };
+        for waker in [writer_waker, reader_waker, close_waker]
+            .into_iter()
+            .flatten()
+        {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for PacketPipeReader {
+    fn drop(&mut self) {
+        let writer_waker = {
+            let mut state = lock(&self.shared);
+            state.reader_closed = true;
+            if state.error.is_none() && !state.writer_closed {
+                state.record_error(&io::ErrorKind::BrokenPipe.into());
+            }
+            state.writer_waker.take()
+        };
+        if let Some(waker) = writer_waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Upload half owned by the split stream.
+pub(super) struct PacketUpload {
+    writer: PacketPipeWriter,
+    done: Option<oneshot::Receiver<()>>,
+    worker: Option<JoinHandle<()>>,
+    shutdown_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    shutdown_timed_out: bool,
+    failure: Arc<FailureState>,
+}
+
+impl PacketUpload {
+    pub(super) fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    /// Stop accepting writes (downlink failure / peer close); the worker
+    /// drains nothing further and exits once empty.
+    pub(super) fn close(&mut self) {
+        self.writer.close();
+    }
+
+    pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.writer.close();
+        if self.shutdown_timed_out {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(done) = self.done.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(done).poll(cx) {
+            Poll::Ready(result) => {
+                self.done = None;
+                if result.is_err() {
+                    return Poll::Ready(Err(io::Error::other("xhttp packet: upload worker gone")));
+                }
+                match self.failure.error() {
+                    Some(error) => Poll::Ready(Err(error)),
+                    None => Poll::Ready(Ok(())),
+                }
+            }
+            Poll::Pending => {
+                let sleep = self
+                    .shutdown_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.done = None;
+                    self.shutdown_timed_out = true;
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "xhttp packet: shutdown flush timeout",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PacketUpload {
+    fn drop(&mut self) {
+        self.writer.close();
+        let Some(mut worker) = self.worker.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            worker.abort();
+            return;
+        };
+        runtime.spawn(async move {
+            if tokio::time::timeout(WORKER_DRAIN_TIMEOUT, &mut worker)
+                .await
+                .is_err()
+            {
+                worker.abort();
+                let _ = worker.await;
+            }
+        });
+    }
+}
+
+/// Open a packet-up stream over shared HTTP/2 (`down` is the GET body).
+pub(super) fn open_h2_packet_stream(
+    down: crate::h2_common::H2Stream,
+    config: &XhttpConfig,
+    session: SharedH2,
+    factory: RequestFactory,
+    session_id: String,
+    failure: Arc<FailureState>,
+) -> Result<Box<dyn Stream>, TransportError> {
+    let sender: Arc<dyn XhttpPacketSender> = Arc::new(H2PacketSender {
+        session,
+        failure: Arc::clone(&failure),
+    });
+    packet_stream_external(Box::new(down), config, factory, sender, session_id, failure)
+}
+
+/// Open a packet-up stream whose uploads ride `sender` (HTTP/1.1 or HTTP/3).
+pub fn packet_stream_external(
+    down: XhttpReadHalf,
+    config: &XhttpConfig,
+    factory: RequestFactory,
+    sender: Arc<dyn XhttpPacketSender>,
+    session_id: String,
+    failure: Arc<FailureState>,
+) -> Result<Box<dyn Stream>, TransportError> {
+    super::validate_config(config)?;
+    let capacity = draw_range(config.sc_max_each_post_bytes);
+    let interval = config.sc_min_posts_interval_ms;
+    let upload = start_packet_upload(
+        capacity,
+        sender,
+        factory,
+        session_id,
+        interval,
+        Arc::clone(&failure),
+    );
+    Ok(super::split::packet_stream(down, upload, failure))
+}
+
+fn start_packet_upload(
+    capacity: usize,
+    transport: Arc<dyn XhttpPacketSender>,
+    factory: RequestFactory,
+    session_id: String,
+    interval: (usize, usize),
+    failure: Arc<FailureState>,
+) -> PacketUpload {
+    let (writer, reader) = packet_pipe(capacity);
+    let (done_tx, done_rx) = oneshot::channel();
+    let worker = tokio::spawn(run_packet_worker(
+        reader,
+        transport,
+        factory,
+        session_id,
+        interval,
+        Arc::clone(&failure),
+        done_tx,
+    ));
+    PacketUpload {
+        writer,
+        done: Some(done_rx),
+        worker: Some(worker),
+        shutdown_sleep: None,
+        shutdown_timed_out: false,
+        failure,
+    }
+}
+
+async fn run_packet_worker(
+    mut input: PacketPipeReader,
+    transport: Arc<dyn XhttpPacketSender>,
+    factory: RequestFactory,
+    session_id: String,
+    interval: (usize, usize),
+    failure: Arc<FailureState>,
+    done: oneshot::Sender<()>,
+) {
+    let result = packet_loop(
+        &mut input,
+        &transport,
+        &factory,
+        &session_id,
+        interval,
+        &failure,
+    )
+    .await;
+    if let Err(error) = result {
+        failure.set(&error);
+        input.fail(&error);
+    }
+    let _ = done.send(());
+}
+
+fn draw_interval(range: (usize, usize)) -> Duration {
+    use rand::Rng as _;
+    let (min, max) = range;
+    let millis = if min >= max {
+        min
+    } else {
+        rand::rng().random_range(min..=max)
+    };
+    Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
+}
+
+/// Wait out the Xray pacing interval since the previous POST. Writer close
+/// (shutdown/drop) and failure interrupt the wait so a tail flush is prompt.
+async fn wait_pacing(
+    input: &mut PacketPipeReader,
+    target: Instant,
+    failure: &FailureState,
+) -> io::Result<()> {
+    if input.writer_closed() {
+        return Ok(());
+    }
+    let remaining = target.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(());
+    }
+    let sleep = tokio::time::sleep(remaining);
+    tokio::pin!(sleep);
+    let closed = input.wait_closed();
+    tokio::pin!(closed);
+    let failed = failure.wait_failed();
+    tokio::pin!(failed);
+    tokio::select! {
+        () = &mut sleep => Ok(()),
+        result = &mut closed => result,
+        error = &mut failed => Err(error),
+    }
+}
+
+async fn join_response(responses: &mut JoinSet<io::Result<()>>) -> io::Result<()> {
+    match responses.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(error)) => Err(io::Error::other(format!(
+            "xhttp packet response task: {error}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+async fn packet_loop(
+    input: &mut PacketPipeReader,
+    transport: &Arc<dyn XhttpPacketSender>,
+    factory: &RequestFactory,
+    session_id: &str,
+    interval: (usize, usize),
+    failure: &Arc<FailureState>,
+) -> io::Result<()> {
+    // Xray releases the next POST once the previous request is written and
+    // consumes responses asynchronously (xray-rust mirrors this with a
+    // bounded JoinSet). Awaiting each response inline would cap throughput at
+    // one POST per RTT on high-latency CDN paths.
+    let mut responses: JoinSet<io::Result<()>> = JoinSet::new();
+    let mut seq: u64 = 0;
+    let mut last_post: Option<Instant> = None;
+    loop {
+        if let Some(error) = failure.error() {
+            responses.abort_all();
+            return Err(error);
+        }
+        while let Some(completed) = responses.try_join_next() {
+            match completed {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    responses.abort_all();
+                    return Err(error);
+                }
+                Err(error) => {
+                    responses.abort_all();
+                    return Err(io::Error::other(format!(
+                        "xhttp packet response task: {error}"
+                    )));
+                }
+            }
+        }
+        while responses.len() >= PACKET_RESPONSE_CAP {
+            if let Err(error) = join_response(&mut responses).await {
+                responses.abort_all();
+                return Err(error);
+            }
+        }
+
+        let has_data = {
+            let data = input.wait_has_data();
+            tokio::pin!(data);
+            let failed = failure.wait_failed();
+            tokio::pin!(failed);
+            tokio::select! {
+                result = &mut data => result?,
+                error = &mut failed => {
+                    responses.abort_all();
+                    return Err(error);
+                }
+            }
+        };
+        if !has_data {
+            // Writer closed and drained: wait for in-flight POST responses so
+            // `shutdown()` only succeeds after every chunk was accepted.
+            while !responses.is_empty() {
+                if let Err(error) = join_response(&mut responses).await {
+                    responses.abort_all();
+                    return Err(error);
+                }
+            }
+            break;
+        }
+        if let Some(last) = last_post {
+            // Xray gates pacing on `scMinPostsIntervalMs.From > 0`: a range
+            // starting at 0 disables the delay entirely (it is never sampled).
+            if interval.0 > 0 && !input.writer_closed() {
+                let gap = draw_interval(interval);
+                wait_pacing(input, last + gap, failure).await?;
+            }
+        }
+        let body = input.take()?;
+        if body.is_empty() {
+            continue;
+        }
+        last_post = Some(Instant::now());
+        let seq_str = seq.to_string();
+        let result = send_packet(
+            transport,
+            factory,
+            session_id,
+            &seq_str,
+            &body,
+            &mut responses,
+            failure,
+        )
+        .await;
+        input.recycle(body);
+        if let Err(error) = result {
+            responses.abort_all();
+            return Err(error);
+        }
+        seq = seq.wrapping_add(1);
+    }
+    Ok(())
+}
+
+async fn send_packet(
+    transport: &Arc<dyn XhttpPacketSender>,
+    factory: &RequestFactory,
+    session_id: &str,
+    seq: &str,
+    body: &[u8],
+    responses: &mut JoinSet<io::Result<()>>,
+    failure: &Arc<FailureState>,
+) -> io::Result<()> {
+    let mut request = factory
+        .build(http::Method::POST, Some(session_id), Some(seq), false)
+        .map_err(|error| io::Error::other(format!("xhttp packet request: {error}")))?;
+    // Xray sends Content-Length for packet-up POSTs; it also lets the server
+    // reject an oversized body before reading it.
+    if let Ok(value) = http::HeaderValue::from_str(&body.len().to_string()) {
+        request
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, value);
+    }
+    let response =
+        match tokio::time::timeout(POST_SEND_TIMEOUT, transport.send_packet(request, body)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "xhttp packet: send timeout",
+                ));
+            }
+        };
+    let failure = Arc::clone(failure);
+    responses.spawn(async move {
+        let result = match tokio::time::timeout(POST_RESPONSE_TIMEOUT, response).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "xhttp packet: response timeout",
+            )),
+        };
+        if let Err(error) = &result {
+            failure.set(error);
+        }
+        result
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    #[test]
+    fn draw_interval_respects_range() {
+        for _ in 0..16 {
+            let gap = draw_interval((5, 9));
+            assert!(gap >= Duration::from_millis(5) && gap <= Duration::from_millis(9));
+        }
+        assert_eq!(draw_interval((7, 7)), Duration::from_millis(7));
+    }
+
+    #[tokio::test]
+    async fn pipe_bounds_buffer_and_backpressures_writer() {
+        let (mut writer, mut reader) = packet_pipe(4);
+        writer.write_all(b"abcd").await.expect("fill capacity");
+
+        // Buffer is full: the next write parks until the worker drains.
+        let pending = tokio::time::timeout(Duration::from_millis(50), writer.write(b"e")).await;
+        assert!(pending.is_err(), "write past capacity must park");
+
+        let body = reader.take().expect("take body");
+        assert_eq!(body, b"abcd");
+        reader.recycle(body);
+        assert!(reader.take().expect("empty take").is_empty());
+
+        tokio::time::timeout(Duration::from_secs(1), writer.write_all(b"efgh"))
+            .await
+            .expect("parked writer must wake after drain")
+            .expect("write after drain");
+        assert_eq!(reader.take().expect("take second body"), b"efgh");
+
+        writer.close();
+        assert!(!reader.wait_has_data().await.expect("closed empty"));
+    }
+
+    #[tokio::test]
+    async fn reader_drop_fails_pending_writer() {
+        let (mut writer, reader) = packet_pipe(4);
+        writer.write_all(b"abcd").await.expect("fill");
+        drop(reader);
+        let err = writer.write_all(b"x").await.expect_err("closed pipe");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(test)]
+mod idle_memory_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    #[tokio::test]
+    async fn pipe_releases_large_idle_buffers() {
+        const CAP: usize = 128 * 1024;
+        let (mut writer, mut reader) = packet_pipe(CAP);
+        let payload = vec![b'a'; CAP];
+        writer.write_all(&payload).await.expect("fill capacity");
+        let body = reader.take().expect("take body");
+        assert!(body.capacity() >= CAP);
+        reader.recycle(body);
+
+        // One Pending poll of the idle wait releases the spare and any
+        // oversized empty write buffer.
+        let pending = tokio::time::timeout(Duration::from_millis(20), reader.wait_has_data()).await;
+        assert!(pending.is_err(), "no data expected");
+        let state = lock(&reader.shared);
+        assert!(
+            state.spare.is_none(),
+            "large spare must be released when idle"
+        );
+        assert!(state.buf.capacity() <= IDLE_BUF_RETAIN);
+    }
+}

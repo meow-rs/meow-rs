@@ -83,6 +83,17 @@ trusttunnel-h3 = [
     "meow-transport/tls",
     "meow-transport/datagram",
 ]
+# XHTTP over HTTP/3 (`network: xhttp` with `alpn: ["h3"]`). Rides the shared
+# quiche driver on BoringSSL; in the app `full` bundle, not `minimal`.
+xhttp-h3 = [
+    "vless",
+    "dep:quiche",
+    "dep:boring",
+    "dep:tokio-util",
+    "meow-transport/tls",
+    "meow-transport/datagram",
+    "meow-transport/xhttp",
+]
 # Cloudflare WARP MASQUE (`type: masque`, `cf-connect-ip` over HTTP/3 and
 # QUIC DATAGRAM). The custom-client-dcid quiche feature is part of the wire
 # contract: Cloudflare intermittently rejects shorter client DCIDs.

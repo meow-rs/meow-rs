@@ -1,0 +1,569 @@
+//! XHTTP over HTTP/3 (`xhttp-h3` feature): the Xray-core / mihomo `splithttp`
+//! modes (`stream-one`, `stream-up`, `packet-up`) over QUIC streams, using
+//! the shared quiche HTTP/3 driver (`crate::http3_client`).
+//!
+//! The config parser selects this layer for VLESS `network: xhttp` with
+//! `alpn: ["h3"]`. Unlike the HTTP/1.1 and HTTP/2 layers it dials UDP/QUIC
+//! itself ([`Transport::self_dialing`]), so the VLESS adapter skips its TCP
+//! dial and passes a placeholder inner stream.
+
+mod stream;
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use meow_common::ProxyPacketConn;
+use meow_transport::datagram::SocketIo;
+use meow_transport::xhttp::{
+    packet_stream_external, split_stream, validate_config, FailureState, RequestFactory,
+    XhttpConfig, XhttpHttpVersion, XhttpMode, XhttpPacketSender, XhttpReadHalf,
+};
+use meow_transport::{Result as TransportResult, Stream, Transport, TransportError};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
+use crate::http3_client::driver::{self, Cmd, Socket};
+use crate::http3_client::stream::H3Stream;
+use crate::http3_client::tls;
+
+use stream::{H3CheckedStream, H3Connection, H3GateRead, H3PacketSender, H3PostUpload};
+
+const H3_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const H3_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep idle tunnels alive inside the 30 s QUIC idle timeout (server and
+/// client both negotiate it; without PINGs an idle VLESS flow dies).
+const H3_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Bound for waiting on an HTTP/3 stream slot (mirrors h2 OPEN_TIMEOUT).
+const H3_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for the XHTTP HTTP/3 layer, constructed by the config parser.
+pub struct XhttpH3Config {
+    pub xhttp: XhttpConfig,
+    /// Dial host (`server` from the proxy config).
+    pub host: String,
+    pub port: u16,
+    /// TLS server name (SNI and certificate verify name); an IP literal is
+    /// verified against its `iPAddress` SAN without sending SNI.
+    pub server_name: String,
+    pub skip_cert_verify: bool,
+    pub additional_roots: Vec<Vec<u8>>,
+    /// `dialer-proxy` front for the QUIC UDP association, when configured.
+    pub dialer: Option<Arc<dyn TcpDialer>>,
+}
+
+struct H3SlotState {
+    connection: Option<(Arc<H3Connection>, u64)>,
+    generation: u64,
+}
+
+struct H3Slot {
+    state: std::sync::Mutex<H3SlotState>,
+    dial: tokio::sync::Mutex<()>,
+}
+
+impl Default for H3Slot {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(H3SlotState {
+                connection: None,
+                generation: 0,
+            }),
+            dial: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl H3Slot {
+    /// Return the shared connection when it is healthy and has at least
+    /// `needed` stream slots left. Running out of credit is temporary (the
+    /// peer replenishes MAX_STREAMS as responses finish), so a credit-short
+    /// connection stays in the slot rather than being forgotten.
+    fn live(&self, needed: usize) -> Option<Arc<H3Connection>> {
+        let connection = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let live = match &state.connection {
+                Some((connection, generation)) if *generation == state.generation => {
+                    Some(Arc::clone(connection))
+                }
+                _ => {
+                    state.connection = None;
+                    None
+                }
+            };
+            live?
+        };
+        if connection
+            .shared
+            .accepting
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !connection
+                .shared
+                .closed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && !connection.cmd_tx.is_closed()
+        {
+            if connection
+                .shared
+                .credit
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= needed
+            {
+                Some(connection)
+            } else {
+                None
+            }
+        } else {
+            self.forget(&connection);
+            None
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    fn set(&self, connection: Arc<H3Connection>, generation: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == generation {
+            state.connection = Some((connection, generation));
+        }
+    }
+
+    fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.connection = None;
+    }
+
+    fn forget(&self, stale: &Arc<H3Connection>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .connection
+            .as_ref()
+            .is_some_and(|(connection, _)| Arc::ptr_eq(connection, stale))
+        {
+            state.connection = None;
+        }
+    }
+}
+
+/// XHTTP transport layer over HTTP/3 (QUIC).
+pub struct XhttpH3Layer {
+    config: XhttpH3Config,
+    quic_config: std::sync::Mutex<quiche::Config>,
+    /// `None` when the SNI is an IP literal (no SNI; SAN verified by address).
+    quic_server_name: Option<String>,
+    slot: H3Slot,
+}
+
+impl XhttpH3Layer {
+    pub fn new(config: XhttpH3Config) -> io::Result<Self> {
+        if config.skip_cert_verify {
+            tracing::warn!(
+                server_name = %config.server_name,
+                "xhttp h3: skip-cert-verify=true: TLS certificate verification is disabled; \
+                 the connection is NOT authenticated against a trusted CA"
+            );
+        }
+        let ip = meow_common::metadata_ip_literal(&config.server_name);
+        let quic_config = tls::build(
+            config.skip_cert_verify,
+            ip,
+            &config.additional_roots,
+            H3_IDLE_TIMEOUT,
+        )?;
+        Ok(Self {
+            quic_server_name: ip.is_none().then(|| config.server_name.clone()),
+            config,
+            quic_config: std::sync::Mutex::new(quic_config),
+            slot: H3Slot::default(),
+        })
+    }
+
+    async fn resolve_peers(&self) -> io::Result<Vec<SocketAddr>> {
+        if let Some(ip) = meow_common::metadata_ip_literal(&self.config.host) {
+            return Ok(vec![SocketAddr::new(ip, self.config.port)]);
+        }
+        meow_common::resolve_host_all(&self.config.host, self.config.port).await
+    }
+
+    async fn bind_association(
+        &self,
+        internal: bool,
+    ) -> io::Result<(Arc<dyn ProxyPacketConn>, SocketAddr)> {
+        let dialer = self
+            .config
+            .dialer
+            .as_ref()
+            .expect("bind_association is only called with a dialer");
+        let target = UdpTarget::named(&self.config.host, self.config.port);
+        match crate::dialer::dial_udp_with_name_fallback(
+            dialer.as_ref(),
+            target,
+            internal,
+            true,
+            "xhttp-h3",
+            || self.resolve_peers(),
+        )
+        .await
+        {
+            Ok((conn, _, peer)) => Ok((conn, peer)),
+            Err(
+                crate::dialer::UdpNameFallbackError::Resolve(error)
+                | crate::dialer::UdpNameFallbackError::Dial { error, .. },
+            ) => Err(error),
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "xhttp h3 endpoint resolved to no address",
+            )),
+        }
+    }
+
+    async fn dial_peer(
+        &self,
+        peer: SocketAddr,
+        socket_io: Option<Box<dyn SocketIo>>,
+    ) -> io::Result<Arc<H3Connection>> {
+        let peer = meow_common::canonical_socket_addr(peer);
+        let (socket, local, mtu_hint) = match socket_io {
+            Some(io) => {
+                let local = io.local_addr_hint().unwrap_or_else(|| {
+                    SocketAddr::new(
+                        if peer.is_ipv6() {
+                            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                        } else {
+                            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                        },
+                        0,
+                    )
+                });
+                let mtu_hint = io.mtu_hint();
+                (Socket::Io { io, peer }, local, mtu_hint)
+            }
+            None => {
+                let socket = meow_common::bind_udp_for_peer(peer.ip()).await?;
+                meow_common::enlarge_udp_recv_buffer(&socket);
+                let local = socket.local_addr()?;
+                (Socket::Raw(socket), local, None)
+            }
+        };
+        let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
+        for byte in &mut scid {
+            *byte = rand::random();
+        }
+        let connection = {
+            let mut config = self
+                .quic_config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            config.set_max_send_udp_payload_size(mtu_hint.unwrap_or(tls::MAX_SEND_UDP_PAYLOAD));
+            quiche::connect(
+                self.quic_server_name.as_deref(),
+                &quiche::ConnectionId::from_ref(&scid),
+                local,
+                peer,
+                &mut config,
+            )
+            .map_err(|error| io::Error::other(format!("xhttp h3 QUIC setup: {error}")))?
+        };
+        let cancel = CancellationToken::new();
+        let guard = cancel.clone().drop_guard();
+        let spawn = driver::spawn(
+            socket,
+            local,
+            connection,
+            driver::AckCoalesce {
+                keepalive: Some(H3_KEEPALIVE_INTERVAL),
+                ..driver::AckCoalesce::default()
+            },
+            cancel,
+        );
+        match tokio::time::timeout(H3_CONNECT_TIMEOUT, spawn).await {
+            Ok(Ok((cmd_tx, shared))) => {
+                guard.disarm();
+                Ok(Arc::new(H3Connection { cmd_tx, shared }))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("xhttp h3 QUIC handshake timed out for {peer}"),
+            )),
+        }
+    }
+
+    async fn dial_fresh(&self, internal: bool) -> io::Result<Arc<H3Connection>> {
+        if self.config.dialer.is_some() {
+            let attempt = async {
+                let (conn, peer) = self.bind_association(internal).await?;
+                let socket = PacketConnSocket::new(conn, peer);
+                self.dial_peer(peer, Some(Box::new(socket))).await
+            };
+            return match tokio::time::timeout(H3_CONNECT_TIMEOUT, attempt).await {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "xhttp h3 QUIC handshake timed out",
+                )),
+            };
+        }
+        let peers = self.resolve_peers().await?;
+        let deadline = tokio::time::Instant::now() + H3_CONNECT_TIMEOUT;
+        let total = peers.len();
+        let mut last = None;
+        for (index, peer) in peers.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("xhttp h3 QUIC handshake timed out for {peer}"),
+                ));
+                break;
+            }
+            let left = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
+            let per_peer = remaining / left;
+            match tokio::time::timeout(per_peer, self.dial_peer(peer, None)).await {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(error)) => {
+                    last = meow_common::MeowError::prefer_errno_io(last, error);
+                }
+                Err(_) => {
+                    last = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("xhttp h3 QUIC handshake timed out for {peer}"),
+                    ));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "xhttp h3 endpoint resolved to no address",
+            )
+        }))
+    }
+
+    async fn open_on(
+        &self,
+        connection: Arc<H3Connection>,
+        factory: &RequestFactory,
+    ) -> TransportResult<Box<dyn Stream>> {
+        let mode = XhttpMode::parse(&self.config.xhttp.mode)?;
+        match mode {
+            XhttpMode::StreamOne => {
+                let request = factory.build(http::Method::POST, None, None, true)?;
+                let headers = encode_h3_request(&request)?;
+                let (stream, status_rx) =
+                    open_streaming(&connection.cmd_tx, headers, false).await?;
+                Ok(Box::new(H3CheckedStream::new(stream, status_rx)))
+            }
+            XhttpMode::StreamUp => {
+                let session_id = meow_transport::xhttp::generate_session_id();
+                let failure = FailureState::new();
+                let get_request =
+                    factory.build(http::Method::GET, Some(&session_id), None, false)?;
+                let get_headers = encode_h3_request(&get_request)?;
+                let (get_stream, get_status) =
+                    open_streaming(&connection.cmd_tx, get_headers, true).await?;
+                let down: XhttpReadHalf = Box::new(H3GateRead::new(get_stream, get_status));
+
+                let post_request =
+                    factory.build(http::Method::POST, Some(&session_id), None, true)?;
+                let post_headers = encode_h3_request(&post_request)?;
+                let (post_stream, post_status) =
+                    open_streaming(&connection.cmd_tx, post_headers, false).await?;
+                let upload = H3PostUpload::new(post_stream, post_status, Arc::clone(&failure));
+                Ok(split_stream(down, Box::new(upload), failure))
+            }
+            XhttpMode::PacketUp => {
+                let session_id = meow_transport::xhttp::generate_session_id();
+                let failure = FailureState::new();
+                let get_request =
+                    factory.build(http::Method::GET, Some(&session_id), None, false)?;
+                let get_headers = encode_h3_request(&get_request)?;
+                let (get_stream, get_status) =
+                    open_streaming(&connection.cmd_tx, get_headers, true).await?;
+                let down: XhttpReadHalf = Box::new(H3GateRead::new(get_stream, get_status));
+                let sender: Arc<dyn XhttpPacketSender> = Arc::new(H3PacketSender::new(
+                    Arc::clone(&connection),
+                    Arc::clone(&failure),
+                ));
+                packet_stream_external(
+                    down,
+                    &self.config.xhttp,
+                    factory.clone(),
+                    sender,
+                    session_id,
+                    failure,
+                )
+            }
+        }
+    }
+}
+
+/// Encode an `http::Request` as an HTTP/3 field section.
+pub(super) fn encode_h3_request(
+    request: &http::Request<()>,
+) -> io::Result<Vec<quiche::h3::Header>> {
+    let uri = request.uri();
+    let scheme = uri.scheme_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xhttp h3: request URI has no scheme",
+        )
+    })?;
+    let authority = uri.authority().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xhttp h3: request URI has no authority",
+        )
+    })?;
+    let path = uri.path_and_query().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xhttp h3: request URI has no path",
+        )
+    })?;
+    let mut headers = Vec::with_capacity(4 + request.headers().len());
+    headers.push(quiche::h3::Header::new(
+        b":method",
+        request.method().as_str().as_bytes(),
+    ));
+    headers.push(quiche::h3::Header::new(b":scheme", scheme.as_bytes()));
+    headers.push(quiche::h3::Header::new(
+        b":authority",
+        authority.as_str().as_bytes(),
+    ));
+    headers.push(quiche::h3::Header::new(b":path", path.as_str().as_bytes()));
+    for (name, value) in request.headers() {
+        let name = name.as_str();
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        headers.push(quiche::h3::Header::new(name.as_bytes(), value.as_bytes()));
+    }
+    Ok(headers)
+}
+
+pub(super) async fn open_streaming(
+    cmd_tx: &mpsc::Sender<Cmd>,
+    headers: Vec<quiche::h3::Header>,
+    fin: bool,
+) -> TransportResult<(H3Stream, oneshot::Receiver<io::Result<http::StatusCode>>)> {
+    let (stream_tx, stream_rx) = oneshot::channel();
+    let (status_tx, status_rx) = oneshot::channel();
+    let open = async {
+        cmd_tx
+            .send(Cmd::OpenStreaming {
+                headers,
+                fin,
+                stream_reply: stream_tx,
+                status_reply: status_tx,
+            })
+            .await
+            .map_err(|_| TransportError::Xhttp("xhttp h3: HTTP/3 connection closed".into()))?;
+        stream_rx
+            .await
+            .map_err(|_| TransportError::Xhttp("xhttp h3: HTTP/3 stream reply dropped".into()))?
+            .map_err(|error| TransportError::Xhttp(format!("xhttp h3: {error}")))
+    };
+    let stream = tokio::time::timeout(H3_OPEN_TIMEOUT, open)
+        .await
+        .map_err(|_| TransportError::Timeout("xhttp h3: waiting for a stream slot".into()))??;
+    Ok((stream, status_rx))
+}
+
+#[async_trait]
+impl Transport for XhttpH3Layer {
+    fn self_dialing(&self) -> bool {
+        true
+    }
+
+    async fn reuse(&self) -> Option<Box<dyn Stream>> {
+        if self.config.xhttp.http_version != XhttpHttpVersion::Http3 {
+            return None;
+        }
+        let needed = match XhttpMode::parse(&self.config.xhttp.mode) {
+            Ok(XhttpMode::StreamUp) => 2,
+            _ => 1,
+        };
+        let connection = self.slot.live(needed)?;
+        let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
+        match self.open_on(Arc::clone(&connection), &factory).await {
+            Ok(stream) => Some(stream),
+            Err(_) => {
+                self.slot.forget(&connection);
+                None
+            }
+        }
+    }
+
+    async fn reuse_with_internal(&self, _internal: bool) -> Option<Box<dyn Stream>> {
+        self.reuse().await
+    }
+
+    async fn connect(&self, inner: Box<dyn Stream>) -> TransportResult<Box<dyn Stream>> {
+        self.connect_with_internal(inner, false).await
+    }
+
+    async fn connect_with_internal(
+        &self,
+        _inner: Box<dyn Stream>,
+        internal: bool,
+    ) -> TransportResult<Box<dyn Stream>> {
+        validate_config(&self.config.xhttp)?;
+        let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
+        let connection = self
+            .dial_fresh(internal)
+            .await
+            .map_err(|error| TransportError::Xhttp(format!("xhttp h3 dial: {error}")))?;
+        self.open_on(connection, &factory).await
+    }
+
+    async fn connect_shared(&self, inner: Box<dyn Stream>) -> TransportResult<Box<dyn Stream>> {
+        self.connect_shared_with_internal(inner, false).await
+    }
+
+    async fn connect_shared_with_internal(
+        &self,
+        _inner: Box<dyn Stream>,
+        internal: bool,
+    ) -> TransportResult<Box<dyn Stream>> {
+        validate_config(&self.config.xhttp)?;
+        let _gate = self.slot.dial.lock().await;
+        if let Some(stream) = self.reuse().await {
+            return Ok(stream);
+        }
+        let generation = self.slot.generation();
+        let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
+        let connection = self
+            .dial_fresh(internal)
+            .await
+            .map_err(|error| TransportError::Xhttp(format!("xhttp h3 dial: {error}")))?;
+        let stream = self.open_on(Arc::clone(&connection), &factory).await?;
+        self.slot.set(connection, generation);
+        Ok(stream)
+    }
+
+    fn reset(&self) {
+        self.slot.clear();
+    }
+}

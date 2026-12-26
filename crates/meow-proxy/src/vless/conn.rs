@@ -6,7 +6,8 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::sync::Arc;
+use std::task::{ready, Context, Poll, Wake, Waker};
 
 use bytes::{Bytes, BytesMut};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
@@ -19,6 +20,43 @@ use super::header::{encode_request, Cmd, VlessAddr};
 
 /// VLESS TCP connection whose response header is consumed lazily on the first
 /// `poll_read` (xray/sing-box only send it after dialing the destination).
+/// A coalesced (request header + first payload) write that returned `Pending`
+/// from `inner`, kept so any later read/flush/shutdown poll can retry the
+/// exact same bytes — strict transports like `H2Stream`/`SendHalf` reject a
+/// changed buffer after `Pending`. `prewritten` records payload bytes that a
+/// read/flush settle already handed to `inner`, so a later retry of the same
+/// caller buffer is acknowledged instead of duplicating bytes on the wire.
+#[derive(Default)]
+pub(crate) struct DeferredWrite {
+    pending: Option<Bytes>,
+    header_len: usize,
+    prewritten: Option<Bytes>,
+    /// Waker of the task that parked `pending`. A read/flush poll may settle
+    /// the parked buffer on its behalf, so it must wake that task too.
+    pending_waker: Option<Waker>,
+    poisoned: bool,
+}
+
+const DEFERRED_POISONED: &str = "vless: connection unusable after deferred write buffer changed";
+
+/// Wake both the parked writer and the task currently retrying the buffer —
+/// the inner transport keeps only one waker per poll.
+struct BothWakers {
+    parked: Waker,
+    current: Waker,
+}
+
+impl Wake for BothWakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.parked.wake_by_ref();
+        self.current.wake_by_ref();
+    }
+}
+
 pub struct VlessConn {
     pub(crate) inner: Box<dyn Stream>,
     pub(crate) response_pending: bool,
@@ -34,6 +72,7 @@ pub struct VlessConn {
     /// Set once the deferred header reaches `inner` and cleared on flush so
     /// server-first protocols flush the request before waiting to read.
     pub(crate) header_needs_flush: bool,
+    pub(crate) deferred_write: DeferredWrite,
 }
 
 impl VlessConn {
@@ -61,6 +100,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            deferred_write: Default::default(),
         })
     }
 
@@ -87,6 +127,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: Some(buf.freeze()),
             header_needs_flush: false,
+            deferred_write: Default::default(),
         })
     }
 
@@ -116,6 +157,7 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: None,
             header_needs_flush: false,
+            deferred_write: Default::default(),
         })
     }
 
@@ -138,7 +180,28 @@ impl VlessConn {
             response_addon: Vec::new(),
             header_pending: Some(buf.freeze()),
             header_needs_flush: false,
+            deferred_write: Default::default(),
         })
+    }
+
+    fn check_deferred_poisoned(&self) -> io::Result<()> {
+        if self.deferred_write.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                DEFERRED_POISONED,
+            ));
+        }
+        Ok(())
+    }
+
+    fn poison_deferred(&mut self) -> io::Error {
+        self.deferred_write.pending = None;
+        self.deferred_write.header_len = 0;
+        self.deferred_write.prewritten = None;
+        self.deferred_write.pending_waker = None;
+        self.deferred_write.poisoned = true;
+        self.header_pending = None;
+        io::Error::new(io::ErrorKind::InvalidInput, DEFERRED_POISONED)
     }
 
     /// Write a deferred request header before the caller's first payload.
@@ -147,11 +210,39 @@ impl VlessConn {
     /// `Ok(0)` after consuming caller bytes.
     fn poll_write_deferred(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         const STACK_COALESCE_CAP: usize = 4096 + 512;
+        if let Err(error) = self.check_deferred_poisoned() {
+            return Poll::Ready(Err(error));
+        }
         loop {
-            let Some(header) = self.header_pending.take() else {
+            if self.header_pending.is_none() {
+                if self.deferred_write.prewritten.is_some() {
+                    return self.consume_prewritten(buf);
+                }
                 return Pin::new(&mut *self.inner).poll_write(cx, buf);
-            };
+            }
+            // A coalesced header+payload write is parked in `inner`; only its
+            // exact payload buffer may retry it.
+            if let Some(pending) = self.deferred_write.pending.clone() {
+                let header_len = self.deferred_write.header_len;
+                if buf.is_empty() || &pending[header_len..] != buf {
+                    return Poll::Ready(Err(self.poison_deferred()));
+                }
+                let written = match self.poll_coalesced_write(cx, false) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(written)) => written,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                };
+                let payload_written = written.saturating_sub(header_len);
+                if payload_written > 0 {
+                    return Poll::Ready(Ok(payload_written));
+                }
+                // Partial header only: loop and send the remainder with the
+                // caller payload.
+                continue;
+            }
+            let header = self.header_pending.take().expect("checked above");
             let header_len = header.len();
+            let mut parked: Option<Bytes> = None;
             let write_poll = if buf.is_empty() {
                 Pin::new(&mut *self.inner).poll_write(cx, &header)
             } else if self.inner.is_write_vectored() {
@@ -162,16 +253,29 @@ impl VlessConn {
                 let total = header_len + buf.len();
                 stack[..header_len].copy_from_slice(&header);
                 stack[header_len..total].copy_from_slice(buf);
-                Pin::new(&mut *self.inner).poll_write(cx, &stack[..total])
+                let poll = Pin::new(&mut *self.inner).poll_write(cx, &stack[..total]);
+                if matches!(&poll, Poll::Pending) {
+                    parked = Some(Bytes::copy_from_slice(&stack[..total]));
+                }
+                poll
             } else {
                 let mut combined = BytesMut::with_capacity(header_len + buf.len());
                 combined.extend_from_slice(&header);
                 combined.extend_from_slice(buf);
-                Pin::new(&mut *self.inner).poll_write(cx, &combined)
+                let poll = Pin::new(&mut *self.inner).poll_write(cx, &combined);
+                if matches!(&poll, Poll::Pending) {
+                    parked = Some(combined.freeze());
+                }
+                poll
             };
             match write_poll {
                 Poll::Pending => {
                     self.header_pending = Some(header);
+                    if let Some(buffer) = parked {
+                        self.deferred_write.pending = Some(buffer);
+                        self.deferred_write.header_len = header_len;
+                        self.deferred_write.pending_waker = Some(cx.waker().clone());
+                    }
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(error)) => {
@@ -199,11 +303,112 @@ impl VlessConn {
         }
     }
 
+    /// Acknowledge payload bytes a read/flush settle already sent for a
+    /// coalesced write, then return the remaining caller progress.
+    fn consume_prewritten(&mut self, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let Some(prewritten) = self.deferred_write.prewritten.clone() else {
+            return Poll::Ready(Ok(0));
+        };
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if !buf.starts_with(prewritten.as_ref()) {
+            return Poll::Ready(Err(self.poison_deferred()));
+        }
+        let written = prewritten.len();
+        self.deferred_write.prewritten = None;
+        Poll::Ready(Ok(written))
+    }
+
+    /// Retry the exact buffer a coalesced write parked in `inner` with.
+    fn poll_coalesced_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        track_prewritten: bool,
+    ) -> Poll<io::Result<usize>> {
+        let Some(pending) = self.deferred_write.pending.clone() else {
+            return Poll::Ready(Ok(0));
+        };
+        let header_len = self.deferred_write.header_len;
+        let total = pending.len();
+        let combined = if track_prewritten {
+            self.deferred_write
+                .pending_waker
+                .clone()
+                .filter(|parked| !parked.will_wake(cx.waker()))
+                .map(|parked| {
+                    Waker::from(Arc::new(BothWakers {
+                        parked,
+                        current: cx.waker().clone(),
+                    }))
+                })
+        } else {
+            None
+        };
+        let result = match &combined {
+            Some(waker) => {
+                let mut ctx = Context::from_waker(waker);
+                Pin::new(&mut *self.inner).poll_write(&mut ctx, &pending)
+            }
+            None => Pin::new(&mut *self.inner).poll_write(cx, &pending),
+        };
+        match result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.deferred_write.pending = None;
+                self.deferred_write.header_len = 0;
+                self.wake_parked_writer(track_prewritten);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(0)) => {
+                self.deferred_write.pending = None;
+                self.deferred_write.header_len = 0;
+                self.wake_parked_writer(track_prewritten);
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "vless: failed to write deferred request header",
+                )))
+            }
+            Poll::Ready(Ok(written)) if written < header_len => {
+                self.deferred_write.pending = None;
+                self.deferred_write.header_len = 0;
+                let header = self.header_pending.take().unwrap_or_default();
+                self.header_pending = Some(header.slice(written..));
+                self.wake_parked_writer(track_prewritten);
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Ok(written)) => {
+                self.deferred_write.pending = None;
+                self.deferred_write.header_len = 0;
+                self.header_pending = None;
+                self.header_needs_flush = true;
+                let payload_written = written.min(total).saturating_sub(header_len);
+                if track_prewritten && payload_written > 0 {
+                    self.deferred_write.prewritten =
+                        Some(pending.slice(header_len..header_len + payload_written));
+                }
+                self.wake_parked_writer(track_prewritten);
+                Poll::Ready(Ok(written))
+            }
+        }
+    }
+
+    fn wake_parked_writer(&mut self, from_other_op: bool) {
+        if let Some(waker) = self.deferred_write.pending_waker.take() {
+            if from_other_op {
+                waker.wake();
+            }
+        }
+    }
+
     fn poll_write_vectored_deferred(
         &mut self,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if let Err(error) = self.check_deferred_poisoned() {
+            return Poll::Ready(Err(error));
+        }
         if !self.inner.is_write_vectored() {
             let first = bufs
                 .iter()
@@ -211,7 +416,24 @@ impl VlessConn {
                 .map_or(&[][..], |b| &**b);
             return self.poll_write_deferred(cx, first);
         }
+        if self.deferred_write.pending.is_some() {
+            let first = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &**b);
+            return self.poll_write_deferred(cx, first);
+        }
         loop {
+            if self.header_pending.is_none() {
+                if self.deferred_write.prewritten.is_some() {
+                    let first = bufs
+                        .iter()
+                        .find(|b| !b.is_empty())
+                        .map_or(&[][..], |b| &**b);
+                    return self.consume_prewritten(first);
+                }
+                return Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+            }
             let Some(header) = self.header_pending.take() else {
                 return Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
             };
@@ -268,7 +490,20 @@ impl VlessConn {
     /// shutting down.  This is the server-first path used by SMTP, IMAP,
     /// MySQL and similar protocols that do not write application data first.
     fn poll_flush_deferred_header(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.header_pending.is_some() {
+        if let Err(error) = self.check_deferred_poisoned() {
+            return Poll::Ready(Err(error));
+        }
+        loop {
+            if self.deferred_write.pending.is_some() {
+                let result = ready!(self.poll_coalesced_write(cx, true));
+                if let Err(error) = result {
+                    return Poll::Ready(Err(error));
+                }
+                continue;
+            }
+            if self.header_pending.is_none() {
+                break;
+            }
             let written = ready!(self.poll_write_deferred(cx, &[]))?;
             debug_assert_eq!(written, 0);
         }
@@ -301,6 +536,9 @@ impl VlessConn {
         !self.response_pending
             && self.header_pending.is_none()
             && !self.header_needs_flush
+            && self.deferred_write.pending.is_none()
+            && self.deferred_write.prewritten.is_none()
+            && !self.deferred_write.poisoned
             && (*self.inner).as_any().is::<tokio::net::TcpStream>()
     }
 }
@@ -435,6 +673,9 @@ impl AsyncWrite for VlessConn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         self.get_mut().poll_write_deferred(cx, buf)
     }
 
@@ -448,7 +689,14 @@ impl AsyncWrite for VlessConn {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.header_pending.is_some() {
+        if bufs.iter().all(|buf| buf.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        if this.header_pending.is_some()
+            || this.deferred_write.pending.is_some()
+            || this.deferred_write.prewritten.is_some()
+            || this.deferred_write.poisoned
+        {
             return this.poll_write_vectored_deferred(cx, bufs);
         }
         Pin::new(&mut *this.inner).poll_write_vectored(cx, bufs)
@@ -497,6 +745,9 @@ impl ProxyConn for VlessConn {
         !self.response_pending
             && self.header_pending.is_none()
             && !self.header_needs_flush
+            && self.deferred_write.pending.is_none()
+            && self.deferred_write.prewritten.is_none()
+            && !self.deferred_write.poisoned
             && meow_transport::can_split_stream(&*self.inner)
     }
 
@@ -971,6 +1222,587 @@ mod tests {
         let mut banner = [0u8; 6];
         conn.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner, b"banner");
+    }
+
+    /// Inner writer that parks the first write and enforces the AsyncWrite
+    /// retry-same-buffer contract (like `H2Stream`/`SendHalf`).
+    struct StrictPendingStream {
+        inner: tokio::io::DuplexStream,
+        pending: Option<Vec<u8>>,
+    }
+
+    impl AsyncRead for StrictPendingStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for StrictPendingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if let Some(pending) = &this.pending {
+                if pending.as_slice() != buf {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "h2: write buffer changed after Pending; \
+                         AsyncWrite requires retrying with the same buffer",
+                    )));
+                }
+                this.pending = None;
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            this.pending = Some(buf.to_vec());
+            // Emulate a transport whose capacity becomes ready shortly after
+            // parking: the caller is woken to retry.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    async fn new_strict_deferred_conn(client: tokio::io::DuplexStream) -> VlessConn {
+        VlessConn::new_deferred(
+            Box::new(StrictPendingStream {
+                inner: client,
+                pending: None,
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A read poll while a coalesced (header + payload) write is parked in a
+    /// strict inner transport settles that exact buffer instead of retrying
+    /// the header alone — `H2Stream`/`SendHalf` reject a changed buffer after
+    /// `Pending`. Retrying the user buffer afterwards must not duplicate the
+    /// payload on the wire. Matches the relay ordering seen against Xray
+    /// 26.11 with XHTTP stream-up.
+    #[tokio::test]
+    async fn deferred_header_pending_write_survives_read_poll() {
+        use std::future::poll_fn;
+
+        let (client, mut server) = duplex(4096);
+        let (check_tx, check_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut request = vec![0u8; 26 + 4];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[26..], b"ping");
+            server.write_all(&[0x00, 0x00, b'!']).await.unwrap();
+            let _ = check_rx.await;
+            let mut extra = [0u8; 1];
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                server.read(&mut extra),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "settle + retry must not resend payload: {res:?}"
+            );
+        });
+
+        let mut conn = new_strict_deferred_conn(client).await;
+
+        // First write coalesces header + payload; the strict inner parks it.
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(
+            first.is_none(),
+            "strict inner must park the coalesced write: {first:?}"
+        );
+
+        // A read poll settles the parked exact buffer, then reads the reply.
+        let mut response = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.read_exact(&mut response),
+        )
+        .await
+        .expect("read must not hang on parked coalesced write")
+        .unwrap();
+        assert_eq!(response, [b'!']);
+
+        // Retrying the same user buffer is acknowledged (already sent) and
+        // must not duplicate bytes.
+        let retry = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b"ping"))).await;
+        assert!(
+            matches!(retry, Poll::Ready(Ok(4))),
+            "retry must acknowledge pre-written payload: {retry:?}"
+        );
+        let _ = check_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_header_buffer_change_poisons_connection() {
+        use std::future::poll_fn;
+        use std::time::Duration;
+
+        let (client, mut server) = duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1];
+            let res = tokio::time::timeout(Duration::from_millis(100), server.read(&mut buf)).await;
+            assert!(
+                res.is_err(),
+                "poisoned conn must not send abandoned header/payload: {res:?}"
+            );
+        });
+
+        let mut conn = new_strict_deferred_conn(client).await;
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(first.is_none(), "strict inner must park the write");
+
+        let changed = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"pong") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(
+            matches!(&changed, Some(Err(error)) if error.kind() == io::ErrorKind::InvalidInput),
+            "changed buffer must be rejected: {changed:?}"
+        );
+        assert!(conn.deferred_write.pending.is_none());
+        assert!(conn.header_pending.is_none());
+        assert!(conn.deferred_write.poisoned);
+
+        let write = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b"ping"))).await;
+        assert!(
+            matches!(write, Poll::Ready(Err(_))),
+            "write must stay poisoned: {write:?}"
+        );
+        let flush = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_flush(cx))).await;
+        assert!(
+            matches!(flush, Poll::Ready(Err(_))),
+            "flush must stay poisoned: {flush:?}"
+        );
+        let shutdown = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_shutdown(cx))).await;
+        assert!(
+            matches!(shutdown, Poll::Ready(Err(_))),
+            "shutdown must stay poisoned: {shutdown:?}"
+        );
+        let mut byte = [0u8; 1];
+        let read = poll_fn(|cx| {
+            let mut buf = ReadBuf::new(&mut byte);
+            Poll::Ready(Pin::new(&mut conn).poll_read(cx, &mut buf))
+        })
+        .await;
+        assert!(
+            matches!(read, Poll::Ready(Err(_))),
+            "read must stay poisoned: {read:?}"
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_parked_writer_woken_when_read_settles_pending() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Default)]
+        struct Shared {
+            commit: AtomicBool,
+            stored: Mutex<Option<Waker>>,
+        }
+
+        struct ParkedStream {
+            inner: tokio::io::DuplexStream,
+            parked: Option<Vec<u8>>,
+            shared: Arc<Shared>,
+        }
+
+        impl AsyncRead for ParkedStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for ParkedStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                let Some(parked) = &this.parked else {
+                    this.parked = Some(buf.to_vec());
+                    return Poll::Pending;
+                };
+                if parked.as_slice() != buf {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "changed buffer",
+                    )));
+                }
+                if !this.shared.commit.load(Ordering::SeqCst) {
+                    *this.shared.stored.lock().unwrap() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let parked = this.parked.take().unwrap();
+                Pin::new(&mut this.inner).poll_write(cx, &parked)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client, mut server) = duplex(4096);
+        let shared = Arc::new(Shared::default());
+        let server_task = tokio::spawn(async move {
+            let mut request = vec![0u8; 26 + 4];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[26..], b"ping");
+            let mut extra = [0u8; 1];
+            let res =
+                tokio::time::timeout(Duration::from_millis(100), server.read(&mut extra)).await;
+            assert!(
+                res.is_err(),
+                "read settle + retry must not duplicate payload: {res:?}"
+            );
+        });
+
+        let mut conn = VlessConn::new_deferred(
+            Box::new(ParkedStream {
+                inner: client,
+                parked: None,
+                shared: Arc::clone(&shared),
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap();
+
+        let writer_flag = Arc::new(Flag(AtomicBool::new(false)));
+        let reader_flag = Arc::new(Flag(AtomicBool::new(false)));
+        let writer_waker = Waker::from(Arc::clone(&writer_flag));
+        let reader_waker = Waker::from(Arc::clone(&reader_flag));
+        let mut writer_cx = Context::from_waker(&writer_waker);
+        let mut reader_cx = Context::from_waker(&reader_waker);
+
+        assert!(matches!(
+            Pin::new(&mut conn).poll_write(&mut writer_cx, b"ping"),
+            Poll::Pending
+        ));
+        let mut byte = [0u8; 1];
+        {
+            let mut read_buf = ReadBuf::new(&mut byte);
+            assert!(matches!(
+                Pin::new(&mut conn).poll_read(&mut reader_cx, &mut read_buf),
+                Poll::Pending
+            ));
+        }
+        // The read retry replaced the inner waker with a combined one that
+        // must still wake the parked writer.
+        let combined = shared.stored.lock().unwrap().take().unwrap();
+        assert!(!writer_flag.0.load(Ordering::SeqCst));
+        assert!(!reader_flag.0.load(Ordering::SeqCst));
+        combined.wake();
+        assert!(writer_flag.0.load(Ordering::SeqCst));
+        assert!(reader_flag.0.load(Ordering::SeqCst));
+
+        writer_flag.0.store(false, Ordering::SeqCst);
+        shared.commit.store(true, Ordering::SeqCst);
+        {
+            let mut read_buf = ReadBuf::new(&mut byte);
+            assert!(matches!(
+                Pin::new(&mut conn).poll_read(&mut reader_cx, &mut read_buf),
+                Poll::Pending
+            ));
+        }
+        assert!(
+            writer_flag.0.load(Ordering::SeqCst),
+            "read settling the parked write must wake the parked writer"
+        );
+        assert_eq!(
+            conn.deferred_write.prewritten.as_deref(),
+            Some(&b"ping"[..])
+        );
+        let retry = Pin::new(&mut conn).poll_write(&mut writer_cx, b"ping");
+        assert!(
+            matches!(retry, Poll::Ready(Ok(4))),
+            "retry must acknowledge pre-written payload: {retry:?}"
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_empty_write_does_not_poison_parked_write() {
+        use std::future::poll_fn;
+
+        let (client, _server) = duplex(4096);
+        let mut conn = new_strict_deferred_conn(client).await;
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(first.is_none());
+        let empty = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b""))).await;
+        assert!(
+            matches!(empty, Poll::Ready(Ok(0))),
+            "empty write: {empty:?}"
+        );
+        assert!(conn.deferred_write.pending.is_some());
+        assert!(!conn.deferred_write.poisoned);
+        let vectored_empty = poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut conn).poll_write_vectored(cx, &[io::IoSlice::new(b"")]))
+        })
+        .await;
+        assert!(matches!(vectored_empty, Poll::Ready(Ok(0))));
+        assert!(conn.deferred_write.pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn deferred_poison_blocks_vectored_write_bypass() {
+        use std::future::poll_fn;
+
+        struct PermissivePending {
+            inner: tokio::io::DuplexStream,
+            parked: bool,
+        }
+
+        impl AsyncRead for PermissivePending {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for PermissivePending {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                if !this.parked {
+                    this.parked = true;
+                    return Poll::Pending;
+                }
+                Pin::new(&mut this.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client, _server) = duplex(4096);
+        let mut conn = VlessConn::new_deferred(
+            Box::new(PermissivePending {
+                inner: client,
+                parked: false,
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap();
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(first.is_none());
+        let changed = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"pong") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(matches!(&changed, Some(Err(e)) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(conn.deferred_write.poisoned);
+        let vectored = poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut conn).poll_write_vectored(cx, &[io::IoSlice::new(b"pong")]))
+        })
+        .await;
+        assert!(
+            matches!(vectored, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::InvalidInput),
+            "vectored write must not bypass poison: {vectored:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_prewritten_mismatch_poisons_connection() {
+        use std::future::poll_fn;
+
+        let (client, mut server) = duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut request = vec![0u8; 26 + 4];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[26..], b"ping");
+            server.write_all(&[0x00, 0x00, b'!']).await.unwrap();
+            let mut extra = [0u8; 1];
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                server.read(&mut extra),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "poisoned conn must not send more bytes: {res:?}"
+            );
+        });
+        let mut conn = new_strict_deferred_conn(client).await;
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(first.is_none());
+        let mut response = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.read_exact(&mut response),
+        )
+        .await
+        .expect("read timeout")
+        .unwrap();
+        assert_eq!(response, [b'!']);
+        assert_eq!(
+            conn.deferred_write.prewritten.as_deref(),
+            Some(&b"ping"[..])
+        );
+        let changed = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b"pong"))).await;
+        assert!(
+            matches!(changed, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert!(conn.deferred_write.poisoned);
+        let again = poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b"ping"))).await;
+        assert!(matches!(again, Poll::Ready(Err(_))));
+        server_task.await.unwrap();
+    }
+
+    /// Server-first protocol: `poll_read` flushes the deferred header alone;
+    /// when that header-only write parks in `inner`, subsequent read polls
+    /// must retry it instead of deadlocking.
+    #[tokio::test]
+    async fn deferred_header_only_pending_retries_on_read() {
+        let (client, mut server) = duplex(1024);
+        let server_task = tokio::spawn(async move {
+            let mut request = [0u8; 26];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0], 0x00);
+            assert_eq!(&request[1..17], &TEST_UUID);
+            server.write_all(&[0x00, 0x00, b'!']).await.unwrap();
+        });
+
+        let mut conn = new_strict_deferred_conn(client).await;
+        let mut response = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.read_exact(&mut response),
+        )
+        .await
+        .expect("server-first read must retry a parked header-only write")
+        .unwrap();
+        assert_eq!(response, [b'!']);
+        server_task.await.unwrap();
+    }
+
+    /// A cancelled coalesced write followed by `shutdown` settles the parked
+    /// header+payload buffer instead of hanging forever.
+    #[tokio::test]
+    async fn deferred_header_pending_write_settles_on_shutdown() {
+        use std::future::poll_fn;
+
+        let (client, mut server) = duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut request = vec![0u8; 26 + 4];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[26..], b"ping");
+            let mut eof = [0u8; 1];
+            let n = server.read(&mut eof).await.unwrap();
+            assert_eq!(n, 0, "shutdown must close the inner write half");
+        });
+
+        let mut conn = new_strict_deferred_conn(client).await;
+        let first = poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut conn).poll_write(cx, b"ping") {
+                Poll::Pending => None,
+                Poll::Ready(result) => Some(result),
+            })
+        })
+        .await;
+        assert!(first.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), conn.shutdown())
+            .await
+            .expect("shutdown must settle the parked write")
+            .unwrap();
+        server_task.await.unwrap();
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@ pub mod dns_adapter;
 mod first_flight;
 pub mod group;
 pub mod health;
+#[cfg(any(feature = "trusttunnel-h3", feature = "xhttp-h3"))]
+mod http3_client;
 pub mod http_adapter;
 #[cfg(feature = "mux")]
 pub mod mux;
@@ -30,6 +32,8 @@ pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]
 pub mod trusttunnel;
 pub mod unavailable;
+#[cfg(feature = "xhttp-h3")]
+pub mod xhttp_h3;
 
 #[cfg(test)]
 pub(crate) fn install_capture_fallback() {
@@ -71,6 +75,7 @@ pub(crate) fn install_capture_fallback() {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     )
 ))]
@@ -94,6 +99,7 @@ mod test_socket_errno {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     )
 ))]

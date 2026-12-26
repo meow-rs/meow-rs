@@ -75,6 +75,50 @@ impl TransportChain {
             .map_err(crate::transport_to_proxy_err)
     }
 
+    /// [`Self::connect`] carrying the caller's `internal` flag to the
+    /// outermost layer (self-dialing transports use it for extra connections
+    /// and UDP associations).
+    pub async fn connect_with_internal(
+        &self,
+        raw: Box<dyn Stream>,
+        internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        let mut stream = raw;
+        for layer in &self.layers {
+            stream = layer
+                .connect_with_internal(stream, internal)
+                .await
+                .map_err(crate::transport_to_proxy_err)?;
+        }
+        Ok(stream)
+    }
+
+    /// [`Self::connect_shared`] carrying the caller's `internal` flag.
+    pub async fn connect_shared_with_internal(
+        &self,
+        raw: Box<dyn Stream>,
+        internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        let Some((last, inner)) = self.layers.split_last() else {
+            return Ok(raw);
+        };
+        let mut stream = raw;
+        for layer in inner {
+            stream = layer
+                .connect(stream)
+                .await
+                .map_err(crate::transport_to_proxy_err)?;
+        }
+        last.connect_shared_with_internal(stream, internal)
+            .await
+            .map_err(crate::transport_to_proxy_err)
+    }
+
+    /// [`Self::reuse`] carrying the caller's `internal` flag.
+    pub async fn reuse_with_internal(&self, internal: bool) -> Option<Box<dyn Stream>> {
+        self.layers.last()?.reuse_with_internal(internal).await
+    }
+
     /// Forget the shared multiplexed connection, if any (`reset_sessions`).
     pub fn reset(&self) {
         if let Some(last) = self.layers.last() {
@@ -86,6 +130,20 @@ impl TransportChain {
     /// with no dial; `None` when there is nothing to reuse.
     pub async fn reuse(&self) -> Option<Box<dyn Stream>> {
         self.layers.last()?.reuse().await
+    }
+
+    /// True when the outermost layer dials its own endpoint (QUIC for XHTTP
+    /// over HTTP/3) rather than consuming the adapter's TCP stream.
+    pub fn self_dialing(&self) -> bool {
+        self.layers.last().is_some_and(|layer| layer.self_dialing())
+    }
+
+    /// Whether a relay-supplied stream can carry the full tunnel through the
+    /// outermost layer (no out-of-band upload connection).
+    pub fn relay_stream_compatible(&self) -> bool {
+        self.layers
+            .last()
+            .is_none_or(|layer| layer.relay_stream_compatible())
     }
 
     /// The uTLS `client-fingerprint` profile the chain's TLS layer baked

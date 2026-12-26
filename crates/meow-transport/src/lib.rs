@@ -319,8 +319,50 @@ pub trait Transport: Send + Sync {
         self.connect(inner).await
     }
 
+    /// [`Self::reuse`] carrying the caller's `internal` housekeeping flag
+    /// (health probes, provider fetches) to layers that dial extra
+    /// connections or UDP associations themselves.
+    async fn reuse_with_internal(&self, _internal: bool) -> Option<Box<dyn Stream>> {
+        self.reuse().await
+    }
+
+    /// [`Self::connect`] carrying the caller's `internal` flag.
+    async fn connect_with_internal(
+        &self,
+        inner: Box<dyn Stream>,
+        _internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        self.connect(inner).await
+    }
+
+    /// [`Self::connect_shared`] carrying the caller's `internal` flag.
+    async fn connect_shared_with_internal(
+        &self,
+        inner: Box<dyn Stream>,
+        _internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        self.connect_shared(inner).await
+    }
+
     /// Forget the connection kept for [`Self::reuse`].
     fn reset(&self) {}
+
+    /// Whether this layer dials its own transport endpoint (UDP/QUIC for
+    /// XHTTP over HTTP/3) instead of wrapping the `inner` TCP stream passed to
+    /// [`Self::connect`]. Callers holding a proxy adapter skip their TCP dial
+    /// and pass a placeholder stream.
+    fn self_dialing(&self) -> bool {
+        false
+    }
+
+    /// Whether a caller-supplied relay stream (already connected to this
+    /// layer's server) can carry a full tunnel through [`Self::connect`].
+    /// Layers that open extra out-of-band connections for split protocols
+    /// return `false` so relay chains fail closed instead of bypassing the
+    /// relay with a fresh direct dial.
+    fn relay_stream_compatible(&self) -> bool {
+        true
+    }
 
     /// Concrete-type downcast for observational reads (e.g. the baked
     /// uTLS fingerprint a `TlsLayer` carries, issue #974). Layers that do

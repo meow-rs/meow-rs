@@ -171,6 +171,19 @@ cargo test -p meow-proxy --features anytls --lib
 # server, so this suite needs no network.
 cargo test -p meow-dns --features quic-dns --test quic_dns_integration
 
+# XHTTP split modes + HTTP/1.1 + HTTP/3: run the feature-gated transport
+# suites and the standalone xhttp-h3 feature graph (the optional feature must
+# compile and test without default features; cargo check --lib is not enough).
+cargo test -p meow-transport --features xhttp --lib --test xhttp_test --test xhttp_h1_test
+cargo check -p meow-proxy --no-default-features --features xhttp-h3 --lib
+cargo check -p meow-config --no-default-features --features xhttp-h3 --lib
+cargo clippy -p meow-proxy --no-default-features --features xhttp-h3 --lib -- -D warnings
+cargo test -p meow-proxy --no-default-features --features xhttp-h3 --lib xhttp_h3
+cargo test -p meow-proxy --no-default-features --features xhttp-h3 --lib http3_client
+cargo test -p meow-proxy --features xhttp-h3 --test xhttp_h3_test
+cargo test -p meow-config --features xhttp-h3 --test vless_config_test xhttp
+cargo test -p meow-config --no-default-features --features vless --test vless_config_test parse_vless_xhttp_h3_requires_feature
+
 # TrustTunnel is opt-in; its wire tests and parser/adapter integration need
 # explicit feature runs, including the disabled-feature parser contract.
 cargo test -p meow-proxy --no-default-features --features trusttunnel --lib trusttunnel

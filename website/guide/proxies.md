@@ -260,7 +260,7 @@ combination. Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented.
 
 ## VLESS — `vless`
 
-The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transports.
+The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and six transports.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -272,7 +272,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | `servername` | string | | server addr | TLS SNI |
 | `skip-cert-verify` | bool | | `false` | |
 | `alpn` | list | | `[]` | e.g. `[h2, http/1.1]` |
-| `network` | string | | `tcp` | `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` |
+| `network` | string | | `tcp` | `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp` |
 | `client-fingerprint` | string | | — | uTLS profile (required for REALITY, where it shapes the ClientHello — see below). Omitted = inherit `global-client-fingerprint` |
 | `flow` | string | | — | `xtls-rprx-vision` (needs `network: tcp` + TLS or REALITY, and the `vless-vision` feature) |
 | `encryption` | string | | `none` | `none`/empty, or post-quantum `mlkem768x25519plus…` (requires `vless-encryption`, in `full`) |
@@ -320,6 +320,7 @@ These sub-blocks apply to VLESS (and, where noted, VMess or Trojan) when `networ
 - **`grpc-opts`** — `grpc-service-name` (default `GunService`).
 - **`h2-opts`** — `path` (default `/`), `host` list (authorities, must be non-empty).
 - **`http-upgrade-opts`** — `path` (default `/`), `host`, extra `headers`.
+- **`xhttp-opts`** — `path` (default `/`), `host`, `mode` (`auto` · `stream-one` · `stream-up` · `packet-up`), `headers`, `x-padding-bytes`, `sc-max-each-post-bytes`, `sc-min-posts-interval-ms`, `no-grpc-header`. HTTP/1.1, HTTP/2, and HTTP/3 (`alpn: [h3]`, `xhttp-h3`) selected like Xray/mihomo.
 
 ```yaml
 - name: vless-ws-tls

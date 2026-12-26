@@ -40,7 +40,7 @@ In scope:
    outer transport enforce encryption.
 3. `flow: xtls-rprx-vision` — XTLS-Vision TLS-splice mode. Bundled
    in M1.B-2 (architect 2026-04-18). See §XTLS-Vision.
-4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade` via
+4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade | xhttp` via
    the `meow-transport` chain (`vless::transport::build_chain` in
    `vless.rs`).
 5. UDP-over-TCP: bare VLESS `cmd: 0x02` for non-vision flows
@@ -96,7 +96,7 @@ proxies:
     server: example.com
     port: 443
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
-    network: ws              # tcp | ws | grpc | h2 | httpupgrade
+    network: ws              # tcp | ws | grpc | h2 | httpupgrade | xhttp
     tls: true
     flow: ""                 # "" (none) | xtls-rprx-vision
     udp: true                # enable UDP-over-TCP relay
@@ -116,6 +116,15 @@ proxies:
     h2-opts:
       host: [example.com]
       path: /
+    # xhttp-opts:           # network: xhttp
+    #   path: /x
+    #   host: example.com
+    #   mode: auto          # auto | stream-one | stream-up | packet-up
+    #   headers: {}
+    #   x-padding-bytes: 100-1000
+    #   sc-max-each-post-bytes: 1000000
+    #   sc-min-posts-interval-ms: 30
+    #   no-grpc-header: false
     # reality-opts: — deferred; parser rejects these fields with a
     #   "Reality transport is not yet implemented; tracked as post-M1"
     #   hard error if present, so config files don't silently ignore them.
@@ -129,7 +138,7 @@ Field reference:
 | `flow` | string | no | `""` | XTLS flow. `""` = plain VLESS. `"xtls-rprx-vision"` = Vision splice mode (see §XTLS-Vision). Any other value is a hard parse error. |
 | `encryption` | string | no | `"none"` | Forward-compat field. `""` or `"none"` accepted silently; any other value is a hard parse error. |
 | `udp` | bool | no | `false` | Enable UDP-over-TCP relay. |
-| `network` | enum | no | `tcp` | Outer transport — same semantics as VMess. |
+| `network` | enum | no | `tcp` | Outer transport — `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp`. XHTTP supports `stream-one`, `stream-up`, `packet-up`, and `auto` over HTTP/1.1, HTTP/2, or HTTP/3 (`alpn: [h3]`, opt-in `xhttp-h3` feature); see `xhttp-opts`. |
 | `tls` | bool | no | `false` | Wrap in TLS. Without TLS or a TLS-enforcing transport, traffic is unauthenticated plaintext; we warn once at load. |
 | `flow: xtls-rprx-vision` | — | — | — | Requires `network: tcp` and `tls: true` (plain TLS or REALITY); any other network or no TLS is a hard error. With VLESS `encryption` the rule is `tls: true` or `network: grpc`/`h2`. See §Vision gating rules. |
 

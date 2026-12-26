@@ -9,13 +9,12 @@
 //! association (issue #899 parity with hysteria2), bridged into the driver
 //! by `PacketConnSocket` as a connected [`driver::Socket::Io`].
 
-mod driver;
-mod stream;
 #[cfg(test)]
 mod tests;
-mod tls;
 
-pub(super) use stream::H3Stream;
+pub(crate) use crate::http3_client::driver;
+pub(crate) use crate::http3_client::stream::H3Stream;
+pub(crate) use crate::http3_client::tls;
 
 use super::{Admission, Connection, Opener, StreamKind};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};

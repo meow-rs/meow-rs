@@ -251,6 +251,12 @@ impl BoringTlsStream {
         }
     }
 
+    /// ALPN protocol negotiated during the TLS handshake, if any.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn selected_alpn_protocol(&self) -> Option<&[u8]> {
+        self.tls.ssl().selected_alpn_protocol()
+    }
+
     pub(crate) fn enable_bulk_read(&mut self) -> bool {
         if self.raw_read {
             return false;
