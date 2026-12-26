@@ -21,9 +21,19 @@ fn mitm_accepts_legacy_key_and_saves_canonical_key() {
     assert!(parse_raw_yaml(&format!("{MITM}{legacy}")).is_err());
 }
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 #[test]
 fn disabled_build_rejects_enabled_modules() {
+    for input in [
+        "module: https://unit.test/a",
+        "module: |\n  [Module]\n  https://unit.test/a",
+    ] {
+        let error = parse_raw_yaml(input).unwrap_err();
+        assert!(
+            error.to_string().contains("surge-module Cargo feature"),
+            "{error}"
+        );
+    }
     for input in [
         MITM,
         "module: [{name: demo, type: file, path: demo.sgmodule}]",
@@ -35,7 +45,7 @@ fn disabled_build_rejects_enabled_modules() {
     }
 }
 
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 mod enabled {
     use super::*;
     use meow_config::{build_config, raw_config_exact_eq, surge_modules};
@@ -129,6 +139,10 @@ mod enabled {
             (
                 "module: |\n  [Script]\n  name = type=cron,script-path=a.js",
                 "[Module]",
+            ),
+            (
+                "module: [{name: feed, type: http, url: 'https://unit.test/m', interval: 18446744073709551615}]",
+                "module interval",
             ),
             (
                 "script: |\n  [Script]\n  https://example.org/a.sgmodule",
@@ -305,6 +319,7 @@ rules:
         let server = tokio::spawn(async move {
             for body in [
                 "[Rule]\nDOMAIN,valid.test,REJECT",
+                "[Rule]\nDOMAIN,valid.test,REJECT",
                 "[Rule]\nDOMAIN,b.test,Missing",
             ] {
                 let (mut stream, _) = address.accept().await.unwrap();
@@ -333,6 +348,31 @@ rules:
         pending.commit().await;
         let original = &raw.module.as_ref().unwrap()[0];
         assert_eq!(original.poll_refresh(), None);
+        let cache = fs::read_dir(root.path().join("surge-modules"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let mut periodic = parse_raw_yaml(&yaml.replace("interval: 0", "interval: 86400")).unwrap();
+        surge_modules::prepare(&mut periodic, dir).await.unwrap();
+        let refresh = surge_modules::Refresh::poll(&periodic).1.pop().unwrap();
+        assert!(refresh
+            .download(&mut periodic, dir)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(refresh.current(&periodic));
+        assert!(!refresh.current(&raw));
+        refresh.touch_cache(dir).await.unwrap();
+        surge_modules::prepare(&mut periodic, dir).await.unwrap();
+        assert!(surge_modules::Refresh::poll(&periodic).1.is_empty());
         let (candidate, pending) = original.download(dir).await.unwrap().unwrap();
         assert!(!candidate.same_generation(original));
         let mut changed = raw.clone();

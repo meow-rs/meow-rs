@@ -31,6 +31,43 @@ probe = type=http-response, pattern=^https://,script-path=b.js,argument="a=1,b=2
 }
 
 #[test]
+fn system_lists_and_quoted_options_preserve_platform_and_regex_semantics() {
+    let text = r#"#!system=iOS, mac
+[Script]
+hook = type=http-request,pattern="^https://x\.test/\d+",argument="{\"a\":\"a # b\",\"n\":1}",script-path="dir\\hook.js" # comment
+"#;
+    for os in ["macos", "ios"] {
+        let parsed = parse(text, &BTreeMap::new(), os).unwrap();
+        let script = &parsed.scripts[0];
+        assert_eq!(script.pattern.as_deref(), Some(r"^https://x\.test/\d+"));
+        assert_eq!(script.options["argument"], r##"{"a":"a # b","n":1}"##);
+        assert_eq!(script.script_path, r"dir\hook.js");
+    }
+    assert!(
+        parse(text, &BTreeMap::new(), "tvos")
+            .unwrap()
+            .platform_mismatch
+    );
+}
+
+#[test]
+fn header_parameters_and_quoted_markers_survive_inline_comments() {
+    let text = r#"[Header Rewrite]
+.* header-add Accept text/html; q=0.9 ; comment
+.* header-add X-Label "a # b ; c // d" # comment
+"#;
+    let module = parse(text, &BTreeMap::new(), "macos").unwrap();
+    assert_eq!(
+        module.https[0].value,
+        ".* header-add Accept text/html; q=0.9"
+    );
+    assert_eq!(
+        module.https[1].value,
+        r#".* header-add X-Label "a # b ; c // d""#
+    );
+}
+
+#[test]
 fn broken_script_declarations_report_the_source_line() {
     for line in [
         "name = type=http-request,script-path=a.js",

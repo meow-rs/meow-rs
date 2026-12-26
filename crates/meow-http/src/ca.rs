@@ -16,7 +16,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Signing material is local to a profile generation. It never enters the
 /// upstream trust store or the serialized module cache.
@@ -70,17 +70,22 @@ impl Authority {
     }
 
     pub(crate) async fn acceptor(self: &Arc<Self>, host: &str) -> Result<SslAcceptor> {
-        if let Some((issued, acceptor)) = self.leaves.lock().get(host) {
-            if issued.elapsed() < Duration::from_secs(12 * 3600) {
+        let host = super::dns_name(host).to_ascii_lowercase();
+        let now = Asn1Time::days_from_now(0)?;
+        if let Some((issued, acceptor)) = self.leaves.lock().get(&host) {
+            if issued.elapsed() < Duration::from_secs(12 * 3600)
+                && acceptor
+                    .context()
+                    .certificate()
+                    .is_some_and(|cert| cert.not_before() <= now && cert.not_after() > now)
+            {
                 return Ok(acceptor.clone());
             }
         }
         let authority = Arc::clone(self);
-        let name = host.to_owned();
+        let name = host.clone();
         let leaf = tokio::task::spawn_blocking(move || authority.issue(&name)).await??;
-        self.leaves
-            .lock()
-            .put(host.to_owned(), (Instant::now(), leaf.clone()));
+        self.leaves.lock().put(host, (Instant::now(), leaf.clone()));
         Ok(leaf)
     }
 
@@ -103,8 +108,21 @@ impl Authority {
         cert.set_pubkey(&key)?;
         let now = Asn1Time::days_from_now(0)?;
         let tomorrow = Asn1Time::days_from_now(1)?;
-        ensure!(self.cert.not_after() > now, "MITM CA expired");
-        cert.set_not_before(&now)?;
+        ensure!(
+            self.cert.not_before() <= now && self.cert.not_after() > now,
+            "MITM CA outside validity period"
+        );
+        // Allow for client clock skew within the issuer's validity period.
+        let start = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(24 * 3600);
+        let yesterday = Asn1Time::from_unix(start.try_into()?)?;
+        cert.set_not_before(if self.cert.not_before() > yesterday {
+            self.cert.not_before()
+        } else {
+            &yesterday
+        })?;
         cert.set_not_after(if self.cert.not_after() < tomorrow {
             self.cert.not_after()
         } else {

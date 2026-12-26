@@ -6,15 +6,15 @@ use anyhow::Result;
 use meow_common::Rule;
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 mod enabled;
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 pub(crate) use enabled::{compile, deserialize_entries};
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 pub use enabled::{prepare, Entry, Mitm, Refresh};
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 mod scripts;
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 pub use scripts::ScriptList;
 
 pub(crate) struct Compiled {
@@ -27,14 +27,14 @@ impl RawConfig {
     /// profile. Module rules belong to their source, outside the YAML rules list.
     pub fn base_rule_index(&self, index: usize, effective_len: usize) -> Result<usize> {
         anyhow::ensure!(index < effective_len, "index out of range");
-        #[cfg(feature = "surge-module")]
+        #[cfg(feature = "surge-module-core")]
         let prefix = self
             .module
             .iter()
             .flatten()
             .map(Entry::rule_count)
             .sum::<usize>();
-        #[cfg(not(feature = "surge-module"))]
+        #[cfg(not(feature = "surge-module-core"))]
         let prefix = 0;
         let base = index
             .checked_sub(prefix)
@@ -71,22 +71,36 @@ impl PendingCache {
     }
 }
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 pub type Entry = serde_json::Value;
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
+pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Entry>>, D::Error> {
+    use serde::Deserialize;
+    match Option::<Entry>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Entry::Array(entries)) => Ok(Some(entries)),
+        Some(_) => Err(serde::de::Error::custom(
+            "module requires the surge-module Cargo feature",
+        )),
+    }
+}
+
+#[cfg(not(feature = "surge-module-core"))]
 pub type Mitm = serde_json::Value;
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 pub type ScriptList = serde_json::Value;
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 pub async fn prepare(raw: &mut RawConfig, _: Option<&Path>) -> Result<PendingCache> {
     check_disabled(raw)?;
     Ok(PendingCache::default())
 }
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 fn check_disabled(raw: &RawConfig) -> Result<()> {
     anyhow::ensure!(
         raw.module.as_ref().is_none_or(Vec::is_empty)
@@ -100,7 +114,7 @@ fn check_disabled(raw: &RawConfig) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "surge-module"))]
+#[cfg(not(feature = "surge-module-core"))]
 pub(crate) fn compile(
     raw: &RawConfig,
     _: Option<&Path>,

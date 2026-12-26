@@ -10,7 +10,7 @@ pub mod arp;
 pub mod geodata_fetch;
 pub mod log_sanitizer;
 pub mod memory_reclaim;
-#[cfg(feature = "surge-module")]
+#[cfg(feature = "surge-module-core")]
 pub mod module_refresh;
 pub mod subscription_refresh;
 

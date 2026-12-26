@@ -9,7 +9,7 @@ mod tests;
 pub use host::{subscribe_notifications, Notification};
 
 use super::policy::{check_headers, protected};
-use super::PolicyBuilder;
+use super::{same_https_authority, PolicyBuilder};
 use anyhow::{ensure, Context, Result};
 use body::{body_text, BodyValue};
 use bytes::Bytes;
@@ -245,7 +245,6 @@ impl Hook {
         fields: &HeaderMap,
         body: &mut HttpBody,
     ) -> Result<Output> {
-        let permit = SLOTS.acquire().await?;
         let kind = if response.is_some() {
             "http-response"
         } else {
@@ -257,11 +256,25 @@ impl Hook {
             else {
                 return Ok(Output::default());
             };
-            if !text.is_empty() {
-                response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
-            }
+            response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
         }
+        meow_common::conn::https_idle::during_script(self.execute(request, response, kind)).await
+    }
+
+    async fn execute(
+        self: &Arc<Self>,
+        request: Value,
+        response: Option<Value>,
+        kind: &'static str,
+    ) -> Result<Output> {
+        // Queue time counts toward the script budget. Waiting for network
+        // frames must never reserve a JavaScript worker.
         let deadline = Instant::now() + self.timeout;
+        let Ok(permit) = tokio::time::timeout_at(deadline.into(), SLOTS.acquire()).await else {
+            tracing::warn!(kind, "script worker queue timed out");
+            return Ok(Output::default());
+        };
+        let permit = permit?;
         let hook = Arc::clone(self);
         let worker = tokio::task::spawn_blocking(move || -> Result<Output> {
             let _permit = permit;
@@ -335,14 +348,17 @@ impl Scripts {
         if let Some(target) = output.url {
             let original: Uri = url.parse()?;
             let target: Uri = target.parse()?;
+            let authority = original.authority().context("missing routed authority")?;
+            let requested = target.authority().context("missing script authority")?;
             ensure!(
-                target.scheme_str() == Some("https") && original.authority() == target.authority(),
+                target.scheme_str() == Some("https")
+                    && same_https_authority(requested.as_str(), authority.as_str()),
                 "script URL outside routed origin"
             );
             *request.uri_mut() = Uri::builder()
                 .path_and_query(target.path_and_query().context("missing URL path")?.clone())
                 .build()?;
-            *url = target.to_string();
+            *url = format!("https://{authority}{}", request.uri());
         }
         output
             .changes

@@ -1,5 +1,6 @@
 use super::{HttpBody, MAX_BODY};
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::{Bytes, BytesMut};
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use futures_util::{stream, StreamExt};
@@ -13,20 +14,14 @@ use std::io::Read;
 #[serde(untagged)]
 pub(super) enum BodyValue {
     Text(String),
-    Binary { binary: String },
+    Binary { base64: String },
 }
 
 impl BodyValue {
     pub fn bytes(self) -> Result<Bytes> {
         let bytes = match self {
             Self::Text(text) => Bytes::from(text),
-            Self::Binary { binary } => {
-                let bytes = binary
-                    .chars()
-                    .map(|ch| u8::try_from(ch as u32))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Bytes::from(bytes)
-            }
+            Self::Binary { base64 } => Bytes::from(STANDARD.decode(base64)?),
         };
         ensure!(bytes.len() <= MAX_BODY, "script output too large");
         Ok(bytes)
@@ -35,7 +30,7 @@ impl BodyValue {
 
 pub(super) fn body_text(bytes: &[u8], binary: bool) -> Result<String> {
     if binary {
-        Ok(bytes.iter().copied().map(char::from).collect())
+        Ok(STANDARD.encode(bytes))
     } else {
         Ok(std::str::from_utf8(bytes)?.to_owned())
     }
@@ -76,10 +71,16 @@ pub(super) async fn read(
     if body.size_hint().lower() > limit as u64 {
         return oversized();
     }
-    let encoding = fields
-        .get(header::CONTENT_ENCODING)
-        .map_or("identity", |v| v.to_str().unwrap_or("unknown"));
-    if !matches!(encoding, "identity" | "gzip" | "deflate") {
+    // Multiple field lines are a single coding list. Only decode a single
+    // supported coding, otherwise leave the entire wire body untouched.
+    let mut encodings = fields.get_all(header::CONTENT_ENCODING).iter();
+    let encoding = encodings
+        .next()
+        .map_or("identity", |v| v.to_str().unwrap_or("").trim());
+    let gzip = encoding.eq_ignore_ascii_case("gzip");
+    let identity = encoding.eq_ignore_ascii_case("identity");
+    if encodings.next().is_some() || !(identity || gzip || encoding.eq_ignore_ascii_case("deflate"))
+    {
         return Ok(None);
     }
     let mut bytes = BytesMut::new();
@@ -99,10 +100,9 @@ pub(super) async fn read(
     }
     let bytes = bytes.freeze();
     *body = full(bytes.clone());
-    if encoding == "identity" || bytes.is_empty() {
+    if identity || bytes.is_empty() {
         return Ok(body_text(&bytes, binary).ok());
     }
-    let gzip = encoding == "gzip";
     let Ok(decoded) = tokio::task::spawn_blocking(move || {
         let mut decoded = Vec::new();
         let reader: Box<dyn Read + '_> = if gzip {

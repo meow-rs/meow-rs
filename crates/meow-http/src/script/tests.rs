@@ -44,8 +44,13 @@ async fn first_script_wins_and_only_mutates_the_routed_origin() {
         "requires-body=true,argument=xyz",
         r#"
         const h = $request.headers;
+        if (!("X-Remove" in h) || !Object.prototype.hasOwnProperty.call(h, "X-Remove")) throw Error();
+        const key = Symbol();
+        h[key] = 1;
+        if (h[key] !== 1 || !delete h[key] || key in h) throw Error();
         delete h["X-Remove"];
         h["X-Script"] = $script.name;
+        h["X-Count"] = 42;
         h["Host"] = "attacker.invalid";
         h["Content-Length"] = "999";
         h["Transfer-Encoding"] = "chunked";
@@ -66,6 +71,7 @@ async fn first_script_wins_and_only_mutates_the_routed_origin() {
     assert_eq!(req.uri(), "/abc?x=1");
     assert_eq!(req.headers()["host"], "example.org");
     assert_eq!(req.headers()["x-script"], "one");
+    assert_eq!(req.headers()["x-count"], "42");
     assert_eq!(req.headers()["content-length"], "6");
     assert!(!req.headers().contains_key("transfer-encoding"));
     assert!(!req.headers().contains_key("x-remove"));
@@ -73,13 +79,110 @@ async fn first_script_wins_and_only_mutates_the_routed_origin() {
         req.into_body().collect().await.unwrap().to_bytes(),
         "abcxyz"
     );
-    let mut other = PolicyBuilder::default();
-    add(&mut other, "", "$done({url:'https://other.org/path'});").unwrap();
-    assert!(other
-        .scripts
-        .request(&mut request(), &mut url, "id")
+    for target in [
+        "https://other.org/path",
+        "https://example.org:444/path",
+        "https://example.org:bad/path",
+        "https://example.org.:444/path",
+        "https://example.org:443:443/path",
+        "https://example.org../path",
+        "https://user@example.org/path",
+        "http://example.org/path",
+    ] {
+        let mut other = PolicyBuilder::default();
+        add(&mut other, "", &format!("$done({{url:'{target}'}});")).unwrap();
+        assert!(
+            other
+                .scripts
+                .request(&mut request(), &mut url, "id")
+                .await
+                .is_err(),
+            "{target}"
+        );
+    }
+    let mut same = PolicyBuilder::default();
+    add(&mut same, "", "$done({url:'https://EXAMPLE.org.:443'});").unwrap();
+    let mut req = request();
+    same.scripts
+        .request(&mut req, &mut url, "id")
         .await
-        .is_err());
+        .unwrap();
+    assert_eq!(url, "https://example.org/");
+    assert_eq!(req.uri(), "/");
+}
+
+#[tokio::test]
+async fn null_completion_passes_through_and_finishes_the_hook() {
+    let mut policy = PolicyBuilder::default();
+    add(
+        &mut policy,
+        "",
+        "try { $done(null) } catch {} $done({abort:true})",
+    )
+    .unwrap();
+    let mut url = "https://example.org/abc".to_owned();
+    let mut req = request();
+    let local = policy
+        .scripts
+        .request(&mut req, &mut url, "id")
+        .await
+        .unwrap();
+    assert!(local.is_none());
+    assert_eq!(req.uri(), "/abc");
+    assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), "abc");
+}
+
+#[tokio::test]
+async fn pending_bodies_do_not_reserve_workers_and_empty_bodies_reach_scripts() {
+    let mut policy = PolicyBuilder::default();
+    add(
+        &mut policy,
+        "requires-body=true",
+        r#"
+        if ($request.body !== "") throw Error();
+        $done({response:{status:201}});
+    "#,
+    )
+    .unwrap();
+    let hook = &policy.scripts.requests[0];
+    let pending = futures_util::future::join_all((0..4).map(|_| async {
+        let mut body = StreamBody::new(stream::pending()).boxed_unsync();
+        hook.run(json!({}), None, &HeaderMap::new(), &mut body)
+            .await
+    }));
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let mut req = Request::new(body::full(Bytes::new()));
+    let mut url = "https://example.org/abc".to_owned();
+    let local = tokio::time::timeout(
+        Duration::from_secs(2),
+        policy.scripts.request(&mut req, &mut url, "id"),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(local.status(), 201);
+
+    let line = "reply = type=http-response,pattern=.,script-path=b.js,requires-body=true,binary-body-mode=true";
+    let scripts = meow_module::parse_scripts([line], "macos").unwrap();
+    let mut reply = PolicyBuilder::default();
+    reply
+        .add_script(
+            &scripts[0],
+            Arc::from(
+                r#"
+        if (!($response.body instanceof Uint8Array) || $response.body.length) throw Error();
+        $done({status:202});
+    "#,
+            ),
+            Arc::new(Memory::default()),
+        )
+        .unwrap();
+    let hook = reply.scripts.response_hook(&url, "id", &mut req).unwrap();
+    let mut response = Response::new(body::full(Bytes::new()));
+    hook.apply(&mut response).await.unwrap();
+    assert_eq!(response.status(), 202);
 }
 
 #[tokio::test]
@@ -91,14 +194,22 @@ async fn response_uses_request_id_and_nested_http_callbacks() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for method in [Method::GET, Method::POST] {
+        for method in [Method::GET, Method::POST, Method::POST, Method::GET] {
             let (stream, _) = listener.accept().await.unwrap();
             let service = service_fn(|request: Request<hyper::body::Incoming>| async {
                 assert_eq!(request.method(), method);
                 let reply = if method == Method::GET {
                     "tag"
                 } else {
-                    assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+                    let headers = request.headers();
+                    assert_eq!(headers.get_all(header::CONTENT_TYPE).iter().count(), 1);
+                    let expected = if headers.contains_key("x-list") {
+                        assert_eq!(headers.get_all("x-list").iter().count(), 2);
+                        "application/json"
+                    } else {
+                        "application/other+json"
+                    };
+                    assert_eq!(headers[header::CONTENT_TYPE], expected);
                     let data = request.into_body().collect().await?.to_bytes();
                     assert_eq!(data, r#"{"value":"tag"}"#);
                     "verified"
@@ -148,9 +259,14 @@ async fn response_uses_request_id_and_nested_http_callbacks() {
         if (!$request.id || $persistentStore.read("id") !== $request.id) throw Error();
         $httpClient.get($argument, (err, res, value) => {
             if (err || res.status !== 200) throw Error();
-            $httpClient.post({url: $argument, body: {value}}, (err, res, data) => {
+            $httpClient.post({url: $argument, body: {value}, headers: {"Content-Type":"application/other+json"}}, (err, res, data) => {
                 if (err) throw Error();
-                $done({status: 201, headers: {"X-Result": data}, body: $response.body + data});
+                const headers = ["a", "b"].map(value => ({field:"X-List", value}));
+                $httpClient.post({url: $argument, body: {value}, headers, "full-header-mode":true}, (err, res, next) => {
+                    if (err || !Array.isArray(res.headers) || data !== next) throw Error();
+                    $httpClient.get($argument);
+                    $done({status: 201, headers: {"X-Result": data}, body: $response.body + data});
+                });
             });
         });
     "#,
@@ -189,6 +305,43 @@ async fn response_uses_request_id_and_nested_http_callbacks() {
 }
 
 #[tokio::test]
+async fn idle_upstream_error_drains_in_flight_local_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_, task, mut client, mut server) = crate::tests::open_session(|policy| {
+        add(
+            policy,
+            "",
+            r#"$done({response:{body: "x".repeat(131072)}})"#,
+        )
+        .unwrap();
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+            .await
+            .unwrap();
+        // Wait for the local reply to fill the small client pipe before
+        // sending an unsolicited HTTP response on the idle upstream.
+        let mut reply = vec![client.read_u8().await.unwrap()];
+        server
+            .write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(server.read_u8().await.is_err());
+        client.read_to_end(&mut reply).await.unwrap();
+        assert!(task.await.unwrap().is_err());
+        let reply = std::str::from_utf8(&reply).unwrap();
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.len(), 131072);
+        assert!(body.bytes().all(|b| b == b'x'));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn binary_body_full_headers_notifications_and_promise_completion() {
     let mut policy = PolicyBuilder::default();
     let mut receiver = subscribe_notifications();
@@ -196,7 +349,7 @@ async fn binary_body_full_headers_notifications_and_promise_completion() {
         if (!($request.body instanceof Uint8Array) || $request.body[1] !== 255) throw Error();
         const keep = $request.headers.filter(h => h.field === "x-duplicate");
         $persistentStore.write({count:keep.length});
-        $notification.post("script", "test", $persistentStore.read());
+        $notification.post(123, null, $persistentStore.read());
         Promise.resolve().then(() => $done({response:{status:202,headers:keep,body:$request.body.reverse()}}));
     "#).unwrap();
     let mut req = request();
@@ -218,7 +371,71 @@ async fn binary_body_full_headers_notifications_and_promise_completion() {
         &response.into_body().collect().await.unwrap().to_bytes()[..],
         &[22, 255, 0]
     );
-    assert_eq!(receiver.try_recv().unwrap().body, r#"{"count":2}"#);
+    let notification = receiver.try_recv().unwrap();
+    assert_eq!(notification.title, "123");
+    assert_eq!(notification.subtitle, "");
+    assert_eq!(notification.body, r#"{"count":2}"#);
+}
+
+#[tokio::test]
+async fn zero_filled_binary_body_survives_http_client_and_done() {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    // A JSON string of this many NULs exceeds MAX_MESSAGE after escaping.
+    let mut input = vec![0; MAX_MESSAGE / 6 + 1024];
+    for byte in 0..=u8::MAX {
+        input[byte as usize] = byte;
+    }
+    let input = Bytes::from(input);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async {
+            assert_eq!(request.headers()["x-size"], input.len().to_string());
+            let bytes = request.into_body().collect().await?.to_bytes();
+            assert!(bytes == input);
+            Ok::<_, hyper::Error>(Response::new(body::full(bytes)))
+        });
+        http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+            .unwrap();
+    };
+    let mut policy = PolicyBuilder::default();
+    add(
+        &mut policy,
+        &format!("requires-body=true,binary-body-mode=true,argument=http://{address}/,timeout=15"),
+        r#"
+        const body = $request.body;
+        $httpClient.post({url: $argument, body, headers: {"X-Size": body.length}, "binary-mode": true},
+            (err, res, data) => {
+                if (err || !(data instanceof Uint8Array)) throw Error();
+                $done({body: data.subarray(1)});
+            });
+        "#,
+    )
+    .unwrap();
+    let mut req = Request::new(body::full(input.clone()));
+    let mut url = "https://example.org/abc".to_owned();
+    let hook = async {
+        policy
+            .scripts
+            .request(&mut req, &mut url, "id")
+            .await
+            .unwrap();
+        let output = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(output.len(), input.len() - 1);
+        assert!(output == input.slice(1..));
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(server, hook)
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -244,7 +461,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     let bytes = Bytes::from(encoder.finish().unwrap());
     let mut stream = body::full(bytes.clone());
     let mut fields = HeaderMap::new();
-    fields.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    fields.insert(header::CONTENT_ENCODING, HeaderValue::from_static("GZip"));
     assert!(body::read(&mut stream, &fields, 256, false, true)
         .await
         .unwrap()
@@ -257,6 +474,19 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
             .len(),
         4096
     );
+    fields.append(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+    assert!(body::read(&mut stream, &fields, 4096, false, true)
+        .await
+        .unwrap()
+        .is_none());
+    fields.insert(
+        header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip, br"),
+    );
+    assert!(body::read(&mut stream, &fields, 4096, false, true)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(stream.collect().await.unwrap().to_bytes(), bytes);
 }
 
@@ -289,6 +519,17 @@ async fn invalid_sources_are_rejected_and_runaway_scripts_release_workers() {
                 .await
                 .unwrap();
         }
+        // Queue timeout also passes the message through. Require an actual
+        // result to distinguish that fallback from a released worker.
+        let mut next = PolicyBuilder::default();
+        add(&mut next, "", "$done({response:{status:201}})").unwrap();
+        let response = next
+            .scripts
+            .request(&mut request(), &mut url, "id")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 201);
     })
     .await
     .unwrap();

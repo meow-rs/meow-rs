@@ -44,8 +44,7 @@ pub async fn run_loop(
                 continue;
             }
             let pending = match entry.download(&mut candidate, dir.as_deref()).await {
-                Ok(Some(update)) => update,
-                Ok(None) => continue,
+                Ok(update) => update,
                 Err(error) => {
                     warn!("module or script refresh failed: {error:#}");
                     continue;
@@ -58,11 +57,17 @@ pub async fn run_loop(
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            let tunnel = Tunnel::from_inner(inner);
-            let mut snapshot = raw.read().clone();
-            if !entry.current(&snapshot) {
+            if !entry.current(&raw.read()) {
                 continue;
             }
+            let Some(pending) = pending else {
+                if let Err(error) = entry.touch_cache(dir.as_deref()).await {
+                    warn!("module or script cache touch failed: {error:#}");
+                }
+                continue;
+            };
+            let tunnel = Tunnel::from_inner(inner);
+            let mut snapshot = raw.read().clone();
             snapshot.module = candidate.module;
             snapshot.mitm = candidate.mitm;
             let resolver = tunnel.resolver_slot();

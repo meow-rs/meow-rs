@@ -853,11 +853,8 @@ pub struct RawConfig {
     #[serde(
         default,
         alias = "surge-modules",
+        deserialize_with = "crate::surge_modules::deserialize_entries",
         skip_serializing_if = "Option::is_none"
-    )]
-    #[cfg_attr(
-        feature = "surge-module",
-        serde(deserialize_with = "crate::surge_modules::deserialize_entries")
     )]
     pub module: Option<Vec<crate::surge_modules::Entry>>,
     #[serde(skip_serializing_if = "Option::is_none")]

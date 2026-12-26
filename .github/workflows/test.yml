@@ -1020,6 +1020,13 @@ jobs:
             --test crate_publish_metadata_test --test yaml_backend_test \
             --test yaml_boundary_test --retries 2 --no-fail-fast
 
+      # Separate invocations keep the workspace's full feature set from
+      # enabling JavaScriptCore or module support in these configurations.
+      - name: Surge config tests without JavaScriptCore and with modules disabled
+        run: |
+          cargo nextest run -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meow-config --no-default-features --test surge_module_test
+
       # `listener-tun` is not a default feature; this leg runs the tun
       # module's tests — notably the macOS regression guard that an unset
       # `tun.device` never invents a name (tun-rs rejects non-`utunN`).

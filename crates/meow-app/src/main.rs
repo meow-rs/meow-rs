@@ -1257,7 +1257,7 @@ async fn run(
         .filter(|p| !p.is_empty())
         .map(meow_config::resource_cache_dir_for_config_path);
 
-    #[cfg(feature = "surge-module")]
+    #[cfg(feature = "surge-module-core")]
     tokio::spawn(meow_app::module_refresh::run_loop(
         Arc::clone(&raw_config),
         tunnel.clone(),

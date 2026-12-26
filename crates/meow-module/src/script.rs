@@ -79,7 +79,7 @@ impl Script {
             );
             let (value, next) = read_value(tail.trim_start())?;
             ensure!(
-                options.insert(key, value.to_owned()).is_none(),
+                options.insert(key, value).is_none(),
                 "duplicate script option"
             );
             rest = next.trim_start();
@@ -135,24 +135,26 @@ fn flag(value: &str) -> Result<bool> {
 
 // Preserve regex escapes and commas in quantifiers. Quoted values may
 // contain entire assignments, e.g. argument="a=1,b=2".
-fn read_value(input: &str) -> Result<(&str, &str)> {
+fn read_value(input: &str) -> Result<(String, &str)> {
     if let Some(quoted) = input.strip_prefix('"') {
-        let mut escaped = false;
-        for (i, ch) in quoted.char_indices() {
-            if ch == '"' && !escaped {
-                let after = quoted[i + 1..].trim_start();
-                return Ok((
-                    &quoted[..i],
-                    if after.is_empty() {
-                        ""
-                    } else {
-                        after
-                            .strip_prefix(',')
-                            .context("expected comma after quoted script option")?
-                    },
-                ));
+        let mut value = String::new();
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                let rest = chars.as_str().trim_start();
+                let next = if rest.is_empty() {
+                    ""
+                } else {
+                    rest.strip_prefix(',')
+                        .context("expected comma after quoted script option")?
+                };
+                return Ok((value, next));
             }
-            escaped = ch == '\\' && !escaped;
+            if ch == '\\' && chars.as_str().starts_with(['"', '\\']) {
+                value.push(chars.next().unwrap());
+            } else {
+                value.push(ch);
+            }
         }
         anyhow::bail!("unterminated script option");
     }
@@ -160,8 +162,8 @@ fn read_value(input: &str) -> Result<(&str, &str)> {
         let tail = input[i + 1..].trim_start();
         let key = tail.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
         if key.len() < tail.len() && key.trim_start().starts_with('=') {
-            return Ok((input[..i].trim_end(), tail));
+            return Ok((input[..i].trim_end().to_owned(), tail));
         }
     }
-    Ok((input.trim_end(), ""))
+    Ok((input.trim_end().to_owned(), ""))
 }

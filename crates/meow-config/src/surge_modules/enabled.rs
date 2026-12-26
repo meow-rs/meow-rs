@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use tracing::warn;
 use zeroize::Zeroizing;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
 mod javascript;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,7 +23,7 @@ pub struct Mitm {
     upstream_ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hostname: Vec<String>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
     #[serde(skip)]
     scripts: javascript::Sources,
     #[serde(skip)]
@@ -193,6 +193,15 @@ impl TryFrom<SourceEntry> for Entry {
                 }
             }
         };
+        if let Source::Http {
+            interval: Some(seconds),
+            ..
+        } = &config.source
+        {
+            if *seconds > meow_common::MAX_DURATION_SECS {
+                return Err("module interval exceeds 10 years");
+            }
+        }
         Ok(Self {
             config,
             shorthand,
@@ -267,6 +276,13 @@ fn read_local(path: &Path) -> std::io::Result<(Vec<u8>, SystemTime)> {
     }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    // The file may have grown after metadata() or reported a stale length.
+    if bytes.len() > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "module file exceeded 4 MiB during read",
+        ));
+    }
     Ok((
         bytes,
         metadata.modified().unwrap_or_else(|_| SystemTime::now()),
@@ -449,7 +465,7 @@ fn validate(entries: &[Entry]) -> Result<()> {
 
 enum Resource {
     Module(Entry),
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
     Script(Arc<javascript::SourceFile>),
 }
 
@@ -468,7 +484,7 @@ impl Refresh {
                 next = next.min(delay);
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
         if let Some(mitm) = &raw.mitm {
             mitm.poll_scripts(&mut next, &mut due);
         }
@@ -478,9 +494,32 @@ impl Refresh {
     pub fn current(&self, raw: &RawConfig) -> bool {
         match &self.0 {
             Resource::Module(old) => raw.module.iter().flatten().any(|e| e.same_generation(old)),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
             Resource::Script(old) => raw.mitm.as_ref().is_some_and(|m| m.contains_script(old)),
         }
+    }
+
+    /// Call under the config mutation lock after an unchanged download.
+    /// A superseded refresh must never mark a newer generation as fresh.
+    pub async fn touch_cache(&self, dir: Option<&Path>) -> Result<()> {
+        let Some(dir) = dir else { return Ok(()) };
+        let path = match &self.0 {
+            Resource::Module(entry) => {
+                let Source::Http { url, .. } = &entry.config.source else {
+                    return Ok(());
+                };
+                cache_path(Some(dir), entry.name(), url)?
+            }
+            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
+            Resource::Script(file) => Some(file.cache_path(dir)?),
+        };
+        if let Some(path) = path {
+            ensure!(
+                crate::private_file::touch_cache(&path, SystemTime::now()).await,
+                "cannot update resource cache timestamp"
+            );
+        }
+        Ok(())
     }
 
     pub async fn download(
@@ -502,7 +541,7 @@ impl Refresh {
                     return Ok(None);
                 };
                 *slot = new;
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
                 if raw.mitm.is_some() {
                     let mut pending = pending;
                     javascript::prepare(raw, dir, &mut pending).await?;
@@ -510,7 +549,7 @@ impl Refresh {
                 }
                 Ok(Some(pending))
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
             Resource::Script(old) => {
                 let mut pending = PendingCache::default();
                 if !javascript::update(raw, old, dir, &mut pending).await? {
@@ -562,14 +601,14 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
             }
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
     if let Some(mitm) = &mut raw.mitm {
         mitm.scripts = javascript::Sources::default();
         javascript::prepare(raw, dir, &mut pending).await?;
         return Ok(pending);
     }
     if raw.scripts().next().is_some() {
-        warn!("HTTP scripts require mitm on macOS or iOS");
+        warn!("HTTP scripts require mitm and the surge-module feature on macOS or iOS");
     }
     Ok(pending)
 }
@@ -613,7 +652,7 @@ pub(crate) fn compile(
             policy
                 .extend(&loaded.https)
                 .with_context(|| format!("module '{name}'"))?;
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
             javascript::compile(
                 raw,
                 &loaded.scripts,
@@ -645,7 +684,7 @@ pub(crate) fn compile(
     }
     let https = match &raw.mitm {
         Some(mitm) => {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(all(feature = "surge-module", any(target_os = "macos", target_os = "ios")))]
             if let Some(scripts) = &raw.script {
                 javascript::compile(raw, scripts.as_slice(), None, dir, &mut policy)?;
             }

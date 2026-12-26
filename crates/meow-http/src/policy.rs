@@ -8,7 +8,7 @@ pub struct PolicyBuilder {
     hosts: Vec<(String, bool)>,
     urls: Vec<String>,
     headers: Vec<HeaderRule>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
     pub(crate) scripts: crate::script::Scripts,
 }
 
@@ -17,7 +17,7 @@ pub(crate) struct Policy {
     included: Vec<bool>,
     urls: RegexSet,
     headers: Vec<HeaderRule>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
     pub(crate) scripts: crate::script::Scripts,
 }
 
@@ -63,14 +63,15 @@ impl PolicyBuilder {
             (false, value)
         };
         let start = self.hosts.len();
-        for item in list.split(',').map(str::trim) {
+        for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             ensure!(self.hosts.len() < 4096, "too many MITM hosts");
             let pattern = item.strip_prefix('-').unwrap_or(item);
             let (host, port) = pattern.split_once(':').unwrap_or((pattern, "443"));
             let port = port.parse::<u16>().context("invalid MITM port")?;
-            let host = host.trim_end_matches('.');
+            let host = super::dns_name(host);
             ensure!(
                 !host.is_empty()
+                    && !host.ends_with('.')
                     && host.len() <= 253
                     && host
                         .bytes()
@@ -140,7 +141,7 @@ impl PolicyBuilder {
             included,
             urls,
             headers: self.headers,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(all(feature = "jsc", any(target_os = "macos", target_os = "ios")))]
             scripts: self.scripts,
         })
     }
@@ -177,7 +178,7 @@ impl Policy {
             && !host.contains(':')
             && self
                 .hosts
-                .matches(&format!("{host}:{port}"))
+                .matches(&format!("{}:{port}", super::dns_name(host)))
                 .into_iter()
                 .next()
                 .is_some_and(|i| self.included[i])

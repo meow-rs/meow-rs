@@ -1,8 +1,16 @@
 # Surge modules
 
-The `surge-module` Cargo feature ships in `meow-app/full`. Embedders can enable
-`meow-config/surge-module` and use `build_config` to load the sources. The
-daemon runs `meow_app::module_refresh::run_loop` for periodic HTTP refresh.
+The `surge-module` Cargo feature ships in `meow-app/full`. It adds JavaScriptCore
+execution on macOS and iOS, including the private WebKit interrupt API
+`JSContextGroupSetExecutionTimeLimit`. For a build that excludes JavaScriptCore,
+enable only `meow-config/surge-module-core` or build `meow-app` with
+`--no-default-features --features minimal,surge-module-core`. Core loads module
+rules, MITM hostnames and header rewrites. It retains script declarations and
+warns that execution is unavailable. Cargo combines features across dependencies,
+so check the final build for other users of `surge-module` or `meow-http/jsc`.
+
+Embedders use `build_config` to load the sources. The daemon runs
+`meow_app::module_refresh::run_loop` for periodic HTTP refresh.
 Embedders pass `config.https` to `Tunnel::update_routing_with_https` along
 with the proxies, rules, sub-rules and registry from the same build.
 
@@ -11,8 +19,8 @@ with the proxies, rules, sub-rules and registry from the same build.
 `module` loads whole `.sgmodule` files. Each can contribute rules, HTTPS
 directives and any number of script declarations. `script` accepts individual
 named Surge script declarations. Either key can appear alone or alongside
-the other. On macOS and iOS, Meow runs HTTP scripts through JavaScriptCore
-for hosts selected by the active `mitm` policy.
+the other. On macOS and iOS, `surge-module` runs HTTP scripts through
+JavaScriptCore for hosts selected by the active `mitm` policy.
 
 ```yaml
 module:
@@ -81,8 +89,9 @@ rules.
 - `#!arguments` provides comma-separated names and optional defaults.
   References such as `{{{policy}}}` are case-sensitive. Policies must already
   exist in Meow.
-- `#!system=mac` selects macOS. `#!requirement=SYSTEM=='iOS'` and leading
-  or trailing `#!REQUIREMENT` checks support `=`, `==` and `!=` on SYSTEM.
+- `#!system=mac` selects macOS. A comma-separated list such as
+  `#!system=iOS, mac` selects any listed platform. `#!requirement=SYSTEM=='iOS'`
+  and leading or trailing `#!REQUIREMENT` checks support `=`, `==` and `!=` on SYSTEM.
   Other expressions, including CORE_VERSION checks, fail validation.
 - `[Rule]` supports `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
   `IP-CIDR` and `IP-CIDR6` (optional `no-resolve`), `SRC-IP`, `SRC-IP-CIDR`,
@@ -103,8 +112,11 @@ the merged routing rules and an HTTPS policy with hostname matchers, header
 rewrites and ordered request and response hooks. Scripts from either source
 use the same execution path.
 Each phase executes its first matching script after header rewrites.
-Patterns use Rust regex syntax. A request script can change the path and
-query within the routed HTTPS origin. Response matching uses the resulting URL.
+Patterns use Rust regex syntax. Quoted options decode `\"` and `\\` while
+preserving regex escapes such as `\d`. A request script can change the path
+and query within the routed HTTPS origin. The host comparison ignores case
+and a trailing DNS dot, and treats port 443 as the HTTPS default. Response matching uses
+the resulting URL with the original routed authority.
 
 ```ini
 [Script]
@@ -140,32 +152,37 @@ $done({body: JSON.stringify(data)});
 - Each invocation has a new JavaScriptCore context. The request and response
   hooks share `$request.id`. Inputs include `$request`, `$response` on replies,
   optional `$argument`, `$script` and `$environment.system`.
-- `$done()` passes the message through. Return `headers` to replace editable
-  fields, `body` to replace buffered content, `url` on requests or numeric
+- `$done()` and `$done(null)` pass the message through. Return `headers` to
+  replace editable fields, `body` to replace buffered content, `url` on requests or numeric
   `status` on replies. Meow owns Host and HTTP framing fields. A request can
   return `{response: {status: 200, body: "ok"}}` to skip the upstream HTTP
   request after TLS setup. `{abort: true}` terminates the connection.
 - `requires-body=true` buffers text as UTF-8 or a `Uint8Array` with
-  `binary-body-mode=true`. Meow requests identity encoding and can decode
-  gzip and deflate. Other encodings skip the body hook. `full-header-mode=true`
-  uses an array of `{field, value}` entries to retain duplicate fields.
+  `binary-body-mode=true`. Empty bodies produce an empty string or a
+  zero-length array. Meow requests identity encoding and can decode a single
+  gzip or deflate coding. Other or stacked codings skip the body hook.
+  `full-header-mode=true` uses an array of `{field, value}` entries to retain
+  duplicate fields.
 - `max-size` bounds buffered input including decompression. The hard limit
   is 1 MiB on iOS and 10 MiB on macOS, also used for 0, -1 or an omitted
   limit. Oversized requests fail and oversized responses stream through.
-  The worker limit is two on iOS and four on macOS. `timeout` defaults to
-  five seconds and accepts up to 30 seconds. Exceptions, missing completion
-  and timeouts leave the message intact. Meow uses the WebKit
-  `JSContextGroupSetExecutionTimeLimit` SPI to interrupt synchronous loops.
+  Meow reads the body before requesting one of two workers on iOS or four
+  on macOS. The queue and execution share a single `timeout` budget, which
+  defaults to five seconds and accepts up to 30 seconds. Exceptions, missing
+  completion and timeouts leave the message intact.
   Body and concurrency limits do not bound the JavaScript heap.
 - `$persistentStore.read(key)` and `.write(data, key)` use private files
   under `surge-store`. The default key identifies the script path.
-  Explicit keys are shared within the profile directory. Values are capped
+  Explicit keys are shared within the profile directory. Meow hashes keys
+  for storage, so URLs and slash-separated names are valid. Values are capped
   at 4 MiB and writing null removes an entry.
 - `$httpClient.get` and `.post` accept a URL or options with `url`, `headers`,
   `body`, `timeout`, `binary-mode` and `full-header-mode`. Callbacks receive
   `(error, response, data)`. These direct HTTP(S) calls use the host resolver
   and socket protector, verify TLS, and return redirects to the callback.
-  Each run permits up to 16 calls, dispatched serially.
+  A callback is optional. Requests queued without a callback before `$done`
+  still run within the script deadline. Each run permits up to 16 calls,
+  dispatched serially.
 - `console.log` uses debug tracing. `$notification.post(title, subtitle, body)`
   emits an event for `meow_http::script::subscribe_notifications()`.
   The embedding app handles presentation.
@@ -199,26 +216,46 @@ rules:
   without `mitm` keeps ordinary TCP forwarding and warns about
   inactive HTTPS directives.
 - `hostname` replaces the list. `%APPEND%` adds entries at the end and
-  `%INSERT%` adds them at the front. The first matching entry wins.
-  A leading `-` excludes a host. DNS names support `*`, `?`, an optional
-  port (default 443) and `:0` for any port.
-- After routing, Meow signs a per-host leaf, terminates client TLS and
+  `%INSERT%` adds them at the front. Empty comma-separated items are skipped.
+  The first matching entry wins. Place a `-` exclusion before a broader
+  wildcard, as in `-skip.example.org, *.example.org`.
+  DNS names support `*`, `?`, an optional
+  port (default 443) and `:0` for any port. TProxy and Redir use the
+  hostname recovered from FakeIP, DNS mapping or the configured sniffer.
+  A bare IP destination follows the ordinary relay.
+- Meow checks the first six bytes for a TLS ClientHello on matched connections.
+  This takes at most 15 seconds or the configured TCP idle limit if shorter. Plain TCP,
+  including protocols with a server greeting, follows the ordinary relay.
+  Reject and in-process DNS policies, including those selected by a group,
+  bypass HTTPS processing.
+- For TLS, Meow signs a per-host leaf, terminates client TLS and
   verifies the origin chain and hostname through the selected adapter.
   Each request must target the same authority. A failed handshake closes
   the connection. The handler supports HTTP/1.1 and streams request and
-  response bodies. The handshake budget is 15 seconds. Each policy permits
-  32 concurrent sessions and each signing identity caches up to 64 leaves.
+  response bodies. When the origin requires closure, Meow marks the final
+  response with `Connection: close`. Each signing identity caches up to 64 leaves for at most
+  12 hours and checks validity on reuse. Leaf validity starts up to one day
+  before issuance and stays within the CA's validity period.
+- Each policy permits 32 concurrent HTTPS sessions. Waiting for a slot and
+  completing the two TLS handshakes each have a 15-second budget. Each HTTP
+  request header, including the next request on a keep-alive connection,
+  has a 10-second deadline. The tunnel uses a positive `tcp-idle-timeout`
+  or a 60-second fallback for HTTPS. Client and upstream I/O reset this
+  idle timer. It pauses during script queuing and execution.
 - Header rules use Rust regexes against full HTTPS URLs in declaration
   order. `header-add` appends a value, `header-replace` replaces an existing
   field, and `header-del` removes the field. The default phase is
   `http-request`. Admission rejects edits to routing and framing headers.
+  Outside quotes, whitespace before `#`, `;` or `//` starts an inline comment.
+  Put the semicolon directly after a media type, as in `text/html; q=0.9`.
 
 ## Resources and updates
 
 Files follow Meow's safe-path policy under `-d` or the config directory.
 HTTP(S) sources use direct downloads and an on-disk cache when a directory
 is available. Startup and reload prefer cached data. The default refresh
-interval is 86400 seconds. Zero disables periodic updates. Offline
+interval is 86400 seconds. Zero disables periodic updates. Both module and
+script intervals are capped at ten years. Offline
 validation (`meow -t`) reads the cache and reports uncached sources as
 skipped. Each module is limited to 4 MiB of UTF-8 input, 64 KiB per line
 and 4 MiB of expanded directives.
@@ -227,12 +264,14 @@ Local script paths follow the same directory policy. Reload the profile to
 pick up edits, including scripts with `debug=1`. Relative script references in
 downloaded modules resolve against the module URL. Remote JavaScript is
 cached in `surge-scripts`; `script-update-interval` defaults to 86400 seconds,
-and 0 disables periodic refresh. A script file is limited to 4 MiB and
-the combined source budget is 16 MiB. Syntax checks run before activation.
+and either 0 or -1 disables periodic refresh. When several declarations share
+one URL, the shortest positive interval applies. A script file is limited to
+4 MiB and the combined source budget is 16 MiB. Syntax checks run before activation.
 Scripts can see matched decrypted traffic, issue direct requests and write
 to the profile store. Use trusted sources.
 
-A refresh must pass rule and policy validation before publication. A failed
+A refresh must pass rule and policy validation before publication. An identical
+download updates the cache timestamp only for the active generation. A failed
 fetch, a response that empties a previously populated rule, HTTPS or script
 list, or a response for a superseded configuration leaves the last admitted
 snapshot in use.

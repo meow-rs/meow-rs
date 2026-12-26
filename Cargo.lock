@@ -2583,6 +2583,7 @@ version = "0.33.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "boring",
  "boring-sys",
  "bytes",

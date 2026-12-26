@@ -44,9 +44,7 @@ struct Store {
 impl Store {
     fn file(&self, key: Option<&str>) -> Option<PathBuf> {
         let name = match key {
-            Some(key) if key.is_empty() || key.contains(['/', '\\']) || key.len() > 4096 => {
-                return None
-            }
+            Some(key) if key.is_empty() || key.len() > 4096 => return None,
             Some(key) => digest(&format!("key:{key}")),
             None => self.default.clone(),
         };
@@ -138,6 +136,10 @@ async fn fetch(root: &Path, path: &str, pending: &mut PendingCache) -> Result<Ar
 }
 
 impl SourceFile {
+    pub(super) fn cache_path(&self, root: &Path) -> Result<PathBuf> {
+        file_path(root, &self.path)
+    }
+
     fn new(path: String, text: Arc<str>, interval: Duration, modified: SystemTime) -> Self {
         Self {
             path,
@@ -168,16 +170,22 @@ fn declarations(raw: &RawConfig) -> Result<BTreeMap<String, (usize, Duration)>> 
             continue;
         };
         let interval = if path.contains("://") {
-            script
+            match script
                 .options
                 .get("script-update-interval")
-                .map(|s| s.parse::<u64>())
-                .transpose()
-                .context("invalid script-update-interval")?
-                .unwrap_or(86400)
+                .map(String::as_str)
+            {
+                None => 86400,
+                Some("-1") => 0,
+                Some(value) => value.parse().context("invalid script-update-interval")?,
+            }
         } else {
             0
         };
+        ensure!(
+            interval <= meow_common::MAX_DURATION_SECS,
+            "script-update-interval exceeds 10 years"
+        );
         let interval = Duration::from_secs(interval);
         let (_, existing) = paths.entry(path).or_insert((script.line, interval));
         if !interval.is_zero() && (existing.is_zero() || interval < *existing) {
@@ -346,6 +354,34 @@ mod tests {
     use meow_http::PolicyBuilder;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    #[test]
+    fn url_store_keys_are_opaque_and_remote_refresh_can_be_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: root.path().to_owned(),
+            default: digest("file:unit"),
+        };
+        let key = Some(r"https://unit.test/../a\b");
+        assert!(store.write(key, Some("saved")));
+        assert_eq!(store.read(key).as_deref(), Some("saved"));
+        assert_eq!(
+            store.file(key).unwrap().parent().unwrap(),
+            root.path().join("surge-store")
+        );
+        assert_eq!(store.read(None), None);
+        assert!(store.write(key, None));
+
+        let yaml = "script: ['a = type=http-request,pattern=.,script-path=https://unit.test/a.js,script-update-interval=-1']";
+        let raw = crate::parse_raw_yaml(yaml).unwrap();
+        assert!(declarations(&raw).unwrap()["https://unit.test/a.js"]
+            .1
+            .is_zero());
+        for invalid in ["-2", "18446744073709551615"] {
+            let bad = crate::parse_raw_yaml(&yaml.replace("-1", invalid)).unwrap();
+            assert!(declarations(&bad).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn invalid_refresh_preserves_live_script_and_committed_cache() {
         let root = tempfile::tempdir().unwrap();
@@ -357,7 +393,7 @@ mod tests {
              script: ['hook = type=http-request,pattern=^https://,script-path={url}']"
         );
         let server = tokio::spawn(async move {
-            for source in ["$done()", "const ="] {
+            for source in ["$done()", "$done()", "const ="] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut lines = BufReader::new(&mut stream).lines();
                 while lines
@@ -391,6 +427,15 @@ mod tests {
         pending.commit().await;
 
         let admitted = &raw.mitm.as_ref().unwrap().scripts.files[&url];
+        assert!(private_file::touch_cache(&cache, SystemTime::UNIX_EPOCH).await);
+        *admitted.last_attempt.lock() = SystemTime::UNIX_EPOCH;
+        let same = Refresh::poll(&raw).1.pop().unwrap();
+        let mut candidate = raw.clone();
+        assert!(same.download(&mut candidate, dir).await.unwrap().is_none());
+        assert!(same.current(&candidate));
+        same.touch_cache(dir).await.unwrap();
+        assert!(cache.metadata().unwrap().modified().unwrap() > SystemTime::UNIX_EPOCH);
+
         *admitted.last_attempt.lock() = SystemTime::UNIX_EPOCH;
         let (_, mut due) = Refresh::poll(&raw);
         let refresh = due.pop().unwrap();

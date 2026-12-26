@@ -25,8 +25,9 @@ boring-tls = []
 # In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
 external-ui-download = ["meow-config/external-ui-download", "meow-api/external-ui-download"]
-# Surge modules, scripts and optional HTTPS processing.
-surge-module = ["meow-config/surge-module"]
+# Core handles rules and HTTPS rewrites. The full feature adds Apple JSC hooks.
+surge-module-core = ["meow-config/surge-module-core"]
+surge-module = ["surge-module-core", "meow-config/surge-module"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
 # `minimal` (ADR-0007 binary-size caps), where `GET /logbook` reports it off.
 logbook = ["meow-common/logbook"]

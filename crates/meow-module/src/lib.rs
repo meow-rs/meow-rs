@@ -64,7 +64,10 @@ pub fn parse(text: &str, arguments: &BTreeMap<String, String>, os: &str) -> Resu
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim();
             match key.as_str() {
-                "system" => module.platform_mismatch |= !same_system(value, os),
+                "system" => {
+                    module.platform_mismatch |=
+                        !value.split(',').any(|item| same_system(item.trim(), os));
+                }
                 "requirement" => {
                     module.platform_mismatch |=
                         !requirement(value, os).with_context(|| format!("line {number}"))?;
