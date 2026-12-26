@@ -1,0 +1,2 @@
+# Keep the upstream C sources byte-for-byte reproducible, including whitespace.
+vendor/** linguist-vendored -text whitespace=-blank-at-eol,-blank-at-eof
