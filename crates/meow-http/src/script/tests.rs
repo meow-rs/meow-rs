@@ -22,7 +22,7 @@ fn add(policy: &mut PolicyBuilder, options: &str, source: &str) -> Result<()> {
     let line = format!(
         "one = type=http-request,pattern=^https:\\/\\/example\\.org/,script-path=a.js,{options}"
     );
-    let scripts = meow_module::parse_scripts([line.as_str()], "macos")?;
+    let scripts = meow_module::parse_scripts([line.as_str()], std::env::consts::OS)?;
     policy.add_script(&scripts[0], Arc::from(source), Arc::new(Memory::default()))
 }
 
@@ -165,7 +165,7 @@ async fn pending_bodies_do_not_reserve_workers_and_empty_bodies_reach_scripts() 
     assert_eq!(local.status(), 201);
 
     let line = "reply = type=http-response,pattern=.,script-path=b.js,requires-body=true,binary-body-mode=true";
-    let scripts = meow_module::parse_scripts([line], "macos").unwrap();
+    let scripts = meow_module::parse_scripts([line], std::env::consts::OS).unwrap();
     let mut reply = PolicyBuilder::default();
     reply
         .add_script(
@@ -234,7 +234,7 @@ async fn response_uses_request_id_and_nested_http_callbacks() {
             "save = type=http-request,pattern=/abc$,script-path=a.js",
             &response,
         ],
-        "macos",
+        std::env::consts::OS,
     )
     .unwrap();
     let mut policy = PolicyBuilder::default();
@@ -384,7 +384,7 @@ async fn zero_filled_binary_body_survives_http_client_and_done() {
     use hyper_util::rt::TokioIo;
 
     // A JSON string of this many NULs exceeds MAX_MESSAGE after escaping.
-    let mut input = vec![0; MAX_MESSAGE / 6 + 1024];
+    let mut input = vec![0; MAX_BODY];
     for byte in 0..=u8::MAX {
         input[byte as usize] = byte;
     }

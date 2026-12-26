@@ -382,6 +382,23 @@ jobs:
             --test smux_singbox_integration \
             --test tuic_singbox_integration --retries 2 --no-fail-fast
 
+      - name: Linux Surge scripts through CONNECT and config reload
+        run: |
+          cargo build --locked -p meow-app --bin meow
+          node tests/test_surge_scripts.mjs
+
+      - name: Surge feature boundaries and QuickJS dependency check
+        run: |
+          cargo nextest run -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meow-config --no-default-features --test surge_module_test
+          cargo tree --locked -p meow-config --no-default-features --features surge-module-core -e normal,build > "$RUNNER_TEMP/core.tree"
+          if grep -E 'meow-quickjs|javascriptcore-sys' "$RUNNER_TEMP/core.tree"; then
+            echo "::error::surge-module-core pulled in a script engine"
+            exit 1
+          fi
+          cargo tree --locked -p meow-quickjs --edges all --target all > "$RUNNER_TEMP/quickjs.tree"
+          test "$(wc -l < "$RUNNER_TEMP/quickjs.tree")" -eq 1
+
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
       # `full` never enters the graph), so the `cfg(not(feature =
       # "listener-tun"))` TUN-reconcile tests actually execute — in the
@@ -1164,6 +1181,9 @@ jobs:
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Cross-link QuickJS tests for aarch64 musl
+        run: cargo zigbuild --release --locked --target "$TARGET" -p meow-quickjs --tests
 
       - name: Build minimal release binary
         run: |

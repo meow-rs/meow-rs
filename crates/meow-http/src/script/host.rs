@@ -116,7 +116,7 @@ impl Session {
                 self.requests += 1;
                 ensure!(self.requests <= 16, "script HTTP request limit");
                 let timeout = Duration::try_from_secs_f64(options.timeout.unwrap_or(5.0))?;
-                // The JSC worker is a blocking task. The socket and TLS futures
+                // The script worker is a blocking task. The socket and TLS futures
                 // use the daemon's runtime and its resolver and protector hooks.
                 tokio::runtime::Handle::current().block_on(async {
                     tokio::time::timeout(timeout.min(remaining), fetch(&method, options)).await?

@@ -1,13 +1,17 @@
 # Surge modules
 
-The `surge-module` Cargo feature ships in `meow-app/full`. It adds JavaScriptCore
-execution on macOS and iOS, including the private WebKit interrupt API
-`JSContextGroupSetExecutionTimeLimit`. For a build that excludes JavaScriptCore,
-enable only `meow-config/surge-module-core` or build `meow-app` with
+The `surge-module` Cargo feature ships in `meow-app/full`. Linux builds embed
+[QuickJS-NG](../../crates/meow-quickjs/README.md) through a Rust standard-library
+wrapper. Building the vendored engine requires a C11 compiler and archiver
+for the target. macOS and iOS use JavaScriptCore with the private WebKit
+interrupt API `JSContextGroupSetExecutionTimeLimit`.
+
+To omit the script engine, enable only `meow-config/surge-module-core` or build `meow-app` with
 `--no-default-features --features minimal,surge-module-core`. Core loads module
 rules, MITM hostnames and header rewrites. It retains script declarations and
 warns that execution is unavailable. Cargo combines features across dependencies,
-so check the final build for other users of `surge-module` or `meow-http/jsc`.
+so check the final build for other users of `surge-module`, `meow-http/scripts`
+or its compatibility alias `meow-http/jsc`.
 
 Embedders use `build_config` to load the sources. The daemon runs
 `meow_app::module_refresh::run_loop` for periodic HTTP refresh.
@@ -19,8 +23,8 @@ with the proxies, rules, sub-rules and registry from the same build.
 `module` loads whole `.sgmodule` files. Each can contribute rules, HTTPS
 directives and any number of script declarations. `script` accepts individual
 named Surge script declarations. Either key can appear alone or alongside
-the other. On macOS and iOS, `surge-module` runs HTTP scripts through
-JavaScriptCore for hosts selected by the active `mitm` policy.
+the other. On Linux, macOS and iOS, `surge-module` runs HTTP scripts for hosts
+selected by the active `mitm` policy.
 
 ```yaml
 module:
@@ -89,7 +93,7 @@ rules.
 - `#!arguments` provides comma-separated names and optional defaults.
   References such as `{{{policy}}}` are case-sensitive. Policies must already
   exist in Meow.
-- `#!system=mac` selects macOS. A comma-separated list such as
+- `#!system=Linux` selects Linux and `#!system=mac` selects macOS. A list such as
   `#!system=iOS, mac` selects any listed platform. `#!requirement=SYSTEM=='iOS'`
   and leading or trailing `#!REQUIREMENT` checks support `=`, `==` and `!=` on SYSTEM.
   Other expressions, including CORE_VERSION checks, fail validation.
@@ -149,9 +153,9 @@ data.probe = $argument;
 $done({body: JSON.stringify(data)});
 ```
 
-- Each invocation has a new JavaScriptCore context. The request and response
+- Each invocation has a new JavaScript context. The request and response
   hooks share `$request.id`. Inputs include `$request`, `$response` on replies,
-  optional `$argument`, `$script` and `$environment.system`.
+  optional `$argument`, `$script` and `$environment.system` (`Linux`, `macOS` or `iOS`).
 - `$done()` and `$done(null)` pass the message through. Return `headers` to
   replace editable fields, `body` to replace buffered content, `url` on requests or numeric
   `status` on replies. Meow owns Host and HTTP framing fields. A request can
@@ -164,13 +168,16 @@ $done({body: JSON.stringify(data)});
   `full-header-mode=true` uses an array of `{field, value}` entries to retain
   duplicate fields.
 - `max-size` bounds buffered input including decompression. The hard limit
-  is 1 MiB on iOS and 10 MiB on macOS, also used for 0, -1 or an omitted
+  is 1 MiB on iOS and 10 MiB on Linux and macOS, also used for 0, -1 or an omitted
   limit. Oversized requests fail and oversized responses stream through.
   Meow reads the body before requesting one of two workers on iOS or four
-  on macOS. The queue and execution share a single `timeout` budget, which
+  on Linux and macOS. The queue and execution share a single `timeout` budget, which
   defaults to five seconds and accepts up to 30 seconds. Exceptions, missing
   completion and timeouts leave the message intact.
-  Body and concurrency limits do not bound the JavaScript heap.
+  Linux gives each invocation a fresh QuickJS-NG runtime with a 128 MiB
+  allocation limit and a 512 KiB engine stack limit. Promise jobs and host
+  callbacks share the invocation deadline. The allocation limit covers
+  the engine heap. HTTP buffers and host data use additional memory.
 - `$persistentStore.read(key)` and `.write(data, key)` use private files
   under `surge-store`. The default key identifies the script path.
   Explicit keys are shared within the profile directory. Meow hashes keys
@@ -285,5 +292,5 @@ The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
 | --- | --- | --- |
 | Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
 | HTTPS directives | A | Process selected DNS destinations over TLS and HTTP/1.1. Unsupported MITM keys and header operations fail validation when HTTPS processing is enabled. |
-| `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on macOS and iOS. Retain other script types as declarations. |
+| `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on Linux, macOS and iOS. Retain other script types as declarations. |
 | Other sections, including `[URL Rewrite]`, `[Body Rewrite]` and `[Map Local]` | A | Report the ignored section and source line. |

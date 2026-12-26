@@ -9,11 +9,12 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["jsc"]
-# The interrupt for synchronous scripts uses a private WebKit API.
-jsc = [
+default = ["scripts"]
+# Keep the original feature name for Apple embedders.
+jsc = ["scripts"]
+scripts = [
     "dep:base64", "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util",
-    "dep:javascriptcore-sys", "dep:serde", "dep:serde_json", "dep:tracing",
+    "dep:javascriptcore-sys", "dep:meow-quickjs", "dep:serde", "dep:serde_json", "dep:tracing",
     "dep:url", "dep:uuid",
 ]
 
@@ -35,13 +36,19 @@ regex = { workspace = true }
 tokio = { workspace = true }
 tokio-boring = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+meow-quickjs = { workspace = true, optional = true }
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+# The interrupt for synchronous scripts uses a private WebKit API.
+javascriptcore-sys = { version = "0.0.6", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 futures-util = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-javascriptcore-sys = { version = "0.0.6", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

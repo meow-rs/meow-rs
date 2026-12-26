@@ -1,8 +1,10 @@
 //! Compiled HTTP hooks. Module expansion, source resolution and cache
 //! admission are finished before the policy enters the tunnel.
 mod body;
+#[cfg_attr(target_os = "linux", path = "quickjs.rs")]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), path = "jsc.rs")]
+mod engine;
 mod host;
-mod jsc;
 #[cfg(test)]
 mod tests;
 
@@ -104,7 +106,7 @@ impl PolicyBuilder {
                 Some(limit) if limit > 0 => limit.min(MAX_BODY as u64) as usize,
                 _ => MAX_BODY,
             });
-        jsc::validate(&source)?;
+        engine::validate(&source)?;
         hooks.push(Arc::new(Hook {
             pattern,
             name: script.name.clone(),
@@ -290,10 +292,11 @@ impl Hook {
                 request,
                 response,
                 argument: hook.argument.as_deref(),
-                system: if cfg!(target_os = "ios") {
-                    "iOS"
-                } else {
-                    "macOS"
+                system: match std::env::consts::OS {
+                    "ios" => "iOS",
+                    "macos" => "macOS",
+                    "linux" => "Linux",
+                    _ => unreachable!(),
                 },
                 script: json!({ "name": hook.name, "type": kind, "binaryBodyMode": hook.binary,
                     "sessionID": Uuid::new_v4().simple().to_string() }),
@@ -304,7 +307,7 @@ impl Hook {
                 calls: 0,
                 requests: 0,
             };
-            let result = jsc::run(&hook.source, &input, session)?;
+            let result = engine::run(&hook.source, &input, session)?;
             Ok(serde_json::from_str(&result)?)
         });
         let Ok(Ok(Ok(output))) = tokio::time::timeout_at(deadline.into(), worker).await else {

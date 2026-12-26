@@ -64,7 +64,7 @@ Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
 
 ### Workspace Crates
 
-The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md) for crate-boundary policy):
+The workspace has 20 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md) for crate-boundary policy):
 
 | Crate | Purpose |
 |-------|---------|
@@ -77,6 +77,9 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meow-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade) — protocol-agnostic, no dep on other meow-rs crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
 | `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
 | `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
+| `meow-module` | Surge module and script declaration parser |
+| `meow-quickjs` | Vendored QuickJS-NG engine and Rust standard-library wrapper for Linux script hooks |
+| `meow-http` | Host-scoped HTTPS processing, header rewrites and HTTP hooks (QuickJS-NG on Linux, JavaScriptCore on macOS and iOS) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
 | `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus TUN behind `listener-tun`, WireGuard behind `listener-wireguard`, AnyTLS behind `listener-anytls`, and the VLESS Vision/REALITY server behind `listener-vless`) |
@@ -271,6 +274,12 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test yaml_boundary_test \
   --test smux_singbox_integration \
   --test tuic_singbox_integration
+
+# Linux Surge scripts through the mixed listener and config reload (Node.js, curl, OpenSSL)
+cargo build --locked -p meow-app --bin meow
+node tests/test_surge_scripts.mjs
+cargo test -p meow-config --no-default-features --features surge-module-core --test surge_module_test
+cargo test -p meow-config --no-default-features --test surge_module_test
 
 # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's `full`
 # never enters the graph), so the `cfg(not(feature = "listener-tun"))`
