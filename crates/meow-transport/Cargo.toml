@@ -6,7 +6,7 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 license.workspace = true
-description = "Reusable composable stream-transport layers (TLS, WS, gRPC, H2, HTTPUpgrade) for meow-rs"
+description = "Reusable composable stream-transport layers (TLS, WS, gRPC, H2, HTTPUpgrade, XHTTP) for meow-rs"
 
 # ADR-0001 + ADR-0009: this crate is a leaf — no dep on any other workspace crate
 # (meow-common, meow-proxy, meow-dns, meow-config).
@@ -292,6 +292,10 @@ required-features = ["restls"]
 [[test]]
 name = "xhttp_test"
 required-features = ["xhttp"]
+
+[[test]]
+name = "xhttp_h1_test"
+required-features = ["xhttp", "tls"]
 
 [lints]
 workspace = true

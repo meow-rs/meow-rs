@@ -78,6 +78,7 @@ plugin binary the operator pruned.
 | `transport-ws` | `meow-transport` | WebSocket layer |
 | `transport-grpc` | `meow-transport` | gRPC/gun layer |
 | `transport-h2` | `meow-transport` | H2 + HTTP-upgrade layers |
+| `xhttp` | `meow-transport` | XHTTP (splithttp) transport: `stream-one` / `stream-up` / `packet-up` over HTTP/1.1 or HTTP/2 (HTTP/3 is unsupported and rejected at config load) |
 
 ### Inbound features
 

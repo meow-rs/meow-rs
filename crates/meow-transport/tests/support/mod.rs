@@ -10,3 +10,7 @@ pub mod h2_push;
 pub mod h2_stalled;
 pub mod log_capture;
 pub mod loopback;
+#[cfg(feature = "xhttp")]
+pub mod xhttp_h1_server;
+#[cfg(feature = "xhttp")]
+pub mod xhttp_server;

@@ -14,6 +14,7 @@ use support::h2_push::spawn_h2_push_server;
 use support::loopback::{
     spawn_h2_server, spawn_h2_server_deferred_response, spawn_h2_server_with_body_result,
 };
+use support::xhttp_server::{spawn_xhttp_server, XhttpRequestInfo, XhttpServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn assert_xhttp_config_error(case: &str, config: XhttpConfig, expected: &str) {
@@ -266,7 +267,7 @@ async fn xhttp_config_validation() {
     assert_xhttp_config_error(
         "invalid_mode",
         XhttpConfig {
-            mode: "packet-up".into(),
+            mode: "stream-down".into(),
             ..Default::default()
         },
         "unsupported mode",
@@ -412,4 +413,1230 @@ async fn xhttp_reuse_multiplexes_streams_on_one_connection() {
         assert_eq!(buf, msg.as_bytes());
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 1, "one TCP connection");
+}
+
+// ─── Split modes (stream-up / packet-up) ─────────────────────────────────────
+
+async fn recv_request(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<XhttpRequestInfo>,
+) -> XhttpRequestInfo {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for xhttp request")
+        .expect("xhttp server channel closed")
+}
+
+/// Collect every request-info message after a packet-up shutdown. The server
+/// publishes POST metadata before its response and shutdown waits every
+/// response, so POST infos are already queued; only the GET info may still
+/// need a wait in upload-only tests.
+async fn drain_after_shutdown(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<XhttpRequestInfo>,
+) -> Vec<XhttpRequestInfo> {
+    let mut infos = Vec::new();
+    while let Ok(info) = rx.try_recv() {
+        infos.push(info);
+    }
+    if !infos.iter().any(|info| info.method == "GET") {
+        infos.push(recv_request(rx).await);
+        while let Ok(info) = rx.try_recv() {
+            infos.push(info);
+        }
+    }
+    infos
+}
+
+fn find_get(infos: &[XhttpRequestInfo]) -> &XhttpRequestInfo {
+    infos
+        .iter()
+        .find(|info| info.method == "GET")
+        .expect("GET request info")
+}
+
+fn session_of(path_and_query: &str, prefix: &str, suffix: &str) -> String {
+    path_and_query
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .unwrap_or_else(|| panic!("unexpected path {path_and_query:?}"))
+        .to_string()
+}
+
+/// stream-up: GET downlink + streaming POST uplink, 1 MiB echoed over one h2
+/// connection with the Xray wire shape (session in path, padding Referer,
+/// grpc Content-Type on the streaming POST only).
+#[tokio::test]
+async fn xhttp_stream_up_round_trip_and_wire() {
+    const PAYLOAD_SIZE: usize = 1024 * 1024;
+
+    let (addr, mut rx, accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x?ed=1".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: Some((64, 64)),
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+    let send = payload.clone();
+
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write 1 MiB");
+        wr.shutdown().await.expect("shutdown upload");
+    });
+    let mut received = Vec::with_capacity(PAYLOAD_SIZE);
+    tokio::time::timeout(Duration::from_secs(10), rd.read_to_end(&mut received))
+        .await
+        .expect("stream-up read in time")
+        .expect("read_to_end");
+    writer.await.expect("writer task");
+    assert_eq!(received, payload);
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let get = recv_request(&mut rx).await;
+    let post = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    assert_eq!(post.method, "POST");
+    let get_sid = session_of(&get.path_and_query, "/x/", "?ed=1");
+    let post_sid = session_of(&post.path_and_query, "/x/", "?ed=1");
+    assert_eq!(get_sid, post_sid, "GET and POST share the session id");
+    assert_eq!(get_sid.len(), 36, "UUIDv4 session id");
+    assert!(get.headers.get("content-type").is_none());
+    assert_eq!(
+        post.headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/grpc")
+    );
+    let expected_referer = format!("https://example.com/x/?x_padding={}", "X".repeat(64));
+    assert_eq!(
+        get.headers.get("referer").and_then(|v| v.to_str().ok()),
+        Some(expected_referer.as_str())
+    );
+    assert_eq!(
+        post.headers.get("referer").and_then(|v| v.to_str().ok()),
+        Some(expected_referer.as_str())
+    );
+    assert_eq!(post.body_len, PAYLOAD_SIZE);
+}
+
+/// packet-up: GET downlink + seq-numbered POST chunks, 1 MiB echoed; wire
+/// paths/headers and chunk bounds match Xray/mihomo defaults.
+#[tokio::test]
+async fn xhttp_packet_up_round_trip_and_wire() {
+    const PAYLOAD_SIZE: usize = 1024 * 1024;
+    const MAX_POST: usize = 64 * 1024;
+
+    let (addr, mut rx, accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: Some((32, 32)),
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+    let send = payload.clone();
+
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write 1 MiB");
+        wr.shutdown().await.expect("flush + shutdown");
+    });
+    let mut received = vec![0u8; PAYLOAD_SIZE];
+    tokio::time::timeout(Duration::from_secs(10), rd.read_exact(&mut received))
+        .await
+        .expect("packet-up read in time")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    assert_eq!(received, payload);
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    assert!(get.headers.get("content-type").is_none());
+    let sid = session_of(&get.path_and_query, "/x/", "");
+    assert_eq!(sid.len(), 36, "UUIDv4 session id");
+    let expected_referer = format!("https://example.com/x/?x_padding={}", "X".repeat(32));
+    assert_eq!(
+        get.headers.get("referer").and_then(|v| v.to_str().ok()),
+        Some(expected_referer.as_str())
+    );
+
+    let mut seqs = Vec::new();
+    let mut total = 0usize;
+    for info in infos.iter().filter(|info| info.method == "POST") {
+        let seq = session_of(&info.path_and_query, &format!("/x/{sid}/"), "");
+        seqs.push(seq.parse::<u64>().expect("numeric seq"));
+        assert!(
+            info.body_len <= MAX_POST,
+            "POST body {} exceeds {MAX_POST}",
+            info.body_len
+        );
+        assert_eq!(info.status, 200);
+        assert!(
+            info.headers.get("content-type").is_none(),
+            "packet-up POSTs must not carry the grpc content-type"
+        );
+        assert_eq!(
+            info.headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            Some(info.body_len.to_string())
+        );
+        assert_eq!(
+            info.headers.get("referer").and_then(|v| v.to_str().ok()),
+            Some(expected_referer.as_str())
+        );
+        total += info.body_len;
+    }
+    assert_eq!(total, PAYLOAD_SIZE, "concatenated POST bodies");
+    assert_eq!(
+        seqs,
+        (0..seqs.len() as u64).collect::<Vec<_>>(),
+        "seq must start at 0 and increase by 1"
+    );
+}
+
+/// packet-up: the first POST goes out immediately (no interval wait), then
+/// consecutive POSTs are paced by `sc-min-posts-interval-ms`.
+#[tokio::test]
+async fn xhttp_packet_up_interval_flushes_and_paces() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (80, 80),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+
+    wr.write_all(b"hello").await.expect("write first chunk");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let first_post = recv_request(&mut rx).await;
+    assert_eq!(first_post.method, "POST");
+    assert_eq!(first_post.body_len, 5);
+
+    let sent_second = std::time::Instant::now();
+    wr.write_all(b"world").await.expect("write second chunk");
+    let second_post = recv_request(&mut rx).await;
+    assert_eq!(second_post.method, "POST");
+    assert_eq!(second_post.body_len, 5);
+    assert!(
+        second_post.at.duration_since(first_post.at) >= Duration::from_millis(40),
+        "consecutive POSTs must be paced by the interval (gap {:?})",
+        second_post.at.duration_since(first_post.at)
+    );
+    assert!(sent_second <= second_post.at);
+
+    wr.shutdown().await.expect("shutdown");
+    let mut received = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut received))
+        .await
+        .expect("echo in time")
+        .expect("read_exact");
+    assert_eq!(&received, b"helloworld");
+}
+
+/// packet-up: `sc-min-posts-interval-ms: 0-N` disables pacing entirely
+/// (Xray checks `From > 0` before sampling the range).
+#[tokio::test]
+async fn xhttp_packet_up_zero_min_interval_disables_pacing() {
+    const PAYLOAD_SIZE: usize = 128 * 1024;
+    const MAX_POST: usize = 4 * 1024;
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (0, 5000),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+    let started = std::time::Instant::now();
+    let send = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write");
+        wr.shutdown().await.expect("shutdown");
+    });
+    let mut echoed = vec![0u8; PAYLOAD_SIZE];
+    tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut echoed))
+        .await
+        .expect("0-N interval must not sleep: upload timed out")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    assert_eq!(echoed, payload);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "0-N interval must disable pacing (took {:?})",
+        started.elapsed()
+    );
+}
+
+/// packet-up: small `sc-max-each-post-bytes` backpressures a large write
+/// into bounded chunks without losing or reordering bytes.
+#[tokio::test]
+async fn xhttp_packet_up_backpressure_and_chunk_bounds() {
+    const PAYLOAD_SIZE: usize = 256 * 1024;
+    const MAX_POST: usize = 4 * 1024;
+
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+    let send = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write 256 KiB");
+        wr.shutdown().await.expect("shutdown");
+    });
+    let mut received = vec![0u8; PAYLOAD_SIZE];
+    tokio::time::timeout(Duration::from_secs(10), rd.read_exact(&mut received))
+        .await
+        .expect("read in time")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    assert_eq!(received, payload);
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    let sid = session_of(&get.path_and_query, "/x/", "");
+    let mut posts = 0;
+    let mut total = 0;
+    for info in infos.iter().filter(|info| info.method == "POST") {
+        let seq = session_of(&info.path_and_query, &format!("/x/{sid}/"), "");
+        assert_eq!(seq.parse::<usize>().unwrap(), posts);
+        assert!(info.body_len <= MAX_POST);
+        total += info.body_len;
+        posts += 1;
+    }
+    assert!(posts >= PAYLOAD_SIZE / MAX_POST, "chunk count {posts}");
+    assert_eq!(total, PAYLOAD_SIZE);
+}
+
+/// A non-200 POST response must surface as a read error instead of leaving
+/// the downlink parked forever.
+#[tokio::test]
+async fn xhttp_packet_up_post_rejection_propagates() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_status: Some(500),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(b"hi").await.expect("buffer upload");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let post = recv_request(&mut rx).await;
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.status, 500);
+
+    let mut buf = [0u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(3), rd.read(&mut buf))
+        .await
+        .expect("read must wake on upload failure");
+    assert!(
+        result.is_err(),
+        "POST 500 must fail the stream, got {result:?}"
+    );
+    // The parked writer also observes the failure on its next operation.
+    let write_result = wr.write_all(b"more").await;
+    assert!(write_result.is_err());
+}
+
+/// A non-200 downlink GET response (including another 2xx like 204) fails
+/// the split stream on first read and on subsequent writes.
+#[tokio::test]
+async fn xhttp_get_rejection_propagates() {
+    for mode in ["stream-up", "packet-up"] {
+        for status in [403u16, 204] {
+            let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+                base_path: "/x".into(),
+                get_status: Some(status),
+                ..Default::default()
+            })
+            .await;
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+            let layer = XhttpLayer::new(XhttpConfig {
+                path: "/x".into(),
+                hosts: vec!["example.com".into()],
+                mode: mode.into(),
+                sc_max_each_post_bytes: (1024, 1024),
+                sc_min_posts_interval_ms: (1, 1),
+                x_padding_bytes: None,
+                ..Default::default()
+            });
+            let mut stream = layer
+                .connect(Box::new(tcp))
+                .await
+                .unwrap_or_else(|e| panic!("{mode}/{status}: connect: {e}"));
+            let mut buf = [0u8; 1];
+            let result = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("{mode}/{status}: read must not hang"));
+            let error =
+                result.expect_err(&format!("{mode}/{status}: GET status must fail the stream"));
+            assert!(
+                error.to_string().contains(&status.to_string()),
+                "{mode}/{status}: unexpected error: {error}"
+            );
+            let write_error = stream.write_all(b"x").await.expect_err(&format!(
+                "{mode}/{status}: write after GET failure must fail"
+            ));
+            assert!(
+                write_error.to_string().contains(&status.to_string()),
+                "{mode}/{status}: unexpected write error: {write_error}"
+            );
+        }
+    }
+}
+
+/// Split-mode tunnels reuse the shared h2 connection (one TCP accept) and
+/// each tunnel gets its own session id.
+#[tokio::test]
+async fn xhttp_split_modes_reuse_shared_connection() {
+    for mode in ["stream-up", "packet-up"] {
+        let (addr, mut rx, accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+            base_path: "/x".into(),
+            ..Default::default()
+        })
+        .await;
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            scheme: "http".into(),
+            mode: mode.into(),
+            sc_max_each_post_bytes: (1024, 1024),
+            sc_min_posts_interval_ms: (1, 1),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let mut first = layer
+            .connect_shared(Box::new(tcp))
+            .await
+            .unwrap_or_else(|e| panic!("{mode}: connect_shared: {e}"));
+
+        let msg1 = b"one";
+        first.write_all(msg1).await.expect("write first");
+        first.shutdown().await.expect("shutdown first");
+        let mut buf = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), first.read_exact(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: first echo in time"))
+            .expect("first echo");
+        assert_eq!(&buf, msg1);
+
+        let mut second = layer
+            .reuse()
+            .await
+            .unwrap_or_else(|| panic!("{mode}: reuse after connect_shared"));
+        let msg2 = b"two";
+        second.write_all(msg2).await.expect("write second");
+        second.shutdown().await.expect("shutdown second");
+        let mut buf2 = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut buf2))
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: second echo in time"))
+            .expect("second echo");
+        assert_eq!(&buf2, msg2);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{mode}: both tunnels must share one TCP connection"
+        );
+
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            let info = recv_request(&mut rx).await;
+            if info.method == "GET" {
+                sessions.push(session_of(&info.path_and_query, "/x/", ""));
+            }
+        }
+        sessions.sort();
+        sessions.dedup();
+        assert_eq!(sessions.len(), 2, "{mode}: distinct session ids per tunnel");
+    }
+}
+
+/// Dropping a split stream before `shutdown` flushes a paced tail promptly
+/// instead of waiting out the (60 s max) pacing interval.
+#[tokio::test]
+async fn xhttp_packet_up_drop_flushes_buffered_bytes() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (60_000, 60_000),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    stream.write_all(b"a").await.expect("first write");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let first = recv_request(&mut rx).await;
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.body_len, 1);
+
+    // This tail lands inside the 60 s pacing window; dropping must wake the
+    // worker and flush it right away.
+    let dropped_at = std::time::Instant::now();
+    stream.write_all(b"b").await.expect("paced tail write");
+    drop(stream);
+    let tail = recv_request(&mut rx).await;
+    assert_eq!(tail.method, "POST");
+    assert_eq!(tail.body_len, 1);
+    assert_eq!(tail.status, 200);
+    assert!(
+        dropped_at.elapsed() < Duration::from_secs(2),
+        "drop must flush the paced tail promptly (took {:?})",
+        dropped_at.elapsed()
+    );
+}
+
+/// A stream-up POST rejection (non-2xx status) is surfaced by the detached
+/// status monitor and wakes a parked downlink reader.
+#[tokio::test]
+async fn xhttp_stream_up_post_rejection_propagates() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_status: Some(500),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let post = recv_request(&mut rx).await;
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.status, 500);
+
+    let mut buf = [0u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("read must wake on upload rejection");
+    assert!(result.is_err(), "stream-up POST 500 must fail the stream");
+}
+
+/// Shutting down an idle packet-up tunnel sends no empty POST.
+#[tokio::test]
+async fn xhttp_packet_up_shutdown_without_writes_sends_no_post() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (50, 50),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    stream.shutdown().await.expect("shutdown idle stream");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "idle packet-up stream must not emit a POST"
+    );
+}
+
+/// packet-up pipelines POST responses: a slow response path does not
+/// serialize chunks at one per RTT, and `shutdown` waits for every response.
+#[tokio::test]
+async fn xhttp_packet_up_pipelines_upload_responses() {
+    const DELAY_MS: u64 = 300;
+    const PAYLOAD_SIZE: usize = 4096;
+    const MAX_POST: usize = 1024;
+
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_delay_ms: DELAY_MS,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+    let send = payload.clone();
+
+    let started = std::time::Instant::now();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write 4 KiB");
+        wr.shutdown().await.expect("shutdown waits for responses");
+    });
+    let mut received = vec![0u8; PAYLOAD_SIZE];
+    tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut received))
+        .await
+        .expect("echo in time")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    let elapsed = started.elapsed();
+
+    // Pipelined: ~one DELAY_MS; serialized: >= 4 * DELAY_MS (1200 ms).
+    assert!(
+        elapsed < Duration::from_millis(DELAY_MS * 3),
+        "POST responses must pipeline (took {elapsed:?})"
+    );
+    assert_eq!(received, payload);
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    let sid = session_of(&get.path_and_query, "/x/", "");
+    let mut posts = 0usize;
+    for info in infos.iter().filter(|info| info.method == "POST") {
+        assert_eq!(
+            session_of(&info.path_and_query, &format!("/x/{sid}/"), "")
+                .parse::<usize>()
+                .unwrap(),
+            posts
+        );
+        assert_eq!(info.body_len, MAX_POST);
+        posts += 1;
+    }
+    assert_eq!(posts, PAYLOAD_SIZE / MAX_POST);
+}
+
+/// The first POST of a tunnel goes out immediately, even when the pacing
+/// interval is the 60 s maximum (Xray's zero `lastWrite` behavior).
+#[tokio::test]
+async fn xhttp_packet_up_first_post_is_immediate() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (60_000, 60_000),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let started = std::time::Instant::now();
+    stream.write_all(b"hi").await.expect("first write");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let post = tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            let info = recv_request(&mut rx).await;
+            if info.method == "POST" {
+                break info;
+            }
+        }
+    })
+    .await
+    .expect("first POST must not wait the 60 s interval");
+    assert_eq!(post.body_len, 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "first POST took {:?}",
+        started.elapsed()
+    );
+    drop(stream);
+}
+
+/// Writes accumulating during the pacing interval are batched into the next
+/// POST, which still waits out the interval since the previous POST.
+#[tokio::test]
+async fn xhttp_packet_up_batches_writes_within_interval() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (300, 300),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(b"ab").await.expect("first write");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let first = recv_request(&mut rx).await;
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.body_len, 2);
+
+    // Both writes land while the worker waits out the 300 ms pacing window.
+    wr.write_all(b"cd").await.expect("second write");
+    wr.write_all(b"ef").await.expect("third write");
+    let second = recv_request(&mut rx).await;
+    assert_eq!(second.method, "POST");
+    assert_eq!(second.body_len, 4, "paced writes must batch into one POST");
+    assert!(
+        second.at.duration_since(first.at) >= Duration::from_millis(150),
+        "second POST must respect the pacing interval"
+    );
+
+    wr.shutdown().await.expect("shutdown");
+    let mut received = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut received))
+        .await
+        .expect("echo in time")
+        .expect("read_exact");
+    assert_eq!(&received, b"abcdef");
+}
+
+/// `shutdown` flushes the tail immediately even when the configured interval
+/// is the 60 s maximum.
+#[tokio::test]
+async fn xhttp_packet_up_shutdown_ignores_long_interval() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024, 1024),
+        sc_min_posts_interval_ms: (60_000, 60_000),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    stream.write_all(b"hi").await.expect("first write");
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+    let first = recv_request(&mut rx).await;
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.body_len, 2);
+
+    // The tail lands inside the 60 s pacing window; shutdown must flush it
+    // immediately rather than wait out the interval.
+    stream.write_all(b"x").await.expect("paced tail");
+    let shutdown_at = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), stream.shutdown())
+        .await
+        .expect("shutdown must not wait for the 60 s interval")
+        .expect("shutdown");
+    let post = recv_request(&mut rx).await;
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.body_len, 1);
+    assert!(shutdown_at.elapsed() < Duration::from_secs(1));
+}
+
+/// Minimum allowed post size (`1` byte): every byte becomes its own POST with
+/// a strictly increasing seq and arrives intact.
+#[tokio::test]
+async fn xhttp_packet_up_min_cap_one_byte_posts() {
+    const N: usize = 64;
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1, 1),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..N as u8).collect();
+    let send = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write bytes");
+        wr.shutdown().await.expect("shutdown");
+    });
+    let mut received = vec![0u8; N];
+    tokio::time::timeout(Duration::from_secs(10), rd.read_exact(&mut received))
+        .await
+        .expect("echo in time")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    assert_eq!(received, payload);
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    let sid = session_of(&get.path_and_query, "/x/", "");
+    let mut posts = 0usize;
+    for info in infos.iter().filter(|info| info.method == "POST") {
+        assert_eq!(info.body_len, 1);
+        assert_eq!(
+            session_of(&info.path_and_query, &format!("/x/{sid}/"), "")
+                .parse::<usize>()
+                .unwrap(),
+            posts
+        );
+        posts += 1;
+    }
+    assert_eq!(posts, N);
+}
+
+/// A mid-stream POST rejection while earlier responses are still in flight
+/// aborts the tunnel promptly (no hang on in-flight response monitors).
+#[tokio::test]
+async fn xhttp_packet_up_mid_stream_failure_aborts() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_delay_ms: 200,
+        fail_post_index: Some(2),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (16, 16),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        wr.write_all(&[b'x'; 160]).await?;
+        wr.shutdown().await
+    });
+    let mut buf = [0u8; 1];
+    let started = std::time::Instant::now();
+    let mut read_error = None;
+    while started.elapsed() < Duration::from_secs(3) {
+        match tokio::time::timeout(Duration::from_millis(500), rd.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Err(error)) => {
+                read_error = Some(error);
+                break;
+            }
+            Ok(Ok(_)) | Err(_) => continue,
+        }
+    }
+    assert!(
+        read_error.is_some(),
+        "mid-stream 500 must fail the read after earlier echoed bytes"
+    );
+    let writer_result = tokio::time::timeout(Duration::from_secs(3), writer)
+        .await
+        .expect("writer task must finish")
+        .expect("writer join");
+    assert!(
+        writer_result.is_err(),
+        "write/shutdown must surface the failure too"
+    );
+    let get = loop {
+        let info = recv_request(&mut rx).await;
+        if info.method == "GET" {
+            break info;
+        }
+    };
+    assert_eq!(get.method, "GET");
+}
+
+/// A stream-up POST rejection wakes a writer parked on the h2 send window.
+#[tokio::test]
+async fn xhttp_stream_up_rejected_post_wakes_parked_writer() {
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_status: Some(500),
+        hold_rejected_post_body: true,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        let payload = vec![b'w'; 1024 * 1024];
+        wr.write_all(&payload).await
+    });
+    let mut buf = [0u8; 1];
+    let read_result = tokio::time::timeout(Duration::from_secs(3), rd.read(&mut buf))
+        .await
+        .expect("read must wake on POST rejection");
+    assert!(read_result.is_err());
+
+    let write_result = tokio::time::timeout(Duration::from_secs(3), writer)
+        .await
+        .expect("parked writer must wake on POST rejection")
+        .expect("writer join");
+    assert!(
+        write_result.is_err(),
+        "parked writer must observe failure, got {write_result:?}"
+    );
+    let get = recv_request(&mut rx).await;
+    assert_eq!(get.method, "GET");
+}
+
+/// Full-duplex concurrent 3 MiB echo through both split modes.
+#[tokio::test]
+async fn xhttp_split_modes_full_duplex_large_transfer() {
+    const PAYLOAD_SIZE: usize = 3 * 1024 * 1024;
+    for mode in ["stream-up", "packet-up"] {
+        let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+            base_path: "/x".into(),
+            ..Default::default()
+        })
+        .await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: mode.into(),
+            sc_max_each_post_bytes: (64 * 1024, 64 * 1024),
+            sc_min_posts_interval_ms: (1, 1),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let stream = layer
+            .connect(Box::new(tcp))
+            .await
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let payload: Vec<u8> = (0u8..=255).cycle().take(PAYLOAD_SIZE).collect();
+        let send = payload.clone();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&send).await.expect("write 3 MiB");
+            wr.shutdown().await.expect("shutdown");
+        });
+        let mut received = vec![0u8; PAYLOAD_SIZE];
+        tokio::time::timeout(Duration::from_secs(15), rd.read_exact(&mut received))
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: echo in time"))
+            .expect("read_exact");
+        writer.await.expect("writer task");
+        assert_eq!(received, payload, "{mode}: echo mismatch");
+    }
+}
+
+/// The pipelined response monitor cap is exercised and still delivers every
+/// chunk in order.
+#[tokio::test]
+async fn xhttp_packet_up_response_monitor_cap() {
+    const MAX_POST: usize = 16;
+    const POSTS: usize = 70;
+
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_delay_ms: 150,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(POSTS * MAX_POST).collect();
+    let send = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&send).await.expect("write");
+        wr.shutdown().await.expect("shutdown");
+    });
+    let mut received = vec![0u8; POSTS * MAX_POST];
+    tokio::time::timeout(Duration::from_secs(10), rd.read_exact(&mut received))
+        .await
+        .expect("echo in time")
+        .expect("read_exact");
+    writer.await.expect("writer task");
+    assert_eq!(received, payload);
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    let sid = session_of(&get.path_and_query, "/x/", "");
+    let mut posts = 0usize;
+    for info in infos.iter().filter(|info| info.method == "POST") {
+        assert_eq!(info.body_len, MAX_POST);
+        assert_eq!(
+            session_of(&info.path_and_query, &format!("/x/{sid}/"), "")
+                .parse::<usize>()
+                .unwrap(),
+            posts
+        );
+        posts += 1;
+    }
+    assert_eq!(posts, POSTS);
+}
+
+/// A single packet-up POST larger than h2's default 65 KiB stream window:
+/// SendHalf must honor flow control while the server streams the body in.
+#[tokio::test]
+async fn xhttp_packet_up_single_post_above_h2_window() {
+    const SIZE: usize = 5 * 1024 * 1024;
+
+    let (addr, mut rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        echo: false,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (SIZE, SIZE),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let payload = vec![b'Q'; SIZE];
+    let writer_payload = payload.clone();
+    let writer = tokio::spawn(async move {
+        let mut s = stream;
+        s.write_all(&writer_payload).await?;
+        s.shutdown().await
+    });
+    tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("large single POST in time")
+        .expect("writer join")
+        .expect("large single POST must succeed");
+
+    let infos = drain_after_shutdown(&mut rx).await;
+    let get = find_get(&infos);
+    assert_eq!(get.method, "GET");
+    let post = infos
+        .iter()
+        .find(|info| info.method == "POST")
+        .expect("POST info");
+    assert_eq!(post.body_len, SIZE);
+    assert_eq!(post.status, 200);
+}
+
+/// Stream-up's POST stream is counted in the shared h2 stream lease: with
+/// `SETTINGS_MAX_CONCURRENT_STREAMS = 2` a GET+POST tunnel fills the
+/// connection, so `reuse()` must fail fast via `has_room()` instead of
+/// waiting out the 2 s h2 ready timeout.
+#[tokio::test]
+async fn xhttp_stream_up_counts_post_stream_in_shared_lease() {
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        max_concurrent_streams: Some(2),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let first = layer
+        .connect_shared(Box::new(tcp))
+        .await
+        .expect("first stream-up tunnel opens GET+POST");
+    // Let the client h2 connection process the server's SETTINGS frame so
+    // `current_max_send_streams()` reflects the advertised limit of 2.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let reused = tokio::time::timeout(Duration::from_millis(800), layer.reuse())
+        .await
+        .expect("reuse must fail fast when the connection is full");
+    assert!(reused.is_none());
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "reuse took {:?}",
+        started.elapsed()
+    );
+    drop(first);
+}
+
+/// packet-up: an early non-200 response for a large POST body must abort the
+/// upload while it is still parked on h2 flow control (the response monitor
+/// must run concurrently with the body write).
+#[tokio::test]
+async fn xhttp_packet_up_early_rejection_aborts_parked_body_write() {
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        post_status: Some(500),
+        hold_rejected_post_body: true,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (1024 * 1024, 1024 * 1024),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        let payload = vec![b'p'; 1024 * 1024];
+        wr.write_all(&payload).await?;
+        wr.shutdown().await
+    });
+    let mut buf = [0u8; 1];
+    let read_result = tokio::time::timeout(Duration::from_secs(3), rd.read(&mut buf))
+        .await
+        .expect("read must wake on early rejection");
+    assert!(read_result.is_err());
+    let write_result = tokio::time::timeout(Duration::from_secs(3), writer)
+        .await
+        .expect("parked packet-up writer must wake on early rejection")
+        .expect("writer join");
+    assert!(
+        write_result.is_err(),
+        "early 500 must abort the body write, got {write_result:?}"
+    );
+}
+
+/// stream-up: a rejection status sent only after the request body reaches
+/// EOF must surface from `shutdown()` (and fail the read side).
+#[tokio::test]
+async fn xhttp_stream_up_post_eof_rejection_surfaces_on_shutdown() {
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        stream_up_post_status_after_eof: Some(500),
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(b"hello").await.expect("write body");
+    let shutdown = tokio::time::timeout(Duration::from_secs(3), wr.shutdown())
+        .await
+        .expect("shutdown must not hang waiting for EOF status");
+    let error = shutdown.expect_err("post-EOF 500 must fail shutdown");
+    assert!(
+        error.to_string().contains("500"),
+        "unexpected shutdown error: {error}"
+    );
+    let mut buf = [0u8; 1];
+    let read_result = tokio::time::timeout(Duration::from_secs(2), rd.read(&mut buf))
+        .await
+        .expect("read must observe the rejection");
+    assert!(read_result.is_err());
 }

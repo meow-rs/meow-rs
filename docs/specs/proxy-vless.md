@@ -40,7 +40,7 @@ In scope:
    outer transport enforce encryption.
 3. `flow: xtls-rprx-vision` — XTLS-Vision TLS-splice mode. Bundled
    in M1.B-2 (architect 2026-04-18). See §XTLS-Vision.
-4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade` via
+4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade | xhttp` via
    the `meow-transport` chain (`vless::transport::build_chain` in
    `vless.rs`).
 5. UDP-over-TCP: bare VLESS `cmd: 0x02` for non-vision flows
@@ -96,7 +96,7 @@ proxies:
     server: example.com
     port: 443
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
-    network: ws              # tcp | ws | grpc | h2 | httpupgrade
+    network: ws              # tcp | ws | grpc | h2 | httpupgrade | xhttp
     tls: true
     flow: ""                 # "" (none) | xtls-rprx-vision
     udp: true                # enable UDP-over-TCP relay
@@ -116,6 +116,15 @@ proxies:
     h2-opts:
       host: [example.com]
       path: /
+    # xhttp-opts:           # network: xhttp
+    #   path: /x
+    #   host: example.com
+    #   mode: auto          # auto | stream-one | stream-up | packet-up
+    #   headers: {}
+    #   x-padding-bytes: 100-1000
+    #   sc-max-each-post-bytes: 1000000
+    #   sc-min-posts-interval-ms: 30
+    #   no-grpc-header: false
     # reality-opts: — deferred; parser rejects these fields with a
     #   "Reality transport is not yet implemented; tracked as post-M1"
     #   hard error if present, so config files don't silently ignore them.
@@ -129,7 +138,7 @@ Field reference:
 | `flow` | string | no | `""` | XTLS flow. `""` = plain VLESS. `"xtls-rprx-vision"` = Vision splice mode (see §XTLS-Vision). Any other value is a hard parse error. |
 | `encryption` | string | no | `"none"` | Forward-compat field. `""` or `"none"` accepted silently; any other value is a hard parse error. |
 | `udp` | bool | no | `false` | Enable UDP-over-TCP relay. |
-| `network` | enum | no | `tcp` | Outer transport — same semantics as VMess. |
+| `network` | enum | no | `tcp` | Outer transport — `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp`. XHTTP supports `stream-one`, `stream-up`, `packet-up`, and `auto` over HTTP/1.1 or HTTP/2 (`alpn: [h3]` is rejected as unsupported); see `xhttp-opts`. |
 | `tls` | bool | no | `false` | Wrap in TLS. Without TLS or a TLS-enforcing transport, traffic is unauthenticated plaintext; we warn once at load. |
 | `flow: xtls-rprx-vision` | — | — | — | Requires `network: tcp` and `tls: true` (plain TLS or REALITY); any other network or no TLS is a hard error. With VLESS `encryption` the rule is `tls: true` or `network: grpc`/`h2`. See §Vision gating rules. |
 
@@ -145,6 +154,11 @@ Field reference:
 | 5 | `encryption: <non-none>` — upstream hard-errors too | — | Both hard-error; this is a match, not a divergence. |
 | 6 | `mux: { enabled: true }` — upstream runs Mux.Cool | B | Not implemented; warn-once and ignore. User gets same destination, just no muxing. |
 | 7 | `flow: xtls-rprx-vision` + `udp: true` — upstream clients route vision UDP over a CommandMux session, not a bare `Cmd::Udp` request | B | Matched (see §Vision UDP below): with `mux` compiled in `dial_udp` opens a per-association Mux.Cool session — `cmd=0x03` + the `xtls-rprx-vision` addon + a `network=0x02` substream — the only shape strict servers (sing-box ≥1.12, `request.Flow == account.Flow` on every command) accept. A domain UDP target cannot ride Mux.Cool and falls back to the bare request with one warn per adapter; without `mux` the capability is off (`support_udp() == false`). |
+| 8 | XHTTP over HTTP/3 (`alpn: [h3]`) — upstream Xray/mihomo support HTTP/3 | A | Not supported in this implementation; hard parse error instead of silently downgrading to HTTP/2/H1. |
+| 9 | Recognized unimplemented XHTTP wire options (`download-settings`, non-path session/seq placement, non-body uplink-data, non-POST uplink method, `x-padding-obfs-mode`, custom session-id shape) — upstream accepts them | A | Ignoring them would silently send a different wire layout; hard parse error names the option. |
+| 10 | XHTTP split modes over a relay-supplied stream (`connect_over`) — upstream has no relay-stream concept | A | HTTP/1.1 split uploads open an out-of-band connection; reject rather than bypass the relay or leak traffic. |
+| 11 | XHTTP unknown/case-variant ALPN tokens (e.g. `H3`, `http/2`) — upstream passes them through | A | Reject unknown tokens and any `h3` spelling (case-insensitive) so the negotiated protocol cannot disagree with the chosen HTTP version. |
+| 12 | XHTTP `reuse-settings` (XMUX) / `max-receive-buffer-per-stream` — upstream accepts | B | Fixed shared HTTP/2 connection is used instead; warn-ignore (same destination, less tuning). |
 
 ## Wire format
 
