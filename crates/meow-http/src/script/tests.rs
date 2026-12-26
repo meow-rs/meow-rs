@@ -36,6 +36,32 @@ fn request() -> Request<HttpBody> {
         .unwrap()
 }
 
+#[test]
+fn expired_host_messages_cannot_start_storage_or_http_work() {
+    // Count decoding against the deadline, even when the call arrived in time.
+    let data = "\n".repeat(MAX_BODY.min(4 * 1024 * 1024));
+    let storage = Arc::new(Memory::default());
+    for message in [
+        json!({"op": "write", "data": data}),
+        json!({"op": "http", "method": "POST", "options": {
+            "url": "http://127.0.0.1:0/", "body": data
+        }}),
+    ] {
+        let input = message.to_string();
+        assert!(input.len() <= MAX_MESSAGE);
+        let mut session = host::Session {
+            storage: Arc::<Memory>::clone(&storage),
+            calls: 0,
+            requests: 0,
+            deadline: Instant::now() + Duration::from_millis(1),
+        };
+        let result = session.call(&input);
+        assert!(storage.0.lock().is_none());
+        assert_eq!(session.requests, 0);
+        assert_eq!(result.unwrap_err().to_string(), "script deadline exceeded");
+    }
+}
+
 #[tokio::test]
 async fn first_script_wins_and_only_mutates_the_routed_origin() {
     let mut policy = PolicyBuilder::default();
@@ -392,7 +418,8 @@ async fn full_size_unicode_json_body_survives_parse_edit_and_stringify() {
     .unwrap();
     let prefix = r#"{"id":1,"value":"🦀"#;
     let suffix = r#""}"#;
-    let padding = "a".repeat(MAX_BODY - prefix.len() - suffix.len());
+    let len = MAX_BODY - prefix.len() - suffix.len();
+    let padding = format!("{}{}", r#"\n"#.repeat(len / 2), "a".repeat(len % 2));
     let input = Bytes::from(format!("{prefix}{padding}{suffix}"));
     let mut req = Request::new(body::full(input.clone()));
     let mut url = "https://example.org/abc".to_owned();
@@ -409,16 +436,51 @@ async fn full_size_unicode_json_body_survives_parse_edit_and_stringify() {
 
 #[tokio::test]
 async fn zero_filled_binary_body_survives_http_client_and_done() {
-    use hyper::server::conn::http1;
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
-
     // A JSON string of this many NULs exceeds MAX_MESSAGE after escaping.
     let mut input = vec![0; MAX_BODY];
     for byte in 0..=u8::MAX {
         input[byte as usize] = byte;
     }
-    let input = Bytes::from(input);
+    http_client_round_trip(
+        Bytes::from(input),
+        true,
+        r#"
+        const body = $request.body;
+        $httpClient.post({url: $argument, body, headers: {"X-Size": body.length}, "binary-mode": true},
+            (err, res, data) => {
+                if (err || !(data instanceof Uint8Array)) throw Error();
+                $done({body: data.subarray(1)});
+            });
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn full_size_escaped_unicode_body_survives_http_client_and_done() {
+    let prefix = "a🦀";
+    let input = format!("{prefix}{}", "\n".repeat(MAX_BODY - prefix.len()));
+    http_client_round_trip(
+        Bytes::from(input),
+        false,
+        r#"
+        const body = $request.body;
+        // The single emoji occupies two UTF-16 units and four UTF-8 bytes.
+        $httpClient.post({url: $argument, body, headers: {"X-Size": body.length + 2}},
+            (err, res, data) => {
+                if (err || data !== body) throw Error();
+                $done({body: data.slice(1)});
+            });
+        "#,
+    )
+    .await;
+}
+
+async fn http_client_round_trip(input: Bytes, binary: bool, script: &str) {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = async {
@@ -438,15 +500,10 @@ async fn zero_filled_binary_body_survives_http_client_and_done() {
     let mut policy = PolicyBuilder::default();
     add(
         &mut policy,
-        &format!("requires-body=true,binary-body-mode=true,argument=http://{address}/,timeout=30"),
-        r#"
-        const body = $request.body;
-        $httpClient.post({url: $argument, body, headers: {"X-Size": body.length}, "binary-mode": true},
-            (err, res, data) => {
-                if (err || !(data instanceof Uint8Array)) throw Error();
-                $done({body: data.subarray(1)});
-            });
-        "#,
+        &format!(
+            "requires-body=true,binary-body-mode={binary},argument=http://{address}/,timeout=30"
+        ),
+        script,
     )
     .unwrap();
     let mut req = Request::new(body::full(input.clone()));

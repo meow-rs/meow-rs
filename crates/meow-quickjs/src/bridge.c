@@ -1,7 +1,14 @@
 // JSValue changes representation across architectures. Keep it, the inline
 // tag checks and all value ownership on the C side of the interface.
-#include "quickjs.h"
-#include <string.h>
+// Build the engine here so the bridge can re-arm its private interrupt
+// counter and poll it on host return without modifying the vendored files.
+#include "quickjs.c"
+
+void meow_qjs_latch_interrupt(JSContext *ctx) {
+    // Promise executors can convert an interrupt into a rejection. Once the
+    // deadline expires, every subsequent call or back edge must poll again.
+    ctx->interrupt_counter = 1;
+}
 
 struct bridge {
     size_t max_string_units;
@@ -30,10 +37,17 @@ static JSValue host_call(JSContext *ctx, JSValueConst self, int argc, JSValueCon
     const struct bridge *bridge = JS_GetContextOpaque(ctx);
     char *reply = bridge->call(bridge->data, message, len);
     JS_FreeCString(ctx, message);
-    if (!reply)
-        return JS_NULL;
-    JSValue result = JS_ParseJSON(ctx, reply, strlen(reply), "<host>");
-    bridge->free_reply(reply);
+    JSValue result = JS_NULL;
+    if (reply) {
+        result = JS_ParseJSON(ctx, reply, strlen(reply), "<host>");
+        bridge->free_reply(reply);
+    }
+    // A timed-out host call must interrupt the guest immediately, even
+    // when the callback returned null or decoding the reply took too long.
+    if (__js_poll_interrupts(ctx)) {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
     return result;
 }
 

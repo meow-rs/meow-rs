@@ -25,6 +25,19 @@ fn setting(key: &str) -> Option<String> {
         .find_map(|name| env::var(name).ok().filter(|value| !value.trim().is_empty()))
 }
 
+fn is_cross_compiler(linker: &str) -> bool {
+    let Some(name) = Path::new(linker).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    // Accept versioned drivers such as aarch64-linux-gnu-gcc-13. A bare
+    // clang may get its target from rustc link flags that do not reach us.
+    let name = match name.rsplit_once('-') {
+        Some((driver, version)) if version.starts_with(|c: char| c.is_ascii_digit()) => driver,
+        _ => name,
+    };
+    matches!(name.rsplit_once('-'), Some((_, "cc" | "gcc" | "clang")))
+}
+
 fn compiler(os: &str, cross: bool) -> String {
     if let Some(cc) = setting("CC") {
         return cc;
@@ -36,7 +49,7 @@ fn compiler(os: &str, cross: bool) -> String {
     // drivers can also build our C files, not a bare ld or rust-lld.
     println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
     if let Ok(linker) = env::var("RUSTC_LINKER") {
-        if linker.ends_with("cc") || linker.ends_with("clang") {
+        if is_cross_compiler(&linker) {
             return linker;
         }
     }
@@ -84,7 +97,6 @@ fn main() {
     }
     archive.arg("crs").arg(library);
     for source in [
-        "vendor/quickjs.c",
         "vendor/libregexp.c",
         "vendor/libunicode.c",
         "vendor/dtoa.c",

@@ -6,8 +6,12 @@ of the upstream MIT license, the four core C sources from the upstream
 `qjs_sources` list and their headers. Update them together, including the
 generated builtin headers. The CLI, libc modules and module loaders are
 excluded. The build runs offline with a C11 compiler and archiver.
+The C bridge includes `quickjs.c` directly to poll the deadline on host
+return and re-arm the interrupt counter after expiry. When updating the
+engine, verify these two internal hooks and the repeated Promise tests.
 For cross-compilation use `cargo zigbuild` or set the target-specific
 `CC` and `AR` variables, for example `CC_aarch64_unknown_linux_musl`.
+The linker fallback requires a target-prefixed C compiler driver.
 Tool arguments and `CFLAGS` use whitespace separation. Use a compiler
 wrapper for flags that contain spaces.
 

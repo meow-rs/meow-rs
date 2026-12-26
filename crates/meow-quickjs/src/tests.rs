@@ -133,6 +133,67 @@ fn synchronous_loops_and_requeued_jobs_share_the_deadline() {
 }
 
 #[test]
+fn repeated_promise_rejections_cannot_keep_a_worker_running() {
+    for source in [
+        "for (;;) new Promise(() => { for (;;) {} });",
+        "for (;;) Promise.try(() => { for (;;) {} });",
+        "for (;;) Promise.resolve({get then() { for (;;) {} }});",
+    ] {
+        // Bound the test itself if a future engine update swallows interrupts.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let limits = Limits {
+                deadline: Instant::now() + Duration::from_millis(50),
+                ..limits()
+            };
+            let result = limits.run("null", "", source, "''", |_| None);
+            sender.send(result).unwrap();
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(3)),
+            Ok(Err(Error::Deadline)),
+            "{source}"
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn expired_host_return_interrupts_instead_of_running_the_failure_callback() {
+    use std::cell::Cell;
+
+    // Simulate expiry inside the host so the test observes the JS exception
+    // directly, independently of the Rust deadline check after evaluation.
+    unsafe extern "C" fn expire(data: *mut c_void, _: *const c_char, _: usize) -> *mut c_char {
+        // SAFETY: the bridge borrows the flag for this synchronous call.
+        unsafe { &*data.cast::<Cell<bool>>() }.set(true);
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn expired(_: *mut Context, data: *mut c_void) -> c_int {
+        // SAFETY: the flag lives until after the VM is dropped.
+        c_int::from(unsafe { &*data.cast::<Cell<bool>>() }.get())
+    }
+
+    let flag = Cell::new(false);
+    let mut bridge = Bridge {
+        max_string_units: 1024,
+        data: ptr::from_ref(&flag).cast_mut().cast(),
+        call: expire,
+        free_reply,
+    };
+    let limits = limits();
+    let vm = Vm::new(&limits).unwrap();
+    // SAFETY: both pointers stay valid for the lifetime of this VM.
+    unsafe {
+        JS_SetInterruptHandler(vm.runtime, expired, bridge.data);
+        assert!(meow_qjs_install(vm.context, &mut bridge, c"null".as_ptr()));
+    }
+    let result = vm.eval("try { __meowHost('slow') } catch {}", false);
+    assert!(flag.get());
+    assert_eq!(result, Err(Error::Execution));
+}
+
+#[test]
 fn blocking_host_work_and_result_evaluation_use_the_same_budget() {
     let limits = Limits {
         deadline: Instant::now() + Duration::from_millis(50),

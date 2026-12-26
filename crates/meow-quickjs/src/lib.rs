@@ -145,10 +145,15 @@ unsafe extern "C" fn free_reply(reply: *mut c_char) {
     drop(unsafe { CString::from_raw(reply) });
 }
 
-unsafe extern "C" fn interrupt(_: *mut Context, data: *mut c_void) -> c_int {
+unsafe extern "C" fn interrupt(ctx: *mut Context, data: *mut c_void) -> c_int {
     // SAFETY: Vm borrows this deadline until after JS_FreeRuntime returns.
     let deadline = unsafe { &*data.cast::<Instant>() };
-    c_int::from(Instant::now() >= *deadline)
+    if Instant::now() < *deadline {
+        return 0;
+    }
+    // SAFETY: QuickJS invokes the handler synchronously on the live context.
+    unsafe { meow_qjs_latch_interrupt(ctx) };
+    1
 }
 
 struct Vm<'a> {
@@ -281,6 +286,7 @@ unsafe extern "C" {
     fn JS_FreeContext(ctx: *mut Context);
     fn JS_FreeCString(ctx: *mut Context, text: *const c_char);
     fn JS_ExecutePendingJob(rt: *mut Runtime, context: *mut *mut Context) -> c_int;
+    fn meow_qjs_latch_interrupt(ctx: *mut Context);
     fn meow_qjs_install(ctx: *mut Context, bridge: *mut Bridge, json: *const c_char) -> bool;
     fn meow_qjs_eval(
         ctx: *mut Context,

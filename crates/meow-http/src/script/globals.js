@@ -146,14 +146,15 @@
             let message = { op: "http", method, options: encodeMessage(args) };
             Promise.resolve().then(() => {
                 // A callback-free request queued before $done still runs.
-                if (typeof callback !== "function") {
-                    call(message);
-                    return;
-                }
-                if (result !== undefined) return;
-                let reply = call(message);
-                // Release encoded bodies before running a potentially nested callback.
+                const hasCallback = typeof callback === "function";
+                if (hasCallback && result !== undefined) return;
+                // Release the encoded body before the host copies the payload
+                // and release the payload before dispatching a nested callback.
+                let payload = JSON.stringify(message);
                 message = null;
+                let reply = host(payload);
+                payload = null;
+                if (!hasCallback) return;
                 if (!reply) {
                     callback("HTTP request failed", null, null);
                     return;

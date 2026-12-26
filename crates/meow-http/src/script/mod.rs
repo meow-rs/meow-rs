@@ -179,6 +179,15 @@ impl Fields {
     }
 }
 
+// Decoding a large escaped string can exhaust the budget. Check here before
+// dispatching a host call or returning a result, even if Tokio polls the
+// completed worker before its expired timer.
+fn decode_message<T: serde::de::DeserializeOwned>(input: &str, deadline: Instant) -> Result<T> {
+    let message = serde_json::from_str(input)?;
+    ensure!(Instant::now() < deadline, "script deadline exceeded");
+    Ok(message)
+}
+
 #[derive(Default, Deserialize)]
 struct Output {
     #[serde(default)]
@@ -308,7 +317,7 @@ impl Hook {
                 requests: 0,
             };
             let result = engine::run(&hook.source, &input, session)?;
-            Ok(serde_json::from_str(&result)?)
+            decode_message(&result, deadline)
         });
         let Ok(Ok(Ok(output))) = tokio::time::timeout_at(deadline.into(), worker).await else {
             tracing::warn!(

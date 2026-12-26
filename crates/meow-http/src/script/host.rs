@@ -84,10 +84,10 @@ impl Session {
     }
 
     pub fn call(&mut self, input: &str) -> Result<String> {
-        let remaining = self.remaining()?;
+        self.remaining()?;
         self.calls += 1;
         ensure!(self.calls <= 256, "script host call limit");
-        let result = match serde_json::from_str(input)? {
+        let result = match super::decode_message(input, self.deadline)? {
             Call::Read { key } => json!(self.storage.read(key.as_deref())),
             Call::Write { key, data } => {
                 json!(self.storage.write(key.as_deref(), data.as_deref()))
@@ -116,10 +116,15 @@ impl Session {
                 self.requests += 1;
                 ensure!(self.requests <= 16, "script HTTP request limit");
                 let timeout = Duration::try_from_secs_f64(options.timeout.unwrap_or(5.0))?;
+                let deadline = Instant::now()
+                    .checked_add(timeout)
+                    .unwrap_or(self.deadline)
+                    .min(self.deadline);
                 // The script worker is a blocking task. The socket and TLS futures
                 // use the daemon's runtime and its resolver and protector hooks.
                 tokio::runtime::Handle::current().block_on(async {
-                    tokio::time::timeout(timeout.min(remaining), fetch(&method, options)).await?
+                    tokio::time::timeout_at(deadline.into(), fetch(&method, options, deadline))
+                        .await?
                 })?
             }
         };
@@ -127,7 +132,7 @@ impl Session {
     }
 }
 
-async fn fetch(method: &str, options: HttpOptions) -> Result<Value> {
+async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<Value> {
     ensure!(
         matches!(method, "GET" | "POST"),
         "invalid script HTTP method"
@@ -170,6 +175,8 @@ async fn fetch(method: &str, options: HttpOptions) -> Result<Value> {
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("identity"),
     );
+    // Body conversion runs synchronously before the first await.
+    ensure!(Instant::now() < deadline, "script HTTP deadline exceeded");
     let socket = meow_common::connect_tcp_host(host, port).await?;
     let mut stream: Box<dyn Stream> = Box::new(socket);
     if url.scheme() == "https" {
@@ -179,6 +186,7 @@ async fn fetch(method: &str, options: HttpOptions) -> Result<Value> {
     }
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     let exchange = async {
+        ensure!(Instant::now() < deadline, "script HTTP deadline exceeded");
         let response = sender.send_request(request).await?;
         let (parts, body) = response.into_parts();
         let bytes: Bytes = Limited::new(body, MAX_BODY)
