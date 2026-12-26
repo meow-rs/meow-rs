@@ -99,7 +99,7 @@ impl Drop for HealthCheckSupervisor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WakeReason {
     Scheduled,
-    DialFailure,
+    GroupWake,
     ChildRecovered,
 }
 
@@ -285,10 +285,12 @@ async fn run_health_check_loop_with_wakes(
     };
 
     let mut last_probed_generation = 0u64;
+    let mut last_group: Option<Weak<dyn Proxy>> = None;
     let mut last_probe_finished: Option<tokio::time::Instant> = None;
     let mut last_alive_count: Option<u32> = None;
     let mut all_dead_streak = 0u32;
     let mut dead_members: HashSet<SmolStr> = HashSet::new();
+    let mut waiting_for_use = spec.lazy;
     let now = tokio::time::Instant::now();
     let mut next_deadline = if spec.lazy {
         deadline_after(now, interval)
@@ -302,7 +304,7 @@ async fn run_health_check_loop_with_wakes(
             // so a concurrent `update_proxies` / `install_routing` cannot land
             // unnoticed between the lookup and the `select!` below.
             let _ = route_rx.borrow_and_update();
-            let group_wake = {
+            let (group_wake, ready_on_use) = {
                 let Some(inner) = inner.upgrade() else {
                     debug!(
                         "health-check: tunnel dropped, stopping '{}'",
@@ -310,12 +312,32 @@ async fn run_health_check_loop_with_wakes(
                     );
                     return;
                 };
-                inner
-                    .route()
-                    .proxies
-                    .get(spec.group_name.as_str())
-                    .and_then(|g| g.probe_wake().cloned())
+                let group = inner.route().proxies.get(spec.group_name.as_str()).cloned();
+                if let Some(group) = group.as_ref() {
+                    let current = Arc::downgrade(group);
+                    if last_group
+                        .as_ref()
+                        .is_some_and(|prev| !prev.ptr_eq(&current))
+                    {
+                        last_probed_generation = 0;
+                    }
+                    last_group = Some(current);
+                }
+                let ready_on_use = if waiting_for_use {
+                    if let Some(group) = group.as_ref() {
+                        group.set_lazy_wake(true);
+                        should_probe(spec.lazy, group.usage_generation(), last_probed_generation)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                (group.and_then(|g| g.probe_wake().cloned()), ready_on_use)
             };
+            if ready_on_use {
+                break WakeReason::GroupWake;
+            }
 
             match wait_next_event(
                 next_deadline,
@@ -335,7 +357,7 @@ async fn run_health_check_loop_with_wakes(
                                 next_deadline = earliest;
                             }
                         }
-                        _ => break WakeReason::DialFailure,
+                        _ => break WakeReason::GroupWake,
                     }
                 }
                 WaitEvent::RouteChanged => {}
@@ -384,12 +406,18 @@ async fn run_health_check_loop_with_wakes(
             last_alive_count,
             wake_reason,
         ) {
+            let probe_stale =
+                last_probe_finished.is_none_or(|t| now >= deadline_after(t, interval));
+            if spec.lazy && wake_reason == WakeReason::Scheduled && probe_stale {
+                waiting_for_use = true;
+            }
             debug!(
                 "health-check: lazy group '{}' has no traffic since its last probe, skipping tick",
                 spec.group_name
             );
             continue;
         }
+        waiting_for_use = false;
         // Resolve through the group, not the route table: `use:` /
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke
@@ -398,9 +426,11 @@ async fn run_health_check_loop_with_wakes(
             continue;
         };
 
-        // Consume any wake permits that accumulated *before* this probe round
-        // started so they do not trigger a redundant follow-up immediately
-        // after the sweep; wakes arriving *during* the sweep stay pending.
+        // Disarm any pending one-shot lazy wake and consume wake permits that
+        // accumulated *before* this probe round started so they do not trigger
+        // a redundant follow-up immediately after the sweep; wakes arriving
+        // *during* the sweep stay pending.
+        group.set_lazy_wake(false);
         consume_notify_permit(&parent_wake);
         if let Some(group_wake) = group.probe_wake() {
             consume_notify_permit(group_wake);
@@ -2724,5 +2754,305 @@ mod tests {
                 && outer.current().as_deref() == Some("pool-b")
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_url_test_probes_immediately_on_first_user_traffic_and_after_idle_gap() {
+        let tunnel = stub_tunnel();
+        let a = ProbeMock::named("a");
+        let b = ProbeMock::named("b");
+        let group = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+            50,
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("a".into(), Arc::clone(&a) as _);
+        proxies.insert("b".into(), Arc::clone(&b) as _);
+        proxies.insert("auto".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "auto".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // Unused lazy group stays silent.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(a.dials(), 0);
+        assert_eq!(b.dials(), 0);
+
+        // Internal/housekeeping traffic must not trigger the lazy wake.
+        let internal = Metadata {
+            internal: true,
+            ..Metadata::default()
+        };
+        let _ = group.dial_tcp(&internal).await.unwrap();
+        assert_eq!(a.dials(), 1);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(a.dials(), 1, "internal traffic must not wake lazy probe");
+        assert_eq!(b.dials(), 0, "internal traffic must not wake lazy probe");
+
+        // First real user traffic wakes the lazy probe immediately instead of
+        // waiting the remaining ~235s of the initial 300s interval.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || a.dials() == 3 && b.dials() == 1).await;
+        assert!(a.last_delay() >= 1);
+        assert!(b.last_delay() >= 1);
+
+        // Additional user traffic inside the active interval must not trigger
+        // an extra immediate probe.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        let a_after_use = a.dials();
+        let b_after_use = b.dials();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (a_after_use, b_after_use),
+            "active lazy group must wait for its scheduled interval"
+        );
+
+        // Advance past the scheduled interval so that traffic gets probed once,
+        // then sit completely idle past the following interval so a scheduled
+        // tick is skipped and re-arms the lazy wake.
+        tokio::time::sleep(Duration::from_secs(280)).await;
+        assert_eq!(a.dials(), a_after_use + 1);
+        assert_eq!(b.dials(), b_after_use + 1);
+
+        let a_idle = a.dials();
+        let b_idle = b.dials();
+        tokio::time::sleep(Duration::from_secs(350)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (a_idle, b_idle),
+            "idle lazy group must skip scheduled ticks"
+        );
+
+        // Resuming user traffic after the idle gap wakes an immediate probe
+        // without waiting another 300s.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || {
+            a.dials() == a_idle + 2 && b.dials() == b_idle + 1
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eager_group_first_user_traffic_does_not_trigger_extra_probe() {
+        let tunnel = stub_tunnel();
+        let a = ProbeMock::named("a");
+        let b = ProbeMock::named("b");
+        let group = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "eager-fb",
+            vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("a".into(), Arc::clone(&a) as _);
+        proxies.insert("b".into(), Arc::clone(&b) as _);
+        proxies.insert("eager-fb".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "eager-fb".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: false,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // Eager startup probe runs at t=0.
+        until(Duration::from_secs(2), || a.dials() == 1 && b.dials() == 1).await;
+
+        // First user traffic past wake_cooldown (20s > 10s) must not trigger
+        // a second probe before the 300s interval.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        assert_eq!(a.dials(), 2);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (2, 1),
+            "eager group must not run an extra probe on first user traffic"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_group_replaced_by_route_reload_probes_on_first_user_traffic() {
+        let tunnel = stub_tunnel();
+        let a1 = ProbeMock::named("a");
+        let g1 = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&a1) as _],
+            50,
+        ));
+        let mut p1: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        p1.insert("a".into(), Arc::clone(&a1) as _);
+        p1.insert("auto".into(), Arc::clone(&g1) as _);
+        tunnel.update_proxies(p1, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "auto".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // Probe old group once (`last_probed_generation == 1`), then go idle
+        // past its interval so waiting_for_use re-arms.
+        let _ = g1.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || a1.dials() == 2).await;
+        tokio::time::sleep(Duration::from_secs(350)).await;
+
+        // Replace with a brand-new group instance whose usage_generation starts at 0.
+        let a2 = ProbeMock::named("a");
+        let b2 = ProbeMock::named("b");
+        let g2 = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&a2) as _, Arc::clone(&b2) as _],
+            50,
+        ));
+        let mut p2: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        p2.insert("a".into(), Arc::clone(&a2) as _);
+        p2.insert("b".into(), Arc::clone(&b2) as _);
+        p2.insert("auto".into(), Arc::clone(&g2) as _);
+        tunnel.update_proxies(p2, Default::default());
+
+        // Idle new group must remain quiet until user traffic arrives.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!((a2.dials(), b2.dials()), (0, 0));
+
+        // First real dial sets generation=1 (matching old last_probed_generation)
+        // and must still trigger an immediate probe on the new group.
+        let _ = g2.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || {
+            a2.dials() == 2 && b2.dials() == 1
+        })
+        .await;
+
+        // A follow-up dial within the active interval must not spuriously
+        // re-trigger a probe (the one-shot lazy wake was cleared on sweep).
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let _ = g2.dial_tcp(&Metadata::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            (a2.dials(), b2.dials()),
+            (3, 1),
+            "lazy wake must stay disarmed after sweep until next idle skip"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_group_dialed_before_loop_starts_probes_once_and_disarms_wake() {
+        let tunnel = stub_tunnel();
+        let a = ProbeMock::named("a");
+        let b = ProbeMock::named("b");
+        let group = Arc::new(meow_proxy::UrlTestGroup::new(
+            "auto",
+            vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+            50,
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("a".into(), Arc::clone(&a) as _);
+        proxies.insert("b".into(), Arc::clone(&b) as _);
+        proxies.insert("auto".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        // Real user traffic arrives *before* the lazy health-check loop even
+        // starts, exercising the `ready_on_use` immediate-break path.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        assert_eq!((a.dials(), b.dials()), (1, 0));
+
+        let spec = HealthCheckSpec {
+            group_name: "auto".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        until(Duration::from_secs(2), || a.dials() == 2 && b.dials() == 1).await;
+
+        // The immediate-break path must disarm `set_lazy_wake(false)` so a
+        // later dial past wake_cooldown does not trigger an extra probe.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (3, 1),
+            "ready_on_use must disarm lazy wake before running the sweep"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_deferred_idle_deadline_does_not_rearm_lazy_wake_early() {
+        let tunnel = stub_tunnel();
+        let a = CountingSwitchableProbeMock::named("a", ProbeMode::Healthy);
+        let b = CountingSwitchableProbeMock::named("b", ProbeMode::Healthy);
+        let group = Arc::new(meow_proxy::group::fallback::FallbackGroup::new(
+            "lazy-fb",
+            vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+        ));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("a".into(), Arc::clone(&a) as _);
+        proxies.insert("b".into(), Arc::clone(&b) as _);
+        proxies.insert("lazy-fb".into(), Arc::clone(&group) as _);
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "lazy-fb".into(),
+            url: "http://probe.example/204".into(),
+            chain_url: None,
+            interval_secs: 300,
+            lazy: true,
+        };
+        let mut sup = HealthCheckSupervisor::default();
+        sup.reconcile(tunnel.inner(), std::slice::from_ref(&spec));
+
+        // First real user dial triggers the initial sweep at t=0.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(2), || a.dials() == 2 && b.dials() == 1).await;
+
+        // An internal dial fails 1s after the sweep: DialFailureTracker signals
+        // `probe_wake` without advancing `usage_generation`, so `GroupWake`
+        // shortens `next_deadline` to the 10s cooldown boundary. When that
+        // cooldown deadline fires and is skipped (no new user traffic), the
+        // probe is only 10s old (< 300s interval) and must NOT re-arm lazy wake.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a.set_mode(ProbeMode::Refused);
+        let internal = Metadata {
+            internal: true,
+            ..Metadata::default()
+        };
+        assert!(group.dial_tcp(&internal).await.is_err());
+        a.set_mode(ProbeMode::Healthy);
+
+        // Let the 10s cooldown deadline fire and skip.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let a_before = a.dials();
+        let b_before = b.dials();
+
+        // Normal user traffic arriving right after hits alive fallback `b` and
+        // must NOT trigger an early probe before the 300s interval elapses.
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            (a.dials(), b.dials()),
+            (a_before, b_before + 1),
+            "cooldown-deferred deadline must not prematurely re-arm lazy wake"
+        );
     }
 }

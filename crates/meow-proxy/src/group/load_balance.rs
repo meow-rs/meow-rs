@@ -391,7 +391,8 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         let Some((proxy, front_hop)) = self.pick_for(metadata, true) else {
             if self.any_member(|_| true) {
                 self.dial_failures.wake_probe();
@@ -410,7 +411,8 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.usage.touch_user_traffic(metadata);
+        self.usage
+            .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         // An empty UDP pick with alive members is a capability refusal
         // (nothing alive can carry UDP), not an availability failure —
         // keep the class exempt from dead-marking like a leaf's refusal.
@@ -435,7 +437,8 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
         if touch {
-            self.usage.touch_user_traffic(metadata);
+            self.usage
+                .touch_user_traffic(metadata, self.dial_failures.probe_wake());
         }
         // Peek the same member space the upcoming dial uses: UDP flows pick
         // from UDP-capable members only (upstream LB does not filter by UDP,
@@ -541,6 +544,10 @@ impl Proxy for LoadBalanceGroup {
 
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
         Some(self.dial_failures.probe_wake())
+    }
+
+    fn set_lazy_wake(&self, armed: bool) {
+        self.usage.set_wake(armed);
     }
 }
 

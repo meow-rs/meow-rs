@@ -502,12 +502,18 @@ pub trait Proxy: ProxyAdapter {
     }
 
     /// Optional wake handle signaled by an automatic group when dial failures
-    /// escalate or hit an all-dead member so the health-check supervisor can
-    /// trigger a rate-limited recovery probe instead of sleeping the full
-    /// `interval` (issue #1266).
+    /// escalate, hit an all-dead member, or an armed lazy wake fires on real
+    /// user traffic so the health-check supervisor can probe without sleeping
+    /// the full `interval`.
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
         None
     }
+
+    /// Enables or clears the one-shot wake on [`Self::probe_wake`] for the next
+    /// real user dial. Lazy health-check loops arm this while waiting for
+    /// initial traffic or after skipping a scheduled tick for idleness, and
+    /// clear it before running a probe sweep.
+    fn set_lazy_wake(&self, _armed: bool) {}
 }
 
 /// Call [`ProxyAdapter::reset_sessions`] once on every distinct adapter
