@@ -1,6 +1,6 @@
 //! One JavaScriptCore VM per invocation, confined to one blocking worker.
-//! Only JSON data and a narrow host function cross the boundary.
-use super::host::Session;
+//! Metadata uses JSON. Bodies are copied directly as strings or byte views.
+use super::host::{Reply, Session};
 use anyhow::{ensure, Context as _, Result};
 use javascriptcore_sys::*;
 use std::cell::RefCell;
@@ -115,6 +115,68 @@ unsafe fn read_string(ctx: JSContextRef, value: JSValueRef, limit: usize) -> Res
     }
 }
 
+unsafe fn read_body(ctx: JSContextRef, value: JSValueRef) -> Result<Vec<u8>> {
+    // SAFETY: value belongs to this context. Take a private snapshot before
+    // the host can block or any further JS API call can invalidate the view.
+    unsafe {
+        if JSValueIsString(ctx, value) {
+            let text = read_string(ctx, value, super::MAX_BODY)?;
+            ensure!(text.len() <= super::MAX_BODY, "script body too large");
+            return Ok(text.into_bytes());
+        }
+        ensure!(
+            JSValueGetTypedArrayType(ctx, value, null_mut()) == JSTypedArrayType::Uint8Array,
+            "expected Uint8Array"
+        );
+        let array = JSValueToObject(ctx, value, null_mut());
+        ensure!(!array.is_null(), "invalid byte view");
+        let len = JSObjectGetTypedArrayByteLength(ctx, array, null_mut());
+        ensure!(len <= super::MAX_BODY, "script body too large");
+        let offset = JSObjectGetTypedArrayByteOffset(ctx, array, null_mut());
+        let buffer = JSObjectGetTypedArrayBuffer(ctx, array, null_mut());
+        ensure!(!buffer.is_null(), "missing backing buffer");
+        let capacity = JSObjectGetArrayBufferByteLength(ctx, buffer, null_mut());
+        ensure!(
+            offset <= capacity && len <= capacity - offset,
+            "invalid byte view"
+        );
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = JSObjectGetArrayBufferBytesPtr(ctx, buffer, null_mut()).cast::<u8>();
+        ensure!(!ptr.is_null(), "missing array bytes");
+        Ok(std::slice::from_raw_parts(ptr.add(offset), len).to_vec())
+    }
+}
+
+unsafe fn make_reply(ctx: JSContextRef, reply: Reply) -> Result<JSValueRef> {
+    // SAFETY: the context is live. Both strings and buffers are copied into
+    // VM storage, so guest mutations never alias the wire replay.
+    unsafe {
+        let value = match reply {
+            Reply::Json(json) => JSValueMakeFromJSONString(ctx, Text::new(&json).0),
+            Reply::Text(text) => JSValueMakeString(ctx, Text::new(&text).0),
+            Reply::Binary(bytes) => {
+                let array = JSObjectMakeTypedArray(
+                    ctx,
+                    JSTypedArrayType::Uint8Array,
+                    bytes.len(),
+                    null_mut(),
+                );
+                ensure!(!array.is_null(), "cannot allocate byte view");
+                if !bytes.is_empty() {
+                    let ptr = JSObjectGetTypedArrayBytesPtr(ctx, array, null_mut()).cast::<u8>();
+                    ensure!(!ptr.is_null(), "missing array bytes");
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                }
+                array.cast_const()
+            }
+        };
+        ensure!(!value.is_null(), "invalid host reply");
+        Ok(value)
+    }
+}
+
 // Native callbacks run synchronously on the evaluating thread. No Rust
 // pointers are attached to a JS object or made available to the guest.
 thread_local! {
@@ -130,21 +192,24 @@ unsafe extern "C" fn call(
     _: *mut JSValueRef,
 ) -> JSValueRef {
     let response = std::panic::catch_unwind(|| -> Result<_> {
-        ensure!(count == 1, "invalid host call");
+        ensure!(matches!(count, 1 | 2), "invalid host call");
         // SAFETY: JSC supplies count arguments for the duration of this call.
         let input = unsafe { read_string(ctx, *args, super::MAX_MESSAGE)? };
-        let json = SESSION.with(|session| {
+        let body = if count == 2 {
+            // SAFETY: the second argument is live until the callback returns.
+            Some(unsafe { read_body(ctx, *args.add(1))? })
+        } else {
+            None
+        };
+        let reply = SESSION.with(|session| {
             session
                 .try_borrow_mut()?
                 .as_mut()
                 .context("missing session")?
-                .call(&input)
+                .call(&input, body)
         })?;
-        let text = Text::new(&json);
-        // SAFETY: JSON is parsed as data, never evaluated as code.
-        let value = unsafe { JSValueMakeFromJSONString(ctx, text.0) };
-        ensure!(!value.is_null(), "invalid host reply");
-        Ok(value)
+        // SAFETY: this callback owns the reply and borrows the live context.
+        unsafe { make_reply(ctx, reply) }
     });
     match response {
         Ok(Ok(value)) => value,
@@ -164,7 +229,7 @@ pub(super) fn validate(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(source: &str, input: &str, session: Session) -> Result<String> {
+pub(super) fn run(source: &str, input: &str, session: Session) -> Result<super::Output> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -178,5 +243,6 @@ pub(super) fn run(source: &str, input: &str, session: Session) -> Result<String>
     vm.install(input)?;
     vm.eval(include_str!("globals.js"))?;
     vm.eval(source)?;
-    vm.result()
+    let json = vm.result()?;
+    SESSION.with(|session| session.take().context("missing session")?.finish(&json))
 }

@@ -22,3 +22,9 @@ The wrapper checks it between script evaluations and Promise jobs and
 before calling the host. QuickJS polls during bytecode execution, but
 parsing and native operations such as BigInt arithmetic can overrun the
 budget. A blocking host must enforce the same deadline on its own work.
+
+`Limits::run_with_bytes` accepts a bounded optional string or Uint8Array as
+the second argument to the host function. The callback receives an owned
+byte snapshot and can return JSON, a literal string or a byte array. The
+byte cap is independent of the UTF-16 metadata limit. The original
+`Limits::run` keeps its single-argument JSON interface.

@@ -13,7 +13,7 @@ pub use host::{subscribe_notifications, Notification};
 use super::policy::{check_headers, protected};
 use super::{same_https_authority, PolicyBuilder};
 use anyhow::{ensure, Context, Result};
-use body::{body_text, BodyValue};
+use body::BodyValue;
 use bytes::Bytes;
 use http::{
     header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
@@ -35,6 +35,7 @@ const MAX_BODY: usize = if cfg!(target_os = "ios") {
     10 * 1024 * 1024
 };
 const MAX_MESSAGE: usize = 2 * MAX_BODY + 128 * 1024;
+const MAX_HTTP_REQUESTS: usize = 16;
 static SLOTS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 2 } else { 4 });
 
 /// Keys are scoped and resolved by the host. The guest never sees a path.
@@ -202,6 +203,7 @@ struct Output {
 struct Changes {
     status: Option<u16>,
     headers: Option<Fields>,
+    #[serde(skip)]
     body: Option<BodyValue>,
 }
 
@@ -361,23 +363,23 @@ impl Hook {
         let worker = tokio::task::spawn_blocking(move || -> Result<Output> {
             let _permit = permit;
             #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
             struct Input<'a> {
                 request: Value,
                 response: Option<Value>,
+                has_body: bool,
+                max_body: usize,
+                max_requests: usize,
                 argument: Option<&'a str>,
                 system: &'static str,
                 script: Value,
             }
-            // Leave the queued body in its original allocation. Only workers
-            // admitted to the VM pay for encoding the script message.
-            let (mut request, mut response) = (request, response);
-            if let Some(bytes) = input_body {
-                let text = body_text(&bytes, hook.binary)?;
-                response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
-            }
             let input = serde_json::to_string(&Input {
                 request,
                 response,
+                has_body: input_body.is_some(),
+                max_body: MAX_BODY,
+                max_requests: MAX_HTTP_REQUESTS,
                 argument: hook.argument.as_deref(),
                 system: match std::env::consts::OS {
                     "ios" => "iOS",
@@ -393,9 +395,12 @@ impl Hook {
                 storage: Arc::clone(&hook.storage),
                 calls: 0,
                 requests: 0,
+                pending: input_body
+                    .map(|bytes| host::Reply::body(bytes, hook.binary))
+                    .transpose()?,
+                output: None,
             };
-            let result = engine::run(&hook.source, &input, session)?;
-            decode_message(&result, deadline)
+            engine::run(&hook.source, &input, session)
         });
         let Ok(Ok(Ok(output))) = tokio::time::timeout_at(deadline.into(), worker).await else {
             tracing::warn!(

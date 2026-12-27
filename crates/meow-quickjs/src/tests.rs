@@ -164,10 +164,17 @@ fn expired_host_return_interrupts_instead_of_running_the_failure_callback() {
 
     // Simulate expiry inside the host so the test observes the JS exception
     // directly, independently of the Rust deadline check after evaluation.
-    unsafe extern "C" fn expire(data: *mut c_void, _: *const c_char, _: usize) -> *mut c_char {
+    unsafe extern "C" fn expire(
+        data: *mut c_void,
+        _: *const c_char,
+        _: usize,
+        _: *const u8,
+        _: usize,
+        _: bool,
+    ) -> Payload {
         // SAFETY: the bridge borrows the flag for this synchronous call.
         unsafe { &*data.cast::<Cell<bool>>() }.set(true);
-        ptr::null_mut()
+        Payload::default()
     }
     unsafe extern "C" fn expired(_: *mut Context, data: *mut c_void) -> c_int {
         // SAFETY: the flag lives until after the VM is dropped.
@@ -176,6 +183,7 @@ fn expired_host_return_interrupts_instead_of_running_the_failure_callback() {
 
     let flag = Cell::new(false);
     let mut bridge = Bridge {
+        max_bytes: 0,
         max_string_units: 1024,
         data: ptr::from_ref(&flag).cast_mut().cast(),
         call: expire,
@@ -267,4 +275,55 @@ fn host_failure_becomes_null_and_callbacks_can_nest_independent_vms() {
     );
     assert_eq!(calls, 2);
     assert_eq!(result.unwrap(), "nested");
+}
+
+#[test]
+fn native_host_values_preserve_offsets_empty_data_nuls_and_byte_limits() {
+    let mut received = Vec::new();
+    let output = limits()
+        .run_with_bytes(
+            "null",
+            "",
+            r#"
+        const call = __meowHost;
+        const bytes = call("get");
+        if (!(bytes instanceof Uint8Array)) throw Error();
+        const text = call("view", bytes.subarray(1, 3));
+        bytes.fill(9);
+        call("text", text);
+        if (call("empty", new Uint8Array(0)).length !== 0) throw Error();
+        if (call("empty-text", "") !== "") throw Error();
+        if (call("surrogate", "\uD800") !== null) throw Error();
+        call("raw", new Uint8Array([0xed, 0xa0, 0x80]));
+        if (call("large", new Uint8Array(6)) !== null) throw Error();
+        if (call("large", "🦀🦀") !== null) throw Error();
+        if (call("large-reply") !== null) throw Error();
+        "#,
+            "text",
+            5,
+            |name, body| {
+                received.push((name.to_string(), body));
+                Some(match name {
+                    "get" => Reply::Binary(vec![1, 0, 255, 2]),
+                    "view" => Reply::Text("\0🦀".into()),
+                    "empty-text" => Reply::Text(String::new()),
+                    "large-reply" => Reply::Binary(vec![0; 6]),
+                    _ => Reply::Binary(Vec::new()),
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(output, "\0🦀");
+    assert_eq!(
+        received,
+        vec![
+            ("get".into(), None),
+            ("view".into(), Some(vec![0, 255])),
+            ("text".into(), Some(output.into_bytes())),
+            ("empty".into(), Some(Vec::new())),
+            ("empty-text".into(), Some(Vec::new())),
+            ("raw".into(), Some(vec![0xed, 0xa0, 0x80])),
+            ("large-reply".into(), None),
+        ]
+    );
 }

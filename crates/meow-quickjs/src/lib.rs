@@ -2,7 +2,8 @@
 //!
 //! The caller supplies JSON data, a bootstrap, guest code and an expression
 //! that retrieves a string after Promise jobs finish. The only host binding
-//! accepts a string and returns JSON. All callbacks run on the caller's thread.
+//! exchanges JSON metadata and optional native strings or Uint8Arrays.
+//! Callbacks run on the caller's thread.
 #![cfg(all(
     not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos")
@@ -52,6 +53,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A host reply is parsed as JSON only when explicitly requested.
+pub enum Reply {
+    Json(String),
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 impl Limits {
     fn check(&self) -> Result<(), Error> {
         if Instant::now() >= self.deadline {
@@ -79,14 +87,34 @@ impl Limits {
         result: &str,
         mut host: impl FnMut(&str) -> Option<String>,
     ) -> Result<String, Error> {
+        self.run_with_bytes(input, bootstrap, source, result, 0, |message, _| {
+            host(message).map(Reply::Json)
+        })
+    }
+
+    /// Like run, with an optional second host argument. The host receives a
+    /// private byte snapshot of a Uint8Array view or the UTF-8 of a string.
+    /// A zero byte limit disables the extra argument. An empty body is
+    /// distinct from an absent argument.
+    pub fn run_with_bytes(
+        &self,
+        input: &str,
+        bootstrap: &str,
+        source: &str,
+        result: &str,
+        max_bytes: usize,
+        mut host: impl FnMut(&str, Option<Vec<u8>>) -> Option<Reply>,
+    ) -> Result<String, Error> {
         self.check()?;
         let input = CString::new(input).map_err(|_| Error::Input)?;
         let mut state = Host {
             callback: &mut host,
             limits: self,
+            max_bytes,
         };
         let mut bridge = Bridge {
             max_string_units: self.max_string_units,
+            max_bytes,
             data: ptr::from_mut(&mut state).cast(),
             call,
             free_reply,
@@ -108,41 +136,84 @@ impl Limits {
     }
 }
 
+type Callback<'a> = dyn FnMut(&str, Option<Vec<u8>>) -> Option<Reply> + 'a;
+
 struct Host<'a> {
-    callback: &'a mut dyn FnMut(&str) -> Option<String>,
+    callback: &'a mut Callback<'a>,
     limits: &'a Limits,
+    max_bytes: usize,
 }
 
 #[repr(C)]
 struct Bridge {
     max_string_units: usize,
+    max_bytes: usize,
     data: *mut c_void,
-    call: unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_char,
-    free_reply: unsafe extern "C" fn(*mut c_char),
+    call:
+        unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const u8, usize, bool) -> Payload,
+    free_reply: unsafe extern "C" fn(Payload),
 }
 
-unsafe extern "C" fn call(data: *mut c_void, bytes: *const c_char, len: usize) -> *mut c_char {
-    // SAFETY: bridge.c passes the live Host from run and exactly len readable
-    // bytes. A host has no handle to this VM, so it cannot re-enter it.
+// Match struct payload in bridge.c. JSON includes a trailing NUL for JS_ParseJSON.
+// A null pointer signals failure, even an empty successful slice is non-null.
+#[repr(C)]
+#[derive(Default)]
+struct Payload {
+    data: *mut u8,
+    len: usize,
+    kind: u8,
+}
+
+unsafe extern "C" fn call(
+    data: *mut c_void,
+    bytes: *const c_char,
+    len: usize,
+    body: *const u8,
+    body_len: usize,
+    is_text: bool,
+) -> Payload {
+    // SAFETY: the bridge calls the live Host synchronously. Neither the host
+    // nor another thread can enter this VM while its arguments are borrowed.
     let state = unsafe { &mut *data.cast::<Host<'_>>() };
     let message = unsafe { std::slice::from_raw_parts(bytes.cast(), len) };
     catch_unwind(AssertUnwindSafe(|| {
-        // A Promise executor can turn an interrupt into a rejection and
-        // run more guest statements before the next interpreter poll.
         let message = std::str::from_utf8(message).ok()?;
         state.limits.check().ok()?;
-        let reply = (state.callback)(message)?;
+        let body = if body.is_null() {
+            None
+        } else {
+            if body_len > state.max_bytes {
+                return None;
+            }
+            // SAFETY: bridge.c supplies exactly the live view's byte range.
+            let bytes = unsafe { std::slice::from_raw_parts(body, body_len) };
+            // JS_ToCStringLen emits WTF-8 for unpaired UTF-16 surrogates.
+            if is_text {
+                std::str::from_utf8(bytes).ok()?;
+            }
+            Some(bytes.to_vec())
+        };
+        let reply = (state.callback)(message, body)?;
         state.limits.check().ok()?;
-        CString::new(reply).ok()
+        let (kind, bytes) = match reply {
+            Reply::Json(json) => (0, CString::new(json).ok()?.into_bytes_with_nul()),
+            Reply::Text(text) if text.len() <= state.max_bytes => (1, text.into_bytes()),
+            Reply::Binary(bytes) if bytes.len() <= state.max_bytes => (2, bytes),
+            _ => return None,
+        };
+        let len = bytes.len();
+        let data = Box::into_raw(bytes.into_boxed_slice()).cast();
+        Some(Payload { data, len, kind })
     }))
     .unwrap_or_default()
-    .map_or(ptr::null_mut(), CString::into_raw)
+    .unwrap_or_default()
 }
 
-unsafe extern "C" fn free_reply(reply: *mut c_char) {
-    // SAFETY: bridge.c returns each non-null pointer from call exactly
-    // once, unmodified, after JS_ParseJSON finishes borrowing it.
-    drop(unsafe { CString::from_raw(reply) });
+unsafe extern "C" fn free_reply(reply: Payload) {
+    // SAFETY: C returns the original non-null boxed slice exactly once
+    // after QuickJS has parsed or copied it, including on engine errors.
+    let bytes = ptr::slice_from_raw_parts_mut(reply.data, reply.len);
+    drop(unsafe { Box::from_raw(bytes) });
 }
 
 unsafe extern "C" fn interrupt(ctx: *mut Context, data: *mut c_void) -> c_int {

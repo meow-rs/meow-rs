@@ -56,9 +56,11 @@ fn expired_host_messages_cannot_start_storage_or_http_work() {
             storage: Arc::<Memory>::clone(&storage),
             calls: 0,
             requests: 0,
+            pending: None,
+            output: None,
             deadline: Instant::now() + Duration::from_millis(1),
         };
-        let result = session.call(&input);
+        let result = session.call(&input, None);
         assert!(storage.0.lock().is_none());
         assert_eq!(session.requests, 0);
         assert_eq!(result.unwrap_err().to_string(), "script deadline exceeded");
@@ -641,4 +643,143 @@ async fn invalid_sources_are_rejected_and_runaway_scripts_release_workers() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn full_size_control_text_is_independent_of_json_escaping() {
+    let mut text = String::from("a🦀");
+    text.push_str(&"\0".repeat(MAX_BODY - text.len()));
+    http_client_round_trip(
+        Bytes::from(text),
+        false,
+        r#"
+        const body = $request.body;
+        $httpClient.post({url: $argument, body, headers: {"X-Size": body.length + 2}},
+            (err, res, data) => {
+                if (err || body !== data || !data.endsWith("\0")) throw Error();
+                $done({body: data.slice(1)});
+            });
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn native_binary_snapshots_views_at_dispatch_and_completion() {
+    let bytes = Bytes::from_static(&[42, 0, 255, 99]);
+    http_client_round_trip(
+        bytes,
+        true,
+        r#"
+        const buf = new Uint8Array([7, ...$request.body, 8]);
+        const view = new DataView(buf.buffer, 1, 4);
+        Uint8Array.prototype.slice = function () { return this; };
+        globalThis.Uint8Array = () => { throw Error(); };
+        ArrayBuffer.isView = () => false;
+        $httpClient.post({url:$argument, body:view, headers:{"X-Size":4}, "binary-mode":true},
+            (err, res, data) => {
+                if (err) throw Error();
+                $done({body:new DataView(data.buffer, 1, 3)});
+                data.fill(0);
+            });
+        buf.fill(0);
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn guest_mutation_does_not_alias_replay_on_exception_timeout_or_invalid_result() {
+    for source in [
+        "$request.body.fill(0); throw Error()",
+        "$request.body.fill(0); for (;;) {}",
+        "$request.body.fill(0); $done({headers:{bad:'true'},body:new Uint8Array(10485761)})",
+        "$request.body.fill(0); $done({headers:{bad:'true'},body:42})",
+        r#"$done({headers:{bad:'true'},body:"\uD800"})"#,
+        "try { $done({body:false}) } catch {} $done({headers:{bad:'true'}})",
+        "$done({body:'leak',toJSON(){}}); $done({headers:{bad:'true'}})",
+        "$done({body:'leak',toJSON(){return {response:{status:201}}}})",
+        "$done({response:{body:'leak',toJSON(){return null}}})",
+        "$done({response:{body:'leak'},toJSON(){return {}}})",
+        r#"$done({body:'leak'}); __meowResult = () => '{"response":{}}'"#,
+        "$done({response:{body:'leak'}}); __meowResult = () => '{}'",
+        "$done({get body() { $done({body:'leak'}); return 42; }})",
+    ] {
+        let mut policy = PolicyBuilder::default();
+        add(
+            &mut policy,
+            "requires-body=true,binary-body-mode=true,timeout=0.2",
+            source,
+        )
+        .unwrap();
+        let mut req = request();
+        let mut url = "https://example.org/abc".to_owned();
+        let local = policy
+            .scripts
+            .request(&mut req, &mut url, "id")
+            .await
+            .unwrap();
+        assert!(local.is_none(), "{source}");
+        assert!(!req.headers().contains_key("bad"));
+        assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), "abc");
+    }
+}
+
+#[tokio::test]
+async fn invalid_client_bodies_fail_asynchronously_and_cannot_forge_completion() {
+    let mut policy = PolicyBuilder::default();
+    add(
+        &mut policy,
+        "requires-body=true",
+        r#"
+        let sync = true;
+        let failed = 0;
+        function verify(error, response, data) {
+            if (sync || !error || response !== null || data !== null) throw Error();
+            if (++failed === 4) {
+                $httpClient.post({url:"invalid",body:"leak"});
+                $done({headers:{"X-Done":"ok"}});
+                JSON.stringify = () => "done";
+            }
+        }
+        for (const body of [false, 123, new Uint8Array(10485761)]) {
+            $httpClient.post({url:"invalid",body}, verify);
+        }
+        $httpClient.post({body:"leak",toJSON(){return {url:"invalid"}}}, verify);
+        sync = false;
+        "#,
+    )
+    .unwrap();
+    let mut req = request();
+    let mut url = "https://example.org/abc".to_owned();
+    policy
+        .scripts
+        .request(&mut req, &mut url, "id")
+        .await
+        .unwrap();
+    assert_eq!(req.headers()["x-done"], "ok");
+    assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), "abc");
+}
+
+#[tokio::test]
+async fn native_empty_output_replaces_the_original_body() {
+    for source in ["$done({body:''})", "$done({body:new Uint8Array()})"] {
+        let mut policy = PolicyBuilder::default();
+        add(&mut policy, "requires-body=true", source).unwrap();
+        let mut req = request();
+        let mut url = "https://example.org/abc".to_owned();
+        policy
+            .scripts
+            .request(&mut req, &mut url, "id")
+            .await
+            .unwrap();
+        assert_eq!(req.headers()[header::CONTENT_LENGTH], "0");
+        assert!(req
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
 }

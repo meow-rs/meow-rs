@@ -1,39 +1,20 @@
 use super::{HttpBody, MAX_BODY};
 use anyhow::{ensure, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use futures_util::{stream, StreamExt};
 use http::{header, HeaderMap, HeaderValue};
 use http_body_util::{BodyExt, BodyStream, Full, StreamBody};
 use hyper::body::{Body, Frame};
-use serde::Deserialize;
 use std::io::Read;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum BodyValue {
-    Text(String),
-    Binary { base64: String },
-}
+pub(super) struct BodyValue(pub Bytes);
 
 impl BodyValue {
     pub fn bytes(self) -> Result<Bytes> {
-        let bytes = match self {
-            Self::Text(text) => Bytes::from(text),
-            Self::Binary { base64 } => Bytes::from(STANDARD.decode(base64)?),
-        };
-        ensure!(bytes.len() <= MAX_BODY, "script output too large");
-        Ok(bytes)
-    }
-}
-
-pub(super) fn body_text(bytes: &[u8], binary: bool) -> Result<String> {
-    if binary {
-        Ok(STANDARD.encode(bytes))
-    } else {
-        Ok(std::str::from_utf8(bytes)?.to_owned())
+        ensure!(self.0.len() <= MAX_BODY, "script output too large");
+        Ok(self.0)
     }
 }
 

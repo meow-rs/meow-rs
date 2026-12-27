@@ -2,57 +2,27 @@
 ((host, input) => {
     delete globalThis.__meowHost;
     delete globalThis.__meowInput;
-    const call = message => host(JSON.stringify(message));
+    // Guest changes to built-ins must not forge private host operations
+    // or turn a queued byte snapshot back into a mutable view.
+    const stringify = JSON.stringify;
+    const isView = ArrayBuffer.isView;
+    const Bytes = Uint8Array;
+    const call = message => host(stringify(message));
     const { request, response, script, argument, system } = input;
 
-    // Base64 keeps binary data within the JSON bridge budget even for NULs.
-    // Older JavaScriptCore versions lack the Uint8Array Base64 methods.
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    function bytes(text) {
-        if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
-        const digits = new Uint8Array(128);
-        for (let i = 0; i < alphabet.length; i++) digits[alphabet.charCodeAt(i)] = i;
-        // The host always supplies padded, canonical Base64.
-        const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
-        const output = new Uint8Array(text.length / 4 * 3 - padding);
-        for (let i = 0, j = 0; i < text.length; i += 4) {
-            const block = (digits[text.charCodeAt(i)] << 18)
-                | (digits[text.charCodeAt(i + 1)] << 12)
-                | (digits[text.charCodeAt(i + 2)] << 6)
-                | digits[text.charCodeAt(i + 3)];
-            output[j++] = block >> 16;
-            if (j < output.length) output[j++] = block >> 8;
-            if (j < output.length) output[j++] = block;
-        }
-        return output;
+    // Only metadata crosses the JSON channel. Preserve byte offsets and
+    // snapshot queued HTTP payloads before returning control to the guest.
+    function nativeBody(body, snapshot = false) {
+        if (body == null || typeof body === "string") return body;
+        if (!isView(body)) throw TypeError("expected text or a byte view");
+        const bytes = new Bytes(body.buffer, body.byteOffset, body.byteLength);
+        if (bytes.byteLength > input.maxBody) throw RangeError("body too large");
+        return snapshot ? new Bytes(bytes) : bytes;
     }
 
-    function encode(body) {
-        if (!ArrayBuffer.isView(body)) return body;
-        const view = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-        if (view.toBase64) return { base64: view.toBase64() };
-        const chunks = [];
-        const codes = new Uint8Array(8192);
-        const pad = "=".charCodeAt(0);
-        let n = 0;
-        for (let i = 0; i < view.length; i += 3) {
-            const block = (view[i] << 16) | ((view[i + 1] ?? 0) << 8) | (view[i + 2] ?? 0);
-            codes[n++] = alphabet.charCodeAt(block >> 18);
-            codes[n++] = alphabet.charCodeAt((block >> 12) & 63);
-            codes[n++] = i + 1 < view.length ? alphabet.charCodeAt((block >> 6) & 63) : pad;
-            codes[n++] = i + 2 < view.length ? alphabet.charCodeAt(block & 63) : pad;
-            if (n === codes.length) {
-                chunks.push(String.fromCharCode(...codes));
-                n = 0;
-            }
-        }
-        if (n) chunks.push(String.fromCharCode(...codes.subarray(0, n)));
-        return { base64: chunks.join("") };
-    }
-
-    function encodeMessage(message) {
-        const output = { ...message, body: encode(message.body) };
-        const fields = message.headers;
+    function encodeMessage(output) {
+        delete output.body;
+        const fields = output.headers;
         if (Array.isArray(fields)) {
             output.headers = fields.map(({field, value}) => ({field, value: String(value)}));
         } else if (fields) {
@@ -83,8 +53,9 @@
         globalThis.$response = response;
     }
     const message = response || request;
-    if (script.binaryBodyMode && message.body !== undefined) {
-        message.body = bytes(message.body);
+    if (input.hasBody) {
+        message.body = host("body");
+        if (message.body === null) throw Error("body transfer failed");
     }
     globalThis.$script = { ...script, startTime: Date.now() / 1000 };
     globalThis.$environment = { system };
@@ -107,7 +78,7 @@
     globalThis.$persistentStore = {
         read: key => call({ op: "read", key }),
         write(data, key) {
-            if (data !== null && typeof data !== "string") data = JSON.stringify(data);
+            if (data !== null && typeof data !== "string") data = stringify(data);
             if (data === undefined) return false;
             return call({ op: "write", key, data }) === true;
         }
@@ -116,27 +87,58 @@
     let result;
     globalThis.$done = value => {
         if (result !== undefined) return;
+        // Lock the first completion before reading getters or running toJSON.
+        // Any failure leaves an invalid result and preserves the wire message.
+        result = "";
         if (value?.abort === true) {
             result = '{"abort":true}';
             return;
         }
-        value ??= {};
-        const output = encodeMessage(value);
-        if (value.response) {
-            output.response = encodeMessage(value.response);
+        // Metadata must describe the same destination as the native body.
+        // A custom toJSON could replace or remove the destination entirely.
+        const output = { __proto__: null, ...value };
+        if (typeof output.toJSON === "function") return;
+        let operation = "done";
+        let body = output.body;
+        if (output.response != null) {
+            if (body != null || typeof output.response !== "object" || Array.isArray(output.response)) return;
+            const local = { __proto__: null, ...output.response };
+            if (typeof local.toJSON === "function") return;
+            operation = "done-response";
+            body = local.body;
+            output.response = encodeMessage(local);
         }
-        result = JSON.stringify(output);
+        const json = stringify(encodeMessage(output));
+        if (typeof json !== "string") return;
+        if (body != null && host(operation, nativeBody(body)) !== true) return;
+        result = json;
     };
     globalThis.__meowResult = () => result;
 
     // Dispatch callbacks after the current script turn, including nested
     // requests and promise continuations. The host enforces the deadline.
+    let requests = 0;
     function client(method) {
         return (options, callback) => {
             if (result !== undefined) return;
-            const args = typeof options === "string" ? { url: options } : { ...options };
-            if (args.body && typeof args.body === "object" && !ArrayBuffer.isView(args.body)) {
-                args.body = JSON.stringify(args.body);
+            const hasCallback = typeof callback === "function";
+            const fail = () => {
+                if (hasCallback && result === undefined) callback("HTTP request failed", null, null);
+            };
+            // Bound snapshots at queue time, before the first microtask runs.
+            if (++requests > input.maxRequests) {
+                if (hasCallback) Promise.resolve().then(fail);
+                return;
+            }
+            const args = typeof options === "string"
+                ? { __proto__: null, url: options }
+                : { __proto__: null, ...options };
+            if (typeof args.toJSON === "function") {
+                if (hasCallback) Promise.resolve().then(fail);
+                return;
+            }
+            if (args.body && typeof args.body === "object" && !isView(args.body)) {
+                args.body = stringify(args.body);
                 const fields = args.headers ?? {};
                 const list = Array.isArray(fields);
                 const names = list ? fields.map(item => item.field) : Object.keys(fields);
@@ -146,26 +148,25 @@
                         : { ...fields, "content-type": "application/json" };
                 }
             }
-            const binary = args["binary-mode"];
-            let message = { op: "http", method, options: encodeMessage(args) };
+            let body;
+            try {
+                body = nativeBody(args.body, true);
+            } catch {
+                if (hasCallback) Promise.resolve().then(fail);
+                return;
+            }
+            let message = { __proto__: null, op: "http", method, options: encodeMessage(args) };
             Promise.resolve().then(() => {
                 // A callback-free request queued before $done still runs.
-                const hasCallback = typeof callback === "function";
                 if (hasCallback && result !== undefined) return;
-                // Release the encoded body before the host copies the payload
-                // and release the payload before dispatching a nested callback.
-                let payload = JSON.stringify(message);
+                const payload = stringify(message);
                 message = null;
-                let reply = host(payload);
-                payload = null;
+                const reply = body == null ? host(payload) : host(payload, body);
+                body = null;
                 if (!hasCallback) return;
-                if (!reply) {
-                    callback("HTTP request failed", null, null);
-                    return;
-                }
+                const data = reply && host("body");
+                if (!reply || data === null) return fail();
                 const { status, headers: fields } = reply;
-                const data = binary ? bytes(reply.data) : reply.data;
-                reply = null;
                 callback(null, { status, headers: headers(fields) }, data);
             });
         };
