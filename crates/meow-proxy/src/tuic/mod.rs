@@ -14,7 +14,9 @@ mod tls;
 
 pub use client::{TuicClient, UdpSession, DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 pub use config::{Config, UdpRelayMode};
+#[cfg(test)]
+pub(crate) use driver::Cmd;
 pub use error::{Error, Result};
 pub use proto::Target;
 pub(crate) use tcp::DuplexFin;
-pub use tcp::DuplexStream;
+pub use tcp::{DuplexReadHalf, DuplexStream, DuplexWriteHalf};
