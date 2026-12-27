@@ -74,6 +74,23 @@ impl Vm {
 
     fn eval(&self, source: &str) -> Result<JSValueRef> {
         let script = Text::new(source);
+        // Each entry, including the result reader after callback-free I/O,
+        // uses only the time left on the invocation's absolute deadline.
+        let remaining = SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .context("missing session")?
+                .remaining()
+        })?;
+        // SAFETY: this group belongs to the current thread's live context.
+        unsafe {
+            JSContextGroupSetExecutionTimeLimit(
+                JSContextGetGroup(self.0),
+                remaining.as_secs_f64(),
+                None,
+                null_mut(),
+            );
+        }
         // SAFETY: this context owns the returned value. Exceptions are
         // deliberately opaque because they can contain data from a request.
         let value =
@@ -243,6 +260,14 @@ pub(super) fn run(source: &str, input: &str, session: Session) -> Result<super::
     vm.install(input)?;
     vm.eval(include_str!("globals.js"))?;
     vm.eval(source)?;
+    while SESSION.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .context("missing session")?
+            .next_turn()
+    })? {
+        vm.eval("__meowDispatch()")?;
+    }
     let json = vm.result()?;
     SESSION.with(|session| session.take().context("missing session")?.finish(&json))
 }

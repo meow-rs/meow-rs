@@ -94,7 +94,12 @@ script: |
     `);
     const reply = `
         if ($persistentStore.read("id") !== $request.id) throw Error();
-        Promise.resolve().then(() => $done({status: 201, body: $response.body + "-first"}));
+        const cancelled = setTimeout(() => $done({status: 500}), 0);
+        clearTimeout(cancelled);
+        setTimeout(async suffix => {
+            await Promise.resolve();
+            $done({status: 201, body: $response.body + suffix});
+        }, 1, "-first");
     `;
     write("reply.js", reply);
     write("fixture.json", JSON.stringify({ request: { url: "https://fixture.test/probe", body: "mock" } }));

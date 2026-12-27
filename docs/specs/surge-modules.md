@@ -185,8 +185,11 @@ $done({body: JSON.stringify(data)});
   runs out, requests requiring buffering fail and response hooks are
   skipped. The client receives the buffered prefix and the remaining stream.
   VM heaps, host calls and transport buffers use additional memory.
-  Meow reads the body before requesting one of two workers on iOS or four
-  on Linux and macOS. The queue and execution share a single `timeout` budget, which
+  Meow reads the body before requesting one of two execution slots on iOS
+  or four on Linux and macOS. A session keeps its VM on the same thread
+  and yields its slot while waiting for a timer or network event. At most
+  four sessions on iOS or eight on Linux and macOS may be resident.
+  Queuing, execution, HTTP calls and callbacks share a single `timeout` budget, which
   defaults to five seconds and accepts up to 30 seconds. Exceptions, missing
   completion and timeouts leave the message intact.
   Linux gives each invocation a fresh QuickJS-NG runtime with a 128 MiB
@@ -203,13 +206,20 @@ $done({body: JSON.stringify(data)});
   Explicit keys are shared within the profile directory. Meow hashes keys
   for storage, so URLs and slash-separated names are valid. Values are capped
   at 4 MiB and writing null removes an entry.
+- `setTimeout(fn, delayMs, ...args)` schedules a one-shot callback. Use
+  `clearTimeout(id)` to cancel it. A session can hold 64 timers. Admission
+  returns zero at the limit. Promise jobs run before the next event.
+  The first `$done` cancels timers and outstanding requests with callbacks.
+  Dropping a suspended invocation cancels its pending I/O.
 - `$httpClient.get` and `.post` accept a URL or options with `url`, `headers`,
   `body`, `timeout`, `binary-mode` and `full-header-mode`. Callbacks receive
   `(error, response, data)`. These direct HTTP(S) calls use the host resolver
   and socket protector, verify TLS, and return redirects to the callback.
   A callback is optional. Requests queued without a callback before `$done`
-  still run within the script deadline. Each run permits up to 16 calls,
-  dispatched serially.
+  still run within the script deadline. Each session allows 16 HTTP calls,
+  four in flight at a time, within 256 total host calls. Request and response
+  bodies and serialized HTTP metadata have a cumulative budget of 4 MiB
+  on iOS or 40 MiB on Linux and macOS.
 - `console.log` uses debug tracing. `$notification.post(title, subtitle, body)`
   emits an event for `meow_http::script::subscribe_notifications()`.
   The embedding app handles presentation.

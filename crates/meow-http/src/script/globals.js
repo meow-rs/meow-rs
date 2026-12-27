@@ -12,12 +12,12 @@
 
     // Only metadata crosses the JSON channel. Preserve byte offsets and
     // snapshot queued HTTP payloads before returning control to the guest.
-    function nativeBody(body, snapshot = false) {
+    function nativeBody(body) {
         if (body == null || typeof body === "string") return body;
         if (!isView(body)) throw TypeError("expected text or a byte view");
         const bytes = new Bytes(body.buffer, body.byteOffset, body.byteLength);
         if (bytes.byteLength > input.maxBody) throw RangeError("body too large");
-        return snapshot ? new Bytes(bytes) : bytes;
+        return bytes;
     }
 
     function encodeMessage(output) {
@@ -90,6 +90,7 @@
         // Lock the first completion before reading getters or running toJSON.
         // Any failure leaves an invalid result and preserves the wire message.
         result = "";
+        host("complete");
         if (value?.abort === true) {
             result = '{"abort":true}';
             return;
@@ -113,10 +114,46 @@
         if (body != null && host(operation, nativeBody(body)) !== true) return;
         result = json;
     };
-    globalThis.__meowResult = () => result;
+    // Never invoke guest code in place of the final result reader.
+    const readResult = () => result;
+    Object.defineProperty(globalThis, "__meowResult", {
+        get: () => readResult,
+        set: () => { result = ""; }
+    });
 
-    // Dispatch callbacks after the current script turn, including nested
-    // requests and promise continuations. The host enforces the deadline.
+    // Callback references never leave this VM. The host sends only an id
+    // and optional response data, after draining this turn's Promise jobs.
+    const callbacks = { __proto__: null };
+    const timers = { __proto__: null };
+    let nextId = 0;
+    Object.defineProperty(globalThis, "__meowDispatch", {
+        value() {
+            const event = host("event");
+            if (!event || result !== undefined) return;
+            const { id, response } = event;
+            const run = callbacks[id];
+            delete callbacks[id];
+            delete timers[id];
+            if (run) run(response);
+        }
+    });
+    globalThis.setTimeout = (callback, delay = 0, ...args) => {
+        if (result !== undefined) return 0;
+        if (typeof callback !== "function") throw TypeError("expected a function");
+        const id = ++nextId;
+        delay = Math.trunc(Math.min(31000, Math.max(0, Number(delay) || 0)));
+        if (!call({ __proto__: null, op: "timer", id, delay })) return 0;
+        callbacks[id] = () => callback(...args);
+        timers[id] = true;
+        return id;
+    };
+    globalThis.clearTimeout = id => {
+        if (typeof id !== "number" || !timers[id]) return;
+        delete timers[id];
+        delete callbacks[id];
+        call({ __proto__: null, op: "clear", id });
+    };
+
     let requests = 0;
     function client(method) {
         return (options, callback) => {
@@ -125,7 +162,7 @@
             const fail = () => {
                 if (hasCallback && result === undefined) callback("HTTP request failed", null, null);
             };
-            // Bound snapshots at queue time, before the first microtask runs.
+            // Bound snapshots at submission, including rejected requests.
             if (++requests > input.maxRequests) {
                 if (hasCallback) Promise.resolve().then(fail);
                 return;
@@ -150,25 +187,25 @@
             }
             let body;
             try {
-                body = nativeBody(args.body, true);
+                body = nativeBody(args.body);
             } catch {
                 if (hasCallback) Promise.resolve().then(fail);
                 return;
             }
-            let message = { __proto__: null, op: "http", method, options: encodeMessage(args) };
-            Promise.resolve().then(() => {
-                // A callback-free request queued before $done still runs.
-                if (hasCallback && result !== undefined) return;
-                const payload = stringify(message);
-                message = null;
-                const reply = body == null ? host(payload) : host(payload, body);
-                body = null;
-                if (!hasCallback) return;
+            const id = hasCallback ? ++nextId : null;
+            const payload = stringify({ __proto__: null, op: "http", id, method, options: encodeMessage(args) });
+            const accepted = body == null ? host(payload) : host(payload, body);
+            if (!hasCallback) return;
+            if (!accepted) {
+                Promise.resolve().then(fail);
+                return;
+            }
+            callbacks[id] = reply => {
                 const data = reply && host("body");
                 if (!reply || data === null) return fail();
                 const { status, headers: fields } = reply;
                 callback(null, { status, headers: headers(fields) }, data);
-            });
+            };
         };
     }
     globalThis.$httpClient = { get: client("GET"), post: client("POST") };

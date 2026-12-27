@@ -60,6 +60,23 @@ pub enum Reply {
     Binary(Vec<u8>),
 }
 
+/// Host events are delivered on the VM's thread, between complete batches
+/// of Promise jobs. Only trusted, static dispatch code is evaluated.
+pub trait EventHandler {
+    type Error: From<Error>;
+    fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<Reply>;
+    fn next_turn(&mut self) -> Result<Option<&'static str>, Self::Error> {
+        Ok(None)
+    }
+}
+
+impl<F: FnMut(&str, Option<Vec<u8>>) -> Option<Reply>> EventHandler for F {
+    type Error = Error;
+    fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<Reply> {
+        self(message, body)
+    }
+}
+
 impl Limits {
     fn check(&self) -> Result<(), Error> {
         if Instant::now() >= self.deadline {
@@ -103,9 +120,25 @@ impl Limits {
         source: &str,
         result: &str,
         max_bytes: usize,
-        mut host: impl FnMut(&str, Option<Vec<u8>>) -> Option<Reply>,
+        host: impl FnMut(&str, Option<Vec<u8>>) -> Option<Reply>,
     ) -> Result<String, Error> {
+        self.run_with_events(input, bootstrap, source, result, max_bytes, host)
+    }
+
+    /// Poll for host events only after draining all pending jobs. The handler
+    /// must bound its own waits by the same deadline as the runtime.
+    pub fn run_with_events<H: EventHandler>(
+        &self,
+        input: &str,
+        bootstrap: &str,
+        source: &str,
+        result: &str,
+        max_bytes: usize,
+        events: H,
+    ) -> Result<String, H::Error> {
         self.check()?;
+        let events = std::cell::RefCell::new(events);
+        let mut host = |message: &str, body| events.borrow_mut().call(message, body);
         let input = CString::new(input).map_err(|_| Error::Input)?;
         let mut state = Host {
             callback: &mut host,
@@ -127,12 +160,17 @@ impl Limits {
         drop(input);
         self.check()?;
         if !installed {
-            return Err(Error::Input);
+            return Err(Error::Input.into());
         }
         vm.eval(bootstrap, false)?;
         vm.eval(source, false)?;
-        vm.drain_jobs()?;
-        vm.result(result)
+        loop {
+            vm.drain_jobs()?;
+            let next = events.borrow_mut().next_turn()?;
+            let Some(dispatch) = next else { break };
+            vm.eval(dispatch, false)?;
+        }
+        vm.result(result).map_err(Into::into)
     }
 }
 

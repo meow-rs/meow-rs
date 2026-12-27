@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "session_tests.rs"]
+mod session_tests;
 #[path = "transaction_tests.rs"]
 mod transaction_tests;
 use futures_util::stream;
@@ -39,8 +41,8 @@ fn request() -> Request<HttpBody> {
         .unwrap()
 }
 
-#[test]
-fn expired_host_messages_cannot_start_storage_or_http_work() {
+#[tokio::test]
+async fn expired_host_messages_cannot_start_storage_or_http_work() {
     // Count decoding against the deadline, even when the call arrived in time.
     let data = "\n".repeat(MAX_BODY.min(4 * 1024 * 1024));
     let storage = Arc::new(Memory::default());
@@ -52,7 +54,9 @@ fn expired_host_messages_cannot_start_storage_or_http_work() {
     ] {
         let input = message.to_string();
         assert!(input.len() <= MAX_MESSAGE);
+        let (_alive, cancelled) = tokio::sync::watch::channel(());
         let mut session = host::Session {
+            events: events::Events::new(SLOTS.acquire().await.unwrap(), cancelled),
             storage: Arc::<Memory>::clone(&storage),
             calls: 0,
             requests: 0,
