@@ -1,7 +1,7 @@
 use super::{HttpBody, MAX_BODY};
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use futures_util::{stream, StreamExt};
 use http::{header, HeaderMap, HeaderValue};
@@ -9,6 +9,7 @@ use http_body_util::{BodyExt, BodyStream, Full, StreamBody};
 use hyper::body::{Body, Frame};
 use serde::Deserialize;
 use std::io::Read;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -61,9 +62,23 @@ pub(super) async fn read(
     body: &mut HttpBody,
     fields: &HeaderMap,
     limit: usize,
-    binary: bool,
     response: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<Bytes>> {
+    static BUDGET: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") {
+        16 * 1024 * 1024
+    } else {
+        128 * 1024 * 1024
+    });
+    read_with_budget(body, fields, limit, response, &BUDGET).await
+}
+
+async fn read_with_budget(
+    body: &mut HttpBody,
+    fields: &HeaderMap,
+    limit: usize,
+    response: bool,
+    budget: &'static Semaphore,
+) -> Result<Option<Bytes>> {
     let oversized = || {
         ensure!(response, "script request body exceeds max-size");
         Ok(None)
@@ -83,44 +98,114 @@ pub(super) async fn read(
     {
         return Ok(None);
     }
-    let mut bytes = BytesMut::new();
+    let mut bytes = Buffer::new(budget);
     while let Some(frame) = body.frame().await {
         let frame = frame?;
         if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() <= limit {
-                bytes.extend_from_slice(data);
+            if data.len() <= limit - bytes.data.len() && bytes.extend(data, limit) {
                 continue;
             }
+            if !response {
+                anyhow::bail!("script request body exceeds size or memory limit");
+            }
         }
-        let overflow = frame.is_data();
         let rest = std::mem::replace(body, full(Bytes::new()));
         let prefix = stream::iter([Ok(Frame::data(bytes.freeze())), Ok(frame)]);
         *body = StreamBody::new(prefix.chain(BodyStream::new(rest))).boxed_unsync();
-        return if overflow { oversized() } else { Ok(None) };
+        return Ok(None);
     }
     let bytes = bytes.freeze();
     *body = full(bytes.clone());
     if identity || bytes.is_empty() {
-        return Ok(body_text(&bytes, binary).ok());
+        return Ok(Some(bytes));
     }
-    let Ok(decoded) = tokio::task::spawn_blocking(move || {
-        let mut decoded = Vec::new();
-        let reader: Box<dyn Read + '_> = if gzip {
+    tokio::task::spawn_blocking(move || {
+        let mut reader: Box<dyn Read + '_> = if gzip {
             Box::new(MultiGzDecoder::new(bytes.as_ref()))
         } else {
             Box::new(ZlibDecoder::new(bytes.as_ref()))
         };
-        reader.take(limit as u64 + 1).read_to_end(&mut decoded)?;
-        Ok::<_, std::io::Error>(decoded)
+        let mut decoded = Buffer::new(budget);
+        let mut scratch = [0; 16 * 1024];
+        loop {
+            // Never retain more decoded data than we can charge. Reading
+            // one extra byte distinguishes EOF at the exact per-hook limit.
+            let remaining = limit - decoded.data.len();
+            let size = scratch.len().min(remaining + 1);
+            let Ok(count) = reader.read(&mut scratch[..size]) else {
+                // Malformed compression still has a complete wire replay.
+                return Ok(None);
+            };
+            if count == 0 {
+                return Ok(Some(decoded.freeze()));
+            }
+            if count > remaining || !decoded.extend(&scratch[..count], limit) {
+                ensure!(
+                    response,
+                    "decoded script request exceeds size or memory limit"
+                );
+                return Ok(None);
+            }
+        }
     })
     .await?
-    else {
-        // A stale Content-Encoding or malformed compressed body must still
-        // reach the client with the original bytes and framing intact.
-        return Ok(None);
-    };
-    if decoded.len() > limit {
-        return oversized();
-    }
-    Ok(body_text(&decoded, binary).ok())
 }
+
+// Charge capacity before growing. Waiting here could deadlock readers
+// holding partial bodies. Bytes clones (including a detached blocking
+// worker and the replay stream) share the charge until the final drop.
+struct Buffer {
+    data: Vec<u8>,
+    budget: &'static Semaphore,
+    charge: SemaphorePermit<'static>,
+}
+
+impl Buffer {
+    fn new(budget: &'static Semaphore) -> Self {
+        Self {
+            data: Vec::new(),
+            budget,
+            charge: budget.try_acquire_many(0).expect("open body budget"),
+        }
+    }
+
+    fn extend(&mut self, bytes: &[u8], limit: usize) -> bool {
+        let required = self.data.len() + bytes.len();
+        let capacity = self.data.capacity();
+        if required > capacity {
+            // Even under pressure, grow geometrically. Reserving just the
+            // next byte of a chunked stream could repeatedly copy the prefix.
+            let preferred = required.max((capacity * 2).min(limit));
+            let minimum = required.max((capacity + capacity / 8).min(limit));
+            let reserve = |size: usize| self.budget.try_acquire_many((size - capacity) as u32);
+            let Ok(extra) = reserve(preferred).or_else(|_| reserve(minimum)) else {
+                return false;
+            };
+            let target = capacity + extra.num_permits();
+            if self
+                .data
+                .try_reserve_exact(target - self.data.len())
+                .is_err()
+            {
+                return false;
+            }
+            self.charge.merge(extra);
+        }
+        self.data.extend_from_slice(bytes);
+        true
+    }
+
+    fn freeze(self) -> Bytes {
+        Bytes::from_owner(self)
+    }
+}
+
+impl AsRef<[u8]> for Buffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod budget_tests;

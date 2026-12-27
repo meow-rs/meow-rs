@@ -175,6 +175,12 @@ $done({body: JSON.stringify(data)});
 - `max-size` bounds buffered input including decompression. The hard limit
   is 1 MiB on iOS and 10 MiB on Linux and macOS, also used for 0, -1 or an omitted
   limit. Oversized requests fail and oversized responses stream through.
+  Across connections, wire and decompressed buffers share 128 MiB on
+  Linux and macOS or 16 MiB on iOS. Capacity is reserved as frames arrive
+  and stays charged through worker queuing and replay. When the budget
+  runs out, requests requiring buffering fail and response hooks are
+  skipped. The client receives the buffered prefix and the remaining stream.
+  VM heaps, host calls and transport buffers use additional memory.
   Meow reads the body before requesting one of two workers on iOS or four
   on Linux and macOS. The queue and execution share a single `timeout` budget, which
   defaults to five seconds and accepts up to 30 seconds. Exceptions, missing
