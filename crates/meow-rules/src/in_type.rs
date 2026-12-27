@@ -8,8 +8,9 @@
 //!   SOCKS5 → ConnType::Socks5
 //!   TPROXY → ConnType::TProxy
 //!   INNER  → ConnType::Inner
-//!   ANYTLS → ConnType::Anytls
-//!   VLESS  → ConnType::Vless
+//!   ANYTLS    → ConnType::Anytls
+//!   VLESS     → ConnType::Vless
+//!   TAILSCALE → ConnType::Tailscale
 //!
 //! Unknown value → hard parse error (Class A per ADR-0002).
 
@@ -29,6 +30,7 @@ pub struct InTypeRule {
     match_inner: bool,
     match_anytls: bool,
     match_vless: bool,
+    match_tailscale: bool,
 }
 
 impl InTypeRule {
@@ -46,6 +48,7 @@ impl InTypeRule {
             match_inner: false,
             match_anytls: false,
             match_vless: false,
+            match_tailscale: false,
         };
         match type_str.to_uppercase().as_str() {
             "HTTP" => {
@@ -58,11 +61,12 @@ impl InTypeRule {
             "INNER" => r.match_inner = true,
             "ANYTLS" => r.match_anytls = true,
             "VLESS" => r.match_vless = true,
+            "TAILSCALE" => r.match_tailscale = true,
             other => {
                 return Err(format!(
-                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, INNER, ANYTLS, or VLESS \
+                    "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, INNER, ANYTLS, VLESS, or TAILSCALE \
                      (Class A per ADR-0002, upstream: rules/common/inbound.go)"
-            ))
+                ))
             }
         }
         Ok(r)
@@ -83,6 +87,7 @@ impl Rule for InTypeRule {
             ConnType::Inner => self.match_inner,
             ConnType::Anytls => self.match_anytls,
             ConnType::Vless => self.match_vless,
+            ConnType::Tailscale => self.match_tailscale,
             _ => false,
         }
     }
@@ -196,5 +201,27 @@ mod tests {
         // Class A per ADR-0002: upstream: rules/common/inbound.go
         // NOT upstream: unknown IN-TYPE is silently skipped in some versions
         assert!(InTypeRule::new("QUIC", "DIRECT").is_err());
+    }
+
+    #[test]
+    fn in_type_tailscale_matches_only_tailscale() {
+        let r = InTypeRule::new("TAILSCALE", "DIRECT").unwrap();
+        assert!(r.match_metadata(&meta_with_conn(ConnType::Tailscale), &helper()));
+        for other in [
+            ConnType::Http,
+            ConnType::Https,
+            ConnType::Socks5,
+            ConnType::TProxy,
+            ConnType::Inner,
+            ConnType::Anytls,
+            ConnType::Vless,
+            ConnType::WireGuard,
+        ] {
+            assert!(
+                !r.match_metadata(&meta_with_conn(other), &helper()),
+                "{other:?}"
+            );
+        }
+        assert!(InTypeRule::new("tailscale", "DIRECT").is_ok());
     }
 }

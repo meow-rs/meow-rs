@@ -1276,6 +1276,8 @@ impl RawNftset {
 pub struct RawDns {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nftset: Option<RawNftset>,
     #[serde(skip_serializing_if = "Option::is_none")]

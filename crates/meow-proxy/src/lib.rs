@@ -203,6 +203,12 @@ pub use masque::{MasqueAdapter, MasqueConfig};
 pub mod wireguard;
 #[cfg(feature = "wireguard")]
 pub use wireguard::{WireGuardAdapter, WireGuardConfig};
+#[cfg(feature = "tailscale")]
+pub mod tailscale;
+#[cfg(feature = "tailscale")]
+pub use tailscale::{
+    TailscaleAdapter, TailscaleConfig, TailscaleDialers, TailscaleMutablePrefs, TailscaleNode,
+};
 
 #[cfg(feature = "vless")]
 pub(crate) mod vless;

@@ -1398,6 +1398,18 @@ impl BridgedEndpoint {
         )
     }
 
+    /// Bridge an unconnected socket with an explicit outbound TX channel
+    /// capacity (floored at 1) so tests can exercise `WouldBlock` outbox
+    /// backpressure without exceeding stock unprivileged Linux `rmem_max`.
+    pub fn unconnected_with_tx_queue(socket: tokio::net::UdpSocket, tx_queue_cap: usize) -> Self {
+        Self::spawn_with_tx_queue(
+            BatchEndpoint::unconnected(socket),
+            None,
+            BRIDGE_SLOT,
+            tx_queue_cap.max(1),
+        )
+    }
+
     fn is_terminal_connected_udp_send_error(e: &io::Error) -> bool {
         if matches!(
             e.kind(),
@@ -1442,9 +1454,18 @@ impl BridgedEndpoint {
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
     fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> Self {
+        Self::spawn_with_tx_queue(ep, peer, slot_size, PROXY_ENDPOINT_QUEUE)
+    }
+
+    fn spawn_with_tx_queue(
+        ep: BatchEndpoint,
+        peer: Option<SocketAddr>,
+        slot_size: usize,
+        tx_queue_cap: usize,
+    ) -> Self {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
-        let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
+        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.max(1));
         let shutdown_tx = Arc::new(Notify::new());
 
         let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size);
@@ -1882,6 +1903,20 @@ impl BridgedEndpoint {
         }
     }
 
+    /// Zero-copy nonblocking receive returning the owned [`Bytes`] buffer from
+    /// the RX bridge without copying into a caller staging slice.
+    pub fn try_recv_from_bytes(&mut self) -> io::Result<(Bytes, SocketAddr)> {
+        match self.rx.try_recv() {
+            Ok((src, pkt)) => Ok((pkt, src)),
+            Err(mpsc::error::TryRecvError::Empty) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            }
+        }
+    }
+
     /// See [`BatchEndpoint::recv`]: the async form awaits the RX
     /// channel instead of the kernel socket — a closed channel (RX
     /// bridge exit) reports `ConnectionReset`.
@@ -1904,6 +1939,15 @@ impl BridgedEndpoint {
                 buf[..n].copy_from_slice(&pkt[..n]);
                 Ok((n, src))
             }
+            None => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+        }
+    }
+
+    /// Zero-copy async receive returning the owned [`Bytes`] buffer directly
+    /// from the RX bridge channel.
+    pub async fn recv_from_bytes(&mut self) -> io::Result<(Bytes, SocketAddr)> {
+        match self.rx.recv().await {
+            Some((src, pkt)) => Ok((pkt, src)),
             None => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
         }
     }
@@ -1945,6 +1989,27 @@ impl BridgedEndpoint {
     /// bridge is gone.
     pub fn try_send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.send_one(addr, buf)
+    }
+
+    /// Zero-copy variant of [`try_send_to`](Self::try_send_to) for callers that
+    /// already hold an owned [`Bytes`] frame, returning the original [`Bytes`]
+    /// untouched on `WouldBlock` or `ConnectionReset` so callers can requeue
+    /// into an outbox without cloning or dropping packets.
+    pub fn try_send_bytes_to(
+        &self,
+        pkt: Bytes,
+        addr: SocketAddr,
+    ) -> std::result::Result<usize, (io::ErrorKind, Bytes)> {
+        let len = pkt.len();
+        match self.tx.try_send((addr, pkt)) {
+            Ok(()) => Ok(len),
+            Err(mpsc::error::TrySendError::Full((_addr, pkt))) => {
+                Err((io::ErrorKind::WouldBlock, pkt))
+            }
+            Err(mpsc::error::TrySendError::Closed((_addr, pkt))) => {
+                Err((io::ErrorKind::ConnectionReset, pkt))
+            }
+        }
     }
 
     /// The shared `try_send` core.

@@ -24,6 +24,10 @@ pub enum AdapterType {
     /// Userspace WireGuard outbound (issue #899): vendored boringtun noise
     /// over a smoltcp TCP/IP stack, behind meow-proxy's `wireguard` feature.
     WireGuard,
+    /// Native userspace Tailscale / Headscale mesh node (`type: tailscale`),
+    /// behind meow-proxy's `tailscale` feature. Unconditional variant so
+    /// compiled-out builds can still classify the node type cleanly.
+    Tailscale,
     /// Cloudflare WARP MASQUE outbound (issue #1043): cf-connect-ip inner
     /// IP packets as QUIC DATAGRAM payloads, behind meow-proxy's `masque`
     /// feature. The variant exists unconditionally so a feature-off build
@@ -80,6 +84,7 @@ impl fmt::Display for AdapterType {
             AdapterType::Anytls => write!(f, "AnyTLS"),
             AdapterType::Snell => write!(f, "Snell"),
             AdapterType::WireGuard => write!(f, "WireGuard"),
+            AdapterType::Tailscale => write!(f, "Tailscale"),
             AdapterType::Masque => write!(f, "Masque"),
             AdapterType::Tuic => write!(f, "Tuic"),
             AdapterType::Pass => write!(f, "Pass"),
@@ -116,6 +121,10 @@ pub enum ConnType {
     /// spelling readable on deserialize.
     #[serde(rename = "wireguard", alias = "WireGuard")]
     WireGuard,
+    /// Tailscale inbound responder (`inbound: true` or `type: tailscale`):
+    /// an inner TCP/UDP flow terminated from an authenticated Tailnet peer.
+    #[serde(rename = "tailscale", alias = "Tailscale")]
+    Tailscale,
     /// AnyTLS inbound listener (`type: anytls`): a per-SYN logical flow
     /// demuxed out of an authenticated AnyTLS session.
     Anytls,
@@ -140,6 +149,7 @@ impl fmt::Display for ConnType {
             ConnType::Hysteria2 => write!(f, "Hysteria2"),
             ConnType::Inner => write!(f, "Inner"),
             ConnType::WireGuard => write!(f, "WireGuard"),
+            ConnType::Tailscale => write!(f, "Tailscale"),
             ConnType::Anytls => write!(f, "AnyTLS"),
         }
     }
@@ -165,7 +175,7 @@ mod tests {
 
     #[test]
     fn supports_dns_snooping_is_exhaustive_across_conn_types() {
-        const ALL: [ConnType; 17] = [
+        const ALL: [ConnType; 18] = [
             ConnType::Http,
             ConnType::Https,
             ConnType::Socks4,
@@ -182,6 +192,7 @@ mod tests {
             ConnType::Hysteria2,
             ConnType::Inner,
             ConnType::WireGuard,
+            ConnType::Tailscale,
             ConnType::Anytls,
         ];
         for conn_type in ALL {
@@ -200,6 +211,7 @@ mod tests {
                 | ConnType::Hysteria2
                 | ConnType::Inner
                 | ConnType::WireGuard
+                | ConnType::Tailscale
                 | ConnType::Anytls => false,
             };
             assert_eq!(

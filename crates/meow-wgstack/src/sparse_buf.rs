@@ -62,32 +62,28 @@ impl Drop for SparseSocketBuf {
     }
 }
 
-fn heap_buffers(
-    per_dir: usize,
+fn heap_buffers_pair(
+    rx_len: usize,
+    tx_len: usize,
 ) -> (
     tcp::SocketBuffer<'static>,
     tcp::SocketBuffer<'static>,
     Option<SparseSocketBuf>,
 ) {
     (
-        tcp::SocketBuffer::new(vec![0u8; per_dir]),
-        tcp::SocketBuffer::new(vec![0u8; per_dir]),
+        tcp::SocketBuffer::new(vec![0u8; rx_len]),
+        tcp::SocketBuffer::new(vec![0u8; tx_len]),
         None,
     )
 }
 
-/// Allocate `(rx, tx)` `smoltcp` TCP socket buffers of `per_dir` bytes each.
-///
-/// For `per_dir >= SPARSE_THRESHOLD`, maps a single contiguous demand-paged
-/// `2 * per_dir` region and splits it into disjoint `(rx, tx)` slices. Falls
-/// back transparently to owned `Vec<u8>` buffers if `per_dir < SPARSE_THRESHOLD`
-/// or if the OS refuses the mapping (e.g. `vm.max_map_count` exhaustion).
+/// Allocate symmetric `(rx, tx)` `smoltcp` TCP socket buffers of `per_dir`
+/// bytes each.
 ///
 /// # Safety
-/// If `Some(backing)` is returned, the `tcp::Socket<'static>` constructed from
-/// `(rx, tx)` (and any references derived from it) MUST be dropped strictly
-/// before `backing` is dropped. On an owning struct, declare `sockets` before
-/// the backing map so Rust's field drop order enforces this even on unwind.
+/// Same lifetime contract as [`alloc_tcp_buffers_pair`]: if `Some(backing)` is
+/// returned, the `tcp::Socket<'static>` constructed from `(rx, tx)` MUST be
+/// dropped strictly before `backing` is dropped.
 pub unsafe fn alloc_tcp_buffers(
     per_dir: usize,
 ) -> (
@@ -95,20 +91,46 @@ pub unsafe fn alloc_tcp_buffers(
     tcp::SocketBuffer<'static>,
     Option<SparseSocketBuf>,
 ) {
-    if per_dir < SPARSE_THRESHOLD {
-        return heap_buffers(per_dir);
+    // SAFETY: upheld by caller under identical contract.
+    unsafe { alloc_tcp_buffers_pair(per_dir, per_dir) }
+}
+
+/// Allocate potentially asymmetric `(rx, tx)` `smoltcp` TCP socket buffers of
+/// `rx_len` and `tx_len` bytes respectively.
+///
+/// When `rx_len + tx_len >= 2 * SPARSE_THRESHOLD` and both directions are
+/// non-empty, maps a single contiguous demand-paged `rx_len + tx_len` region
+/// and splits it into disjoint `(rx, tx)` slices. Falls back transparently to
+/// owned `Vec<u8>` buffers for small test sockets or if the OS refuses the
+/// mapping (e.g. `vm.max_map_count` exhaustion).
+///
+/// # Safety
+/// If `Some(backing)` is returned, the `tcp::Socket<'static>` constructed from
+/// `(rx, tx)` (and any references derived from it) MUST be dropped strictly
+/// before `backing` is dropped. On an owning struct, declare `sockets` before
+/// the backing map so Rust's field drop order enforces this even on unwind.
+pub unsafe fn alloc_tcp_buffers_pair(
+    rx_len: usize,
+    tx_len: usize,
+) -> (
+    tcp::SocketBuffer<'static>,
+    tcp::SocketBuffer<'static>,
+    Option<SparseSocketBuf>,
+) {
+    if rx_len == 0 || tx_len == 0 {
+        return heap_buffers_pair(rx_len, tx_len);
     }
-    let Some(total) = per_dir.checked_mul(2) else {
-        return heap_buffers(per_dir);
+    let Some(total) = rx_len.checked_add(tx_len) else {
+        return heap_buffers_pair(rx_len, tx_len);
     };
-    if total > isize::MAX as usize {
-        return heap_buffers(per_dir);
+    if total < 2 * SPARSE_THRESHOLD || total > isize::MAX as usize {
+        return heap_buffers_pair(rx_len, tx_len);
     }
 
     #[cfg(not(any(unix, windows)))]
     {
         let _ = total;
-        heap_buffers(per_dir)
+        heap_buffers_pair(rx_len, tx_len)
     }
 
     #[cfg(any(unix, windows))]
@@ -128,7 +150,7 @@ pub unsafe fn alloc_tcp_buffers(
                 )
             };
             if raw == libc::MAP_FAILED || raw.is_null() {
-                return heap_buffers(per_dir);
+                return heap_buffers_pair(rx_len, tx_len);
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unsafe {
@@ -155,7 +177,7 @@ pub unsafe fn alloc_tcp_buffers(
                 )
             };
             if raw.is_null() {
-                return heap_buffers(per_dir);
+                return heap_buffers_pair(rx_len, tx_len);
             }
             raw
         };
@@ -165,14 +187,14 @@ pub unsafe fn alloc_tcp_buffers(
         // retag.
         let ptr = std::ptr::NonNull::new(raw.cast::<u8>()).expect("non-null validated above");
         let base = ptr.as_ptr();
-        // SAFETY: `base` points to `total == 2 * per_dir <= isize::MAX`
+        // SAFETY: `base` points to `total == rx_len + tx_len <= isize::MAX`
         // readable/writable zero-initialized bytes. The two slices are disjoint;
         // caller contract ensures the socket borrowing them drops before
         // `backing`.
         let (rx, tx) = unsafe {
             (
-                std::slice::from_raw_parts_mut(base, per_dir),
-                std::slice::from_raw_parts_mut(base.add(per_dir), per_dir),
+                std::slice::from_raw_parts_mut(base, rx_len),
+                std::slice::from_raw_parts_mut(base.add(rx_len), tx_len),
             )
         };
         let backing = SparseSocketBuf {
@@ -221,6 +243,30 @@ mod tests {
         assert_eq!(tx.dequeue_slice(&mut out_tx), 9);
         assert_eq!(&out_rx, b"hello-rx");
         assert_eq!(&out_tx, b"world-tx!");
+
+        let sock = tcp::Socket::new(rx, tx);
+        drop(sock);
+        drop(backing);
+    }
+
+    #[test]
+    fn asymmetric_buffers_are_sparse_disjoint_and_exact_capacity() {
+        let rx_cap = 4 * 1024 * 1024;
+        let tx_cap = 256 * 1024;
+        let (mut rx, mut tx, backing) = unsafe { alloc_tcp_buffers_pair(rx_cap, tx_cap) };
+        #[cfg(any(unix, windows))]
+        assert!(backing.is_some());
+        assert_eq!(rx.capacity(), rx_cap);
+        assert_eq!(tx.capacity(), tx_cap);
+
+        assert_eq!(rx.enqueue_slice(b"asymmetric-rx"), 13);
+        assert_eq!(tx.enqueue_slice(b"capped-tx"), 9);
+        let mut out_rx = [0u8; 13];
+        let mut out_tx = [0u8; 9];
+        assert_eq!(rx.dequeue_slice(&mut out_rx), 13);
+        assert_eq!(tx.dequeue_slice(&mut out_tx), 9);
+        assert_eq!(&out_rx, b"asymmetric-rx");
+        assert_eq!(&out_tx, b"capped-tx");
 
         let sock = tcp::Socket::new(rx, tx);
         drop(sock);
