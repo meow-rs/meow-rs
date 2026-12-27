@@ -498,6 +498,12 @@ struct MultiServerStats {
     /// transmitting packets back after flushing that FIN (so the client never
     /// receives an ACK for its own FIN).
     fin_and_silence_after_echo: AtomicBool,
+    /// When set, echo incoming TUIC `Packet` datagrams back over a
+    /// server-initiated unidirectional QUIC stream (`3, 7, 11, ...`).
+    echo_dgram_via_uni_stream: AtomicBool,
+    /// When set, stop reading bidi streams so the peer's stream flow-control
+    /// window remains frozen at its initial budget.
+    stall_bidi_reads: AtomicBool,
 }
 
 struct MultiServerConn {
@@ -505,6 +511,7 @@ struct MultiServerConn {
     client_uni: HashMap<u64, Vec<u8>>,
     counted_dissociate: HashSet<u64>,
     streams: HashMap<u64, (Vec<u8>, usize)>,
+    next_server_uni: u64,
     close_reported: bool,
     silenced: bool,
 }
@@ -583,6 +590,7 @@ async fn serve_multi_until_stop(
                             client_uni: HashMap::new(),
                             counted_dissociate: HashSet::new(),
                             streams: HashMap::new(),
+                            next_server_uni: 3,
                             close_reported: false,
                             silenced: false,
                         })
@@ -616,6 +624,9 @@ async fn serve_multi_until_stop(
                         }
                         continue;
                     }
+                    if stats.stall_bidi_reads.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let stream = entry.streams.entry(id).or_default();
                     while let Ok((n, fin)) = entry.conn.stream_recv(id, &mut buf) {
                         stream.0.extend_from_slice(&buf[..n]);
@@ -623,15 +634,24 @@ async fn serve_multi_until_stop(
                             break;
                         }
                     }
+                }
+                if !stats.stall_bidi_reads.load(Ordering::Relaxed) {
                     let mut silence_after_flush = false;
-                    if let Some(hlen) = connect_header_len(&stream.0) {
-                        let start = hlen + stream.1;
-                        if stream.0.len() > start {
-                            let data = stream.0[start..].to_vec();
-                            let send_fin = stats.fin_and_silence_after_echo.load(Ordering::Relaxed);
-                            if entry.conn.stream_send(id, &data, send_fin).is_ok() {
-                                stream.1 += data.len();
-                                silence_after_flush = send_fin;
+                    let send_fin = stats.fin_and_silence_after_echo.load(Ordering::Relaxed);
+                    for (&id, stream) in &mut entry.streams {
+                        let Some(hlen) = connect_header_len(&stream.0) else {
+                            continue;
+                        };
+                        while stream.0.len() > hlen + stream.1 {
+                            let start = hlen + stream.1;
+                            match entry.conn.stream_send(id, &stream.0[start..], send_fin) {
+                                Ok(0) | Err(_) => break,
+                                Ok(written) => {
+                                    stream.1 += written;
+                                    if send_fin && stream.0.len() == hlen + stream.1 {
+                                        silence_after_flush = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -647,6 +667,11 @@ async fn serve_multi_until_stop(
                         stats.heartbeats.fetch_add(1, Ordering::Relaxed);
                     } else if n >= 2 && buf[..2] == [5, 2] {
                         stats.udp_packets.fetch_add(1, Ordering::Relaxed);
+                        if stats.echo_dgram_via_uni_stream.load(Ordering::Relaxed) {
+                            let uni_id = entry.next_server_uni;
+                            entry.next_server_uni += 4;
+                            let _ = entry.conn.stream_send(uni_id, &buf[..n], true);
+                        }
                     }
                 }
                 while let Ok((write, _)) = entry.conn.send(&mut out) {
@@ -909,6 +934,225 @@ async fn tuic_finished_stream_enters_idle_immediately_without_waiting_for_fin_ac
         hb_before_shutdown,
         "finished stream must not trigger an extra heartbeat while awaiting FIN ACK"
     );
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn native_udp_mode_accepts_server_uni_stream_packets_and_rejects_oversize_payload() {
+    use meow_common::{Metadata, Network, ProxyAdapter};
+    use meow_proxy::tuic_adapter::{
+        TuicAdapter, TuicCongestionController, TuicOptions, TuicUdpRelayMode,
+    };
+
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    stats
+        .echo_dgram_via_uni_stream
+        .store(true, Ordering::Relaxed);
+    let (close_tx, _close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let adapter = TuicAdapter::new(
+        TuicOptions {
+            name: "native-uni".into(),
+            server: "127.0.0.1".into(),
+            port,
+            ip: None,
+            uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            password: "secret".into(),
+            sni: Some("localhost".into()),
+            disable_sni: false,
+            skip_cert_verify: true,
+            alpn: Some(vec!["h3".into()]),
+            congestion_controller: TuicCongestionController::Bbr,
+            udp_relay_mode: TuicUdpRelayMode::Native,
+            zero_rtt: false,
+            heartbeat_interval: Some(500),
+        },
+        None,
+    )
+    .expect("adapter");
+
+    let target_addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    let meta = Metadata {
+        network: Network::Udp,
+        dst_ip: Some(target_addr.ip()),
+        dst_port: target_addr.port(),
+        ..Default::default()
+    };
+    let pkt = adapter.dial_udp(&meta).await.expect("dial_udp native");
+
+    // Oversize native UDP payloads (>65535 B) must return a per-packet payload
+    // budget error instead of silently succeeding.
+    let oversize = vec![0x7au8; usize::from(u16::MAX) + 1];
+    let err = pkt
+        .write_packet(&oversize, &target_addr)
+        .await
+        .expect_err("oversize native UDP send must return error");
+    assert!(
+        err.is_per_packet_payload_budget(),
+        "native oversize error must classify as payload budget, got {err:?}"
+    );
+
+    // Server echoes the client's native QUIC DATAGRAM back on a server-initiated
+    // unidirectional QUIC stream (id = 3); native mode must decode and deliver it.
+    pkt.write_packet(b"uni-reply-in-native-mode", &target_addr)
+        .await
+        .expect("native send");
+    let mut recv_buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(5), pkt.read_packet(&mut recv_buf))
+        .await
+        .expect("native mode must receive server uni-stream Packet")
+        .expect("udp recv");
+    assert_eq!(&recv_buf[..n], b"uni-reply-in-native-mode");
+    assert_eq!(from, target_addr);
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn split_stream_full_duplex_bulk_upload_echoes_cleanly() {
+    use bytes::BytesMut;
+    use meow_common::WriteBytes;
+    use std::pin::Pin;
+
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    let (close_tx, _close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        server_config(&cert, &key, true),
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let cfg = client_config(port);
+    let client = Arc::new(TuicClient::new(cfg, 1));
+    let stream = client
+        .tcp_connect(&Target::Ip("127.0.0.1:8080".parse().unwrap()))
+        .await
+        .expect("tcp_connect");
+    let (mut rd, mut wr) = stream.into_split();
+
+    const TOTAL: usize = 1024 * 1024;
+    const SLAB: usize = 64 * 1024;
+    let expected: Vec<u8> = (0..TOTAL)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
+    let to_send = expected.clone();
+
+    let writer = tokio::spawn(async move {
+        for chunk in to_send.chunks(SLAB) {
+            let mut slot = Some(BytesMut::from(chunk));
+            while slot.is_some() {
+                std::future::poll_fn(|cx| Pin::new(&mut wr).poll_write_bytes(cx, &mut slot))
+                    .await
+                    .expect("poll_write_bytes");
+            }
+        }
+        wr.shutdown().await.expect("shutdown");
+    });
+
+    let mut received = vec![0u8; TOTAL];
+    tokio::time::timeout(Duration::from_secs(10), rd.read_exact(&mut received))
+        .await
+        .expect("bulk split echo timed out")
+        .expect("read_exact");
+    writer.await.unwrap();
+    assert_eq!(received, expected);
+
+    let _ = stop_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn stalled_zero_window_orphaned_stream_is_evicted_and_allows_idle_close() {
+    use meow_common::{Metadata, Network, ProxyAdapter};
+    use meow_proxy::tuic_adapter::{
+        TuicAdapter, TuicCongestionController, TuicOptions, TuicUdpRelayMode,
+    };
+
+    let (_dir, cert, key) = write_cert_files();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stats = Arc::new(MultiServerStats::default());
+    stats.stall_bidi_reads.store(true, Ordering::Relaxed);
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+
+    // Freeze client-initiated bidi stream window at 64 B: enough for the 26 B
+    // Connect frame + 8 B UoT bind header (34 B total), so the subsequent
+    // 256 B packet stalls in `s.out_buf` with `out_fin_sent == false`.
+    let mut scfg = server_config(&cert, &key, false);
+    scfg.set_initial_max_stream_data_bidi_remote(64);
+    scfg.set_max_stream_window(64);
+
+    let server = tokio::spawn(serve_multi_until_stop(
+        socket,
+        scfg,
+        Arc::clone(&stats),
+        close_tx,
+        stop_rx,
+    ));
+
+    let adapter = TuicAdapter::with_test_timeouts(
+        TuicOptions {
+            name: "stalled".into(),
+            server: "127.0.0.1".into(),
+            port,
+            ip: None,
+            uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            password: "secret".into(),
+            sni: Some("localhost".into()),
+            disable_sni: false,
+            skip_cert_verify: true,
+            alpn: Some(vec!["h3".into()]),
+            congestion_controller: TuicCongestionController::Bbr,
+            udp_relay_mode: TuicUdpRelayMode::UdpOverStream,
+            zero_rtt: false,
+            heartbeat_interval: Some(500),
+        },
+        Duration::from_millis(120),
+        Duration::from_millis(80),
+    )
+    .expect("adapter");
+
+    let meta = Metadata {
+        network: Network::Udp,
+        dst_ip: Some("127.0.0.1".parse().unwrap()),
+        dst_port: 5353,
+        ..Default::default()
+    };
+    let pkt = adapter.dial_udp(&meta).await.expect("dial_udp uot");
+    pkt.write_packet(&[0xcd; 256], &"127.0.0.1:5353".parse().unwrap())
+        .await
+        .expect("buffered UoT write");
+    // Request graceful stream FIN (`DuplexFin::request_shutdown`) and drop all
+    // local stream handles while `s.out_buf` is permanently blocked by 0 window.
+    pkt.close().expect("close uot");
+    drop(pkt);
+
+    let (_addr, close_err) = tokio::time::timeout(Duration::from_secs(5), close_rx.recv())
+        .await
+        .expect("orphaned stalled stream must be evicted after grace so idle close fires")
+        .expect("server must report close");
+    assert_eq!(close_err, Some((true, 0, b"idle".to_vec())));
 
     let _ = stop_tx.send(());
     let _ = server.await;

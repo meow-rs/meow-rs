@@ -246,16 +246,24 @@ pub fn encode_packets(
     payload: &[u8],
     mtu: usize,
 ) -> Result<Vec<Vec<u8>>> {
+    if payload.len() > 65535 {
+        return Err(Error::Io(meow_common::per_packet_payload_budget_error(
+            "tuic udp: payload too large",
+        )));
+    }
     let mut address = Vec::with_capacity(259);
     target.encode(&mut address)?;
     let fixed = PACKET_FIXED_LEN + address.len();
-    let chunk = mtu
-        .checked_sub(fixed)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| Error::protocol("TUIC datagram MTU too small for address"))?;
+    let chunk = mtu.checked_sub(fixed).filter(|n| *n > 0).ok_or_else(|| {
+        Error::Io(meow_common::per_packet_payload_budget_error(
+            "tuic udp: datagram MTU too small for address",
+        ))
+    })?;
     let frag_total = payload.len().div_ceil(chunk).max(1);
-    if frag_total > 255 || payload.len() > 65535 {
-        return Err(Error::protocol("TUIC UDP payload too large"));
+    if frag_total > 255 {
+        return Err(Error::Io(meow_common::per_packet_payload_budget_error(
+            "tuic udp: payload exceeds 255 fragments for datagram MTU",
+        )));
     }
     let mut packets = Vec::with_capacity(frag_total);
     for frag_id in 0..frag_total {

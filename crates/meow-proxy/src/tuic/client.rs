@@ -103,6 +103,7 @@ pub struct TuicClient {
     generation: Arc<AtomicU>,
     next_slot: AtomicUsize,
     idle_timeout: Duration,
+    orphan_fin_grace: Duration,
     session: Arc<ParkingMutex<Option<SessionTicket>>>,
     last_early_data: ParkingMutex<Option<Arc<AtomicBool>>>,
 }
@@ -123,6 +124,13 @@ impl TuicClient {
         self
     }
 
+    /// Override the orphaned shutdown-pending stream eviction grace window (for integration tests).
+    #[doc(hidden)]
+    pub fn with_orphan_fin_grace(mut self, orphan_fin_grace: Duration) -> Self {
+        self.orphan_fin_grace = orphan_fin_grace;
+        self
+    }
+
     fn with_connect(cfg: Config, connect: Connect, connections: usize) -> Self {
         let connections = connections.clamp(1, MAX_QUIC_CONNECTIONS);
         Self {
@@ -132,6 +140,7 @@ impl TuicClient {
             generation: Arc::new(AtomicU::new(0)),
             next_slot: AtomicUsize::new(0),
             idle_timeout: driver::DEFAULT_IDLE_CLOSE_TIMEOUT,
+            orphan_fin_grace: driver::DEFAULT_ORPHAN_FIN_GRACE,
             session: Arc::new(ParkingMutex::new(None)),
             last_early_data: ParkingMutex::new(None),
         }
@@ -282,6 +291,7 @@ impl TuicClient {
                     server,
                     addrs,
                     self.idle_timeout,
+                    self.orphan_fin_grace,
                 )
                 .await
             }
@@ -299,6 +309,7 @@ impl TuicClient {
                         peer,
                         Some(socket),
                         self.idle_timeout,
+                        self.orphan_fin_grace,
                     ),
                 )
                 .await
@@ -446,6 +457,7 @@ async fn connect_new(
     server: ServerTarget,
     mut addrs: Vec<SocketAddr>,
     idle_timeout: Duration,
+    orphan_fin_grace: Duration,
 ) -> Result<ConnHandle> {
     if addrs.is_empty() {
         return Err(Error::Resolve(format!(
@@ -470,6 +482,7 @@ async fn connect_new(
                 addr,
                 None,
                 idle_timeout,
+                orphan_fin_grace,
             ),
         )
         .await
@@ -520,6 +533,7 @@ async fn connect_addr(
     peer: SocketAddr,
     socket_io: Option<Box<dyn SocketIo>>,
     idle_timeout: Duration,
+    orphan_fin_grace: Duration,
 ) -> Result<ConnHandle> {
     let peer = meow_common::canonical_socket_addr(peer);
     let (socket, local, mtu_hint) = match socket_io {
@@ -599,6 +613,7 @@ async fn connect_addr(
         generation,
         early_capable,
         idle_timeout,
+        orphan_fin_grace,
     )
     .await
 }
@@ -892,6 +907,9 @@ mod tests {
                 Arc::new(tokio::sync::Semaphore::new(1024)),
                 connected_rx,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(std::sync::atomic::AtomicU8::new(
+                    crate::tuic::tcp::WRITER_OPEN,
+                )),
             );
             let _ = reply.send(Ok(stream));
             tokio::time::sleep(Duration::from_millis(120)).await;

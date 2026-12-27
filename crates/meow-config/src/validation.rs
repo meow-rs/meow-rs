@@ -419,6 +419,9 @@ const TUIC_NODE_KEYS: &[&str] = &[
     "max-udp-relay-packet-size",
     "name-cert-verify",
     "fingerprint",
+    "cert-fingerprint",
+    "ca",
+    "ca-str",
     "certificate",
     "private-key",
     "recv-window-conn",
@@ -847,6 +850,11 @@ mod masque_validation_tests {
             "bbr-profile",
             "request-timeout",
             "fingerprint",
+            "cert-fingerprint",
+            "ca",
+            "ca-str",
+            "certificate",
+            "private-key",
             "ech-opts",
         ] {
             assert!(

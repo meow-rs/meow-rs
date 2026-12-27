@@ -8,14 +8,17 @@
 
 use super::client::SessionTicket;
 use super::proto::{self, Target};
-use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
+use super::tcp::{
+    DuplexStream, WRITER_ABORTED_DROP, WRITER_GRACEFUL_DROP, WRITER_OPEN, WRITE_BUFFER_BYTES,
+};
 use super::{tls, Config, Error, Result};
+use bytes::Bytes;
 use meow_common::atomic::{AtomicU, Uint};
 use meow_transport::datagram::{try_poll_recv_once, SocketIo};
 use parking_lot::Mutex as ParkingMutex;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
@@ -46,8 +49,12 @@ const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 /// `MAX_IDLE_TIMEOUT_MS` so the peer immediately receives `CONNECTION_CLOSE`
 /// while preserving a 30 s warm reuse window (and cached 0-RTT ticket).
 pub(crate) const DEFAULT_IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded grace period for flushing queued bytes/FIN on a stream whose local
+/// read and write handles have both been dropped after `poll_shutdown`.
+pub(crate) const DEFAULT_ORPHAN_FIN_GRACE: Duration = Duration::from_secs(2);
 const IDLE_TIMER_PARKED: Duration = Duration::from_secs(86400);
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(10);
+const REASSEMBLY_WRAP_DISTANCE: u64 = 1 << 15;
 const INCOMING_UNI_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +82,7 @@ pub(crate) enum Cmd {
     },
     Write {
         id: u64,
-        data: Vec<u8>,
+        data: Bytes,
         permit: OwnedSemaphorePermit,
     },
     Shutdown {
@@ -211,7 +218,7 @@ impl Drop for DriverTask {
 }
 
 struct WriteChunk {
-    data: Vec<u8>,
+    data: Bytes,
     offset: usize,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -223,7 +230,11 @@ struct StreamState {
     connected: Option<oneshot::Sender<Result<()>>>,
     failure: Option<std::io::ErrorKind>,
     shutdown: Arc<AtomicBool>,
+    writer_state: Arc<AtomicU8>,
     out_fin_sent: bool,
+    read_stopped: bool,
+    write_reset: bool,
+    orphan_deadline: Option<tokio::time::Instant>,
     inbound_pending: VecDeque<Vec<u8>>,
     eof_pending: bool,
     eof_sent: bool,
@@ -237,11 +248,12 @@ impl StreamState {
         capacity: Arc<Semaphore>,
         connected: oneshot::Sender<Result<()>>,
         shutdown: Arc<AtomicBool>,
+        writer_state: Arc<AtomicU8>,
     ) -> Self {
         Self {
             read_tx,
             out_buf: VecDeque::from([WriteChunk {
-                data: first_frame,
+                data: Bytes::from(first_frame),
                 offset: 0,
                 _permit: None,
             }]),
@@ -249,7 +261,11 @@ impl StreamState {
             connected: Some(connected),
             failure: None,
             shutdown,
+            writer_state,
             out_fin_sent: false,
+            read_stopped: false,
+            write_reset: false,
+            orphan_deadline: None,
             inbound_pending: VecDeque::new(),
             eof_pending: false,
             eof_sent: false,
@@ -297,6 +313,7 @@ struct FragmentState {
     target: Option<Target>,
     received: usize,
     bytes: usize,
+    seq: u64,
     created: Instant,
 }
 
@@ -402,12 +419,14 @@ struct State {
     next_uni_stream_id: u64,
     reassembly: HashMap<(u16, u16), FragmentState>,
     reassembly_bytes: usize,
+    reassembly_seq: u64,
     incoming_uni: HashMap<u64, IncomingUni>,
     pending_uni: VecDeque<PendingUni>,
     pending_native_udp: VecDeque<PendingNativeUdp>,
     pending_quiesce: VecDeque<WaitingQuiesce>,
     dropped_udp: u64,
     udp_relay_mode: super::config::UdpRelayMode,
+    orphan_fin_grace: Duration,
     peer: SocketAddr,
     auth_done: bool,
     session_slot: Arc<ParkingMutex<Option<SessionTicket>>>,
@@ -444,6 +463,7 @@ pub(crate) async fn spawn(
     generation: Uint,
     early_capable: bool,
     idle_timeout: Duration,
+    orphan_fin_grace: Duration,
 ) -> Result<ConnHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let read_notify = Arc::new(Notify::new());
@@ -466,12 +486,14 @@ pub(crate) async fn spawn(
         next_uni_stream_id: AUTH_STREAM_ID + 4,
         reassembly: HashMap::new(),
         reassembly_bytes: 0,
+        reassembly_seq: 0,
         incoming_uni: HashMap::new(),
         pending_uni: VecDeque::new(),
         pending_native_udp: VecDeque::new(),
         pending_quiesce: VecDeque::new(),
         dropped_udp: 0,
         udp_relay_mode: cfg.udp_relay_mode,
+        orphan_fin_grace,
         peer: meow_common::canonical_socket_addr(peer),
         auth_done: false,
         session_slot,
@@ -560,6 +582,9 @@ async fn run(
     let quiesce_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(quiesce_timer);
     let mut quiesce_armed = None;
+    let orphan_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(orphan_timer);
+    let mut orphan_armed = None;
     let mut armed = None;
     let idle_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(idle_timer);
@@ -594,6 +619,13 @@ async fn run(
                 quiesce_timer.as_mut().reset(deadline);
             }
             quiesce_armed = quiesce_deadline;
+        }
+        let orphan_deadline = st.streams.values().filter_map(|s| s.orphan_deadline).min();
+        if orphan_deadline != orphan_armed {
+            if let Some(deadline) = orphan_deadline {
+                orphan_timer.as_mut().reset(deadline);
+            }
+            orphan_armed = orphan_deadline;
         }
         let is_idle = auth_done && !cmd_closed && st.is_idle();
         match (is_idle, idle_deadline) {
@@ -658,20 +690,7 @@ async fn run(
             }
             cmd = st.cmd_rx.recv(), if !cmd_closed => {
                 match cmd {
-                    Some(cmd) => {
-                        handle_cmd(&mut st, &mut conn, cmd);
-                        for _ in 1..CMD_BATCH {
-                            match st.cmd_rx.try_recv() {
-                                Ok(cmd) => handle_cmd(&mut st, &mut conn, cmd),
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => {
-                                    cmd_closed = true;
-                                    let _ = conn.close(true, 0, b"done");
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    Some(cmd) => handle_cmd(&mut st, &mut conn, cmd),
                     None => {
                         cmd_closed = true;
                         let _ = conn.close(true, 0, b"done");
@@ -688,6 +707,9 @@ async fn run(
             }
             () = &mut quiesce_timer, if quiesce_armed.is_some() => {
                 quiesce_armed = None;
+            }
+            () = &mut orphan_timer, if orphan_armed.is_some() => {
+                orphan_armed = None;
             }
             () = &mut idle_timer, if idle_deadline.is_some() => {
                 // Drain any command that arrived concurrently with the idle
@@ -725,6 +747,23 @@ async fn run(
             _ = heartbeat.tick(), if auth_done && !is_idle => {
                 if let Err(e) = conn.dgram_send(&proto::heartbeat_frame()) {
                     tracing::debug!("tuic: heartbeat datagram dropped: {e}");
+                }
+            }
+        }
+
+        // Opportunistically drain queued commands regardless of which `select!`
+        // arm won so an incoming QUIC ACK wakeup immediately feeds waiting
+        // `Cmd::Write` slabs into the newly opened congestion/flow window.
+        if !cmd_closed {
+            for _ in 0..CMD_BATCH {
+                match st.cmd_rx.try_recv() {
+                    Ok(cmd) => handle_cmd(&mut st, &mut conn, cmd),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        cmd_closed = true;
+                        let _ = conn.close(true, 0, b"done");
+                        break;
+                    }
                 }
             }
         }
@@ -806,6 +845,15 @@ async fn run(
                             accepted,
                             "tuic: TLS handshake established for authentication"
                         );
+                        if !st.pending_native_udp.is_empty() {
+                            // Flush the packet carrying `Authenticate` before
+                            // handing queued DATAGRAMs to quiche, because quiche
+                            // prioritizes DATAGRAM frames ahead of STREAM frames.
+                            if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
+                                exit = Error::Io(e);
+                                break;
+                            }
+                        }
                         while let Some(pending) = st.pending_native_udp.pop_front() {
                             send_native_udp(
                                 &mut st,
@@ -972,7 +1020,7 @@ fn send_native_udp(
         Ok(packets) => packets,
         Err(e) => {
             note_udp_drop(st, format_args!("encode: {e}"));
-            let _ = done.send(Ok(()));
+            let _ = done.send(Err(e));
             return;
         }
     };
@@ -1008,6 +1056,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             let (connected_tx, connected_rx) = oneshot::channel();
             let capacity = Arc::new(Semaphore::new(WRITE_BUFFER_BYTES as usize));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let writer_state = Arc::new(AtomicU8::new(WRITER_OPEN));
             st.streams.insert(
                 id,
                 StreamState::new(
@@ -1016,6 +1065,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                     Arc::clone(&capacity),
                     connected_tx,
                     Arc::clone(&shutdown),
+                    Arc::clone(&writer_state),
                 ),
             );
             let stream = DuplexStream::new(
@@ -1026,6 +1076,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                 capacity,
                 connected_rx,
                 shutdown,
+                writer_state,
             );
             let _ = reply.send(Ok(stream));
         }
@@ -1089,6 +1140,21 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             st.next_packet_id = st.next_packet_id.wrapping_add(1);
             match st.udp_relay_mode {
                 super::config::UdpRelayMode::Native => {
+                    if let Target::Domain(host, _) = &target {
+                        if host.len() > usize::from(u8::MAX) {
+                            let _ = done
+                                .send(Err(Error::Protocol("TUIC domain exceeds 255 bytes".into())));
+                            return;
+                        }
+                    }
+                    if data.len() > MAX_REASSEMBLY_PAYLOAD {
+                        let _ = done.send(Err(Error::Io(
+                            meow_common::per_packet_payload_budget_error(
+                                "tuic udp: payload too large",
+                            ),
+                        )));
+                        return;
+                    }
                     if !st.auth_done {
                         if st.pending_native_udp.len() >= MAX_NATIVE_PRE_AUTH_QUEUE {
                             note_udp_drop(st, "pre-auth native UDP queue full");
@@ -1286,6 +1352,8 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) -> bool {
                         std::io::ErrorKind::BrokenPipe,
                         Error::quic(format!("stream send: {e}")),
                     );
+                    s.read_stopped = true;
+                    s.write_reset = true;
                     queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
                     queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
                     break;
@@ -1512,7 +1580,9 @@ fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) -> 
                     }
                 }
             }
-        } else if st.udp_relay_mode == super::config::UdpRelayMode::Quic && (id & 0x3) == 0x3 {
+        } else if st.udp_relay_mode != super::config::UdpRelayMode::UdpOverStream
+            && (id & 0x3) == 0x3
+        {
             if !st.incoming_uni.contains_key(&id)
                 && st.incoming_uni.len() >= MAX_UNI_INCOMING_STREAMS
             {
@@ -1603,25 +1673,56 @@ fn flush_pending(s: &mut StreamState) -> bool {
 }
 
 fn cleanup_streams(st: &mut State, conn: &mut quiche::Connection) -> bool {
-    let done: Vec<u64> = st
-        .streams
-        .iter()
-        .filter(|(_, s)| {
-            s.finished()
-                || (s.read_tx.is_closed()
-                    && (!s.shutdown.load(Ordering::Acquire) || s.out_fin_sent))
-        })
-        .map(|(&id, _)| id)
-        .collect();
+    let now = tokio::time::Instant::now();
+    let grace = st.orphan_fin_grace;
     let mut queued = false;
-    for id in done {
-        if let Some(s) = st.streams.remove(&id) {
-            if !s.shutdown.load(Ordering::Acquire) || s.failure.is_some() {
-                queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
+    st.streams.retain(|&id, s| {
+        if s.read_tx.is_closed() && !s.read_stopped {
+            s.inbound_pending.clear();
+            s.read_closed = true;
+            s.read_stopped = true;
+            if !s.eof_pending && !s.eof_sent {
+                queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
             }
         }
-        queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
-    }
+        match s.writer_state.load(Ordering::Acquire) {
+            WRITER_ABORTED_DROP => {
+                if !s.out_fin_sent && !s.write_reset {
+                    s.capacity.close();
+                    s.out_buf.clear();
+                    s.out_fin_sent = true;
+                    s.write_reset = true;
+                    queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
+                }
+            }
+            WRITER_GRACEFUL_DROP if s.read_closed && !s.out_fin_sent => {
+                let deadline = *s.orphan_deadline.get_or_insert_with(|| now + grace);
+                if now >= deadline {
+                    s.capacity.close();
+                    s.out_buf.clear();
+                    s.out_fin_sent = true;
+                    if !s.write_reset {
+                        s.write_reset = true;
+                        queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if s.finished() {
+            if s.failure.is_some() && !s.write_reset {
+                s.write_reset = true;
+                queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
+            }
+            if !s.eof_pending && !s.eof_sent && !s.read_stopped {
+                s.read_stopped = true;
+                queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
+            }
+            false
+        } else {
+            true
+        }
+    });
     queued
 }
 
@@ -1657,12 +1758,15 @@ fn reply_source(target: Target) -> SocketAddr {
 /// present and the first fragment's target has been seen.
 ///
 /// `used_bytes` is the connection-wide accounted payload; a hard byte budget
-/// bounds a peer's ability to pin memory with incomplete fragments. A
-/// fragment 0 that differs from the stored one restarts the entry, which
-/// also covers `packet_id` wrap collisions where the old entry is stale.
+/// bounds a peer's ability to pin memory with incomplete fragments. Any
+/// conflicting fragment (`frag_total` mismatch, conflicting stored bytes or
+/// target) or an incomplete entry from a prior 16-bit `packet_id` wrap cycle
+/// (`seq.wrapping_sub(existing.seq) >= REASSEMBLY_WRAP_DISTANCE`) restarts the
+/// slot, while identical duplicate fragments remain idempotent.
 fn feed_fragment(
     reassembly: &mut HashMap<(u16, u16), FragmentState>,
     used_bytes: &mut usize,
+    seq: &mut u64,
     fragment: &proto::PacketFragment<'_>,
     max_entries: usize,
     max_bytes: usize,
@@ -1674,16 +1778,16 @@ fn feed_fragment(
     }
     let key = (fragment.session_id, fragment.packet_id);
     if let Some(existing) = reassembly.get(&key) {
-        let restart = index == 0
-            && existing.parts[0].is_some()
-            && (existing.target != fragment.target
-                || existing.parts[0].as_deref() != Some(fragment.payload));
-        if restart {
+        let wrapped = seq.wrapping_sub(existing.seq) >= REASSEMBLY_WRAP_DISTANCE;
+        let conflict = existing.total != total
+            || existing.parts[index]
+                .as_deref()
+                .is_some_and(|stored| stored != fragment.payload)
+            || (index == 0 && existing.target.is_some() && existing.target != fragment.target);
+        if wrapped || conflict {
             if let Some(old) = reassembly.remove(&key) {
                 *used_bytes = used_bytes.saturating_sub(old.bytes);
             }
-        } else if existing.total != total {
-            return None;
         }
     }
     if !reassembly.contains_key(&key) {
@@ -1692,6 +1796,7 @@ fn feed_fragment(
         {
             return None;
         }
+        *seq = seq.wrapping_add(1);
         reassembly.insert(
             key,
             FragmentState {
@@ -1700,6 +1805,7 @@ fn feed_fragment(
                 target: None,
                 received: 0,
                 bytes: 0,
+                seq: *seq,
                 created: Instant::now(),
             },
         );
@@ -1763,6 +1869,7 @@ fn deliver_fragment(st: &mut State, fragment: &proto::PacketFragment<'_>) {
         let Some(target) = fragment.target.clone() else {
             return;
         };
+        st.reassembly_seq = st.reassembly_seq.wrapping_add(1);
         deliver_to_session(
             st,
             session_id,
@@ -1776,6 +1883,7 @@ fn deliver_fragment(st: &mut State, fragment: &proto::PacketFragment<'_>) {
     let Some((target, data)) = feed_fragment(
         &mut st.reassembly,
         &mut st.reassembly_bytes,
+        &mut st.reassembly_seq,
         fragment,
         MAX_REASSEMBLY_ENTRIES,
         MAX_REASSEMBLY_BYTES,
@@ -1871,7 +1979,15 @@ mod tests {
         fragment: &proto::PacketFragment<'_>,
         max_entries: usize,
     ) -> Option<(Target, Vec<u8>)> {
-        feed_fragment(map, used, fragment, max_entries, MAX_REASSEMBLY_BYTES)
+        let mut seq = map.values().map(|s| s.seq).max().unwrap_or(0);
+        feed_fragment(
+            map,
+            used,
+            &mut seq,
+            fragment,
+            max_entries,
+            MAX_REASSEMBLY_BYTES,
+        )
     }
 
     #[test]
@@ -1948,10 +2064,12 @@ mod tests {
         let mut map = HashMap::new();
         let mut used = 0;
         let target = Target::Ip("127.0.0.1:53".parse().unwrap());
+        let mut seq = 0;
         let big = vec![1u8; 100];
         assert!(feed_fragment(
             &mut map,
             &mut used,
+            &mut seq,
             &fragment(1, 1, 2, 0, Some(&target), &big),
             8,
             150,
@@ -1960,6 +2078,7 @@ mod tests {
         assert!(feed_fragment(
             &mut map,
             &mut used,
+            &mut seq,
             &fragment(1, 2, 2, 0, Some(&target), &big),
             8,
             150,
@@ -1971,6 +2090,7 @@ mod tests {
         assert!(feed_fragment(
             &mut map,
             &mut used,
+            &mut seq,
             &fragment(2, 1, 2, 0, Some(&target), &huge),
             8,
             1024 * 1024,
@@ -1979,6 +2099,7 @@ mod tests {
         assert!(feed_fragment(
             &mut map,
             &mut used,
+            &mut seq,
             &fragment(2, 1, 2, 1, None, &huge),
             8,
             1024 * 1024,
@@ -2014,6 +2135,87 @@ mod tests {
             .expect("restarted entry completes with the new packet");
         assert_eq!(t, b);
         assert_eq!(data, b"ccbbdd");
+        assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn fragment_entry_restarts_on_wraparound_without_frag_zero_and_on_total_mismatch() {
+        let mut map = HashMap::new();
+        let mut used = 0;
+        let mut seq = 0u64;
+        let a = Target::Ip("127.0.0.1:53".parse().unwrap());
+        let b = Target::Ip("127.0.0.9:53".parse().unwrap());
+
+        // Cycle 1: fragment 0 of packet 42 is lost in flight; only fragment 1 arrives.
+        assert!(feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 42, 2, 1, None, b"stale"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .is_none());
+        assert_eq!(used, 5);
+
+        // Simulate 65,535 intermediate packets advancing the sequence counter.
+        seq = seq.wrapping_add(65_535);
+
+        // Cycle 2: wrapped packet 42 arrives out of order (fragment 1 first,
+        // identical payload length/content as the stale entry, then fragment 0).
+        assert!(feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 42, 2, 1, None, b"stale"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .is_none());
+        assert_eq!(used, 5, "stale entry bytes must be evicted on wrap");
+        let (target, payload) = feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 42, 2, 0, Some(&b), b"head-"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .expect("wrapped packet must complete once fragment 0 arrives");
+        assert_eq!(target, b);
+        assert_eq!(payload, b"head-stale");
+        assert_eq!(used, 0);
+
+        // Mismatched frag_total on the same key must also restart cleanly.
+        assert!(feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 77, 3, 1, None, b"old"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .is_none());
+        assert!(feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 77, 2, 1, None, b"new-tail"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .is_none());
+        let (target, payload) = feed_fragment(
+            &mut map,
+            &mut used,
+            &mut seq,
+            &fragment(1, 77, 2, 0, Some(&a), b"new-head-"),
+            4,
+            MAX_REASSEMBLY_BYTES,
+        )
+        .expect("mismatched frag_total restarts and completes new packet");
+        assert_eq!(target, a);
+        assert_eq!(payload, b"new-head-new-tail");
         assert_eq!(used, 0);
     }
 

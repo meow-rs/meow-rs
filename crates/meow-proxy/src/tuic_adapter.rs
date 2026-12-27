@@ -8,9 +8,10 @@ use crate::uot::{
     read_uot_payload,
 };
 use async_trait::async_trait;
+use bytes::BytesMut;
 use meow_common::{
-    AdapterType, MeowError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
-    ProxyPacketConn,
+    AdapterType, ConnReadHalf, ConnWriteHalf, MeowError, Metadata, Network, ProxyAdapter,
+    ProxyConn, ProxyHealth, ProxyPacketConn, WriteBytes,
 };
 use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -249,6 +250,27 @@ impl TuicAdapter {
             client: Arc::new(client),
         })
     }
+
+    #[doc(hidden)]
+    pub fn with_test_timeouts(
+        options: TuicOptions,
+        idle_timeout: Duration,
+        orphan_fin_grace: Duration,
+    ) -> std::result::Result<Self, String> {
+        let name = options.name.clone();
+        let (addr, cfg) = options.into_tuic_config()?;
+        let udp_relay_mode = cfg.udp_relay_mode;
+        let client = TuicClient::new(cfg, 1)
+            .with_idle_timeout(idle_timeout)
+            .with_orphan_fin_grace(orphan_fin_grace);
+        Ok(Self {
+            name: SmolStr::from(name),
+            addr,
+            udp_relay_mode,
+            health: ProxyHealth::new(),
+            client: Arc::new(client),
+        })
+    }
 }
 
 fn target_from_metadata(metadata: &Metadata) -> Result<Target> {
@@ -275,14 +297,14 @@ fn tuic_error(context: &str, err: crate::tuic::Error) -> MeowError {
 }
 
 struct TuicConn {
-    inner: std::sync::Mutex<Pin<Box<crate::tuic::DuplexStream>>>,
+    inner: crate::tuic::DuplexStream,
     remote: String,
 }
 
 impl TuicConn {
     fn new(stream: crate::tuic::DuplexStream, remote: String) -> Self {
         Self {
-            inner: std::sync::Mutex::new(Box::pin(stream)),
+            inner: stream,
             remote,
         }
     }
@@ -298,10 +320,7 @@ impl AsyncRead for TuicConn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let Ok(mut inner) = self.inner.lock() else {
-            return Poll::Ready(Err(poisoned()));
-        };
-        inner.as_mut().poll_read(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
 
@@ -311,24 +330,25 @@ impl AsyncWrite for TuicConn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let Ok(mut inner) = self.inner.lock() else {
-            return Poll::Ready(Err(poisoned()));
-        };
-        inner.as_mut().poll_write(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let Ok(mut inner) = self.inner.lock() else {
-            return Poll::Ready(Err(poisoned()));
-        };
-        inner.as_mut().poll_flush(cx)
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let Ok(mut inner) = self.inner.lock() else {
-            return Poll::Ready(Err(poisoned()));
-        };
-        inner.as_mut().poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl WriteBytes for TuicConn {
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_bytes(cx, bytes)
     }
 }
 
@@ -337,6 +357,19 @@ impl Unpin for TuicConn {}
 impl ProxyConn for TuicConn {
     fn remote_destination(&self) -> String {
         self.remote.clone()
+    }
+
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<(Box<dyn ConnReadHalf>, Box<dyn ConnWriteHalf>)> {
+        let (read, write) = self.inner.into_split();
+        Some((Box::new(read), Box::new(write)))
     }
 }
 
@@ -370,7 +403,7 @@ async fn read_uot_packet<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Write one UoT v2 frame; `DuplexStream::poll_write` chunks writes at
-/// 16 KiB, so cancellation mid-frame must poison the stream as well.
+/// 64 KiB, so cancellation mid-frame must poison the stream as well.
 async fn write_uot_packet<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     buf: &[u8],
@@ -949,6 +982,58 @@ mod tests {
             mapped.is_per_packet_payload_budget(),
             "QUIC mode oversize must classify as payload budget error, got {mapped:?}"
         );
+
+        let native_err =
+            crate::tuic::proto::encode_packets(1, 1, &Target::Ip(addr), &big, 1200).unwrap_err();
+        let native_mapped = tuic_error("udp send", native_err);
+        assert!(
+            native_mapped.is_per_packet_payload_budget(),
+            "native mode >65535 B must classify as payload budget error, got {native_mapped:?}"
+        );
+
+        let many_frags_err =
+            crate::tuic::proto::encode_packets(1, 1, &Target::Ip(addr), &[0u8; 20_000], 60)
+                .unwrap_err();
+        let many_frags_mapped = tuic_error("udp send", many_frags_err);
+        assert!(
+            many_frags_mapped.is_per_packet_payload_budget(),
+            "native mode >255 fragments must classify as payload budget error, got {many_frags_mapped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tuic_conn_supports_zero_copy_write_bytes_and_lock_free_split() {
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut input) = crate::tuic::DuplexStream::test_stream();
+        let mut boxed: Box<dyn ProxyConn> =
+            Box::new(TuicConn::new(stream, "example.com:443".into()));
+        assert!(boxed.can_split());
+        assert!(boxed.write_bytes().is_some());
+
+        let (mut rd, mut wr) = boxed.into_split().expect("TuicConn must split");
+        input.send_data(b"pong".to_vec()).await;
+        let mut read_buf = [0u8; 4];
+        rd.read_exact(&mut read_buf).await.unwrap();
+        assert_eq!(&read_buf, b"pong");
+
+        let slab = BytesMut::from(&b"hello-zero-copy"[..]);
+        let ptr = slab.as_ptr();
+        let mut slot = Some(slab);
+        let wb = wr
+            .write_bytes()
+            .expect("split write half supports WriteBytes");
+        std::future::poll_fn(|cx| Pin::new(&mut *wb).poll_write_bytes(cx, &mut slot))
+            .await
+            .unwrap();
+        assert!(slot.is_none());
+        match input.cmd_rx.recv().await {
+            Some(crate::tuic::Cmd::Write { data, .. }) => {
+                assert_eq!(&data[..], b"hello-zero-copy");
+                assert_eq!(data.as_ptr(), ptr);
+            }
+            _ => panic!("expected Cmd::Write"),
+        }
     }
 
     #[tokio::test]
