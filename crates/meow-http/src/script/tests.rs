@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "transaction_tests.rs"]
+mod transaction_tests;
 use futures_util::stream;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -117,14 +120,17 @@ async fn first_script_wins_and_only_mutates_the_routed_origin() {
     ] {
         let mut other = PolicyBuilder::default();
         add(&mut other, "", &format!("$done({{url:'{target}'}});")).unwrap();
-        assert!(
-            other
-                .scripts
-                .request(&mut request(), &mut url, "id")
-                .await
-                .is_err(),
-            "{target}"
-        );
+        let mut req = request();
+        let original = url.clone();
+        assert!(other
+            .scripts
+            .request(&mut req, &mut url, "id")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(url, original, "{target}");
+        assert_eq!(req.uri(), "/abc");
+        assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), "abc");
     }
     let mut same = PolicyBuilder::default();
     add(&mut same, "", "$done({url:'https://EXAMPLE.org.:443'});").unwrap();

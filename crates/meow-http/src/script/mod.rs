@@ -206,16 +206,18 @@ struct Changes {
 }
 
 impl Changes {
-    fn apply(self, headers: &mut HeaderMap, body: &mut HttpBody, allow_body: bool) -> Result<()> {
+    // Validate the body before touching headers. Fields::replace builds and
+    // checks a separate map, so everything after it succeeds is infallible.
+    fn apply(self, headers: &mut HeaderMap, allow_body: bool) -> Result<Option<HttpBody>> {
+        ensure!(
+            allow_body || self.body.is_none(),
+            "script body requires requires-body=true"
+        );
+        let bytes = self.body.map(BodyValue::bytes).transpose()?;
         if let Some(fields) = self.headers {
             fields.replace(headers)?;
         }
-        if let Some(value) = self.body {
-            ensure!(allow_body, "script body requires requires-body=true");
-            let bytes = value.bytes()?;
-            body::replace(headers, body, bytes);
-        }
-        Ok(())
+        Ok(bytes.map(|bytes| body::replacement(headers, bytes)))
     }
 
     fn response(
@@ -224,23 +226,84 @@ impl Changes {
         allow_body: bool,
         head: bool,
     ) -> Result<()> {
-        if let Some(status) = self.status {
-            let status = StatusCode::from_u16(status)?;
-            ensure!(!status.is_informational(), "invalid script response status");
-            *response.status_mut() = status;
-        }
-        let mut body = std::mem::replace(response.body_mut(), body::full(Bytes::new()));
-        self.apply(response.headers_mut(), &mut body, allow_body)?;
-        if head || matches!(response.status().as_u16(), 204 | 205 | 304) {
+        let status = match self.status {
+            Some(code) => {
+                ensure!(
+                    (200..=599).contains(&code),
+                    "invalid script response status"
+                );
+                StatusCode::from_u16(code)?
+            }
+            None => response.status(),
+        };
+        let replacement = self.apply(response.headers_mut(), allow_body)?;
+        if head || matches!(status.as_u16(), 204 | 205 | 304) {
             response.headers_mut().remove(header::TRANSFER_ENCODING);
-            if matches!(response.status().as_u16(), 204 | 205) {
+            if matches!(status.as_u16(), 204 | 205) {
                 response.headers_mut().remove(header::CONTENT_LENGTH);
             }
-        } else {
+            *response.body_mut() = body::full(Bytes::new());
+        } else if let Some(body) = replacement {
             *response.body_mut() = body;
+        } else if response.status() == StatusCode::NOT_MODIFIED {
+            // A 304 may advertise the size of the selected representation,
+            // even though the wire response has no payload.
+            response.headers_mut().remove(header::CONTENT_LENGTH);
         }
+        *response.status_mut() = status;
         Ok(())
     }
+}
+
+impl Output {
+    fn apply_request(
+        self,
+        request: &mut Request<HttpBody>,
+        url: &mut String,
+        allow_body: bool,
+    ) -> Result<Option<Response<HttpBody>>> {
+        ensure!(self.changes.status.is_none(), "unexpected request status");
+        if let Some(local) = self.response {
+            ensure!(
+                self.url.is_none() && self.changes.headers.is_none() && self.changes.body.is_none(),
+                "mixed request and local response"
+            );
+            let mut response = Response::new(body::full(Bytes::new()));
+            local.response(&mut response, true, request.method() == Method::HEAD)?;
+            return Ok(Some(response));
+        }
+
+        let target = self
+            .url
+            .map(|target| routed_uri(url, &target))
+            .transpose()?;
+        if let Some(body) = self.changes.apply(request.headers_mut(), allow_body)? {
+            *request.body_mut() = body;
+        }
+        if let Some((uri, absolute)) = target {
+            *request.uri_mut() = uri;
+            *url = absolute;
+        }
+        Ok(None)
+    }
+}
+
+fn routed_uri(url: &str, target: &str) -> Result<(Uri, String)> {
+    let original: Uri = url.parse()?;
+    ensure!(!target.contains('#'), "fragment in script URL");
+    let target: Uri = target.parse()?;
+    let authority = original.authority().context("missing routed authority")?;
+    let requested = target.authority().context("missing script authority")?;
+    ensure!(
+        target.scheme_str() == Some("https")
+            && same_https_authority(requested.as_str(), authority.as_str()),
+        "script URL outside routed origin"
+    );
+    let uri = Uri::builder()
+        .path_and_query(target.path_and_query().context("missing URL path")?.clone())
+        .build()?;
+    let absolute = format!("https://{authority}{uri}");
+    Ok((uri, absolute))
 }
 
 impl Hook {
@@ -351,32 +414,16 @@ impl Scripts {
         };
         let data = hook.request_data(request, url, id);
         let mut body = std::mem::replace(request.body_mut(), body::full(Bytes::new()));
-        let output = hook.run(data, None, request.headers(), &mut body).await?;
-        if let Some(local) = output.response {
-            let mut response = Response::new(body::full(Bytes::new()));
-            local.response(&mut response, true, request.method() == Method::HEAD)?;
-            return Ok(Some(response));
-        }
-        if let Some(target) = output.url {
-            let original: Uri = url.parse()?;
-            let target: Uri = target.parse()?;
-            let authority = original.authority().context("missing routed authority")?;
-            let requested = target.authority().context("missing script authority")?;
-            ensure!(
-                target.scheme_str() == Some("https")
-                    && same_https_authority(requested.as_str(), authority.as_str()),
-                "script URL outside routed origin"
-            );
-            *request.uri_mut() = Uri::builder()
-                .path_and_query(target.path_and_query().context("missing URL path")?.clone())
-                .build()?;
-            *url = format!("https://{authority}{}", request.uri());
-        }
-        output
-            .changes
-            .apply(request.headers_mut(), &mut body, hook.limit.is_some())?;
+        let result = hook.run(data, None, request.headers(), &mut body).await;
         *request.body_mut() = body;
-        Ok(None)
+        let output = result?;
+        match output.apply_request(request, url, hook.limit.is_some()) {
+            Ok(local) => Ok(local),
+            Err(_) => {
+                tracing::warn!("discarded invalid script request changes");
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) fn response_hook<'a>(
@@ -413,13 +460,21 @@ impl ResponseHook<'_> {
     pub(crate) async fn apply(self, response: &mut Response<HttpBody>) -> Result<()> {
         let data = json!({ "status": response.status().as_u16(), "headers": headers(response.headers(), self.hook.full) });
         let mut body = std::mem::replace(response.body_mut(), body::full(Bytes::new()));
-        let output = self
+        let result = self
             .hook
             .run(self.request, Some(data), response.headers(), &mut body)
-            .await?;
+            .await;
         *response.body_mut() = body;
-        output
-            .changes
-            .response(response, self.hook.limit.is_some(), self.head)
+        let output = result?;
+        if output.url.is_some()
+            || output.response.is_some()
+            || output
+                .changes
+                .response(response, self.hook.limit.is_some(), self.head)
+                .is_err()
+        {
+            tracing::warn!("discarded invalid script response changes");
+        }
+        Ok(())
     }
 }

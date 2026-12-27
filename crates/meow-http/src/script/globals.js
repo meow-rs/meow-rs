@@ -116,6 +116,10 @@
     let result;
     globalThis.$done = value => {
         if (result !== undefined) return;
+        if (value?.abort === true) {
+            result = '{"abort":true}';
+            return;
+        }
         value ??= {};
         const output = encodeMessage(value);
         if (value.response) {
