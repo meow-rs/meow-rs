@@ -161,6 +161,11 @@ $done({body: JSON.stringify(data)});
   `status` on replies. Meow owns Host and HTTP framing fields. A request can
   return `{response: {status: 200, body: "ok"}}` to skip the upstream HTTP
   request after TLS setup. `{abort: true}` terminates the connection.
+  A URL must stay on the routed HTTPS origin. A response status must be
+  in 200–599. A local response is exclusive with request edits. An invalid
+  URL, status, header or body discards the entire edit and forwards the
+  original message. Explicit aborts and HTTP stream errors still terminate
+  processing. HEAD and 204, 205 and 304 replies omit the payload.
 - `requires-body=true` buffers text as UTF-8 or a `Uint8Array` with
   `binary-body-mode=true`. Empty bodies produce an empty string or a
   zero-length array. Meow requests identity encoding and can decode a single

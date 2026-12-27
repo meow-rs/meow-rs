@@ -42,7 +42,7 @@ pub(super) fn full(bytes: Bytes) -> HttpBody {
         .boxed_unsync()
 }
 
-pub(super) fn replace(headers: &mut HeaderMap, body: &mut HttpBody, bytes: Bytes) {
+pub(super) fn replacement(headers: &mut HeaderMap, bytes: Bytes) -> HttpBody {
     headers.remove("content-md5");
     for name in [
         header::TRANSFER_ENCODING,
@@ -52,7 +52,7 @@ pub(super) fn replace(headers: &mut HeaderMap, body: &mut HttpBody, bytes: Bytes
         headers.remove(name);
     }
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-    *body = full(bytes);
+    full(bytes)
 }
 
 // Keep a replayable prefix while polling an unknown-length response. Crossing
