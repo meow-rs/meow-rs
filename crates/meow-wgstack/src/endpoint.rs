@@ -1398,6 +1398,18 @@ impl BridgedEndpoint {
         )
     }
 
+    /// Bridge an unconnected socket with an explicit outbound TX channel
+    /// capacity (floored at 1) so tests can exercise `WouldBlock` outbox
+    /// backpressure without exceeding stock unprivileged Linux `rmem_max`.
+    pub fn unconnected_with_tx_queue(socket: tokio::net::UdpSocket, tx_queue_cap: usize) -> Self {
+        Self::spawn_with_tx_queue(
+            BatchEndpoint::unconnected(socket),
+            None,
+            BRIDGE_SLOT,
+            tx_queue_cap.max(1),
+        )
+    }
+
     fn is_terminal_connected_udp_send_error(e: &io::Error) -> bool {
         if matches!(
             e.kind(),
@@ -1442,9 +1454,18 @@ impl BridgedEndpoint {
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
     fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> Self {
+        Self::spawn_with_tx_queue(ep, peer, slot_size, PROXY_ENDPOINT_QUEUE)
+    }
+
+    fn spawn_with_tx_queue(
+        ep: BatchEndpoint,
+        peer: Option<SocketAddr>,
+        slot_size: usize,
+        tx_queue_cap: usize,
+    ) -> Self {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
-        let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
+        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.max(1));
         let shutdown_tx = Arc::new(Notify::new());
 
         let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size);

@@ -1,6 +1,7 @@
 //! `Magicsock` single-socket O(1) demultiplexer (STUN -> DISCO `"TS💬"` ->
-//! multi-peer `meow-wireguard`), DISCO hole-punching state machine, and
-//! local endpoint hygiene filter.
+//! multi-peer `meow-wireguard`), DISCO hole-punching state machine, in-band
+//! TSMP `DiscoKeyAdvertisement` fast blackhole signaling, and local endpoint
+//! hygiene filter.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -34,6 +35,15 @@ const DISCO_TYPE_PONG: u8 = 0x02;
 const DISCO_TYPE_CALL_ME_MAYBE: u8 = 0x03;
 const DISCO_VERSION_V0: u8 = 0x00;
 
+/// Tailscale Message Protocol (`ipproto.TSMP = 99`) carried inside WireGuard
+/// tunnels for low-latency peer signaling (`CapVer >= 145`).
+pub const IPPROTO_TSMP: u8 = 99;
+/// TSMP `DiscoKeyAdvertisement` type byte (`'a'`, followed by 32 raw `DiscoKey`
+/// bytes), instructing the remote peer's `magicsock` to rotate our active
+/// `DiscoKey` and immediately clear its `6.5s` `trustUDPAddrDuration` timer.
+pub const TSMP_TYPE_DISCO_ADVERTISEMENT: u8 = b'a';
+const TSMP_DISCO_ADV_PAYLOAD_LEN: usize = 1 + 32;
+
 pub const ENDPOINT_TYPE_LOCAL: i32 = 1;
 pub const ENDPOINT_TYPE_STUN: i32 = 2;
 
@@ -43,17 +53,22 @@ const DIRECT_PATH_TRUST_DURATION: Duration = Duration::from_millis(6500);
 const DISCO_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// When packets are actively transmitted over direct UDP without any inbound
 /// UDP packet arriving for this window, fire an immediate verification DISCO
-/// Ping to `best_addr` and mirror low-rate retries over DERP.
-const BLACKHOLE_TX_SILENCE_PROBE_AFTER: Duration = Duration::from_millis(1000);
+/// Ping to `best_addr`.
+const BLACKHOLE_TX_SILENCE_PROBE_AFTER: Duration = Duration::from_millis(500);
 /// If the verification DISCO Ping receives neither a Pong nor any verified WG
-/// UDP packet within this grace window (`1.0s + 1.0s = 2.0s` total silence
-/// under active TX), revoke direct trust immediately and fail over to DERP.
-const BLACKHOLE_PROBE_GRACE: Duration = Duration::from_millis(1000);
-/// Maximum wire packets mirrored over DERP while a verification DISCO probe is
-/// in flight (`1.0s..2.0s` suspect window). Lets TCP SYN / request retries
-/// reach DERP within ~1s of a sudden UDP blackhole without sustained bulk
-/// duplication on healthy one-way UDP flows.
-const SUSPECT_DERP_MIRROR_CAP: u8 = 16;
+/// UDP packet within this grace window (`0.5s + 0.6s = 1.1s` total silence
+/// under active TX; `600ms` > 2x trans-oceanic RTT to avoid false positives on
+/// one-way UDP streams), revoke direct trust, rotate our `DiscoKey`, and signal
+/// the peer over DERP via TSMP + control-plane `MapRequest`.
+const BLACKHOLE_PROBE_GRACE: Duration = Duration::from_millis(600);
+/// Brief settle window after transmitting `TSMPDiscoKeyAdvertisement` over DERP
+/// before replaying the last unseen WireGuard frame (`counter = M - 1`), so an
+/// unmodified `tailscaled` peer finishes clearing `trustBestAddrUntil` on its
+/// async eventbus before generating its reply packet.
+const DERP_TSMP_SETTLE_DELAY: Duration = Duration::from_millis(30);
+/// Minimum interval between local `DiscoKey` rotations so simultaneous
+/// multi-peer blackholes on a dead local interface coalesce into one rotation.
+const DISCO_ROTATE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const DISCO_IDLE_SLEEP_AFTER: Duration = Duration::from_secs(120);
 const CALL_ME_MAYBE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const HANDSHAKE_RATE_LIMIT: u64 = 32;
@@ -219,6 +234,119 @@ pub fn is_disco_packet(pkt: &[u8]) -> bool {
     pkt.len() >= DISCO_HEADER_LEN + 16 && &pkt[0..6] == DISCO_MAGIC
 }
 
+fn ipv4_header_checksum(hdr: &[u8; 20]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in hdr.as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*chunk));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Build an IPv4 TSMP `DiscoKeyAdvertisement` inner WireGuard packet (`53` B).
+#[must_use]
+pub fn build_tsmp_disco_advertisement_v4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    disco_pub: &[u8; 32],
+) -> [u8; 20 + TSMP_DISCO_ADV_PAYLOAD_LEN] {
+    let total_len = (20 + TSMP_DISCO_ADV_PAYLOAD_LEN) as u16;
+    let mut hdr = [0u8; 20];
+    hdr[0] = 0x45;
+    hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
+    hdr[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    hdr[8] = 64;
+    hdr[9] = IPPROTO_TSMP;
+    hdr[12..16].copy_from_slice(&src.octets());
+    hdr[16..20].copy_from_slice(&dst.octets());
+    let csum = ipv4_header_checksum(&hdr);
+    hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    let mut pkt = [0u8; 20 + TSMP_DISCO_ADV_PAYLOAD_LEN];
+    pkt[0..20].copy_from_slice(&hdr);
+    pkt[20] = TSMP_TYPE_DISCO_ADVERTISEMENT;
+    pkt[21..53].copy_from_slice(disco_pub);
+    pkt
+}
+
+/// Build an IPv6 TSMP `DiscoKeyAdvertisement` inner WireGuard packet (`73` B).
+#[must_use]
+pub fn build_tsmp_disco_advertisement_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    disco_pub: &[u8; 32],
+) -> [u8; 40 + TSMP_DISCO_ADV_PAYLOAD_LEN] {
+    let payload_len = TSMP_DISCO_ADV_PAYLOAD_LEN as u16;
+    let mut pkt = [0u8; 40 + TSMP_DISCO_ADV_PAYLOAD_LEN];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    pkt[6] = IPPROTO_TSMP;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src.octets());
+    pkt[24..40].copy_from_slice(&dst.octets());
+    pkt[40] = TSMP_TYPE_DISCO_ADVERTISEMENT;
+    pkt[41..73].copy_from_slice(disco_pub);
+    pkt
+}
+
+fn extract_tsmp_payload(inner: &[u8]) -> Option<&[u8]> {
+    let first = *inner.first()?;
+    match first >> 4 {
+        4 => {
+            if inner.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || inner.len() < ihl {
+                return None;
+            }
+            let frag = u16::from_be_bytes([inner[6], inner[7]]);
+            if (frag & 0x3fff) != 0 {
+                return None;
+            }
+            let total_len = usize::from(u16::from_be_bytes([inner[2], inner[3]]));
+            if total_len < ihl || total_len > inner.len() || inner[9] != IPPROTO_TSMP {
+                return None;
+            }
+            Some(&inner[ihl..total_len])
+        }
+        6 => {
+            if inner.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([inner[4], inner[5]]));
+            if 40 + payload_len > inner.len() || inner[6] != IPPROTO_TSMP {
+                return None;
+            }
+            Some(&inner[40..40 + payload_len])
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when `inner` is an unfragmented IPv4/IPv6 TSMP packet
+/// (`IPProto == 99`) that must be terminated by `MagicsockEngine` rather than
+/// delivered to the userspace L3/L4 TCP/UDP stack.
+#[must_use]
+pub fn is_tsmp_packet(inner: &[u8]) -> bool {
+    extract_tsmp_payload(inner).is_some()
+}
+
+/// Parse a 32-byte non-zero `DiscoKey` from an inner IPv4/IPv6 TSMP
+/// `DiscoKeyAdvertisement` packet (`'a'` + 32-byte public key).
+#[must_use]
+pub fn parse_tsmp_disco_advertisement(inner: &[u8]) -> Option<[u8; 32]> {
+    let payload = extract_tsmp_payload(inner)?;
+    if payload.len() < TSMP_DISCO_ADV_PAYLOAD_LEN || payload[0] != TSMP_TYPE_DISCO_ADVERTISEMENT {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&payload[1..33]);
+    (key != [0u8; 32]).then_some(key)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoMessage {
     Ping { tx_id: [u8; 12], node_key: [u8; 32] },
@@ -355,6 +483,9 @@ pub enum MagicsockAction {
         reflexive: SocketAddr,
         rtt: Duration,
     },
+    DiscoKeyRotated {
+        disco_pub: [u8; 32],
+    },
 }
 
 type SharedPingWaiter = Arc<parking_lot::Mutex<Option<oneshot::Sender<TailscalePingResult>>>>;
@@ -380,8 +511,11 @@ struct PeerSlot {
     online: Option<bool>,
 
     node_pub: [u8; 32],
+    control_disco_pub: Option<[u8; 32]>,
+    tsmp_disco_pub: Option<[u8; 32]>,
     disco_pub: Option<[u8; 32]>,
     disco_box: Option<PrecomputedBox>,
+    prev_disco_box: Option<PrecomputedBox>,
     derp_region: u16,
 
     candidates: HashSet<SocketAddr>,
@@ -389,7 +523,8 @@ struct PeerSlot {
     trust_best_addr_until: Option<Instant>,
     unacked_direct_tx_since: Option<Instant>,
     blackhole_probe_sent_at: Option<Instant>,
-    suspect_derp_mirrored: u8,
+    last_unacked_wire: Option<Bytes>,
+    pending_derp_replay: Option<(Instant, Bytes)>,
     last_rtt: Option<Duration>,
     last_call_me_maybe: Option<Instant>,
     last_disco_ping: Option<Instant>,
@@ -411,7 +546,16 @@ impl PeerSlot {
         self.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
         self.unacked_direct_tx_since = None;
         self.blackhole_probe_sent_at = None;
-        self.suspect_derp_mirrored = 0;
+        self.last_unacked_wire = None;
+        self.pending_derp_replay = None;
+    }
+
+    fn clear_direct_trust(&mut self) {
+        self.trust_best_addr_until = None;
+        self.unacked_direct_tx_since = None;
+        self.blackhole_probe_sent_at = None;
+        self.last_unacked_wire = None;
+        self.pending_derp_replay = None;
     }
 
     fn allows_src_ip(&self, src_ip: IpAddr) -> bool {
@@ -423,13 +567,18 @@ impl PeerSlot {
 }
 
 /// Core sans-IO `Magicsock` engine coordinating STUN, DISCO direct-path
-/// upgrades/fallbacks, and lazy multi-peer `meow-wireguard` sessions.
+/// upgrades/fallbacks, TSMP blackhole key-rotation signaling, and lazy
+/// multi-peer `meow-wireguard` sessions.
 pub struct MagicsockEngine {
     node_secret: StaticSecret,
     node_pub: PublicKey,
     node_pub_bytes: [u8; 32],
     disco_secret: StaticSecret,
     disco_pub_bytes: [u8; 32],
+    prev_disco_secret: Option<StaticSecret>,
+    last_disco_rotation: Option<Instant>,
+    self_v4: Option<Ipv4Addr>,
+    self_v6: Option<Ipv6Addr>,
     limiter: Arc<RateLimiter>,
     allow_loopback_endpoints: bool,
 
@@ -461,6 +610,10 @@ impl MagicsockEngine {
             node_pub_bytes,
             disco_secret,
             disco_pub_bytes,
+            prev_disco_secret: None,
+            last_disco_rotation: None,
+            self_v4: None,
+            self_v6: None,
             limiter,
             allow_loopback_endpoints,
             slots: Vec::new(),
@@ -485,8 +638,21 @@ impl MagicsockEngine {
     }
 
     /// Update the live peer table from an updated [`NetmapState`], preserving
-    /// established WireGuard sessions and direct DISCO paths for unchanged keys.
+    /// established WireGuard sessions, TSMP-advertised `DiscoKey`s, and direct
+    /// DISCO paths for unchanged keys.
     pub fn sync_netmap(&mut self, netmap: &NetmapState) {
+        self.self_v4 = None;
+        self.self_v6 = None;
+        if let Some(me) = &netmap.self_node {
+            for prefix in &me.addresses {
+                match prefix.addr().to_canonical() {
+                    IpAddr::V4(v4) if self.self_v4.is_none() => self.self_v4 = Some(v4),
+                    IpAddr::V6(v6) if self.self_v6.is_none() => self.self_v6 = Some(v6),
+                    _ => {}
+                }
+            }
+        }
+
         let live_ids: HashSet<i64> = netmap
             .peers
             .iter()
@@ -514,37 +680,46 @@ impl MagicsockEngine {
             if node_pub == self.node_pub_bytes {
                 continue;
             }
-            let disco_pub = wire
+            let wire_disco = wire
                 .disco_key
                 .as_deref()
                 .and_then(|s| parse_prefixed_key(s, KEY_PREFIX_DISCO).ok().flatten());
 
             if let Some(&slot) = self.by_node_id.get(&node_id) {
+                let mut control_disco_changed = false;
                 if let Some(peer) = self.slots[slot].as_mut() {
                     if peer.node_pub != node_pub {
                         self.by_node_pub.remove(&peer.node_pub);
                         peer.node_pub = node_pub;
                         peer.tunn = None;
+                        peer.clear_direct_trust();
                         self.by_node_pub.insert(node_pub, slot);
                     }
-                    if peer.disco_pub != disco_pub {
-                        if let Some(old_d) = peer.disco_pub {
-                            self.by_disco_pub.remove(&old_d);
-                        }
-                        peer.disco_pub = disco_pub;
-                        peer.disco_box =
-                            disco_pub.map(|dp| PrecomputedBox::new(&dp, &self.disco_secret));
-                        if let Some(dp) = disco_pub {
-                            self.by_disco_pub.insert(dp, slot);
-                        }
+                    if peer.control_disco_pub != wire_disco {
+                        peer.control_disco_pub = wire_disco;
+                        peer.tsmp_disco_pub = None;
+                        control_disco_changed = true;
                     }
                     update_peer_metadata(peer, wire, self.allow_loopback_endpoints);
+                }
+                // Only update the active `disco_pub` when the control-plane key
+                // itself changed (`wire_disco != control_disco_pub`), so a stale
+                // netmap rebuild never reverts a newer TSMP key, and a delayed
+                // `PeersChangedPatch` matching the already-active TSMP key is a
+                // no-op that does not double-clear direct trust.
+                if control_disco_changed {
+                    self.set_peer_active_disco_key(slot, wire_disco, true);
                 }
             } else {
                 let Some(slot) = self.alloc_slot() else {
                     continue;
                 };
-                let disco_box = disco_pub.map(|dp| PrecomputedBox::new(&dp, &self.disco_secret));
+                let disco_box = wire_disco.map(|dp| PrecomputedBox::new(&dp, &self.disco_secret));
+                let prev_disco_box = wire_disco.and_then(|dp| {
+                    self.prev_disco_secret
+                        .as_ref()
+                        .map(|prev| PrecomputedBox::new(&dp, prev))
+                });
                 let mut peer = PeerSlot {
                     slot,
                     node_id,
@@ -557,15 +732,19 @@ impl MagicsockEngine {
                     exit_node_option: false,
                     online: None,
                     node_pub,
-                    disco_pub,
+                    control_disco_pub: wire_disco,
+                    tsmp_disco_pub: None,
+                    disco_pub: wire_disco,
                     disco_box,
+                    prev_disco_box,
                     derp_region: 0,
                     candidates: HashSet::new(),
                     best_addr: None,
                     trust_best_addr_until: None,
                     unacked_direct_tx_since: None,
                     blackhole_probe_sent_at: None,
-                    suspect_derp_mirrored: 0,
+                    last_unacked_wire: None,
+                    pending_derp_replay: None,
                     last_rtt: None,
                     last_call_me_maybe: None,
                     last_disco_ping: None,
@@ -577,7 +756,7 @@ impl MagicsockEngine {
                 update_peer_metadata(&mut peer, wire, self.allow_loopback_endpoints);
                 self.by_node_id.insert(node_id, slot);
                 self.by_node_pub.insert(node_pub, slot);
-                if let Some(dp) = disco_pub {
+                if let Some(dp) = wire_disco {
                     self.by_disco_pub.insert(dp, slot);
                 }
                 self.slots[slot] = Some(peer);
@@ -590,34 +769,56 @@ impl MagicsockEngine {
     /// while fresh STUN + DISCO probes run.
     pub fn on_interface_handoff(&mut self) {
         for peer in self.slots.iter_mut().flatten() {
-            peer.trust_best_addr_until = None;
-            peer.unacked_direct_tx_since = None;
-            peer.blackhole_probe_sent_at = None;
-            peer.suspect_derp_mirrored = 0;
+            peer.clear_direct_trust();
             peer.last_call_me_maybe = None;
             peer.last_disco_ping = None;
         }
         self.pending_stuns.clear();
     }
 
-    /// Returns `true` when at least one peer has an active direct-UDP silence
-    /// timer or an in-flight blackhole verification probe that needs sub-250ms
-    /// deadline servicing.
+    /// Returns the earliest [`Instant`] at which an active direct-UDP blackhole
+    /// probe, failover grace expiry, or post-TSMP DERP packet replay requires
+    /// servicing.
     #[must_use]
-    pub fn has_pending_blackhole_check(&self, now: Instant) -> bool {
-        self.slots.iter().flatten().any(|p| {
-            p.has_trusted_direct_path(now).is_some()
-                && (p.unacked_direct_tx_since.is_some() || p.blackhole_probe_sent_at.is_some())
-        })
+    pub fn next_blackhole_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+        };
+        for p in self.slots.iter().flatten() {
+            if let Some((due_at, _)) = &p.pending_derp_replay {
+                consider(*due_at);
+            }
+            if p.has_trusted_direct_path(now).is_some() {
+                if let Some(probe_at) = p.blackhole_probe_sent_at {
+                    consider(probe_at + BLACKHOLE_PROBE_GRACE);
+                } else if let Some(tx_since) = p.unacked_direct_tx_since {
+                    consider(tx_since + BLACKHOLE_TX_SILENCE_PROBE_AFTER);
+                }
+            }
+        }
+        earliest
     }
 
-    /// Fast-path blackhole probe and grace-expiry check invoked between full
-    /// 250ms WireGuard maintenance ticks while unacknowledged direct-UDP TX is
-    /// pending.
-    pub fn tick_blackhole_checks(&mut self, now: Instant, actions: &mut Vec<MagicsockAction>) {
+    /// Returns `true` when at least one peer has an active direct-UDP silence
+    /// timer, in-flight blackhole verification probe, or queued post-TSMP DERP
+    /// replay packet.
+    #[must_use]
+    pub fn has_pending_blackhole_check(&self, now: Instant) -> bool {
+        self.next_blackhole_deadline(now).is_some()
+    }
+
+    /// Fast-path blackhole probe, TSMP key-rotation failover, and post-TSMP DERP
+    /// replay check invoked when [`Self::next_blackhole_deadline`] comes due.
+    pub fn tick_blackhole_checks(
+        &mut self,
+        local_endpoints: &[SocketAddr],
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
         let slot_count = self.slots.len();
         for slot in 0..slot_count {
-            self.check_active_direct_blackhole(slot, now, actions);
+            self.check_active_direct_blackhole(slot, local_endpoints, now, actions);
         }
     }
 
@@ -638,6 +839,8 @@ impl MagicsockEngine {
         let Some(&slot) = self.by_node_id.get(&node_id) else {
             return;
         };
+        self.check_active_direct_blackhole(slot, local_endpoints, now, actions);
+
         let need_tunn = self.slots[slot].as_ref().is_some_and(|p| p.tunn.is_none());
         if need_tunn {
             self.ensure_tunn(slot);
@@ -660,7 +863,6 @@ impl MagicsockEngine {
             }
         }
 
-        self.check_active_direct_blackhole(slot, now, actions);
         if let Some(pkt) = wire_pkt {
             self.emit_peer_wire(slot, pkt, now, actions);
         }
@@ -696,11 +898,7 @@ impl MagicsockEngine {
             let Some(&slot) = self.by_disco_pub.get(&sender_disco) else {
                 return;
             };
-            let decoded = self.slots[slot]
-                .as_ref()
-                .and_then(|p| p.disco_box.as_ref())
-                .and_then(|b| decode_disco_packet(datagram, b));
-            let Some(msg) = decoded else {
+            let Some(msg) = self.decode_peer_disco(slot, datagram) else {
                 return;
             };
             match msg {
@@ -789,11 +987,7 @@ impl MagicsockEngine {
             let Some(&slot) = self.by_disco_pub.get(&sender_disco) else {
                 return;
             };
-            let decoded = self.slots[slot]
-                .as_ref()
-                .and_then(|p| p.disco_box.as_ref())
-                .and_then(|b| decode_disco_packet(payload, b));
-            let Some(msg) = decoded else {
+            let Some(msg) = self.decode_peer_disco(slot, payload) else {
                 return;
             };
             match msg {
@@ -1047,7 +1241,7 @@ impl MagicsockEngine {
             let mut should_heartbeat_addr: Option<(SocketAddr, PrecomputedBox)> = None;
             let mut needs_reprobe = false;
 
-            self.check_active_direct_blackhole(slot, now, actions);
+            self.check_active_direct_blackhole(slot, local_endpoints, now, actions);
 
             if let Some(peer) = self.slots[slot].as_mut() {
                 if let Some(tunn) = peer.tunn.as_mut() {
@@ -1155,6 +1349,170 @@ impl MagicsockEngine {
         list
     }
 
+    fn decode_peer_disco(&self, slot: usize, pkt: &[u8]) -> Option<DiscoMessage> {
+        let peer = self.slots.get(slot)?.as_ref()?;
+        if let Some(msg) = peer
+            .disco_box
+            .as_ref()
+            .and_then(|b| decode_disco_packet(pkt, b))
+        {
+            return Some(msg);
+        }
+        peer.prev_disco_box
+            .as_ref()
+            .and_then(|prev| decode_disco_packet(pkt, prev))
+    }
+
+    fn set_peer_active_disco_key(
+        &mut self,
+        slot: usize,
+        new_key: Option<[u8; 32]>,
+        revoke_direct_trust: bool,
+    ) {
+        let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        if peer.disco_pub == new_key {
+            return;
+        }
+        if let Some(old_d) = peer.disco_pub {
+            self.by_disco_pub.remove(&old_d);
+        }
+        peer.disco_pub = new_key;
+        peer.disco_box = new_key.map(|dp| PrecomputedBox::new(&dp, &self.disco_secret));
+        peer.prev_disco_box = new_key.and_then(|dp| {
+            self.prev_disco_secret
+                .as_ref()
+                .map(|prev| PrecomputedBox::new(&dp, prev))
+        });
+        if let Some(dp) = new_key {
+            self.by_disco_pub.insert(dp, slot);
+        }
+        if revoke_direct_trust {
+            peer.clear_direct_trust();
+        }
+    }
+
+    fn rotate_local_disco_key(&mut self, now: Instant, actions: &mut Vec<MagicsockAction>) {
+        if self
+            .last_disco_rotation
+            .is_some_and(|t| now.saturating_duration_since(t) < DISCO_ROTATE_MIN_INTERVAL)
+        {
+            return;
+        }
+        let (new_secret, new_pub) = loop {
+            let candidate = StaticSecret::random();
+            let pub_bytes = PublicKey::from(&candidate).to_bytes();
+            if pub_bytes != [0u8; 32] && pub_bytes != self.disco_pub_bytes {
+                break (candidate, pub_bytes);
+            }
+        };
+        let old_secret = std::mem::replace(&mut self.disco_secret, new_secret);
+        self.disco_pub_bytes = new_pub;
+        self.prev_disco_secret = Some(old_secret);
+        self.last_disco_rotation = Some(now);
+
+        for peer in self.slots.iter_mut().flatten() {
+            if let Some(dp) = peer.disco_pub {
+                peer.prev_disco_box = self
+                    .prev_disco_secret
+                    .as_ref()
+                    .map(|prev| PrecomputedBox::new(&dp, prev));
+                peer.disco_box = Some(PrecomputedBox::new(&dp, &self.disco_secret));
+            } else {
+                peer.prev_disco_box = None;
+                peer.disco_box = None;
+            }
+        }
+
+        actions.push(MagicsockAction::DiscoKeyRotated { disco_pub: new_pub });
+    }
+
+    fn send_tsmp_disco_advertisement_to_peer(
+        &mut self,
+        slot: usize,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        let self_v4 = self.self_v4;
+        let self_v6 = self.self_v6;
+        let disco_pub = self.disco_pub_bytes;
+
+        let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        if peer.derp_region == 0 {
+            return;
+        }
+        let Some(tunn) = peer.tunn.as_mut() else {
+            return;
+        };
+        // Only emit in-band TSMP when an established, non-expired WireGuard data
+        // session is active so we never overwrite boringtun's pre-handshake slot.
+        if tunn.time_since_last_handshake().is_none() || tunn.is_expired() {
+            return;
+        }
+
+        let peer_v4 = peer.ips.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        });
+        let peer_v6 = peer.ips.iter().find_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(*v6),
+            IpAddr::V4(_) => None,
+        });
+
+        let mut wire_frame: Option<Bytes> = None;
+        if let (Some(src4), Some(dst4)) = (self_v4, peer_v4) {
+            let inner = build_tsmp_disco_advertisement_v4(src4, dst4, &disco_pub);
+            if let TunnResult::WriteToNetwork(out) =
+                tunn.encapsulate(&inner, &mut self.crypto_scratch)
+            {
+                wire_frame = Some(Bytes::copy_from_slice(out));
+            }
+        } else if let (Some(src6), Some(dst6)) = (self_v6, peer_v6) {
+            let inner = build_tsmp_disco_advertisement_v6(src6, dst6, &disco_pub);
+            if let TunnResult::WriteToNetwork(out) =
+                tunn.encapsulate(&inner, &mut self.crypto_scratch)
+            {
+                wire_frame = Some(Bytes::copy_from_slice(out));
+            }
+        }
+
+        if let Some(data) = wire_frame {
+            actions.push(MagicsockAction::SendDerp {
+                region_id: peer.derp_region,
+                dst_key: peer.node_pub,
+                data,
+            });
+        }
+    }
+
+    fn flush_due_derp_replay(
+        &mut self,
+        slot: usize,
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        if peer
+            .pending_derp_replay
+            .as_ref()
+            .is_some_and(|(due, _)| now >= *due)
+        {
+            if let Some((_, pkt)) = peer.pending_derp_replay.take() {
+                if peer.has_trusted_direct_path(now).is_none() && peer.derp_region > 0 {
+                    actions.push(MagicsockAction::SendDerp {
+                        region_id: peer.derp_region,
+                        dst_key: peer.node_pub,
+                        data: pkt,
+                    });
+                }
+            }
+        }
+    }
+
     fn handle_wireguard_packet(
         &mut self,
         udp_src: Option<SocketAddr>,
@@ -1237,6 +1595,7 @@ impl MagicsockEngine {
 
         let mut replies: Vec<Bytes> = Vec::new();
         let mut delivered: Option<(i64, SmolStr, IpAddr, Bytes)> = None;
+        let mut tsmp_disco_adv: Option<[u8; 32]> = None;
 
         if let Some(peer) = self.slots[slot].as_mut() {
             if let Some((rid, _)) = derp_src {
@@ -1273,12 +1632,16 @@ impl MagicsockEngine {
                                 peer.note_direct_rx_alive(now);
                             }
                         }
-                        delivered = Some((
-                            peer.node_id,
-                            peer.identity.clone(),
-                            src_ip,
-                            Bytes::copy_from_slice(inner),
-                        ));
+                        if is_tsmp_packet(inner) {
+                            tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
+                        } else {
+                            delivered = Some((
+                                peer.node_id,
+                                peer.identity.clone(),
+                                src_ip,
+                                Bytes::copy_from_slice(inner),
+                            ));
+                        }
                     }
                 }
                 TunnResult::WriteToTunnelV6(inner, src_v6) => {
@@ -1292,16 +1655,27 @@ impl MagicsockEngine {
                                 peer.note_direct_rx_alive(now);
                             }
                         }
-                        delivered = Some((
-                            peer.node_id,
-                            peer.identity.clone(),
-                            src_ip,
-                            Bytes::copy_from_slice(inner),
-                        ));
+                        if is_tsmp_packet(inner) {
+                            tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
+                        } else {
+                            delivered = Some((
+                                peer.node_id,
+                                peer.identity.clone(),
+                                src_ip,
+                                Bytes::copy_from_slice(inner),
+                            ));
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+
+        if let Some(new_peer_disco) = tsmp_disco_adv {
+            if let Some(peer) = self.slots[slot].as_mut() {
+                peer.tsmp_disco_pub = Some(new_peer_disco);
+            }
+            self.set_peer_active_disco_key(slot, Some(new_peer_disco), true);
         }
 
         for pkt in replies {
@@ -1325,31 +1699,36 @@ impl MagicsockEngine {
     fn check_active_direct_blackhole(
         &mut self,
         slot: usize,
+        local_endpoints: &[SocketAddr],
         now: Instant,
         actions: &mut Vec<MagicsockAction>,
     ) {
+        self.flush_due_derp_replay(slot, now, actions);
+
         let mut probe_target: Option<(SocketAddr, PrecomputedBox)> = None;
+        let mut confirmed_blackhole = false;
+        let mut unacked_for_replay: Option<Bytes> = None;
+
         if let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) {
             let Some(best) = peer.has_trusted_direct_path(now) else {
                 return;
             };
             if let Some(probe_at) = peer.blackhole_probe_sent_at {
                 if now.saturating_duration_since(probe_at) >= BLACKHOLE_PROBE_GRACE {
-                    // Direct UDP remained completely silent past both the 1.0s
-                    // active-TX silence window and the 1.0s verification DISCO
-                    // Ping grace period — fail over to DERP immediately.
-                    peer.trust_best_addr_until = None;
-                    peer.unacked_direct_tx_since = None;
-                    peer.blackhole_probe_sent_at = None;
-                    peer.suspect_derp_mirrored = 0;
+                    // Direct UDP remained completely silent past both the 500ms
+                    // active-TX silence window and the 600ms verification DISCO
+                    // Ping grace period — fail over to DERP and immediately break
+                    // the peer's 6.5s direct-UDP trust window via TSMP + rotated
+                    // DiscoKey.
+                    unacked_for_replay = peer.last_unacked_wire.take();
+                    peer.clear_direct_trust();
+                    peer.last_call_me_maybe = None;
+                    confirmed_blackhole = true;
                 }
-                return;
-            }
-            if peer.unacked_direct_tx_since.is_some_and(|tx| {
+            } else if peer.unacked_direct_tx_since.is_some_and(|tx| {
                 now.saturating_duration_since(tx) >= BLACKHOLE_TX_SILENCE_PROBE_AFTER
             }) {
                 peer.blackhole_probe_sent_at = Some(now);
-                peer.suspect_derp_mirrored = 0;
                 peer.last_disco_ping = Some(now);
                 if let Some(b) = &peer.disco_box {
                     probe_target = Some((best, b.clone()));
@@ -1359,6 +1738,21 @@ impl MagicsockEngine {
                 }
             }
         }
+
+        if confirmed_blackhole {
+            self.rotate_local_disco_key(now, actions);
+            self.send_tsmp_disco_advertisement_to_peer(slot, actions);
+            self.maybe_trigger_disco(slot, local_endpoints, now, actions);
+            if let Some(pkt) = unacked_for_replay {
+                if let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                    if peer.derp_region > 0 {
+                        peer.pending_derp_replay = Some((now + DERP_TSMP_SETTLE_DELAY, pkt));
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some((addr, box_key)) = probe_target {
             let tx_id: [u8; 12] = rand::random();
             self.pending_pings.insert(
@@ -1400,21 +1794,20 @@ impl MagicsockEngine {
             if peer.unacked_direct_tx_since.is_none() {
                 peer.unacked_direct_tx_since = Some(now);
             }
-            let mirror_derp = if peer.blackhole_probe_sent_at.is_some()
-                && peer.derp_region > 0
-                && peer.suspect_derp_mirrored < SUSPECT_DERP_MIRROR_CAP
-            {
-                peer.suspect_derp_mirrored += 1;
-                Some((peer.derp_region, peer.node_pub, data.clone()))
-            } else {
-                None
-            };
+            peer.last_unacked_wire = Some(data.clone());
             actions.push(MagicsockAction::SendUdp { dst, data });
-            if let Some((region_id, dst_key, copy)) = mirror_derp {
+        } else if let Some((due_at, queued)) = &mut peer.pending_derp_replay {
+            if now < *due_at {
+                // Keep the freshest WG packet staged until the 30ms post-TSMP
+                // settle deadline so its WireGuard counter is not consumed by
+                // the peer before `trustBestAddrUntil` clears.
+                *queued = data;
+            } else {
+                peer.pending_derp_replay = None;
                 actions.push(MagicsockAction::SendDerp {
-                    region_id,
-                    dst_key,
-                    data: copy,
+                    region_id: peer.derp_region,
+                    dst_key: peer.node_pub,
+                    data,
                 });
             }
         } else {
@@ -1454,7 +1847,7 @@ impl MagicsockEngine {
         let peer_pub = peer.node_pub;
         let candidates: Vec<SocketAddr> = peer.candidates.iter().copied().collect();
 
-        if !local_endpoints.is_empty() {
+        if !local_endpoints.is_empty() && region_id > 0 {
             let cmm = encode_disco_packet(
                 &self.disco_pub_bytes,
                 &box_key,
@@ -1628,6 +2021,38 @@ mod tests {
         let pkt = encode_disco_packet(&pk_a, &box_ab, &cmm);
         assert!(is_disco_packet(&pkt));
         assert_eq!(decode_disco_packet(&pkt, &box_ba), Some(cmm));
+    }
+
+    #[test]
+    fn tsmp_disco_key_advertisement_v4_and_v6_roundtrip_and_rejects_zero_key() {
+        let key = [0x7au8; 32];
+        let v4 = build_tsmp_disco_advertisement_v4(
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 64, 0, 2),
+            &key,
+        );
+        assert!(is_tsmp_packet(&v4));
+        assert_eq!(parse_tsmp_disco_advertisement(&v4), Some(key));
+        // Verify RFC 1071 IPv4 header checksum sums to 0 over all 20 header bytes.
+        let mut hdr = [0u8; 20];
+        hdr.copy_from_slice(&v4[0..20]);
+        assert_eq!(ipv4_header_checksum(&hdr), 0);
+
+        let v6 = build_tsmp_disco_advertisement_v6(
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "fd7a:115c:a1e0::2".parse().unwrap(),
+            &key,
+        );
+        assert!(is_tsmp_packet(&v6));
+        assert_eq!(parse_tsmp_disco_advertisement(&v6), Some(key));
+
+        let zero = build_tsmp_disco_advertisement_v4(
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 64, 0, 2),
+            &[0u8; 32],
+        );
+        assert!(is_tsmp_packet(&zero));
+        assert_eq!(parse_tsmp_disco_advertisement(&zero), None);
     }
 
     #[test]
@@ -1938,7 +2363,7 @@ mod tests {
     }
 
     #[test]
-    fn active_tx_blackhole_mirrors_during_1s_probe_and_fails_over_in_2s_without_false_positive() {
+    fn bidirectional_blackhole_rotates_disco_key_advertises_tsmp_and_recovers_in_1_13s() {
         let sk1 = StaticSecret::from([0x51; 32]);
         let pk1 = PublicKey::from(&sk1).to_bytes();
         let dsk1 = StaticSecret::from([0x52; 32]);
@@ -1949,8 +2374,16 @@ mod tests {
         let dsk2 = StaticSecret::from([0x62; 32]);
         let dpk2 = PublicKey::from(&dsk2).to_bytes();
 
+        // Healthy 3rd peer used to verify in-flight DISCO packets sealed to
+        // eng1's previous DiscoKey still open cleanly via `prev_disco_box`.
+        let sk3 = StaticSecret::from([0x71; 32]);
+        let pk3 = PublicKey::from(&sk3).to_bytes();
+        let dsk3 = StaticSecret::from([0x72; 32]);
+        let dpk3 = PublicKey::from(&dsk3).to_bytes();
+
         let addr1: SocketAddr = "127.0.0.1:42641".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:42642".parse().unwrap();
+        let addr3: SocketAddr = "127.0.0.1:42643".parse().unwrap();
         let t0 = Instant::now();
 
         let make_node =
@@ -1972,6 +2405,8 @@ mod tests {
         };
         nm1.peers
             .insert(2, make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2));
+        nm1.peers
+            .insert(3, make_node(3, "n3", "100.64.0.3", pk3, dpk3, addr3));
 
         let mut nm2 = NetmapState {
             self_node: Some(make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2)),
@@ -1985,13 +2420,19 @@ mod tests {
         eng1.sync_netmap(&nm1);
         eng2.sync_netmap(&nm2);
 
-        // Upgrade eng1 -> eng2 to direct UDP first.
-        let inner = [
+        let inner_1_to_2 = [
             0x45, 0x00, 0x00, 0x1c, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, 1, 100, 64, 0, 2, 0x10,
             0x00, 0x20, 0x00, 0x00, 0x08, 0, 0,
         ];
+        let inner_2_to_1 = [
+            0x45, 0x00, 0x00, 0x1c, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, 2, 100, 64, 0, 1, 0x20,
+            0x00, 0x10, 0x00, 0x00, 0x08, 0, 0,
+        ];
+
+        // Establish full WireGuard session AND bidirectional direct UDP trust
+        // (both eng1 and eng2 hold a fresh 6.5s `trust_best_addr_until`).
         let mut acts1 = Vec::new();
-        eng1.encapsulate_to_peer(2, &inner, &[addr1], t0, &mut acts1);
+        eng1.encapsulate_to_peer(2, &inner_1_to_2, &[addr1], t0, &mut acts1);
         let mut acts2 = Vec::new();
         for act in acts1 {
             if let MagicsockAction::SendDerp {
@@ -2017,13 +2458,18 @@ mod tests {
         }
         let mut acts2_b = Vec::new();
         for act in acts1_b {
-            if let MagicsockAction::SendUdp { dst, data } = act {
-                if dst == addr2 {
+            match act {
+                MagicsockAction::SendUdp { dst, data } if dst == addr2 => {
                     eng2.handle_udp_datagram(addr1, &data, t0, &mut acts2_b);
                 }
+                MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } => {
+                    eng2.handle_derp_packet(region_id, pk1, &data, t0, &mut acts2_b);
+                }
+                _ => {}
             }
         }
-        // Complete initial DISCO Ping from eng1 -> eng2 so eng1 has trusted direct path.
         let mut ping_acts = Vec::new();
         let _ = eng1.initiate_diagnostic_ping("n2", &[addr1], t0, &mut ping_acts);
         let mut pong_acts = Vec::new();
@@ -2042,23 +2488,50 @@ mod tests {
                 }
             }
         }
+        // Send one packet over direct UDP in each direction so both WireGuard
+        // sessions are live and both sides trust direct UDP for 6.5s.
+        let mut warm1 = Vec::new();
+        eng1.encapsulate_to_peer(2, &inner_1_to_2, &[addr1], t0, &mut warm1);
+        for act in warm1 {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 {
+                    eng2.handle_udp_datagram(addr1, &data, t0, &mut ignore);
+                }
+            }
+        }
+        let mut warm2 = Vec::new();
+        eng2.encapsulate_to_peer(1, &inner_2_to_1, &[addr2], t0, &mut warm2);
+        for act in warm2 {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(addr2, &data, t0, &mut ignore);
+                }
+            }
+        }
         assert_eq!(eng1.peer_statuses(None, t0)[0].active_path, "direct");
+        assert_eq!(eng2.peer_statuses(None, t0)[0].active_path, "direct");
 
         // Subcase A: One-way UDP stream where peer sends zero WG packets back,
-        // but answers the t+1.1s verification DISCO Ping -> stays on "direct"!
+        // but answers the t+500ms verification DISCO Ping -> stays on "direct"
+        // with zero DiscoKey rotation!
         let mut tx_acts = Vec::new();
         eng1.encapsulate_to_peer(
             2,
-            &inner,
+            &inner_1_to_2,
             &[addr1],
             t0 + Duration::from_millis(100),
             &mut tx_acts,
         );
         assert!(eng1.has_pending_blackhole_check(t0 + Duration::from_millis(200)));
         tx_acts.clear();
-        let t_probe = t0 + Duration::from_millis(1150);
-        eng1.tick_blackhole_checks(t_probe, &mut tx_acts);
-        // Verification DISCO Ping emitted to addr2; deliver & return Pong!
+        let t_probe = t0 + Duration::from_millis(610);
+        eng1.tick_blackhole_checks(&[addr1], t_probe, &mut tx_acts);
+        assert!(
+            !tx_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DiscoKeyRotated { .. })),
+            "probe window must not rotate DiscoKey prematurely"
+        );
         let mut pongs = Vec::new();
         for act in tx_acts {
             if let MagicsockAction::SendUdp { dst, data } = act {
@@ -2069,7 +2542,7 @@ mod tests {
         }
         assert!(
             !pongs.is_empty(),
-            "expected active-silence DISCO probe at ~1.05s"
+            "expected active-silence DISCO probe at ~500ms"
         );
         for act in pongs {
             if let MagicsockAction::SendUdp { dst, data } = act {
@@ -2083,68 +2556,224 @@ mod tests {
                 }
             }
         }
-        assert!(!eng1.has_pending_blackhole_check(t_probe + Duration::from_millis(10)));
+        assert_eq!(*eng1.disco_public_bytes(), dpk1);
         assert_eq!(
-            eng1.peer_statuses(None, t_probe + Duration::from_millis(1100))[0].active_path,
+            eng1.peer_statuses(None, t_probe + Duration::from_millis(700))[0].active_path,
             "direct",
             "one-way UDP stream with live DISCO Pong must not falsely fail over"
         );
 
-        // Subcase B: Firewall drops ALL UDP starting at t_bh:
-        // - At t_bh + 1.05s, verification DISCO Ping fires AND in-flight retries
-        //   dual-mirror onto DERP immediately (recovering ~1s).
-        // - At t_bh + 2.10s (1.05s after unanswered probe), direct trust is
-        //   revoked completely -> pure DERP!
-        let t_bh = t0 + Duration::from_secs(3);
-        let mut bh_acts = Vec::new();
-        eng1.encapsulate_to_peer(2, &inner, &[addr1], t_bh, &mut bh_acts);
-        assert!(bh_acts
-            .iter()
-            .any(|a| matches!(a, MagicsockAction::SendUdp { .. })));
-        bh_acts.clear();
-
-        let t_suspect = t_bh + Duration::from_millis(1050);
-        eng1.encapsulate_to_peer(2, &inner, &[addr1], t_suspect, &mut bh_acts);
-        assert!(
-            bh_acts
-                .iter()
-                .any(|a| matches!(a, MagicsockAction::SendUdp { .. })),
-            "suspect window keeps probing direct UDP"
-        );
-        assert!(
-            bh_acts
-                .iter()
-                .any(|a| matches!(a, MagicsockAction::SendDerp { .. })),
-            "suspect window mirrors retry packet onto DERP at ~1.0s"
-        );
-        bh_acts.clear();
-
-        // At t_bh + 2.1s (1.05s after unanswered probe), direct trust is revoked -> DERP!
-        let t_revoked = t_bh + Duration::from_millis(2100);
-        eng1.tick_blackhole_checks(t_revoked, &mut bh_acts);
-        assert_eq!(
-            eng1.peer_statuses(None, t_revoked)[0].active_path,
-            "derp",
-            "blackholed direct UDP must fail over to DERP in ~2.0s"
-        );
+        // Subcase B: Bidirectional nftables UDP blackhole starting at t_bh!
+        // Refresh eng2's 6.5s direct trust right before t_bh so eng2 would
+        // normally send return packets into the UDP blackhole for 6.5s.
+        let t_bh = t0 + Duration::from_secs(2);
+        let mut refresh2 = Vec::new();
         eng1.encapsulate_to_peer(
             2,
-            &inner,
+            &inner_1_to_2,
             &[addr1],
-            t_bh + Duration::from_millis(2150),
-            &mut bh_acts,
+            t_bh - Duration::from_millis(10),
+            &mut refresh2,
+        );
+        for act in refresh2 {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 {
+                    eng2.handle_udp_datagram(
+                        addr1,
+                        &data,
+                        t_bh - Duration::from_millis(10),
+                        &mut ignore,
+                    );
+                }
+            }
+        }
+        let mut reply_refresh = Vec::new();
+        eng2.encapsulate_to_peer(
+            1,
+            &inner_2_to_1,
+            &[addr2],
+            t_bh - Duration::from_millis(5),
+            &mut reply_refresh,
+        );
+        for act in reply_refresh {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(
+                        addr2,
+                        &data,
+                        t_bh - Duration::from_millis(5),
+                        &mut ignore,
+                    );
+                }
+            }
+        }
+
+        // Now ALL UDP between addr1 <-> addr2 is dropped!
+        // 1. t_bh + 0ms: eng1 sends request packet (dropped on direct UDP).
+        let mut bh_acts = Vec::new();
+        eng1.encapsulate_to_peer(2, &inner_1_to_2, &[addr1], t_bh, &mut bh_acts);
+        assert!(bh_acts
+            .iter()
+            .all(|a| matches!(a, MagicsockAction::SendUdp { .. })));
+        bh_acts.clear();
+
+        // 2. t_bh + 500ms: eng1 fires verification DISCO Ping (dropped on direct UDP),
+        //    WITHOUT pre-mirroring WG data onto DERP (preserving WG anti-replay nonce!).
+        let t_500 = t_bh + Duration::from_millis(500);
+        eng1.tick_blackhole_checks(&[addr1], t_500, &mut bh_acts);
+        assert!(
+            bh_acts.iter().any(
+                |a| matches!(a, MagicsockAction::SendUdp { data, .. } if is_disco_packet(data))
+            ),
+            "verification DISCO Ping must fire at +500ms"
         );
         assert!(
-            bh_acts.iter().all(|a| {
-                !matches!(a, MagicsockAction::SendUdp { data, .. } if !is_disco_packet(data))
-            }),
-            "post-failover WireGuard data must route exclusively over DERP"
-        );
-        assert!(
-            bh_acts
+            !bh_acts
                 .iter()
                 .any(|a| matches!(a, MagicsockAction::SendDerp { .. })),
-            "post-failover data must route over DERP immediately"
+            "probe window must not burn WG replay counters on DERP before peer resets trust"
+        );
+        bh_acts.clear();
+
+        // 3. t_bh + 1100ms (500ms + 600ms grace): blackhole confirmed!
+        //    eng1 rotates DiscoKey, emits TSMPDiscoKeyAdvertisement over DERP,
+        //    and schedules the unseen WG packet for +30ms (t_bh + 1130ms).
+        let t_1100 = t_bh + Duration::from_millis(1100);
+        eng1.tick_blackhole_checks(&[addr1], t_1100, &mut bh_acts);
+        let rotated_key = bh_acts
+            .iter()
+            .find_map(|a| match a {
+                MagicsockAction::DiscoKeyRotated { disco_pub } => Some(*disco_pub),
+                _ => None,
+            })
+            .expect("blackhole failover must rotate local DiscoKey");
+        assert_ne!(rotated_key, dpk1);
+        assert_eq!(eng1.peer_statuses(None, t_1100)[0].active_path, "derp");
+
+        // Verify healthy peer 3's in-flight DISCO Ping sealed to eng1's OLD dpk1
+        // still decrypts and receives a Pong via `prev_disco_box`!
+        let old_box_3_to_1 = PrecomputedBox::new(&dpk1, &dsk3);
+        let inflight_ping3 = encode_disco_packet(
+            &dpk3,
+            &old_box_3_to_1,
+            &DiscoMessage::Ping {
+                tx_id: [0x99; 12],
+                node_key: pk3,
+            },
+        );
+        let mut peer3_replies = Vec::new();
+        eng1.handle_udp_datagram(addr3, &inflight_ping3, t_1100, &mut peer3_replies);
+        assert_eq!(
+            peer3_replies.len(),
+            1,
+            "prev_disco_box must decrypt in-flight DISCO Ping from healthy peer 3"
+        );
+
+        // Deliver eng1's DERP packets at t_1100 (TSMPDiscoKeyAdvertisement + CallMeMaybe)
+        // to eng2: eng2 MUST immediately clear its 6.5s direct trust -> "derp",
+        // without leaking protocol-99 TSMP to DeliverInner!
+        let mut eng2_derp_acts = Vec::new();
+        for act in bh_acts.drain(..) {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, t_1100, &mut eng2_derp_acts);
+            }
+        }
+        assert!(
+            !eng2_derp_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DeliverInner { .. })),
+            "in-band TSMP advertisement must be consumed by magicsock, never delivered to L3/L4"
+        );
+        assert_eq!(
+            eng2.peer_statuses(None, t_1100)[0].active_path,
+            "derp",
+            "TSMPDiscoKeyAdvertisement must break peer's 6.5s trustUDPAddrDuration immediately at 1.1s"
+        );
+
+        // A stale netmap rebuild on eng2 still carrying eng1's old `dpk1` must NOT
+        // revert eng2's TSMP-learned `rotated_key`!
+        eng2.sync_netmap(&nm2);
+
+        // 4. t_bh + 1130ms (+30ms settle): eng1 replays the unseen WG packet over DERP!
+        let t_1130 = t_bh + Duration::from_millis(1130);
+        assert_eq!(eng1.next_blackhole_deadline(t_1100), Some(t_1130));
+        eng1.tick_blackhole_checks(&[addr1], t_1130, &mut bh_acts);
+        let mut eng2_rx_acts = Vec::new();
+        for act in bh_acts.drain(..) {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, t_1130, &mut eng2_rx_acts);
+            }
+        }
+        assert!(
+            eng2_rx_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DeliverInner { .. })),
+            "replayed unseen WG packet at 1.13s must pass WireGuard anti-replay and deliver on peer"
+        );
+
+        // And when eng2 immediately sends its return packet (e.g. TCP SYN-ACK) at 1.13s,
+        // eng2 routes it OVER DERP (not into the blocked direct UDP path!), completing
+        // the full roundtrip at 1.13s!
+        let mut eng2_reply_acts = Vec::new();
+        eng2.encapsulate_to_peer(1, &inner_2_to_1, &[addr2], t_1130, &mut eng2_reply_acts);
+        assert!(
+            eng2_reply_acts.iter().all(
+                |a| !matches!(a, MagicsockAction::SendUdp { data, .. } if !is_disco_packet(data))
+            ),
+            "peer return WG packet must NOT be sent to blackholed direct UDP"
+        );
+        let mut eng1_rx_acts = Vec::new();
+        for act in eng2_reply_acts {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng1.handle_derp_packet(region_id, pk2, &data, t_1130, &mut eng1_rx_acts);
+            }
+        }
+        assert!(
+            eng1_rx_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DeliverInner { .. })),
+            "initiator must receive peer's return packet over DERP at ~1.13s"
+        );
+
+        // 5. Once UDP unblocks and direct path recovers with `rotated_key`, a delayed
+        //    control-plane `PeersChangedPatch` carrying the same `rotated_key` must NOT
+        //    clear direct trust a second time.
+        let t_unblock = t_bh + Duration::from_secs(3);
+        let mut rec_pings = Vec::new();
+        let _ = eng2.initiate_diagnostic_ping("n1", &[addr2], t_unblock, &mut rec_pings);
+        let mut rec_pongs = Vec::new();
+        for act in rec_pings {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(addr2, &data, t_unblock, &mut rec_pongs);
+                }
+            }
+        }
+        for act in rec_pongs {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 {
+                    eng2.handle_udp_datagram(addr1, &data, t_unblock, &mut ignore);
+                }
+            }
+        }
+        assert_eq!(eng2.peer_statuses(None, t_unblock)[0].active_path, "direct");
+
+        nm2.peers
+            .insert(1, make_node(1, "n1", "100.64.0.1", pk1, rotated_key, addr1));
+        eng2.sync_netmap(&nm2);
+        assert_eq!(
+            eng2.peer_statuses(None, t_unblock)[0].active_path,
+            "direct",
+            "matching control-plane DiscoKey patch must not revoke recovered direct path"
         );
     }
 }

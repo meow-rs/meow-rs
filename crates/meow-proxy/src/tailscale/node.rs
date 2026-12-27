@@ -70,7 +70,6 @@ const UDP_OUTBOX_DATA_CAP: usize = 3840;
 const COOPERATIVE_YIELD_PASSES: u32 = 32;
 const COOPERATIVE_YIELD_BYTES: usize = 1024 * 1024;
 const UDP_OUTBOX_STALL_BACKOFF: Duration = Duration::from_millis(1);
-const BLACKHOLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Mutable routing preferences that can be updated in-place across hot reloads
 /// or `PUT /tailscale/{name}/exit-node` without tearing down WireGuard sessions.
@@ -294,6 +293,7 @@ struct NodeShared {
     magic_dns: RwLock<Arc<MagicDnsTable>>,
     netmap_cache: RwLock<NetmapState>,
     status: RwLock<NodeRuntimeStatus>,
+    active_disco_pub: RwLock<[u8; 32]>,
     discovered_endpoints: RwLock<Vec<(SocketAddr, i32)>>,
     endpoint_update_notify: Notify,
     ready_notify: Notify,
@@ -356,6 +356,7 @@ impl TailscaleNode {
                 inbound_attached: inbound_initial,
                 ..NodeRuntimeStatus::default()
             }),
+            active_disco_pub: RwLock::new([0u8; 32]),
             discovered_endpoints: RwLock::new(Vec::new()),
             endpoint_update_notify: Notify::new(),
             ready_notify: Notify::new(),
@@ -536,6 +537,7 @@ impl TailscaleNode {
             &meow_common::global_dialer_opts(),
         );
         let dp_opts = effective_opts.clone();
+        *self.shared.active_disco_pub.write() = loaded.disco_private_key.public_key_bytes();
         let dp_shared = Arc::clone(&self.shared);
         let node_sk_bytes = *loaded.state.node_private_key.as_bytes();
         let disco_sk_bytes = *loaded.disco_private_key.as_bytes();
@@ -1279,6 +1281,7 @@ async fn rotate_identity_on_logout(
     identity.state.node_private_key = SecretKey32::generate();
     identity.state.node_id = None;
     identity.disco_private_key = SecretKey32::generate();
+    *shared.active_disco_pub.write() = identity.disco_private_key.public_key_bytes();
     if !shared.config.ephemeral {
         let _ = identity.state.save_atomic(&shared.config.state_file);
     }
@@ -1406,6 +1409,7 @@ async fn control_connect_and_stream(
             if !shared.config.ephemeral {
                 let _ = identity.state.save_atomic(&shared.config.state_file);
             }
+            *shared.active_disco_pub.write() = identity.disco_private_key.public_key_bytes();
             let _ = dp_tx
                 .send(DataplaneCmd::ResetIdentity {
                     node_secret: *identity.state.node_private_key.as_bytes(),
@@ -1498,7 +1502,16 @@ async fn control_connect_and_stream(
             st.home_derp = Some(cached_derp);
         }
     }
-    let disco_pub = identity.disco_private_key.public_key_bytes();
+    let disco_pub = {
+        let current = *shared.active_disco_pub.read();
+        if current == [0u8; 32] {
+            let init = identity.disco_private_key.public_key_bytes();
+            *shared.active_disco_pub.write() = init;
+            init
+        } else {
+            current
+        }
+    };
     let (eps, ep_types) = current_endpoint_lists(shared);
     let map_req = MapRequestWire {
         version: CAPABILITY_VERSION,
@@ -1537,14 +1550,16 @@ async fn control_connect_and_stream(
                     }
                     Some(ControlDirective::RefreshPrefs) => {
                         persist_cached_home_derp(shared, identity);
-                        send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
+                        let live_disco_pub = *shared.active_disco_pub.read();
+                        send_lite_map_update(&session, shared, &node_pub, &live_disco_pub).await;
                     }
                     None => return Ok(()),
                 }
             }
             _ = shared.endpoint_update_notify.notified() => {
                 persist_cached_home_derp(shared, identity);
-                send_lite_map_update(&session, shared, &node_pub, &disco_pub).await;
+                let live_disco_pub = *shared.active_disco_pub.read();
+                send_lite_map_update(&session, shared, &node_pub, &live_disco_pub).await;
             }
             frame = map_stream.next_response() => {
                 let resp = frame.map_err(|e| format!("/machine/map stream: {e}"))?;
@@ -1613,6 +1628,7 @@ async fn handle_server_side_node_expiry(
     shared
         .route_handle
         .store(meow_common::TailnetRouteSnapshot::default());
+    *shared.active_disco_pub.write() = identity.disco_private_key.public_key_bytes();
     let _ = dp_tx
         .send(DataplaneCmd::ResetIdentity {
             node_secret: *identity.state.node_private_key.as_bytes(),
@@ -1801,7 +1817,6 @@ struct DataplaneState {
     advertised_endpoints: Vec<SocketAddr>,
     last_stun_at: Option<Instant>,
     last_timer_at: Instant,
-    last_blackhole_check_at: Instant,
     passes_since_yield: u32,
     bytes_since_yield: usize,
 }
@@ -1931,7 +1946,6 @@ async fn run_dataplane_actor(
         advertised_endpoints: Vec::new(),
         last_stun_at: None,
         last_timer_at: started_at,
-        last_blackhole_check_at: started_at,
         passes_since_yield: 0,
         bytes_since_yield: 0,
     };
@@ -2353,18 +2367,20 @@ async fn service_dataplane_pass(state: &mut DataplaneState, actions: &mut Vec<Ma
 
     if state.last_timer_at.elapsed() >= WG_TIMER_INTERVAL {
         state.last_timer_at = now;
-        state.last_blackhole_check_at = now;
         state
             .magicsock
             .tick(&state.advertised_endpoints, now, actions);
         state.derp_pool.tick_maintenance().await;
         maybe_fire_stun_probes(state, actions);
         sync_runtime_status_snapshot(state);
-    } else if state.magicsock.has_pending_blackhole_check(now)
-        && state.last_blackhole_check_at.elapsed() >= BLACKHOLE_CHECK_INTERVAL
+    } else if state
+        .magicsock
+        .next_blackhole_deadline(now)
+        .is_some_and(|deadline| now >= deadline)
     {
-        state.last_blackhole_check_at = now;
-        state.magicsock.tick_blackhole_checks(now, actions);
+        state
+            .magicsock
+            .tick_blackhole_checks(&state.advertised_endpoints, now, actions);
     }
 
     dispatch_magicsock_actions(state, actions).await;
@@ -2470,6 +2486,14 @@ async fn dispatch_magicsock_actions(
             MagicsockAction::StunEndpointDiscovered { reflexive, .. } => {
                 if state.stun_reflexive.insert(reflexive) {
                     publish_combined_endpoints(state);
+                }
+            }
+            MagicsockAction::DiscoKeyRotated { disco_pub } => {
+                let mut guard = state.shared.active_disco_pub.write();
+                if *guard != disco_pub {
+                    *guard = disco_pub;
+                    drop(guard);
+                    state.shared.endpoint_update_notify.notify_one();
                 }
             }
         }
@@ -2715,11 +2739,8 @@ fn compute_dataplane_delay(state: &mut DataplaneState) -> Duration {
         .checked_sub(state.last_timer_at.elapsed())
         .unwrap_or(Duration::ZERO);
     let mut delay = smol_delay.min(wg_due).min(IDLE_ACTOR_SLEEP);
-    if state.magicsock.has_pending_blackhole_check(now) {
-        let bh_due = BLACKHOLE_CHECK_INTERVAL
-            .checked_sub(state.last_blackhole_check_at.elapsed())
-            .unwrap_or(Duration::ZERO);
-        delay = delay.min(bh_due);
+    if let Some(deadline) = state.magicsock.next_blackhole_deadline(now) {
+        delay = delay.min(deadline.saturating_duration_since(now));
     }
     if state.udp_outbox_stalled {
         delay = delay.min(UDP_OUTBOX_STALL_BACKOFF);
@@ -2788,51 +2809,67 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn underlay_udp_outbox_requeues_on_wouldblock_and_flushes_in_fifo_order() {
+        const TX_QUEUE_CAP: usize = 32;
+        const INITIAL_BURST: usize = 64;
+        const TOTAL_SENT: usize = 80;
+
         let sender_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender_std.set_nonblocking(true).unwrap();
         let receiver_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver_std.set_nonblocking(true).unwrap();
         let dst = receiver_std.local_addr().unwrap();
 
-        let ep = BridgedEndpoint::unconnected(tokio::net::UdpSocket::from_std(sender_std).unwrap());
+        let recv_tokio = tokio::net::UdpSocket::from_std(receiver_std).unwrap();
+        enlarge_recv_buffer(&recv_tokio);
+        let ep = BridgedEndpoint::unconnected_with_tx_queue(
+            tokio::net::UdpSocket::from_std(sender_std).unwrap(),
+            TX_QUEUE_CAP,
+        );
         let mut outbox = VecDeque::new();
         let mut dropped = 0u64;
 
-        // Under `current_thread` with zero yields, BridgedEndpoint's 1024-slot
-        // mpsc channel fills deterministically and then returns WouldBlock;
-        // overflow datagrams must queue losslessly in `outbox` in strict FIFO order.
-        let total_sent = 1024 + 64;
-        for seq in 0..total_sent {
+        // Under `current_thread` with zero yields, BridgedEndpoint's 32-slot
+        // mpsc channel fills deterministically and then returns WouldBlock.
+        // Keeping the entire burst to 80 datagrams (~103 KiB Linux `sk_buff`
+        // `truesize`) guarantees zero kernel `SO_RCVBUF` drops even on stock
+        // unprivileged Linux kernels (`net.core.rmem_max = 212992`).
+        for seq in 0..INITIAL_BURST {
             let payload = Bytes::copy_from_slice(&(seq as u32).to_be_bytes());
             let _ = send_or_queue_family_udp(Some(&ep), &mut outbox, dst, payload, &mut dropped);
         }
         assert_eq!(dropped, 0, "bounded outbox must absorb burst without drops");
         assert_eq!(
             outbox.len(),
-            64,
-            "overflow past 1024-slot channel must sit in outbox"
+            INITIAL_BURST - TX_QUEUE_CAP,
+            "overflow past 32-slot channel must sit in outbox"
         );
 
-        // Yield so BridgedEndpoint's TX task drains the channel into the socket,
-        // then flush the outbox and verify all 1,088 datagrams arrive in exact order.
-        let recv_tokio = tokio::net::UdpSocket::from_std(receiver_std).unwrap();
-        let mut received = Vec::with_capacity(total_sent);
+        // Enqueue 16 more while `outbox` is already non-empty to verify FIFO
+        // ordering is preserved across stalled non-empty outbox appends.
+        for seq in INITIAL_BURST..TOTAL_SENT {
+            let payload = Bytes::copy_from_slice(&(seq as u32).to_be_bytes());
+            let _ = send_or_queue_family_udp(Some(&ep), &mut outbox, dst, payload, &mut dropped);
+        }
+        assert_eq!(dropped, 0);
+        assert_eq!(outbox.len(), TOTAL_SENT - TX_QUEUE_CAP);
+
+        let mut received = Vec::with_capacity(TOTAL_SENT);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while received.len() < total_sent && tokio::time::Instant::now() < deadline {
-            let _ = flush_family_outbox(Some(&ep), &mut outbox);
+        while received.len() < TOTAL_SENT && tokio::time::Instant::now() < deadline {
             let mut buf = [0u8; 16];
             while let Ok((n, _)) = recv_tokio.try_recv_from(&mut buf) {
                 if n == 4 {
                     received.push(u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize);
                 }
             }
+            let _ = flush_family_outbox(Some(&ep), &mut outbox);
             tokio::task::yield_now().await;
-            if received.len() < total_sent {
+            if received.len() < TOTAL_SENT {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
         assert!(outbox.is_empty(), "outbox must drain completely");
-        assert_eq!(received.len(), total_sent);
+        assert_eq!(received.len(), TOTAL_SENT);
         for (idx, &val) in received.iter().enumerate() {
             assert_eq!(val, idx, "FIFO packet ordering violated at index {idx}");
         }
