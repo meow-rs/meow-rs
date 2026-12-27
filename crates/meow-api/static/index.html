@@ -1981,27 +1981,33 @@ function renderCapture(view, error) {
 async function loadCapture(poll = false) {
   if (poll && (captureBusy || !captureView || captureView.stopped)) return;
   const select = captureEl('session');
-  const saved = select.value;
   const generation = ++captureGeneration;
   captureBusy = true;
-  if (!poll) renderCapture(null, 'Loading…');
   try {
-    const view = await api(saved ? '/capture/saved/' + encodeURIComponent(saved) : '/capture');
-    if (generation !== captureGeneration) return;
-    renderCapture(view);
     if (!poll) {
-      const sessions = await api('/capture/saved');
-      if (generation !== captureGeneration) return;
-      select.replaceChildren(new Option('Current session', ''));
-      for (const s of sessions) {
-        select.add(new Option(new Date(s.started_ms).toLocaleString() + ' · ' + s.count + ' requests', s.id));
+      renderCapture(null, 'Loading…');
+      const saved = select.value;
+      try {
+        const sessions = await api('/capture/saved');
+        if (generation !== captureGeneration) return;
+        select.replaceChildren(new Option('Current session', ''));
+        for (const s of sessions) {
+          select.add(new Option(new Date(s.started_ms).toLocaleString() + ' · ' + s.count + ' requests', s.id));
+        }
+        // Another controller may have deleted the selection or evicted it
+        // with a newer save. Resolve the view and its actions together.
+        if (sessions.some(s => s.id === saved)) select.value = saved;
+      } catch (e) {
+        if (generation !== captureGeneration) return;
+        if (saved) throw e;
+        toast('Failed to load saved sessions: ' + e.message, 'error');
       }
-      select.value = saved;
     }
+    const path = select.value ? '/capture/saved/' + encodeURIComponent(select.value) : '/capture';
+    const view = await api(path);
+    if (generation === captureGeneration) renderCapture(view);
   } catch (e) {
-    if (generation !== captureGeneration) return;
-    if (captureView && !poll) toast('Failed to load saved sessions: ' + e.message, 'error');
-    else renderCapture(null, e.message || 'HTTP Capture unavailable in this build');
+    if (generation === captureGeneration) renderCapture(null, e.message || 'HTTP Capture unavailable in this build');
   } finally {
     if (generation === captureGeneration) captureBusy = false;
   }

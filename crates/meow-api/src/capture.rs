@@ -89,7 +89,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 // concurrent saves and deletions have a defined transaction order.
 async fn archive(
     if_absent: Option<Response>,
-    action: impl FnOnce(&mut Archive) -> Result<Response> + Send + 'static,
+    action: impl FnOnce(&std::path::Path) -> Result<Response> + Send + 'static,
 ) -> Response {
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = LANE.lock().await;
@@ -101,7 +101,7 @@ async fn archive(
                 return Ok(response);
             }
         }
-        action(&mut Archive::open(&dir)?)
+        action(&dir)
     })
     .await;
     match result {
@@ -123,24 +123,22 @@ async fn save(State(state): Controller, Path(id): Path<Uuid>) -> Response {
         _ => {}
     }
     let ui = state.external_ui.as_ref().map(|ui| ui.root.clone());
-    archive(None, move |db| {
-        if let Some(root) = ui {
-            let dir = meow_common::resolved_home_dir()
-                .join("capture")
-                .canonicalize()?;
-            if root.try_exists()? && dir.starts_with(root.canonicalize()?) {
-                return Err("capture archive overlaps external-ui".into());
-            }
+    archive(None, move |dir| {
+        if ui.is_some_and(|root| crate::external_ui::serves_directory(&root, dir)) {
+            return Ok(msg_err(
+                StatusCode::CONFLICT,
+                "capture archive overlaps external-ui",
+            ));
         }
-        db.save(&capture, id)?;
+        Archive::open(dir)?.save(&capture, id)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
 }
 
 async fn saved() -> Response {
-    archive(Some(Json(serde_json::json!([])).into_response()), |db| {
-        Ok(Json(db.list()?).into_response())
+    archive(Some(Json(serde_json::json!([])).into_response()), |dir| {
+        Ok(Json(Archive::open(dir)?.list()?).into_response())
     })
     .await
 }
@@ -154,8 +152,8 @@ async fn saved_detail(Path((id, index)): Path<(Uuid, usize)>) -> Response {
 }
 
 async fn read(id: Uuid, index: Option<usize>) -> Response {
-    archive(Some(missing()), move |db| {
-        Ok(match db.get(id, index)? {
+    archive(Some(missing()), move |dir| {
+        Ok(match Archive::open(dir)?.get(id, index)? {
             None => missing(),
             Some(data) => ([(header::CONTENT_TYPE, "application/json")], data).into_response(),
         })
@@ -164,8 +162,8 @@ async fn read(id: Uuid, index: Option<usize>) -> Response {
 }
 
 async fn remove(Path(id): Path<Uuid>) -> Response {
-    archive(Some(missing()), move |db| {
-        Ok(if db.delete(id)? {
+    archive(Some(missing()), move |dir| {
+        Ok(if Archive::open(dir)?.delete(id)? {
             StatusCode::NO_CONTENT.into_response()
         } else {
             missing()

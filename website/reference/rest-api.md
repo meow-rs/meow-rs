@@ -178,7 +178,7 @@ URLs and body previews. Capture responses use `Cache-Control: no-store`.
 | `GET` | `/capture` | Current overview, or JSON `null` |
 | `POST` | `/capture` | Start with JSON options, replacing a stopped session |
 | `POST` | `/capture/{id}/stop` | Freeze and return the overview |
-| `POST` | `/capture/{id}/save` | Archive a stopped session → 204, or 409 while running |
+| `POST` | `/capture/{id}/save` | Archive a stopped session → 204, or 409 while running or if the archive overlaps `external-ui` |
 | `DELETE` | `/capture/{id}` | Clear the current session → 204 |
 | `GET` | `/capture/{id}/{index}` | One zero-based exchange |
 | `GET` | `/capture/saved` | Up to five saved sessions, newest first |

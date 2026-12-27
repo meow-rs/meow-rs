@@ -295,7 +295,10 @@ entries. Old stream observers cannot update a later session. Export reads a
 stopped session one record at a time. A save writes a transaction to
 `capture/sessions.db` under the Meow home. Repeated saves of the same
 session are idempotent. The sixth distinct save evicts the oldest. Treat
-the database and exports as private plaintext.
+the database and exports as private plaintext. Keep `external-ui` in a
+separate directory. Meow rejects a save within the public UI root. If the
+UI root contains an existing archive at startup, Meow serves its built-in
+dashboard instead.
 
 | Start option | Default | Meaning |
 | --- | --- | --- |

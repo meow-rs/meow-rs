@@ -176,6 +176,25 @@ test('HTTP Capture filters, inspects escaped data and manages saved sessions', a
   expect(d.saved).toBeNull();
 });
 
+test('refresh returns to the current capture when a saved session was evicted', async ({ page, dashboard: d }) => {
+  d.saved = { id: 'session', stopped: 'manual', options: {}, bytes: 80,
+    entries: [{ index: 0, method: 'GET', url: 'http://local/test', status: 200, complete: true, elapsed_ms: 5 }] };
+  await d.open();
+  await d.tab('HTTP Capture');
+  const panel = page.locator('#tab-capture');
+  const sessions = panel.getByLabel('Capture session');
+  await sessions.selectOption('session');
+  await panel.getByRole('button', { name: 'Inspect' }).click();
+  await expect(panel.locator('#capture-detail')).toContainText('中文');
+  d.saved = null;
+  d.failures.set('/capture/saved/session', 404);
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await expect(sessions).toHaveValue('');
+  await expect(panel.locator('#capture-status')).toContainText('Ready');
+  await expect(panel.locator('#capture-detail')).toBeEmpty();
+  await expect(panel.getByRole('button', { name: 'Start' })).toBeEnabled();
+});
+
 test('API errors are visible and updating the secret authenticates HTTP and WebSocket', async ({ page, dashboard: d }) => {
   d.failures.set('/configs', 401);
   await d.open();
