@@ -106,9 +106,9 @@ impl HttpsHandler for Processor {
         remote: Box<dyn ProxyConn>,
     ) -> io::Result<()> {
         let mut event = self.policy.history.event(host, "tls");
-        event.result = "session-limit";
         let _slot = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.slots.acquire())
             .await
+            .inspect_err(|_| event.result = "session-limit")
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MITM connection limit"))?
             .map_err(io::Error::other)?;
         self.process(host, port, client, remote, &mut event)
@@ -126,34 +126,38 @@ impl Processor {
         remote: Box<dyn ProxyConn>,
         event: &mut diagnostics::Event<'_>,
     ) -> Result<()> {
-        event.result = "outside-policy";
-        ensure!(
-            self.policy.selected(host, port) == Some(true),
-            "host outside MITM policy"
-        );
+        if self.policy.selected(host, port) != Some(true) {
+            event.result = "outside-policy";
+            anyhow::bail!("host outside MITM policy");
+        }
         let host = dns_name(host);
         let (client, upstream) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            event.result = "leaf-failed";
-            let acceptor = self.authority.acceptor(host).await?;
-            event.result = "client-tls-failed";
+            let acceptor = self
+                .authority
+                .acceptor(host)
+                .await
+                .inspect_err(|_| event.result = "leaf-failed")?;
             let client = tokio_boring::accept(&acceptor, client)
                 .await
+                .inspect_err(|_| event.result = "client-tls-failed")
                 .map_err(|_| anyhow::anyhow!("MITM client TLS handshake failed"))?;
-            event.result = "sni-mismatch";
-            if let Some(sni) = client.ssl().servername(NameType::HOST_NAME) {
-                ensure!(
-                    dns_name(sni).eq_ignore_ascii_case(host),
-                    "MITM SNI mismatch"
-                );
+            if client
+                .ssl()
+                .servername(NameType::HOST_NAME)
+                .is_some_and(|sni| !dns_name(sni).eq_ignore_ascii_case(host))
+            {
+                event.result = "sni-mismatch";
+                anyhow::bail!("MITM SNI mismatch");
             }
-            event.result = "upstream-tls-failed";
             let mut tls = TlsConfig::new(host);
             tls.alpn.push("http/1.1".to_owned());
             tls.additional_roots
                 .clone_from(&self.authority.upstream_roots);
-            let upstream = TlsLayer::new(&tls)?
+            let upstream = TlsLayer::new(&tls)
+                .inspect_err(|_| event.result = "upstream-tls-failed")?
                 .connect_typed(remote)
                 .await
+                .inspect_err(|_| event.result = "upstream-tls-failed")
                 .map_err(ConnectTypedError::into_transport)
                 .context("MITM upstream TLS handshake failed")?;
             Ok::<_, anyhow::Error>((client, upstream))

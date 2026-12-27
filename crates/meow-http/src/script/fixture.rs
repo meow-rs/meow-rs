@@ -105,7 +105,7 @@ async fn evaluate(name: &str, source: &str, fixture: Fixture) -> Result<Value> {
         try {{ (0,eval)({}); }}
         catch (e) {{
             $persistentStore.write([String(e), e?.stack, e?.line].join("\n").slice(0,4096), "{error_key}");
-            $done();
+            throw e;
         }}"#,
         serde_json::to_string(source)?
     );
@@ -197,6 +197,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("fixture failure"), "{error}");
+        assert!(evaluate(
+            "reply.js",
+            "$persistentStore.write=()=>false;throw Error()",
+            input()
+        )
+        .await
+        .is_err());
         assert!(evaluate("reply.js", "$done({status:999})", input())
             .await
             .is_err());

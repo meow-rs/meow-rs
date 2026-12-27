@@ -176,6 +176,27 @@ pub(super) async fn open_session(
 }
 
 #[tokio::test]
+async fn cancellation_while_waiting_for_tls_slot_is_not_an_error() {
+    let (handler, task, _client, _server) = open_session(|_| {}).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut inbound, _peer) = tokio::io::duplex(128);
+    let result = tokio::time::timeout(
+        Duration::from_millis(10),
+        handler.serve("example.org", 443, &mut inbound, Box::new(remote)),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        handler.recent_events().last().unwrap()["result"],
+        "cancelled"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn idle_keep_alive_releases_the_https_slot() {
     let (handler, task, mut client, mut server) = open_session(|_| {}).await;
     client

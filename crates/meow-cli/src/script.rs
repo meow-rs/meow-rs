@@ -27,9 +27,9 @@ pub fn test(script: &Path, input: &Path) -> Result<()> {
         std::env::current_exe()?.with_file_name(format!("meow{}", std::env::consts::EXE_SUFFIX));
     let status = std::process::Command::new(binary)
         .arg("script-test")
-        .arg(script)
         .arg("--input")
-        .arg(input)
+        .arg(std::path::absolute(input)?)
+        .arg(std::path::absolute(script)?)
         .status()
         .context("cannot start the sibling meow executable")?;
     ensure!(status.success(), "script test failed");
@@ -53,7 +53,11 @@ pub async fn run(ctx: &Ctx, command: Command) -> Result<()> {
             cursor = last["id"].as_u64();
         }
         if !follow || first < rows.len() {
-            if ctx.json {
+            if ctx.json && follow {
+                for row in &rows[first..] {
+                    print(&format!("{row}\n"))?;
+                }
+            } else if ctx.json {
                 print_json(&Value::Array(rows[first..].to_vec()))?;
             } else {
                 let mut table = Table::new(&[
