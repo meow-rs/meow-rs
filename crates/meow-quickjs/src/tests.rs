@@ -14,9 +14,28 @@ fn eval(source: &str) -> Result<String, Error> {
 }
 
 #[test]
-fn host_events_follow_nested_promises_and_respect_the_deadline() {
+fn host_event_errors_reach_the_caller_before_result_evaluation() {
+    struct Cancelled;
+    impl EventHandler for Cancelled {
+        type Error = Box<dyn std::error::Error>;
+        fn call(&mut self, _: &str, _: Option<Vec<u8>>) -> Option<Reply> {
+            None
+        }
+        fn next_turn(&mut self) -> Result<Option<&'static str>, Self::Error> {
+            Err("session cancelled".into())
+        }
+    }
+    let error = limits()
+        .run_with_events("null", "", "", "throw Error()", 0, Cancelled)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "session cancelled");
+}
+
+#[test]
+fn host_events_follow_nested_promises() {
     struct Turns(u8);
     impl EventHandler for Turns {
+        type Error = Error;
         fn call(&mut self, _: &str, _: Option<Vec<u8>>) -> Option<Reply> {
             Some(Reply::Json(self.0.to_string()))
         }

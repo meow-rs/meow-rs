@@ -24,6 +24,7 @@ pub(super) fn validate(source: &str) -> Result<()> {
 struct Events<'a>(&'a mut Session);
 
 impl meow_quickjs::EventHandler for Events<'_> {
+    type Error = anyhow::Error;
     fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<meow_quickjs::Reply> {
         Some(match self.0.call(message, body).ok()? {
             Reply::Json(json) => meow_quickjs::Reply::Json(json),
@@ -32,12 +33,8 @@ impl meow_quickjs::EventHandler for Events<'_> {
         })
     }
 
-    fn next_turn(&mut self) -> Result<Option<&'static str>, meow_quickjs::Error> {
-        let ready = self
-            .0
-            .next_turn()
-            .map_err(|_| meow_quickjs::Error::Execution)?;
-        Ok(ready.then_some("__meowDispatch()"))
+    fn next_turn(&mut self) -> Result<Option<&'static str>> {
+        Ok(self.0.next_turn()?.then_some("__meowDispatch()"))
     }
 }
 

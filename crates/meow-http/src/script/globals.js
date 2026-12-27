@@ -114,7 +114,12 @@
         if (body != null && host(operation, nativeBody(body)) !== true) return;
         result = json;
     };
-    globalThis.__meowResult = () => result;
+    // Never invoke guest code in place of the final result reader.
+    const readResult = () => result;
+    Object.defineProperty(globalThis, "__meowResult", {
+        get: () => readResult,
+        set: () => { result = ""; }
+    });
 
     // Callback references never leave this VM. The host sends only an id
     // and optional response data, after draining this turn's Promise jobs.

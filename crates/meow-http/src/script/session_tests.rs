@@ -152,6 +152,21 @@ async fn completion_cancels_pending_work_and_limits_bound_admission() {
 }
 
 #[tokio::test]
+async fn guest_cannot_replace_the_result_reader_after_a_wait() {
+    let output = run(
+        r#"
+        setTimeout(() => {
+            $done({headers:{result:"original"}});
+            __meowResult = () => '{"headers":{"result":"forged"}}';
+        }, 1);
+    "#,
+        "",
+    )
+    .await;
+    assert_eq!(output, "");
+}
+
+#[tokio::test]
 async fn deadline_bounds_timer_wait_and_synchronous_callbacks() {
     for script in [
         "setTimeout(() => $done({headers:{result:'late'}}), 30000)",

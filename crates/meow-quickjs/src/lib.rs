@@ -63,13 +63,15 @@ pub enum Reply {
 /// Host events are delivered on the VM's thread, between complete batches
 /// of Promise jobs. Only trusted, static dispatch code is evaluated.
 pub trait EventHandler {
+    type Error: From<Error>;
     fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<Reply>;
-    fn next_turn(&mut self) -> Result<Option<&'static str>, Error> {
+    fn next_turn(&mut self) -> Result<Option<&'static str>, Self::Error> {
         Ok(None)
     }
 }
 
 impl<F: FnMut(&str, Option<Vec<u8>>) -> Option<Reply>> EventHandler for F {
+    type Error = Error;
     fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<Reply> {
         self(message, body)
     }
@@ -125,15 +127,15 @@ impl Limits {
 
     /// Poll for host events only after draining all pending jobs. The handler
     /// must bound its own waits by the same deadline as the runtime.
-    pub fn run_with_events(
+    pub fn run_with_events<H: EventHandler>(
         &self,
         input: &str,
         bootstrap: &str,
         source: &str,
         result: &str,
         max_bytes: usize,
-        events: impl EventHandler,
-    ) -> Result<String, Error> {
+        events: H,
+    ) -> Result<String, H::Error> {
         self.check()?;
         let events = std::cell::RefCell::new(events);
         let mut host = |message: &str, body| events.borrow_mut().call(message, body);
@@ -158,7 +160,7 @@ impl Limits {
         drop(input);
         self.check()?;
         if !installed {
-            return Err(Error::Input);
+            return Err(Error::Input.into());
         }
         vm.eval(bootstrap, false)?;
         vm.eval(source, false)?;
@@ -168,7 +170,7 @@ impl Limits {
             let Some(dispatch) = next else { break };
             vm.eval(dispatch, false)?;
         }
-        vm.result(result)
+        vm.result(result).map_err(Into::into)
     }
 }
 
