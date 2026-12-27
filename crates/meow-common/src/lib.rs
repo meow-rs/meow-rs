@@ -26,6 +26,8 @@ pub mod anytls_padding;
 pub mod atomic;
 pub mod auth;
 pub mod backoff;
+#[cfg(feature = "http-capture")]
+pub mod capture;
 pub mod chain_health;
 pub mod conn;
 pub mod conn_notes;

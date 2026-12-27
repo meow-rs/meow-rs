@@ -16,6 +16,7 @@ name = "meow-cli"
 path = "src/main.rs"
 
 [dependencies]
+uuid = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }

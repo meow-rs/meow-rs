@@ -4,6 +4,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -65,6 +66,12 @@ test("module request + standalone response through CONNECT and config reload", {
                 res.end("aux");
                 return;
             }
+            if (req.url === "/stream") {
+                res.writeHead(200, { "Content-Type": "application/octet-stream" });
+                res.write(Buffer.alloc(200_000, 0xff));
+                res.end("tail");
+                return;
+            }
             seen.push([req.url, req.headers["x-system"], body]);
             res.writeHead(200, { "Connection": "close" });
             res.end("origin");
@@ -76,6 +83,7 @@ test("module request + standalone response through CONNECT and config reload", {
     write("config.yaml", `listeners:
   - {name: fixture, type: mixed, listen: 127.0.0.1, port: 0}
 external-controller: 127.0.0.1:0
+secret: fixture-controller
 ipv6: false
 hosts:
   fixture.test: 127.0.0.1
@@ -134,7 +142,11 @@ script: |
     const { controller, pid } = JSON.parse(readFileSync(entry, "utf8"));
     assert.equal(pid, child.pid);
     const base = "http://" + controller;
-    const response = await fetch(base + "/listeners", { signal: AbortSignal.timeout(5000) });
+    const auth = { Authorization: "Bearer fixture-controller" };
+    const api = (path, options = {}) => fetch(base + path, {
+        ...options, headers: { ...auth, ...options.headers },
+    });
+    const response = await api("/listeners", { signal: AbortSignal.timeout(5000) });
     assert.equal(response.status, 200);
     const listeners = await response.json();
     const mixed = listeners.find(item => item.name === "fixture")?.port;
@@ -148,7 +160,7 @@ script: |
     }
     async function reload(source, status) {
         write("reply.js", source);
-        const response = await fetch(base + "/configs", {
+        const response = await api("/configs", {
             method: "PUT",
             signal: AbortSignal.timeout(5000),
             headers: { "Content-Type": "application/json" },
@@ -156,9 +168,22 @@ script: |
         });
         assert.equal(response.status, status, await response.text());
     }
+    const cli = async (...args) => (await run(resolve(binary, "../meow-cli"), ["--json", "capture", ...args],
+        { env: { ...process.env, MEOW_CONTROLLER: controller, MEOW_SECRET: "fixture-controller" } })).stdout;
+    assert.equal((await fetch(base + "/capture?token=fixture-controller")).status, 401);
+    assert.equal(await get("/capture"), null);
+    assert.deepEqual(await get("/capture/saved"), []);
+    assert.equal(existsSync(join(root, "capture")), false);
+    const invalid = await api("/capture", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: '{"body_bytes":1048577}',
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(await get("/capture"), null);
+    const session = JSON.parse(await cli("start", "--host", "fixture.test", "--keyword", "/probe"));
+    assert.equal((await api("/capture/" + session.id + "/save", { method: "POST" })).status, 409);
     await check("origin-first");
     async function get(path) {
-        const result = await fetch(base + path, { signal: AbortSignal.timeout(5000) });
+        const result = await api(path, { signal: AbortSignal.timeout(5000) });
         assert.equal(result.status, 200);
         return result.json();
     }
@@ -174,6 +199,32 @@ script: |
     assert.notEqual(responseHook.session_id, request.session_id);
     assert.ok(records.some(row => row.result === "established"));
     assert.doesNotMatch(JSON.stringify(records), /probe|origin-first|INPUT|request\.js/);
+    const page = await get("/capture");
+    assert.equal(page.entries.length, 1);
+    assert.equal(page.entries[0].request_id, request.request_id);
+    assert.equal(page.entries[0].complete, true);
+    assert.equal(page.entries[0].status, 201);
+    assert.equal(page.entries[0].url, "https://fixture.test:" + port + "/probe");
+    assert.ok(!JSON.stringify(page).includes("body_base64"));
+    const entryPath = "/capture/" + session.id + "/0";
+    const detail = await get(entryPath);
+    assert.equal(detail.upstream_url, page.entries[0].url + "/changed");
+    assert.equal(detail.origin_status, 200);
+    const body = data => Buffer.from(data.body_base64, "base64").toString();
+    assert.deepEqual([detail.request, detail.upstream_request, detail.origin_response, detail.response].map(body),
+        ["input", "INPUT", "origin", "origin-first"]);
+    assert.ok(detail.upstream_request.headers.some(([key, value]) => key === "x-system" && value === system));
+    assert.deepEqual(JSON.parse(await cli("show", "0")), detail);
+    assert.equal((await api(entryPath)).headers.get("cache-control"), "no-store");
+    await cli("stop");
+    await cli("save");
+    await cli("clear");
+    assert.equal(await get("/capture"), null);
+    assert.equal((await api(entryPath)).status, 404);
+    assert.equal(JSON.parse(await cli("saved"))[0].id, session.id);
+    assert.deepEqual(JSON.parse(await cli("export", "--saved", session.id)), detail);
+    await cli("clear", "--saved", session.id);
+    assert.deepEqual(await get("/capture/saved"), []);
     await reload("const =", 400);
     assert.deepEqual(await get("/scripts/logs"), records);
     await check("origin-first");
@@ -204,7 +255,7 @@ script: |
     assert.notEqual(group.socket, start.socket);
     assert.equal(group.cookie, undefined);
 
-    const selection = await fetch(base + "/proxies/ScriptRoute", {
+    const selection = await api("/proxies/ScriptRoute", {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: "REJECT" }), signal: AbortSignal.timeout(5000)
     });
@@ -216,4 +267,66 @@ script: |
     await reload(client, 204);
     await check("blocked");
     assert.notEqual(auxiliary[5].socket, start.socket);
+
+    // Two unmodified, multi-frame downloads over the same CONNECT socket.
+    await cli("start", "--limit", "2", "--body-bytes", "17");
+    const streamUrl = "https://fixture.test:" + port + "/stream";
+    const curl = ["-q", "-fsS", "--max-time", "5", "--http1.1", "--noproxy", "",
+        "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem")];
+    const downloads = await run("curl", [...curl, "-w", "%{num_connects} %{size_download}\\n",
+        "-o", "one", streamUrl, "-o", "two", streamUrl], { cwd: root });
+    assert.equal(downloads.stdout, "1 200004\n0 200004\n");
+    for (const file of ["one", "two"]) {
+        assert.deepEqual(read(file), Buffer.concat([Buffer.alloc(200_000, 0xff), Buffer.from("tail")]));
+    }
+    assert.equal((await get("/capture")).stopped, "count");
+    const stream = JSON.parse(await cli("show", "1"));
+    for (const stage of [stream.response, stream.origin_response]) {
+        assert.equal(stage.bytes, 200004);
+        assert.equal(stage.truncated, true);
+        assert.equal(stage.complete, true);
+        assert.deepEqual(Buffer.from(stage.body_base64, "base64"), Buffer.alloc(17, 0xff));
+    }
+
+    // A local script response has no upstream HTTP exchange.
+    write("request.js", '$done({response: {status: 202, body: "local"}});');
+    await reload(reply, 204);
+    await cli("start", "--limit", "1");
+    const local = await run("curl", [...curl, "-w", " %{http_code}", "https://fixture.test:" + port + "/probe"]);
+    assert.equal(local.stdout, "local 202");
+    const shortCircuit = JSON.parse(await cli("show", "0"));
+    assert.equal(body(shortCircuit.response), "local");
+    assert.equal(shortCircuit.upstream_request, null);
+    assert.equal(shortCircuit.origin_response, null);
+    assert.equal(seen.length, 0);
+
+    const plain = createHttpServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+            res.writeHead(200, { "Set-Cookie": "private=yes", "Transfer-Encoding": "chunked" });
+            res.write("first");
+            res.end("second");
+        });
+    });
+    const plainPort = await listen(plain);
+    t.after(() => plain.close());
+    await cli("start", "--keyword", "/plain", "--body-bytes", "6", "--limit", "1");
+    const send = path => run("curl", ["-q", "-fsS", "--max-time", "5", "--http1.1", "--noproxy", "",
+        "--proxy", "http://127.0.0.1:" + mixed, "-H", "Cookie: private=yes", "-H", "Transfer-Encoding: chunked",
+        "--data-binary", "payload", "http://127.0.0.1:" + plainPort + path]);
+    await send("/excluded");
+    assert.equal((await get("/capture")).entries.length, 0);
+    assert.equal((await send("/plain")).stdout, "firstsecond");
+    const current = JSON.parse(await cli("list"));
+    assert.equal(current.stopped, "count");
+    assert.equal((await api("/capture/" + session.id, { method: "DELETE" })).status, 404);
+    const plainRecord = JSON.parse(await cli("show", "0"));
+    assert.equal(plainRecord.url, "http://127.0.0.1:" + plainPort + "/plain");
+    assert.doesNotMatch(JSON.stringify(plainRecord), /private=yes/);
+    assert.equal(body(plainRecord.request), "payloa");
+    assert.equal(body(plainRecord.response), "firsts");
+    assert.equal(plainRecord.response.bytes, 11);
+    assert.equal(plainRecord.response.truncated, true);
+    assert.equal(plainRecord.request.complete, true);
+    await cli("clear");
 });

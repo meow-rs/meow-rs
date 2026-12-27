@@ -1,3 +1,6 @@
+#[cfg(feature = "http-capture")]
+mod capture;
+
 use crate::sniffer::SnifferRuntime;
 use base64::Engine;
 use meow_common::{
@@ -393,6 +396,12 @@ async fn handle_http_inner(
                             request.upgrade_requested,
                             &pass_upstream_shutdown,
                         ));
+                        #[cfg(feature = "http-capture")]
+                        if inner.capture.active() {
+                            client.capture =
+                                capture::Plain::begin(&inner.capture, host, port, &path, &request)
+                                    .map(Box::new);
+                        }
                         // Client EOF should finish the upload direction and arm the
                         // relay linger, but it must not half-close an encrypted proxy
                         // transport before the origin has produced its response. A
@@ -852,6 +861,8 @@ struct SingleRequestClient<'stream, 'buffered, 'gate> {
     client: &'stream mut TcpStream,
     buffered: &'buffered [u8],
     buffered_pos: usize,
+    #[cfg(feature = "http-capture")]
+    capture: Option<Box<capture::Plain>>,
     body: RequestBodyDecoder,
     client_eof: bool,
     discarded_client_bytes: usize,
@@ -881,6 +892,8 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
             client,
             buffered,
             buffered_pos: 0,
+            #[cfg(feature = "http-capture")]
+            capture: None,
             body: RequestBodyDecoder::new(body_kind),
             client_eof: false,
             discarded_client_bytes: 0,
@@ -987,6 +1000,10 @@ impl<'stream, 'buffered, 'gate> SingleRequestClient<'stream, 'buffered, 'gate> {
                 ResponseConnection::Close,
             )?;
             self.response_state = ResponseWriteState::FinalPending;
+        }
+        #[cfg(feature = "http-capture")]
+        if let Some(capture) = &mut self.capture {
+            capture.response_head(status, &self.response_buf[..self.response_len]);
         }
         Ok(())
     }
@@ -1166,6 +1183,10 @@ impl AsyncRead for SingleRequestClient<'_, '_, '_> {
                     Ok(consumed) => consumed,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
+                #[cfg(feature = "http-capture")]
+                if let Some(capture) = &mut this.capture {
+                    capture.upload(&source[..consumed]);
+                }
                 destination.put_slice(&source[..consumed]);
                 this.buffered_pos += consumed;
                 continue;
@@ -1186,6 +1207,10 @@ impl AsyncRead for SingleRequestClient<'_, '_, '_> {
                         Ok(consumed) => consumed,
                         Err(error) => return Poll::Ready(Err(error)),
                     };
+                    #[cfg(feature = "http-capture")]
+                    if let Some(capture) = &mut this.capture {
+                        capture.upload(&socket_read.filled()[..consumed]);
+                    }
                     let discarded = filled - consumed;
                     // `take` does not propagate the child ReadBuf's initialized
                     // length back to its parent. Record it before advancing so
@@ -1225,7 +1250,13 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
                     Poll::Pending => return Poll::Pending,
                 },
                 ResponseWriteState::Streaming | ResponseWriteState::Upgraded => {
-                    return Pin::new(&mut *this.client).poll_write(cx, source);
+                    let written =
+                        std::task::ready!(Pin::new(&mut *this.client).poll_write(cx, source))?;
+                    #[cfg(feature = "http-capture")]
+                    if let Some(capture) = &mut this.capture {
+                        capture.download(&source[..written]);
+                    }
+                    return Poll::Ready(Ok(written));
                 }
                 ResponseWriteState::Head => {
                     if source.is_empty() {
@@ -1298,6 +1329,10 @@ impl AsyncWrite for SingleRequestClient<'_, '_, '_> {
             )));
         }
         if !this.response_done {
+            #[cfg(feature = "http-capture")]
+            if let Some(capture) = &mut this.capture {
+                capture.eof();
+            }
             this.response_done = true;
             cx.waker().wake_by_ref();
         }

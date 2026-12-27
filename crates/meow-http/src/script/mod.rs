@@ -16,14 +16,13 @@ mod tests;
 pub use host::{subscribe_notifications, Notification};
 
 use super::policy::{check_headers, protected};
-use super::{same_https_authority, PolicyBuilder};
+use super::{same_https_authority, HttpBody, PolicyBuilder};
 use anyhow::{ensure, Context, Result};
 use body::BodyValue;
 use bytes::Bytes;
 use http::{
     header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
 };
-use http_body_util::combinators::UnsyncBoxBody;
 use meow_module::Script;
 use regex::Regex;
 use serde::Deserialize;
@@ -33,7 +32,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-pub(crate) type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
 const MAX_BODY: usize = if cfg!(target_os = "ios") {
     1024 * 1024
 } else {

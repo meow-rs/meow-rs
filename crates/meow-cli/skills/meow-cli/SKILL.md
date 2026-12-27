@@ -109,6 +109,25 @@ columns. In `conn list` the route reads from the rule's target to the node that
 dials: `Proxy > Auto > HK 01`. `delay` shows `-` before a first successful
 test and `down` for a node that failed its last one.
 
+### HTTP Capture
+
+Use a controller with a secret and a full build. Start only for the requested traffic. HTTPS needs an existing MITM match. URLs and bodies can contain private data. The session stays in memory until replaced or cleared. Saving to disk is explicit. Use the UUID from `capture saved` for the saved-session examples.
+
+```sh
+meow-cli capture start --host api.example.org --keyword /probe --seconds 180 --limit 100 --max-bytes 8388608 --body-bytes 65536
+meow-cli capture list
+meow-cli capture stop
+meow-cli capture show 0
+meow-cli capture export
+meow-cli capture save
+meow-cli capture saved
+meow-cli capture list --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture show 0 --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture export --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meow-cli capture clear
+meow-cli capture clear --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+```
+
 ### Answering "why does this go there?"
 
 1. `meow-cli conn list --filter <host>` shows the rule that matched and the

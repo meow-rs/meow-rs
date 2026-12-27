@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+http-capture = ["meow-common/http-capture", "meow-tunnel/http-capture"]
 default = ["api-tls"]
 # The `external-controller-tls` HTTPS endpoint: BoringSSL acceptor +
 # handshake driver plus axum's `http2` so ALPN-negotiated `h2` actually

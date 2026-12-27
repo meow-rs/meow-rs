@@ -188,6 +188,8 @@ pub struct OutboundFlush {
 }
 
 pub struct TunnelInner {
+    #[cfg(feature = "http-capture")]
+    pub capture: meow_common::capture::Capture,
     pub mode: RwLock<TunnelMode>,
     /// Current route table (rules + domain index + proxies), replaced
     /// wholesale on config reload. Readers clone the `Arc` and drop the
@@ -1969,6 +1971,8 @@ impl Tunnel {
         meow_common::traffic_ledger::register(Arc::downgrade(&source));
         Self {
             inner: Arc::new(TunnelInner {
+                #[cfg(feature = "http-capture")]
+                capture: Default::default(),
                 mode: RwLock::new(TunnelMode::Rule),
                 route: RwLock::new(Arc::new(RouteTable::empty())),
                 resolver,

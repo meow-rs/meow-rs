@@ -163,6 +163,47 @@ evicting the least recently written first.
 | `DELETE` | `/connections` | Close all connections → 204 |
 | `DELETE` | `/connections/{id}` | Close one connection by UUID → 204 |
 
+## HTTP Capture
+
+This Meow extension requires the `http-capture` feature (included in `full`),
+a non-empty controller secret and the Bearer header. Recording defaults to
+off. Captures include plain requests through the HTTP or mixed proxy and
+HTTP/1.1 on hosts already selected by MITM. Protect exported data, including
+URLs and body previews. Capture responses use `Cache-Control: no-store`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/scripts` | Active HTTPS script hooks |
+| `GET` | `/scripts/logs` | Recent MITM and script events, correlated by request ID |
+| `GET` | `/capture` | Current overview, or JSON `null` |
+| `POST` | `/capture` | Start with JSON options, replacing a stopped session |
+| `POST` | `/capture/{id}/stop` | Freeze and return the overview |
+| `POST` | `/capture/{id}/save` | Archive a stopped session → 204, or 409 while running |
+| `DELETE` | `/capture/{id}` | Clear the current session → 204 |
+| `GET` | `/capture/{id}/{index}` | One zero-based exchange |
+| `GET` | `/capture/saved` | Up to five saved sessions, newest first |
+| `GET` | `/capture/saved/{id}` | Saved overview |
+| `GET` | `/capture/saved/{id}/{index}` | Saved exchange |
+| `DELETE` | `/capture/saved/{id}` | Delete a saved session → 204 |
+
+All start options are optional. For example:
+
+```json
+{"host":"api.example.org","keyword":"/probe","seconds":180,"limit":100,"max_bytes":8388608,"body_bytes":65536}
+```
+
+Both the exact host and URL substring filter apply to the original request.
+Set `body_bytes` to zero for headers only. The iOS session budget defaults
+to and is capped at 4194304 bytes. The overview has a UUID `id`, `started_ms`,
+`options`, `bytes`, `entries` and `stopped` (null while recording, then
+`manual`, `time`, `bytes` or `count`). Each entry has `index`, `time_ms`, `method`,
+`url`, `status`, `elapsed_ms`, `complete` and optional `request_id`.
+
+Detail adds `request`, `response` and, when available, `upstream_request`,
+`upstream_url`, `origin_response` and `origin_status`. Each message provides
+`headers` as name/value pairs, `body_base64`, observed `bytes`, `truncated`
+and `complete`. Read individual entries after stopping to export a stable session.
+
 ## Config
 
 | Method | Path | Description |

@@ -385,9 +385,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Linux Surge scripts through CONNECT and config reload
+      - name: Linux HTTP Capture, Surge scripts through CONNECT and config reload
         run: |
-          cargo build --locked -p meow-app --bin meow
+          cargo build --locked -p meow-app -p meow-cli --bin meow --bin meow-cli
           node tests/test_surge_scripts.mjs
 
       - name: Surge feature boundaries and QuickJS dependency check
@@ -399,6 +399,7 @@ jobs:
             echo "::error::surge-module-core pulled in a script engine"
             exit 1
           fi
+          cargo check --locked -p meow-app --no-default-features --features minimal,http-capture
           cargo tree --locked -p meow-app --no-default-features --features minimal -e normal,build > "$RUNNER_TEMP/minimal.tree"
           if grep -E 'meow-(module|http|quickjs)|javascriptcore-sys' "$RUNNER_TEMP/minimal.tree"; then
             echo "::error::minimal pulled in Surge modules"
@@ -1050,9 +1051,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: macOS Surge scripts through CONNECT and config reload
+      - name: macOS HTTP Capture, Surge scripts through CONNECT and config reload
         run: |
-          cargo build --locked -p meow-app --bin meow
+          cargo build --locked -p meow-app -p meow-cli --bin meow --bin meow-cli
           node tests/test_surge_scripts.mjs
 
       # Separate invocations keep the workspace's full feature set from

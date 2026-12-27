@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+http-capture = ["meow-common/http-capture"]
+
 [dependencies]
 meow-common = { workspace = true }
 meow-dns = { workspace = true, default-features = false }

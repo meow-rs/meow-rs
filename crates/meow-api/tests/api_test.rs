@@ -202,6 +202,30 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
     })
 }
 
+#[cfg(feature = "http-capture")]
+#[tokio::test]
+async fn capture_requires_a_secret_even_on_loopback() {
+    for (state, expected) in [
+        (test_state_default(), StatusCode::FORBIDDEN),
+        (test_state_with_secret("test"), StatusCode::UNAUTHORIZED),
+    ] {
+        let app = create_router(state);
+        for path in ["/capture", "/capture/saved"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "localhost")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected);
+        }
+    }
+}
+
 fn test_state_default() -> Arc<AppState> {
     test_state(test_raw_config())
 }

@@ -5,6 +5,7 @@
 //! what the API answered, for scripts and agents; the text output puts
 //! names last so wide characters cannot break its columns.
 
+mod capture;
 mod client;
 mod connections;
 mod controller;
@@ -80,6 +81,9 @@ enum Command {
         #[command(flatten)]
         probe: Probe,
     },
+    /// Record and inspect HTTP exchanges
+    #[command(subcommand)]
+    Capture(capture::Command),
     /// Inspect HTTP hooks or run a trusted local fixture
     #[command(subcommand)]
     Script(script::Command),
@@ -446,6 +450,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cli.command {
         Command::Status => engine::status(&ctx).await,
+        Command::Capture(command) => capture::run(&ctx, command).await,
         Command::Script(command) => script::run(&ctx, command).await,
         Command::Mode { mode } => engine::mode(&ctx, mode).await,
         Command::LogLevel { level } => engine::log_level(&ctx, level).await,
