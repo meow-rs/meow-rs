@@ -46,16 +46,25 @@ test("module request + standalone response through CONNECT and config reload", {
     write("pass", "test\n");
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-nodes", "-subj", "/CN=fixture.test", "-keyout", "leaf.key", "-out", "leaf.csr");
-    write("extensions", "subjectAltName=DNS:fixture.test\n");
+    write("extensions", "subjectAltName=DNS:fixture.test,IP:127.0.0.1\n");
     openssl("x509", "-req", "-in", "leaf.csr", "-CA", "origin.pem", "-CAkey", "origin.key",
         "-set_serial", "42", "-days", "1", "-extfile", "extensions", "-out", "leaf.pem");
 
     const seen = [];
+    const auxiliary = [];
     const origin = createServer({ key: read("leaf.key"), cert: read("leaf.pem") }, (req, res) => {
         let body = "";
         req.setEncoding("utf8");
         req.on("data", chunk => { body += chunk; });
         req.on("end", () => {
+            if (req.url.startsWith("/aux")) {
+                auxiliary.push({ path: req.url, socket: req.socket, cookie: req.headers.cookie });
+                if (req.url === "/aux/start") {
+                    res.writeHead(302, { Location: "/aux/end", "Set-Cookie": "session=yes; Secure; Path=/aux" });
+                }
+                res.end("aux");
+                return;
+            }
             seen.push([req.url, req.headers["x-system"], body]);
             res.writeHead(200, { "Connection": "close" });
             res.end("origin");
@@ -70,6 +79,8 @@ external-controller: 127.0.0.1:0
 ipv6: false
 hosts:
   fixture.test: 127.0.0.1
+proxy-groups:
+  - {name: ScriptRoute, type: select, proxies: [DIRECT, REJECT]}
 rules: ['MATCH,DIRECT']
 mitm:
   ca-p12-file: proxy.p12
@@ -169,4 +180,40 @@ script: |
     await reload(reply.replace("-first", "-second"), 204);
     assert.deepEqual(await get("/scripts/logs"), []);
     await check("origin-second");
+
+    const client = `
+        // Only the profile's hosts table resolves this name. The script
+        // client must dial through DIRECT without re-entering the MITM hook.
+        const url = "https://fixture.test:${port}/aux/";
+        $httpClient.get(url + "start", (err, response, data) => {
+            if (err || data !== "aux" || response.status !== 200) throw Error();
+            $httpClient.get({url: url + "group", policy: "ScriptRoute"}, error => {
+                $done({status: 201, body: error ? "blocked" : "allowed"});
+            });
+        });
+    `;
+    await reload(client, 204);
+    await check("allowed");
+    const [start, end, group] = auxiliary;
+    assert.equal(start.path, "/aux/start");
+    assert.equal(start.cookie, undefined);
+    assert.equal(end.path, "/aux/end");
+    assert.equal(end.cookie, "session=yes");
+    assert.equal(end.socket, start.socket);
+    assert.equal(group.path, "/aux/group");
+    assert.notEqual(group.socket, start.socket);
+    assert.equal(group.cookie, undefined);
+
+    const selection = await fetch(base + "/proxies/ScriptRoute", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "REJECT" }), signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(selection.status, 204, await selection.text());
+    await check("blocked");
+    assert.equal(auxiliary.length, 5);
+    assert.equal(auxiliary[3].socket, start.socket);
+    assert.equal(auxiliary[3].cookie, undefined);
+    await reload(client, 204);
+    await check("blocked");
+    assert.notEqual(auxiliary[5].socket, start.socket);
 });

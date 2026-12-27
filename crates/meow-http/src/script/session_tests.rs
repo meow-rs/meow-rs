@@ -3,7 +3,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-async fn run(source: &str, options: &str) -> String {
+pub(super) async fn run(source: &str, options: &str) -> String {
     let mut policy = PolicyBuilder::default();
     add(&mut policy, options, source).unwrap();
     let mut req = request();

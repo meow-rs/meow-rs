@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "client_tests.rs"]
+mod client_tests;
 #[path = "session_tests.rs"]
 mod session_tests;
 #[path = "transaction_tests.rs"]
@@ -56,7 +58,7 @@ async fn expired_host_messages_cannot_start_storage_or_http_work() {
         assert!(input.len() <= MAX_MESSAGE);
         let (_alive, cancelled) = tokio::sync::watch::channel(());
         let mut session = host::Session {
-            events: events::Events::new(SLOTS.acquire().await.unwrap(), cancelled),
+            events: events::Events::new(SLOTS.acquire().await.unwrap(), cancelled, Arc::default()),
             storage: Arc::<Memory>::clone(&storage),
             calls: 0,
             requests: 0,
@@ -203,8 +205,15 @@ async fn pending_bodies_do_not_reserve_workers_and_empty_bodies_reach_scripts() 
     let pending = futures_util::future::join_all((0..4).map(|_| async {
         let mut body = StreamBody::new(stream::pending()).boxed_unsync();
         let mut event = hook.event(&json!({}), "http-request");
-        hook.run(json!({}), None, &HeaderMap::new(), &mut body, &mut event)
-            .await
+        hook.run(
+            &Arc::default(),
+            json!({}),
+            None,
+            &HeaderMap::new(),
+            &mut body,
+            &mut event,
+        )
+        .await
     }));
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());

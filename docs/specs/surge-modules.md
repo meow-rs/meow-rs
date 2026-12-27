@@ -211,10 +211,27 @@ $done({body: JSON.stringify(data)});
   returns zero at the limit. Promise jobs run before the next event.
   The first `$done` cancels timers and outstanding requests with callbacks.
   Dropping a suspended invocation cancels its pending I/O.
-- `$httpClient.get` and `.post` accept a URL or options with `url`, `headers`,
-  `body`, `timeout`, `binary-mode` and `full-header-mode`. Callbacks receive
-  `(error, response, data)`. These direct HTTP(S) calls use the host resolver
-  and socket protector, verify TLS, and return redirects to the callback.
+- `$httpClient` supports `get`, `post`, `put`, `delete`, `patch`, `head` and
+  `options`. Supply a URL or options with `url`, `headers`, `body`, `timeout`
+  (seconds, default 5), `binary-mode` and `full-header-mode`. Callbacks receive
+  `(error, response, data)`. Use `max-response-size` (bytes) to reduce the
+  platform body cap. The request timeout covers queueing and redirects.
+  - `policy` defaults to `DIRECT`. A named outbound uses the admitted profile's
+    proxy or group. Unknown names and temporary `policy-descriptor` values
+    return a callback error. Internal requests dial the outbound directly
+    and verify TLS with system and profile upstream roots.
+  - Each profile generation caches up to 16 idle HTTP/1.1 connections for
+    30 seconds, keyed by origin and policy. Groups and chained proxies dial
+    afresh to observe selection changes.
+  - `auto-redirect` defaults to true. Follow at most five 301, 302, 303, 307
+    or 308 redirects. Cross-origin hops carry only Content-Type and
+    Content-Encoding when replaying a body. HTTPS downgrades and URLs
+    with credentials fail.
+  - `auto-cookie` defaults to true. Up to 64 cookies live inside one invocation,
+    scoped to the exact origin and policy, even for a parent Domain.
+    Path, Secure, Max-Age and Expires apply. Explicit cookies override
+    matching names. Set `auto-cookie` to false to skip storage and
+    automatic sending.
   A callback is optional. Requests queued without a callback before `$done`
   still run within the script deadline. Each session allows 16 HTTP calls,
   four in flight at a time, within 256 total host calls. Request and response
@@ -330,7 +347,7 @@ cached in `surge-scripts`; `script-update-interval` defaults to 86400 seconds,
 and either 0 or -1 disables periodic refresh. When several declarations share
 one URL, the shortest positive interval applies. A script file is limited to
 4 MiB and the combined source budget is 16 MiB. Syntax checks run before activation.
-Scripts can see matched decrypted traffic, issue direct requests and write
+Scripts can see matched decrypted traffic, issue direct or proxied requests and write
 to the profile store. Use trusted sources.
 
 A refresh must pass rule and policy validation before publication. An identical

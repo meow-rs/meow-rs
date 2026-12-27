@@ -652,6 +652,7 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
 pub(crate) fn compile(
     raw: &RawConfig,
     dir: Option<&Path>,
+    _proxies: Option<&super::ScriptProxies>,
     policy_exists: impl Fn(&str) -> bool,
 ) -> Result<Compiled> {
     let entries = raw.module.as_deref().unwrap_or_default();
@@ -736,6 +737,20 @@ pub(crate) fn compile(
                 Some(loaded) => Arc::clone(loaded),
                 None => mitm.load(dir)?,
             };
+            #[cfg(all(
+                feature = "surge-module",
+                not(target_env = "ohos"),
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            ))]
+            if let Some(proxies) = _proxies {
+                policy.script_client(
+                    &authority,
+                    proxies
+                        .iter()
+                        .filter(|(name, _)| policy_exists(name))
+                        .map(|(name, proxy)| (name.to_string(), Arc::clone(proxy))),
+                );
+            }
             policy.build(authority)?
         }
         None => None,

@@ -1,6 +1,7 @@
 //! Compiled HTTP hooks. Module expansion, source resolution and cache
 //! admission are finished before the policy enters the tunnel.
 mod body;
+mod client;
 #[cfg_attr(target_os = "linux", path = "quickjs.rs")]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), path = "jsc.rs")]
 mod engine;
@@ -51,6 +52,7 @@ pub trait Storage: Send + Sync {
 
 #[derive(Default)]
 pub(crate) struct Scripts {
+    client: Arc<client::Client>,
     requests: Vec<Arc<Hook>>,
     responses: Vec<Arc<Hook>>,
 }
@@ -70,6 +72,18 @@ struct Hook {
 }
 
 impl PolicyBuilder {
+    /// Bind the script client to the same immutable profile generation as
+    /// these hooks. Dynamic proxy groups are resolved on every dial.
+    pub fn script_client(
+        &mut self,
+        authority: &crate::Authority,
+        proxies: impl Iterator<Item = (String, Arc<dyn meow_common::Proxy>)>,
+    ) {
+        if !self.scripts.requests.is_empty() || !self.scripts.responses.is_empty() {
+            self.scripts.client = Arc::new(client::Client::new(authority, proxies));
+        }
+    }
+
     pub fn add_script(
         &mut self,
         script: &Script,
@@ -345,6 +359,7 @@ impl Hook {
 
     async fn run(
         self: &Arc<Self>,
+        client: &Arc<client::Client>,
         request: Value,
         response: Option<Value>,
         fields: &HeaderMap,
@@ -378,14 +393,20 @@ impl Hook {
         } else {
             None
         };
-        meow_common::conn::https_idle::during_script(
-            self.execute(request, response, kind, input_body, event),
-        )
+        meow_common::conn::https_idle::during_script(self.execute(
+            Arc::clone(client),
+            request,
+            response,
+            kind,
+            input_body,
+            event,
+        ))
         .await
     }
 
     async fn execute(
         self: &Arc<Self>,
+        client: Arc<client::Client>,
         request: Value,
         response: Option<Value>,
         kind: &'static str,
@@ -447,7 +468,7 @@ impl Hook {
             })?;
             let session = host::Session {
                 deadline,
-                events: events::Events::new(permit, cancelled),
+                events: events::Events::new(permit, cancelled, client),
                 storage: Arc::clone(&hook.storage),
                 calls: 0,
                 requests: 0,
@@ -522,7 +543,14 @@ impl Scripts {
         let mut body = std::mem::replace(request.body_mut(), body::full(Bytes::new()));
         let mut event = hook.event(&data, "http-request");
         let result = hook
-            .run(data, None, request.headers(), &mut body, &mut event)
+            .run(
+                &self.client,
+                data,
+                None,
+                request.headers(),
+                &mut body,
+                &mut event,
+            )
             .await;
         *request.body_mut() = body;
         let output = result?;
@@ -553,6 +581,7 @@ impl Scripts {
             );
         }
         Some(ResponseHook {
+            client: &self.client,
             hook,
             head: request.method() == Method::HEAD,
             request: hook.request_data(request, url, id),
@@ -561,6 +590,7 @@ impl Scripts {
 }
 
 pub(crate) struct ResponseHook<'a> {
+    client: &'a Arc<client::Client>,
     hook: &'a Arc<Hook>,
     head: bool,
     request: Value,
@@ -574,6 +604,7 @@ impl ResponseHook<'_> {
         let result = self
             .hook
             .run(
+                self.client,
                 self.request,
                 Some(data),
                 response.headers(),

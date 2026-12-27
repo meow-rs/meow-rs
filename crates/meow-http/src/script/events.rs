@@ -1,6 +1,7 @@
 //! The VM stays on its original blocking thread. Tokio owns the sockets,
 //! and only one completed event crosses into JS per turn.
-use super::host::{HttpOptions, Reply, Session};
+use super::client::{Client, HttpOptions, Jar};
+use super::host::{Reply, Session};
 use super::{MAX_BODY, SLOTS};
 use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
@@ -34,14 +35,22 @@ pub(super) struct Events {
     background: JoinSet<()>,
     concurrent: Arc<Semaphore>,
     budget: Arc<Budget>,
+    client: Arc<Client>,
+    jar: Arc<Jar>,
     ready: Option<Value>,
     done: bool,
 }
 
 impl Events {
-    pub fn new(permit: SemaphorePermit<'static>, cancelled: watch::Receiver<()>) -> Self {
+    pub fn new(
+        permit: SemaphorePermit<'static>,
+        cancelled: watch::Receiver<()>,
+        client: Arc<Client>,
+    ) -> Self {
         Self {
             cancelled,
+            client,
+            jar: Arc::default(),
             permit: Some(permit),
             timers: BTreeSet::new(),
             requests: JoinSet::new(),
@@ -91,9 +100,13 @@ impl Events {
         self.budget.charge(bytes)?;
         let concurrent = Arc::clone(&self.concurrent);
         let budget = Arc::clone(&self.budget);
+        let client = Arc::clone(&self.client);
+        let jar = Arc::clone(&self.jar);
         let work = async move {
             let _permit = concurrent.acquire().await?;
-            super::host::fetch(&method, options, deadline, &budget).await
+            client
+                .fetch(&method, options, deadline, &budget, &jar)
+                .await
         };
         let mut cancelled = self.cancelled.clone();
         let request = async move {

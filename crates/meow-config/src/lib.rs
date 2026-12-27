@@ -240,7 +240,7 @@ pub fn validate_rule_admission_candidate(
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     let rule_strict = effective_rule_strict(raw.strict);
-    surge_modules::compile(raw, cache_dir, |name| {
+    surge_modules::compile(raw, cache_dir, None, |name| {
         BUILTIN_ADAPTER_NAMES.contains(&name)
             || name == "GLOBAL"
             || declared_leaf_binding(name, raw).is_some()
@@ -3851,7 +3851,7 @@ fn rebuild_from_raw_impl(
 
     let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
     let surge_modules::Compiled { mut rules, https } =
-        surge_modules::compile(raw, cache_dir, |name| {
+        surge_modules::compile(raw, cache_dir, Some(&proxies), |name| {
             proxies.contains_key(name) && !placeholder_names.contains(name)
         })
         .map_err(|e| rule_admission_err(&e))?;

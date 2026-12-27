@@ -13,7 +13,7 @@ default = ["scripts"]
 # Keep the original feature name for Apple embedders.
 jsc = ["scripts"]
 scripts = [
-    "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util",
+    "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util", "dep:httpdate",
     "dep:javascriptcore-sys", "dep:meow-quickjs", "dep:serde", "dep:tracing",
     "dep:url", "dep:uuid",
 ]
@@ -49,6 +49,7 @@ bytes = { workspace = true, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 futures-util = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
+httpdate = { version = "1", optional = true }
 serde = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
