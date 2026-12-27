@@ -182,7 +182,9 @@ script: |
     await check("origin-second");
 
     const client = `
-        const url = "https://127.0.0.1:${port}/aux/";
+        // Only the profile's hosts table resolves this name. The script
+        // client must dial through DIRECT without re-entering the MITM hook.
+        const url = "https://fixture.test:${port}/aux/";
         $httpClient.get(url + "start", (err, response, data) => {
             if (err || data !== "aux" || response.status !== 200) throw Error();
             $httpClient.get({url: url + "group", policy: "ScriptRoute"}, error => {

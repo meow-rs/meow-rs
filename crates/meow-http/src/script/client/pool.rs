@@ -118,10 +118,7 @@ impl Client {
             .trim_end_matches(']');
         let port = url.port_or_known_default().context("missing port")?;
         let mut reusable = true;
-        let mut stream: Box<dyn Stream> = if policy == "DIRECT" {
-            Box::new(meow_common::connect_tcp_host(host, port).await?)
-        } else {
-            let proxy = self.proxies.get(policy).context("unknown script policy")?;
+        let mut stream: Box<dyn Stream> = if let Some(proxy) = self.proxies.get(policy) {
             // A group or chained dialer can change its selected outbound
             // without a profile reload. A fresh dial observes that choice.
             reusable = !proxy.has_configured_dialer()
@@ -145,6 +142,10 @@ impl Client {
                 metadata.host = host.into();
             }
             Box::new(proxy.dial_tcp(&metadata).await?)
+        } else {
+            // Standalone script fixtures have no profile resolver or adapters.
+            ensure!(policy == "DIRECT", "unknown script policy");
+            Box::new(meow_common::connect_tcp_host(host, port).await?)
         };
         if url.scheme() == "https" {
             let mut tls = TlsConfig::new(host);

@@ -224,12 +224,14 @@ $done({body: JSON.stringify(data)});
     30 seconds, keyed by origin and policy. Groups and chained proxies dial
     afresh to observe selection changes.
   - `auto-redirect` defaults to true. Follow at most five 301, 302, 303, 307
-    or 308 redirects. Cross-origin hops discard caller-supplied headers.
-    HTTPS downgrades and URLs with credentials fail.
+    or 308 redirects. Cross-origin hops carry only Content-Type and
+    Content-Encoding when replaying a body. HTTPS downgrades and URLs
+    with credentials fail.
   - `auto-cookie` defaults to true. Up to 64 cookies live inside one invocation,
-    scoped to the exact origin and policy. Path, Secure, Max-Age and Expires
-    apply. An explicit Cookie header takes precedence. Set `auto-cookie` to
-    false to skip storage and automatic sending.
+    scoped to the exact origin and policy, even for a parent Domain.
+    Path, Secure, Max-Age and Expires apply. Explicit cookies override
+    matching names. Set `auto-cookie` to false to skip storage and
+    automatic sending.
   A callback is optional. Requests queued without a callback before `$done`
   still run within the script deadline. Each session allows 16 HTTP calls,
   four in flight at a time, within 256 total host calls. Request and response

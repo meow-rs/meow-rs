@@ -1,5 +1,6 @@
 use http::{header, HeaderMap, HeaderValue};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 use url::{Origin, Url};
 
@@ -36,10 +37,19 @@ impl Cookie {
             let value = value.trim();
             match key.trim().to_ascii_lowercase().as_str() {
                 "domain" => {
-                    // Keep cookies bound to the exact origin, including port.
-                    if !value
-                        .trim_start_matches('.')
-                        .eq_ignore_ascii_case(url.host_str()?)
+                    // A parent domain is valid at the issuing host. Storage
+                    // stays keyed to the exact origin, including the port.
+                    let scope = value
+                        .strip_prefix('.')
+                        .unwrap_or(value)
+                        .to_ascii_lowercase();
+                    let parent = url
+                        .domain()
+                        .and_then(|host| host.strip_suffix(&scope))
+                        .is_some_and(|prefix| prefix.ends_with('.'));
+                    if scope.is_empty()
+                        || scope.starts_with('.')
+                        || !(url.host_str()? == scope || parent)
                     {
                         return None;
                     }
@@ -48,7 +58,13 @@ impl Cookie {
                 "secure" => secure = true,
                 "path" if value.starts_with('/') => path = Some(value),
                 "max-age" => age = value.parse::<i64>().ok(),
-                "expires" => expires = httpdate::parse_http_date(value).ok(),
+                "expires" => {
+                    // Some servers combine a four-digit year with the older
+                    // hyphenated day-month-year form.
+                    expires = httpdate::parse_http_date(value)
+                        .or_else(|_| httpdate::parse_http_date(&value.replace('-', " ")))
+                        .ok();
+                }
                 _ => {}
             }
         }
@@ -112,7 +128,7 @@ impl Jar {
         }
     }
 
-    pub(super) fn header(&self, policy: &str, url: &Url) -> Option<HeaderValue> {
+    pub(super) fn apply(&self, policy: &str, url: &Url, fields: &mut HeaderMap) {
         let origin = url.origin();
         let jar = self.0.lock();
         let mut entries = jar
@@ -127,20 +143,80 @@ impl Jar {
             })
             .collect::<Vec<_>>();
         if entries.is_empty() {
-            return None;
+            return;
         }
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.path.len()));
-        let values = entries
-            .into_iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect::<Vec<_>>();
-        HeaderValue::from_str(&values.join("; ")).ok()
+        let mut explicit = HashSet::new();
+        let mut values = Vec::new();
+        for field in fields.get_all(header::COOKIE) {
+            let Ok(value) = field.to_str() else { return };
+            for pair in value.split(';') {
+                if let Some((name, _)) = pair.split_once('=') {
+                    explicit.insert(name.trim());
+                }
+            }
+            if !value.is_empty() {
+                values.push(value.to_owned());
+            }
+        }
+        for cookie in entries {
+            if !explicit.contains(cookie.name.as_str()) {
+                values.push(format!("{}={}", cookie.name, cookie.value));
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(&values.join("; ")) {
+            fields.insert(header::COOKIE, value);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Jar {
+        fn header(&self, policy: &str, url: &Url) -> Option<HeaderValue> {
+            let mut fields = HeaderMap::new();
+            self.apply(policy, url, &mut fields);
+            fields.remove(header::COOKIE)
+        }
+    }
+
+    #[test]
+    fn parent_domains_are_accepted_but_cookies_stay_on_the_original_origin() {
+        let jar = Jar::default();
+        let url = Url::parse("https://www.example.test/login").unwrap();
+        let mut fields = HeaderMap::new();
+        for text in [
+            "sid=yes; Domain=.EXAMPLE.test; Path=/",
+            "invalid=1; Domain=ample.test",
+            "invalid=2; Domain=..example.test",
+            "__Host-invalid=3; Domain=example.test; Secure; Path=/",
+        ] {
+            fields.append(header::SET_COOKIE, HeaderValue::from_static(text));
+        }
+        jar.store("DIRECT", &url, &fields);
+        assert_eq!(jar.header("DIRECT", &url).unwrap(), "sid=yes");
+        assert!(jar
+            .header("DIRECT", &url.join("//other.example.test/").unwrap())
+            .is_none());
+        let ip = Url::parse("https://127.0.0.1/").unwrap();
+        assert!(Cookie::parse("DIRECT", &ip, "sid=1; Domain=0.0.1").is_none());
+    }
+
+    #[test]
+    fn hyphenated_expires_deletes_a_cookie() {
+        let jar = Jar::default();
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut fields = HeaderMap::new();
+        fields.append(header::SET_COOKIE, HeaderValue::from_static("sid=live"));
+        fields.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("sid=; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Path=/"),
+        );
+        jar.store("DIRECT", &url, &fields);
+        assert!(jar.header("DIRECT", &url).is_none());
+    }
 
     #[test]
     fn cookies_observe_scope_expiration_and_replacement() {

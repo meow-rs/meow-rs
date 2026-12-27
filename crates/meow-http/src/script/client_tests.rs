@@ -17,6 +17,12 @@ async fn serve(other: Option<String>) -> (String, JoinHandle<usize>) {
             async move {
                 let (parts, incoming) = req.into_parts();
                 let input = incoming.collect().await?.to_bytes();
+                let field = |name: header::HeaderName| {
+                    parts
+                        .headers
+                        .get(name)
+                        .map_or("absent", |value| value.to_str().unwrap())
+                };
                 let mut builder = Response::builder();
                 let result = match parts.uri.path() {
                     "/loop" | "/temporary" | "/see" => {
@@ -28,9 +34,28 @@ async fn serve(other: Option<String>) -> (String, JoinHandle<usize>) {
                         builder = builder.status(status).header(header::LOCATION, path);
                         String::new()
                     }
-                    "/cross" => {
-                        builder = builder.status(302).header(header::LOCATION, other.unwrap());
+                    "/cross" | "/cross307" | "/cross308" => {
+                        let status = match parts.uri.path() {
+                            "/cross307" => 307,
+                            "/cross308" => 308,
+                            _ => 302,
+                        };
+                        builder = builder
+                            .status(status)
+                            .header(header::LOCATION, other.unwrap());
                         String::new()
+                    }
+                    "/login" => {
+                        builder = builder
+                            .status(302)
+                            .header(header::LOCATION, "/cookie")
+                            .header(header::SET_COOKIE, "csrf=server; Path=/")
+                            .header(header::SET_COOKIE, "session=ok; Path=/");
+                        String::new()
+                    }
+                    "/cookie" => {
+                        builder = builder.header(header::SET_COOKIE, "sid=saved; Path=/");
+                        field(header::COOKIE).to_owned()
                     }
                     "/credentials" => {
                         if ["authorization", "cookie", "x-api-key"]
@@ -38,6 +63,13 @@ async fn serve(other: Option<String>) -> (String, JoinHandle<usize>) {
                             .any(|k| parts.headers.contains_key(*k))
                         {
                             "leaked".to_owned()
+                        } else if parts.method == Method::PUT {
+                            format!(
+                                "{}:{}:{}",
+                                field(header::CONTENT_TYPE),
+                                field(header::CONTENT_ENCODING),
+                                String::from_utf8_lossy(&input)
+                            )
                         } else {
                             "clean".to_owned()
                         }
@@ -85,6 +117,71 @@ async fn methods_and_redirects_reuse_one_socket_without_replaying_dropped_bodies
         "200-PUT:v|200-PATCH:v|200-DELETE:v|200-|200-OPTIONS:v|200-POST:v|200-GET:|302-"
     );
     assert_eq!(driver.await.unwrap(), 10);
+}
+
+#[tokio::test]
+async fn cookie_opt_out_skips_read_and_write_and_preserves_manual_headers() {
+    let (url, driver) = serve(None).await;
+    let output = run(
+        r#"
+        const send = (options = {}) => new Promise((resolve, reject) => {
+            $httpClient.get({url:$argument+"/cookie", ...options},
+                (err, _, data) => err ? reject(err) : resolve(data));
+        });
+        (async () => {
+            const off = {"auto-cookie":false};
+            const manual = {headers:{Cookie:"manual=yes"}};
+            const results = [];
+            for (const options of [off, {}, off, {}, manual, {...off, ...manual}]) {
+                results.push(await send(options));
+            }
+            $done({headers:{result:results.join("|")}});
+        })();
+    "#,
+        &format!("argument={url}"),
+    )
+    .await;
+    assert_eq!(
+        output,
+        "absent|absent|absent|sid=saved|manual=yes; sid=saved|manual=yes"
+    );
+    assert_eq!(driver.await.unwrap(), 6);
+}
+
+#[tokio::test]
+async fn redirect_merges_new_cookies_without_overwriting_caller_values() {
+    let (url, driver) = serve(None).await;
+    let output = run(
+        r#"
+        $httpClient.get({url:$argument+"/login",headers:{Cookie:"a=1; csrf=client"}},
+            (err, response, data) => $done({headers:{result:data}}));
+    "#,
+        &format!("argument={url}"),
+    )
+    .await;
+    assert_eq!(output, "a=1; csrf=client; session=ok");
+    assert_eq!(driver.await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_replays_body_and_representation_headers_only() {
+    for path in ["/cross307", "/cross308"] {
+        let (target, target_driver) = serve(None).await;
+        let (url, source_driver) = serve(Some(format!("{target}/credentials"))).await;
+        let output = run(
+            r#"
+            $httpClient.put({url:$argument, body:"payload", headers:{
+                Authorization:"private", Cookie:"id=1", "X-API-Key":"private",
+                "Content-Type":"text/plain", "Content-Encoding":"identity"
+            }}, (err, response, data) => $done({headers:{result:data}}));
+        "#,
+            &format!("argument={url}{path}"),
+        )
+        .await;
+        assert_eq!(output, "text/plain:identity:payload");
+        assert_eq!(source_driver.await.unwrap(), 1);
+        assert_eq!(target_driver.await.unwrap(), 1);
+    }
 }
 
 #[tokio::test]

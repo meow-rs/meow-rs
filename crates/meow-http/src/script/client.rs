@@ -115,10 +115,8 @@ impl Client {
                 header::ACCEPT_ENCODING,
                 HeaderValue::from_static("identity"),
             );
-            if cookies && !outgoing.contains_key(header::COOKIE) {
-                if let Some(value) = jar.header(policy, &url) {
-                    outgoing.insert(header::COOKIE, value);
-                }
+            if cookies {
+                jar.apply(policy, &url, outgoing);
             }
             check_headers(outgoing)?;
             // The host already charged the initial submission.
@@ -166,10 +164,6 @@ impl Client {
                 url.scheme() != "https" || next.scheme() == "https",
                 "script HTTP downgrade"
             );
-            // Custom headers can contain credentials under arbitrary names.
-            if next.origin() != url.origin() {
-                fields.clear();
-            }
             if (matches!(status.as_u16(), 301 | 302) && method == Method::POST)
                 || (status == StatusCode::SEE_OTHER && method != Method::HEAD)
             {
@@ -177,6 +171,19 @@ impl Client {
                 body = Default::default();
                 fields.remove(header::CONTENT_TYPE);
                 fields.remove(header::CONTENT_ENCODING);
+            }
+            if next.origin() != url.origin() {
+                // Only carry representation headers with a replayed body.
+                // Arbitrary custom fields may contain credentials.
+                let mut replay = HeaderMap::new();
+                if !body.is_empty() {
+                    for name in [header::CONTENT_TYPE, header::CONTENT_ENCODING] {
+                        for value in fields.get_all(&name) {
+                            replay.append(&name, value.clone());
+                        }
+                    }
+                }
+                fields = replay;
             }
             url = next;
         }
