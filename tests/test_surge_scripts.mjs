@@ -97,6 +97,11 @@ script: |
         Promise.resolve().then(() => $done({status: 201, body: $response.body + "-first"}));
     `;
     write("reply.js", reply);
+    write("fixture.json", JSON.stringify({ request: { url: "https://fixture.test/probe", body: "mock" } }));
+    const sample = await run(binary, ["script-test", "request.js", "--input", "fixture.json"], { cwd: root });
+    const report = JSON.parse(sample.stdout);
+    assert.equal(report.body, "MOCK");
+    assert.equal(report.url, "https://fixture.test/probe/changed");
     const runtime = join(root, "controllers");
     child = spawn(binary, ["-d", root, "-f", join(root, "config.yaml")], {
         cwd: root, stdio: ["ignore", "ignore", "inherit"],
@@ -136,8 +141,27 @@ script: |
         assert.equal(response.status, status, await response.text());
     }
     await check("origin-first");
+    async function get(path) {
+        const result = await fetch(base + path, { signal: AbortSignal.timeout(5000) });
+        assert.equal(result.status, 200);
+        return result.json();
+    }
+    const hooks = await get("/scripts");
+    assert.deepEqual(hooks.map(h => h.name), ["request", "reply"]);
+    assert.equal(hooks[0].module, "Local");
+    const records = await get("/scripts/logs");
+    const [request, responseHook] = records.filter(row => row.script);
+    assert.equal(request.result, "modified");
+    assert.equal(request.body_bytes, 5);
+    assert.ok(request.request_id);
+    assert.equal(responseHook.request_id, request.request_id);
+    assert.notEqual(responseHook.session_id, request.session_id);
+    assert.ok(records.some(row => row.result === "established"));
+    assert.doesNotMatch(JSON.stringify(records), /probe|origin-first|INPUT|request\.js/);
     await reload("const =", 400);
+    assert.deepEqual(await get("/scripts/logs"), records);
     await check("origin-first");
     await reload(reply.replace("-first", "-second"), 204);
+    assert.deepEqual(await get("/scripts/logs"), []);
     await check("origin-second");
 });

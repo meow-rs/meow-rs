@@ -37,6 +37,10 @@ pub(super) fn replacement(headers: &mut HeaderMap, bytes: Bytes) -> HttpBody {
     full(bytes)
 }
 
+// The inner result reports a recoverable skip. The outer error means
+// forwarding must stop (including oversized buffered requests).
+type Buffered = Result<Bytes, &'static str>;
+
 // Keep a replayable prefix while polling an unknown-length response. Crossing
 // max-size must not truncate the response or collect the remaining stream.
 pub(super) async fn read(
@@ -44,7 +48,7 @@ pub(super) async fn read(
     fields: &HeaderMap,
     limit: usize,
     response: bool,
-) -> Result<Option<Bytes>> {
+) -> Result<Buffered> {
     static BUDGET: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") {
         16 * 1024 * 1024
     } else {
@@ -59,10 +63,10 @@ async fn read_with_budget(
     limit: usize,
     response: bool,
     budget: &'static Semaphore,
-) -> Result<Option<Bytes>> {
+) -> Result<Buffered> {
     let oversized = || {
         ensure!(response, "script request body exceeds max-size");
-        Ok(None)
+        Ok(Err("size-limit"))
     };
     if body.size_hint().lower() > limit as u64 {
         return oversized();
@@ -77,12 +81,18 @@ async fn read_with_budget(
     let identity = encoding.eq_ignore_ascii_case("identity");
     if encodings.next().is_some() || !(identity || gzip || encoding.eq_ignore_ascii_case("deflate"))
     {
-        return Ok(None);
+        return Ok(Err("unsupported-encoding"));
     }
     let mut bytes = Buffer::new(budget);
     while let Some(frame) = body.frame().await {
         let frame = frame?;
+        let mut reason = "trailers";
         if let Some(data) = frame.data_ref() {
+            reason = if data.len() > limit - bytes.data.len() {
+                "size-limit"
+            } else {
+                "memory-limit"
+            };
             if data.len() <= limit - bytes.data.len() && bytes.extend(data, limit) {
                 continue;
             }
@@ -93,12 +103,12 @@ async fn read_with_budget(
         let rest = std::mem::replace(body, full(Bytes::new()));
         let prefix = stream::iter([Ok(Frame::data(bytes.freeze())), Ok(frame)]);
         *body = StreamBody::new(prefix.chain(BodyStream::new(rest))).boxed_unsync();
-        return Ok(None);
+        return Ok(Err(reason));
     }
     let bytes = bytes.freeze();
     *body = full(bytes.clone());
     if identity || bytes.is_empty() {
-        return Ok(Some(bytes));
+        return Ok(Ok(bytes));
     }
     tokio::task::spawn_blocking(move || {
         let mut reader: Box<dyn Read + '_> = if gzip {
@@ -115,17 +125,21 @@ async fn read_with_budget(
             let size = scratch.len().min(remaining + 1);
             let Ok(count) = reader.read(&mut scratch[..size]) else {
                 // Malformed compression still has a complete wire replay.
-                return Ok(None);
+                return Ok(Err("invalid-compression"));
             };
             if count == 0 {
-                return Ok(Some(decoded.freeze()));
+                return Ok(Ok(decoded.freeze()));
             }
             if count > remaining || !decoded.extend(&scratch[..count], limit) {
                 ensure!(
                     response,
                     "decoded script request exceeds size or memory limit"
                 );
-                return Ok(None);
+                return Ok(Err(if count > remaining {
+                    "size-limit"
+                } else {
+                    "memory-limit"
+                }));
             }
         }
     })

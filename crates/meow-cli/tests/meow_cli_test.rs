@@ -435,6 +435,20 @@ async fn connections_list_and_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn script_views_use_controller_auth_and_accept_an_empty_policy() {
+    let meow = Meow::start().await;
+    for action in ["list", "logs"] {
+        assert_eq!(
+            json(&meow.run(&["--json", "script", action]).await),
+            serde_json::json!([])
+        );
+        let mut denied = meow.cli(&["script", action]);
+        denied.env("MEOW_SECRET", "wrong");
+        assert!(!output(denied).await.status.success());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dns_cache_and_logbook_read_when_empty() {
     let meow = Meow::start().await;
     assert_eq!(meow.run(&["dns", "cache"]).await, "no cached answers\n");

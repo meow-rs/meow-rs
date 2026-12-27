@@ -648,6 +648,30 @@ fn is_json_media_type(t: &str) -> bool {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
 }
 
+async fn get_scripts(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.script_list())
+            .unwrap_or_default(),
+    )
+}
+
+async fn get_script_logs(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.recent_events())
+            .unwrap_or_default(),
+    )
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
@@ -691,6 +715,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        .route("/scripts", get(get_scripts))
+        .route("/scripts/logs", get(get_script_logs))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",

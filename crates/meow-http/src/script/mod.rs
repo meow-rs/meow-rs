@@ -4,7 +4,10 @@ mod body;
 #[cfg_attr(target_os = "linux", path = "quickjs.rs")]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), path = "jsc.rs")]
 mod engine;
+mod fixture;
 mod host;
+use crate::diagnostics::{label, Event, History};
+pub use fixture::test_script;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +54,8 @@ pub(crate) struct Scripts {
 }
 
 struct Hook {
+    history: History,
+    module: Option<String>,
     pattern: Regex,
     name: String,
     argument: Option<String>,
@@ -111,6 +116,8 @@ impl PolicyBuilder {
         hooks.push(Arc::new(Hook {
             pattern,
             name: script.name.clone(),
+            history: self.history.clone(),
+            module: script.from_module.as_deref().map(label),
             argument: script.options.get("argument").cloned(),
             limit,
             timeout,
@@ -309,6 +316,26 @@ fn routed_uri(url: &str, target: &str) -> Result<(Uri, String)> {
 }
 
 impl Hook {
+    fn metadata(&self, phase: &'static str) -> Value {
+        json!({"name": label(&self.name), "module": self.module, "phase":phase,
+            "engine":if cfg!(target_os="linux") {"QuickJS-NG"} else {"JavaScriptCore"},
+            "max_bytes": self.limit, "timeout_ms":self.timeout.as_millis()})
+    }
+
+    fn event(&self, request: &Value, kind: &'static str) -> Event<'_> {
+        let host = request["url"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("https://"))
+            .and_then(|url| url.split(['/', '?', '#']).next())
+            .unwrap_or_default();
+        let mut event = self.history.event(host, kind);
+        let fields = event.fields();
+        fields["script"] = self.metadata(kind);
+        fields["request_id"] = request["id"].clone();
+        fields["session_id"] = Uuid::new_v4().simple().to_string().into();
+        event
+    }
+
     fn request_data(&self, request: &Request<HttpBody>, url: &str, id: &str) -> Value {
         json!({ "url": url, "method": request.method().as_str(), "id": id,
                 "headers": headers(request.headers(), self.full) })
@@ -320,6 +347,7 @@ impl Hook {
         response: Option<Value>,
         fields: &HeaderMap,
         body: &mut HttpBody,
+        event: &mut Event<'_>,
     ) -> Result<Output> {
         let kind = if response.is_some() {
             "http-response"
@@ -327,11 +355,21 @@ impl Hook {
             "http-request"
         };
         let input_body = if let Some(limit) = self.limit {
-            let Some(bytes) = body::read(body, fields, limit, response.is_some()).await? else {
-                return Ok(Output::default());
+            let bytes = match body::read(body, fields, limit, response.is_some()).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(reason)) => {
+                    event.result = reason;
+                    return Ok(Output::default());
+                }
+                Err(error) => {
+                    event.result = "body-error";
+                    return Err(error);
+                }
             };
+            event.fields()["body_bytes"] = bytes.len().into();
             // Skip binary data in text mode before joining the worker queue.
             if !self.binary && std::str::from_utf8(&bytes).is_err() {
+                event.result = "invalid-utf8";
                 return Ok(Output::default());
             }
             Some(bytes)
@@ -339,7 +377,7 @@ impl Hook {
             None
         };
         meow_common::conn::https_idle::during_script(
-            self.execute(request, response, kind, input_body),
+            self.execute(request, response, kind, input_body, event),
         )
         .await
     }
@@ -350,15 +388,22 @@ impl Hook {
         response: Option<Value>,
         kind: &'static str,
         input_body: Option<Bytes>,
+        event: &mut Event<'_>,
     ) -> Result<Output> {
         // Queue time counts toward the script budget. Waiting for network
         // frames must never reserve a JavaScript worker.
-        let deadline = Instant::now() + self.timeout;
+        let queued = Instant::now();
+        let deadline = queued + self.timeout;
         let Ok(permit) = tokio::time::timeout_at(deadline.into(), SLOTS.acquire()).await else {
+            event.result = "queue-timeout";
+            event.fields()["queue_us"] = json!(queued.elapsed().as_micros());
             tracing::warn!(kind, "script worker queue timed out");
             return Ok(Output::default());
         };
         let permit = permit?;
+        let session_id = event.fields()["session_id"].clone();
+        event.fields()["queue_us"] = json!(queued.elapsed().as_micros());
+        let started = Instant::now();
         let hook = Arc::clone(self);
         let worker = tokio::task::spawn_blocking(move || -> Result<Output> {
             let _permit = permit;
@@ -388,7 +433,7 @@ impl Hook {
                     _ => unreachable!(),
                 },
                 script: json!({ "name": hook.name, "type": kind, "binaryBodyMode": hook.binary,
-                    "sessionID": Uuid::new_v4().simple().to_string() }),
+                    "sessionID": session_id }),
             })?;
             let session = host::Session {
                 deadline,
@@ -402,12 +447,34 @@ impl Hook {
             };
             engine::run(&hook.source, &input, session)
         });
-        let Ok(Ok(Ok(output))) = tokio::time::timeout_at(deadline.into(), worker).await else {
-            tracing::warn!(
-                kind,
-                "script timed out, threw or returned an invalid result"
-            );
-            return Ok(Output::default());
+        let result = tokio::time::timeout_at(deadline.into(), worker).await;
+        event.fields()["execution_us"] = json!(started.elapsed().as_micros());
+        let output = match result {
+            Ok(Ok(Ok(value))) => value,
+            failure => {
+                event.result = match failure {
+                    Err(_) => "timeout",
+                    Ok(Err(_)) => "worker-failed",
+                    _ if Instant::now() >= deadline => "timeout",
+                    Ok(Ok(Err(error))) if error.is::<host::InvalidOutput>() => "invalid-result",
+                    _ => "exception",
+                };
+                tracing::warn!(kind, reason = event.result, "script failed");
+                return Ok(Output::default());
+            }
+        };
+        event.result = if output.abort {
+            "aborted"
+        } else if output.response.is_some() {
+            "local-response"
+        } else if output.url.is_some()
+            || output.changes.body.is_some()
+            || output.changes.status.is_some()
+            || output.changes.headers.is_some()
+        {
+            "modified"
+        } else {
+            "pass"
         };
         ensure!(!output.abort, "request aborted by script");
         Ok(output)
@@ -415,6 +482,14 @@ impl Hook {
 }
 
 impl Scripts {
+    pub(crate) fn list(&self) -> Vec<Value> {
+        self.requests
+            .iter()
+            .map(|h| h.metadata("http-request"))
+            .chain(self.responses.iter().map(|h| h.metadata("http-response")))
+            .collect()
+    }
+
     pub(crate) fn request_id(&self) -> String {
         if self.requests.is_empty() && self.responses.is_empty() {
             String::new()
@@ -434,12 +509,16 @@ impl Scripts {
         };
         let data = hook.request_data(request, url, id);
         let mut body = std::mem::replace(request.body_mut(), body::full(Bytes::new()));
-        let result = hook.run(data, None, request.headers(), &mut body).await;
+        let mut event = hook.event(&data, "http-request");
+        let result = hook
+            .run(data, None, request.headers(), &mut body, &mut event)
+            .await;
         *request.body_mut() = body;
         let output = result?;
         match output.apply_request(request, url, hook.limit.is_some()) {
             Ok(local) => Ok(local),
             Err(_) => {
+                event.result = "invalid-result";
                 tracing::warn!("discarded invalid script request changes");
                 Ok(None)
             }
@@ -480,9 +559,16 @@ impl ResponseHook<'_> {
     pub(crate) async fn apply(self, response: &mut Response<HttpBody>) -> Result<()> {
         let data = json!({ "status": response.status().as_u16(), "headers": headers(response.headers(), self.hook.full) });
         let mut body = std::mem::replace(response.body_mut(), body::full(Bytes::new()));
+        let mut event = self.hook.event(&self.request, "http-response");
         let result = self
             .hook
-            .run(self.request, Some(data), response.headers(), &mut body)
+            .run(
+                self.request,
+                Some(data),
+                response.headers(),
+                &mut body,
+                &mut event,
+            )
             .await;
         *response.body_mut() = body;
         let output = result?;
@@ -493,6 +579,7 @@ impl ResponseHook<'_> {
                 .response(response, self.hook.limit.is_some(), self.head)
                 .is_err()
         {
+            event.result = "invalid-result";
             tracing::warn!("discarded invalid script response changes");
         }
         Ok(())

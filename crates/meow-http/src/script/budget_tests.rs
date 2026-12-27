@@ -40,7 +40,7 @@ async fn exhausted_budget_replays_prefix_overflow_remainder_and_trailers() {
         read_with_budget(&mut body, &HeaderMap::new(), 12, true, &BUDGET)
             .await
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert_eq!(BUDGET.available_permits(), 2);
     let collected = body.collect().await.unwrap();
@@ -88,7 +88,7 @@ async fn wire_and_inflated_allocations_share_one_budget() {
     assert!(read_with_budget(&mut body, &headers, 32768, true, &BUDGET)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     assert_eq!(BUDGET.available_permits(), 32768 - wire.len());
     assert_eq!(body.collect().await.unwrap().to_bytes(), wire);
     assert_eq!(BUDGET.available_permits(), 32768);
@@ -120,7 +120,7 @@ async fn concurrent_readers_bound_queued_bodies_without_truncating_responses() {
     });
     let results = futures_util::future::join_all(reads).await;
     assert_eq!(BUDGET.available_permits(), 0);
-    assert!(results.iter().filter(|(data, _)| data.is_some()).count() <= 4);
+    assert!(results.iter().filter(|(data, _)| data.is_ok()).count() <= 4);
     for (_, body) in results {
         let bytes = body.collect().await.unwrap().to_bytes();
         assert_eq!(bytes.len(), SIZE);

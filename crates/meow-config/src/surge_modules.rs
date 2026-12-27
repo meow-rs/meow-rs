@@ -17,6 +17,13 @@ mod scripts;
 #[cfg(feature = "surge-module-core")]
 pub use scripts::ScriptList;
 
+#[cfg(all(
+    feature = "surge-module",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
+pub use meow_http::script::test_script;
+
 pub(crate) struct Compiled {
     pub rules: Vec<Box<dyn Rule>>,
     pub https: meow_common::conn::HttpsPolicy,

@@ -5,6 +5,7 @@ use regex::{RegexSet, RegexSetBuilder};
 
 #[derive(Default)]
 pub struct PolicyBuilder {
+    pub(crate) history: super::diagnostics::History,
     hosts: Vec<(String, bool)>,
     urls: Vec<String>,
     headers: Vec<HeaderRule>,
@@ -17,6 +18,7 @@ pub struct PolicyBuilder {
 }
 
 pub(crate) struct Policy {
+    pub(crate) history: super::diagnostics::History,
     hosts: RegexSet,
     included: Vec<bool>,
     urls: RegexSet,
@@ -145,6 +147,7 @@ impl PolicyBuilder {
             .build()
             .map_err(|_| anyhow::anyhow!("invalid or oversized header URL regex set"))?;
         Ok(Policy {
+            history: self.history,
             hosts,
             included,
             urls,
@@ -185,15 +188,27 @@ pub(crate) fn protected(field: &str) -> bool {
 
 impl Policy {
     pub(crate) fn matches(&self, host: &str, port: u16) -> bool {
-        meow_common::is_valid_host(host)
-            && host.parse::<std::net::IpAddr>().is_err()
-            && !host.contains(':')
-            && self
-                .hosts
-                .matches(&format!("{}:{port}", super::dns_name(host)))
-                .into_iter()
-                .next()
-                .is_some_and(|i| self.included[i])
+        let selected = self.selected(host, port);
+        // Avoid retaining the browsing history of hosts outside this policy.
+        if let Some(included) = selected {
+            let mut event = self.history.event(host, "hostname");
+            event.result = if included { "matched" } else { "excluded" };
+        }
+        selected == Some(true)
+    }
+
+    pub(crate) fn selected(&self, host: &str, port: u16) -> Option<bool> {
+        if !meow_common::is_valid_host(host)
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || host.contains(':')
+        {
+            return None;
+        }
+        self.hosts
+            .matches(&format!("{}:{port}", super::dns_name(host)))
+            .into_iter()
+            .next()
+            .map(|i| self.included[i])
     }
 
     pub(crate) fn rewrite(&self, url: &str, response: bool, headers: &mut HeaderMap) -> Result<()> {

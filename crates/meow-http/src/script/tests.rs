@@ -198,7 +198,8 @@ async fn pending_bodies_do_not_reserve_workers_and_empty_bodies_reach_scripts() 
     let hook = &policy.scripts.requests[0];
     let pending = futures_util::future::join_all((0..4).map(|_| async {
         let mut body = StreamBody::new(stream::pending()).boxed_unsync();
-        hook.run(json!({}), None, &HeaderMap::new(), &mut body)
+        let mut event = hook.event(&json!({}), "http-request");
+        hook.run(json!({}), None, &HeaderMap::new(), &mut body, &mut event)
             .await
     }));
     tokio::pin!(pending);
@@ -559,7 +560,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     assert!(body::read(&mut stream, &HeaderMap::new(), 3, true)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     assert_eq!(stream.collect().await.unwrap().to_bytes(), "abcdef");
     let mut req = request();
     assert!(body::read(req.body_mut(), &HeaderMap::new(), 2, false)
@@ -575,7 +576,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     assert!(body::read(&mut stream, &fields, 256, true)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     assert_eq!(
         body::read(&mut stream, &fields, 4096, true)
             .await
@@ -588,7 +589,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     assert!(body::read(&mut stream, &fields, 4096, true)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     fields.insert(
         header::CONTENT_ENCODING,
         HeaderValue::from_static("gzip, br"),
@@ -596,7 +597,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     assert!(body::read(&mut stream, &fields, 4096, true)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     assert_eq!(stream.collect().await.unwrap().to_bytes(), bytes);
 }
 

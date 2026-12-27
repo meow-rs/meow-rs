@@ -2,6 +2,19 @@ use super::*;
 
 pub(super) fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
     match cmd {
+        #[cfg(all(
+            feature = "surge-module",
+            not(target_env = "ohos"),
+            any(target_os = "linux", target_os = "macos", target_os = "ios")
+        ))]
+        Command::ScriptTest { script, input } => {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(meow_config::surge_modules::test_script(script, input))?;
+            println!("{result}");
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
         Command::ArpReply {
             interface,

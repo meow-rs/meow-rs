@@ -214,6 +214,32 @@ $done({body: JSON.stringify(data)});
   emits an event for `meow_http::script::subscribe_notifications()`.
   The embedding app handles presentation.
 
+### Diagnostics and local tests
+
+The controller exposes active hooks in phase order at `GET /scripts` and the
+latest 256 events (oldest first) at `GET /scripts/logs`. Both use REST
+authentication. The history belongs to the admitted policy. A replacement
+starts a fresh history. Events include explicitly matched and excluded
+hostnames, TLS stage, script and module labels, request and session IDs,
+timing in microseconds, buffered size and outcome. URLs, headers, bodies,
+script arguments and raw exceptions stay out of these records.
+
+```sh
+meow-cli script list
+meow-cli script logs --follow
+meow-cli script test reply.js --input fixture.json
+```
+
+Use the sibling full-featured `meow` executable on Linux or macOS. A test
+runs a trusted local file with an in-memory store and real HTTP host calls.
+The CLI prints JSON including the resulting headers and UTF-8 body.
+A thrown exception can include the guest stack and line number locally.
+Omit `response` to exercise a request hook.
+
+```json
+{"request":{"url":"https://api.example.org/probe"},"response":{"status":200,"body":"{}"},"argument":"verified"}
+```
+
 ### Native HTTPS processing
 
 Configure the local signing identity to enable HTTPS processing. The first
