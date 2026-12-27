@@ -531,17 +531,15 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     use std::io::Write;
     let parts = [b"ab", b"cd", b"ef"].map(|bytes| Ok(Frame::data(Bytes::from_static(bytes))));
     let mut stream = StreamBody::new(stream::iter(parts)).boxed_unsync();
-    assert!(body::read(&mut stream, &HeaderMap::new(), 3, false, true)
+    assert!(body::read(&mut stream, &HeaderMap::new(), 3, true)
         .await
         .unwrap()
         .is_none());
     assert_eq!(stream.collect().await.unwrap().to_bytes(), "abcdef");
     let mut req = request();
-    assert!(
-        body::read(req.body_mut(), &HeaderMap::new(), 2, false, false)
-            .await
-            .is_err()
-    );
+    assert!(body::read(req.body_mut(), &HeaderMap::new(), 2, false)
+        .await
+        .is_err());
 
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&[b'a'; 4096]).unwrap();
@@ -549,12 +547,12 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
     let mut stream = body::full(bytes.clone());
     let mut fields = HeaderMap::new();
     fields.insert(header::CONTENT_ENCODING, HeaderValue::from_static("GZip"));
-    assert!(body::read(&mut stream, &fields, 256, false, true)
+    assert!(body::read(&mut stream, &fields, 256, true)
         .await
         .unwrap()
         .is_none());
     assert_eq!(
-        body::read(&mut stream, &fields, 4096, false, true)
+        body::read(&mut stream, &fields, 4096, true)
             .await
             .unwrap()
             .unwrap()
@@ -562,7 +560,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
         4096
     );
     fields.append(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-    assert!(body::read(&mut stream, &fields, 4096, false, true)
+    assert!(body::read(&mut stream, &fields, 4096, true)
         .await
         .unwrap()
         .is_none());
@@ -570,7 +568,7 @@ async fn oversized_stream_replays_every_frame_and_gzip_has_a_decoded_cap() {
         header::CONTENT_ENCODING,
         HeaderValue::from_static("gzip, br"),
     );
-    assert!(body::read(&mut stream, &fields, 4096, false, true)
+    assert!(body::read(&mut stream, &fields, 4096, true)
         .await
         .unwrap()
         .is_none());

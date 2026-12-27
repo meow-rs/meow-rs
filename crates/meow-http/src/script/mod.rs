@@ -251,8 +251,8 @@ impl Hook {
 
     async fn run(
         self: &Arc<Self>,
-        mut request: Value,
-        mut response: Option<Value>,
+        request: Value,
+        response: Option<Value>,
         fields: &HeaderMap,
         body: &mut HttpBody,
     ) -> Result<Output> {
@@ -261,15 +261,18 @@ impl Hook {
         } else {
             "http-request"
         };
-        if let Some(limit) = self.limit {
-            let Some(text) =
-                body::read(body, fields, limit, self.binary, response.is_some()).await?
-            else {
+        let input_body = if let Some(limit) = self.limit {
+            let Some(bytes) = body::read(body, fields, limit, response.is_some()).await? else {
                 return Ok(Output::default());
             };
-            response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
-        }
-        meow_common::conn::https_idle::during_script(self.execute(request, response, kind)).await
+            Some(bytes)
+        } else {
+            None
+        };
+        meow_common::conn::https_idle::during_script(
+            self.execute(request, response, kind, input_body),
+        )
+        .await
     }
 
     async fn execute(
@@ -277,6 +280,7 @@ impl Hook {
         request: Value,
         response: Option<Value>,
         kind: &'static str,
+        input_body: Option<Bytes>,
     ) -> Result<Output> {
         // Queue time counts toward the script budget. Waiting for network
         // frames must never reserve a JavaScript worker.
@@ -296,6 +300,13 @@ impl Hook {
                 argument: Option<&'a str>,
                 system: &'static str,
                 script: Value,
+            }
+            // Leave the queued body in its original allocation. Only workers
+            // admitted to the VM pay for encoding the script message.
+            let (mut request, mut response) = (request, response);
+            if let Some(bytes) = &input_body {
+                let text = body_text(bytes, hook.binary)?;
+                response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
             }
             let input = serde_json::to_string(&Input {
                 request,
