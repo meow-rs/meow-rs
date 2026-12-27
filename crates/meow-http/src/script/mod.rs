@@ -265,6 +265,10 @@ impl Hook {
             let Some(bytes) = body::read(body, fields, limit, response.is_some()).await? else {
                 return Ok(Output::default());
             };
+            // Skip binary data in text mode before joining the worker queue.
+            if !self.binary && std::str::from_utf8(&bytes).is_err() {
+                return Ok(Output::default());
+            }
             Some(bytes)
         } else {
             None
@@ -304,8 +308,8 @@ impl Hook {
             // Leave the queued body in its original allocation. Only workers
             // admitted to the VM pay for encoding the script message.
             let (mut request, mut response) = (request, response);
-            if let Some(bytes) = &input_body {
-                let text = body_text(bytes, hook.binary)?;
+            if let Some(bytes) = input_body {
+                let text = body_text(&bytes, hook.binary)?;
                 response.as_mut().unwrap_or(&mut request)["body"] = Value::String(text);
             }
             let input = serde_json::to_string(&Input {

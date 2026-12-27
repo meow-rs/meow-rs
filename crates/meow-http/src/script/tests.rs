@@ -159,6 +159,23 @@ async fn null_completion_passes_through_and_finishes_the_hook() {
 }
 
 #[tokio::test]
+async fn invalid_utf8_skips_text_hooks_before_worker_admission() {
+    use futures_util::FutureExt;
+    let mut policy = PolicyBuilder::default();
+    add(&mut policy, "requires-body=true", "$done({abort:true})").unwrap();
+    let wire = Bytes::from_static(&[0xff, 0, 1]);
+    let mut req = Request::new(body::full(wire.clone()));
+    let mut url = "https://example.org/abc".to_owned();
+    let result = policy
+        .scripts
+        .request(&mut req, &mut url, "id")
+        .now_or_never()
+        .expect("text hook waited for a worker");
+    assert!(result.unwrap().is_none());
+    assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), wire);
+}
+
+#[tokio::test]
 async fn pending_bodies_do_not_reserve_workers_and_empty_bodies_reach_scripts() {
     let mut policy = PolicyBuilder::default();
     add(
