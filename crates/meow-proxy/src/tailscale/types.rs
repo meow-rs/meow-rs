@@ -25,6 +25,19 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
+fn null_map_of_null_vecs<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let opt = Option::<BTreeMap<String, Option<Vec<T>>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or_default()))
+        .collect())
+}
+
 pub const KEY_PREFIX_MACHINE: &str = "mkey:";
 pub const KEY_PREFIX_NODE: &str = "nodekey:";
 pub const KEY_PREFIX_DISCO: &str = "discokey:";
@@ -99,9 +112,19 @@ pub struct HostinfoWire {
     pub hostname: Option<String>,
     #[serde(rename = "App", skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
-    #[serde(rename = "RoutableIPs", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "RoutableIPs",
+        default,
+        deserialize_with = "null_to_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub routable_ips: Vec<IpNet>,
-    #[serde(rename = "RequestTags", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "RequestTags",
+        default,
+        deserialize_with = "null_to_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub request_tags: Vec<String>,
     #[serde(rename = "NetInfo", default, skip_serializing_if = "Option::is_none")]
     pub net_info: Option<NetInfoWire>,
@@ -167,11 +190,17 @@ pub struct MapRequestWire {
     pub read_only: Option<bool>,
     #[serde(rename = "OmitPeers", skip_serializing_if = "Option::is_none")]
     pub omit_peers: Option<bool>,
-    #[serde(rename = "Endpoints", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "Endpoints",
+        default,
+        deserialize_with = "null_to_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub endpoints: Vec<SocketAddr>,
     #[serde(
         rename = "EndpointTypes",
         default,
+        deserialize_with = "null_to_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub endpoint_types: Vec<i32>,
@@ -237,7 +266,7 @@ pub struct DerpRegionWire {
     pub avoid: bool,
     #[serde(rename = "NoMeasureNoHome", default)]
     pub no_measure_no_home: bool,
-    #[serde(rename = "Nodes", default)]
+    #[serde(rename = "Nodes", default, deserialize_with = "null_to_default")]
     pub nodes: Vec<DerpNodeWire>,
 }
 
@@ -250,13 +279,13 @@ impl DerpRegionWire {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DerpHomeParamsWire {
-    #[serde(rename = "RegionScore", default)]
+    #[serde(rename = "RegionScore", default, deserialize_with = "null_to_default")]
     pub region_score: BTreeMap<u16, f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DerpMapWire {
-    #[serde(rename = "Regions", default)]
+    #[serde(rename = "Regions", default, deserialize_with = "null_to_default")]
     pub regions: BTreeMap<u16, DerpRegionWire>,
     #[serde(rename = "HomeParams", default)]
     pub home_params: Option<DerpHomeParamsWire>,
@@ -312,19 +341,23 @@ pub struct DnsRecordWire {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsConfigWire {
-    #[serde(rename = "Resolvers", default)]
+    #[serde(rename = "Resolvers", default, deserialize_with = "null_to_default")]
     pub resolvers: Vec<DnsResolverWire>,
-    #[serde(rename = "Routes", default)]
+    #[serde(rename = "Routes", default, deserialize_with = "null_map_of_null_vecs")]
     pub routes: BTreeMap<String, Vec<DnsResolverWire>>,
-    #[serde(rename = "FallbackResolvers", default)]
+    #[serde(
+        rename = "FallbackResolvers",
+        default,
+        deserialize_with = "null_to_default"
+    )]
     pub fallback_resolvers: Vec<DnsResolverWire>,
-    #[serde(rename = "Domains", default)]
+    #[serde(rename = "Domains", default, deserialize_with = "null_to_default")]
     pub domains: Vec<String>,
     #[serde(rename = "Proxied", default)]
     pub proxied: bool,
-    #[serde(rename = "Nameservers", default)]
+    #[serde(rename = "Nameservers", default, deserialize_with = "null_to_default")]
     pub nameservers: Vec<IpAddr>,
-    #[serde(rename = "ExtraRecords", default)]
+    #[serde(rename = "ExtraRecords", default, deserialize_with = "null_to_default")]
     pub extra_records: Vec<DnsRecordWire>,
 }
 
@@ -340,11 +373,11 @@ pub struct NodeWire {
     pub key_expiry: Option<String>,
     #[serde(rename = "DiscoKey", default)]
     pub disco_key: Option<String>,
-    #[serde(rename = "Addresses", default)]
+    #[serde(rename = "Addresses", default, deserialize_with = "null_to_default")]
     pub addresses: Vec<IpNet>,
     #[serde(rename = "AllowedIPs", default)]
     pub allowed_ips: Option<Vec<IpNet>>,
-    #[serde(rename = "Endpoints", default)]
+    #[serde(rename = "Endpoints", default, deserialize_with = "null_to_default")]
     pub endpoints: Vec<SocketAddr>,
     #[serde(rename = "DERP", default)]
     pub legacy_derp: Option<String>,
@@ -352,9 +385,13 @@ pub struct NodeWire {
     pub home_derp: Option<u16>,
     #[serde(rename = "Hostinfo", default)]
     pub hostinfo: Option<NodeHostinfoView>,
-    #[serde(rename = "Tags", default)]
+    #[serde(rename = "Tags", default, deserialize_with = "null_to_default")]
     pub tags: Vec<String>,
-    #[serde(rename = "PrimaryRoutes", default)]
+    #[serde(
+        rename = "PrimaryRoutes",
+        default,
+        deserialize_with = "null_to_default"
+    )]
     pub primary_routes: Vec<IpNet>,
     #[serde(rename = "Online", default)]
     pub online: Option<bool>,
@@ -977,5 +1014,53 @@ mod tests {
         node.key_expiry = None;
         node.expired = Some(true);
         assert!(node.is_expired_at(now));
+    }
+
+    #[test]
+    fn go_nil_slices_and_maps_in_dns_config_node_and_derp_map_deserialize_cleanly() {
+        let resp: MapResponseWire = serde_json::from_str(
+            r#"{
+                "Node": {
+                    "ID": 1,
+                    "Name": "meow1.tailnet.example.",
+                    "Addresses": null,
+                    "Endpoints": null,
+                    "Tags": null,
+                    "PrimaryRoutes": null
+                },
+                "DERPMap": {
+                    "Regions": {
+                        "999": {
+                            "RegionID": 999,
+                            "Nodes": null
+                        }
+                    },
+                    "HomeParams": {
+                        "RegionScore": null
+                    }
+                },
+                "DNSConfig": {
+                    "Resolvers": null,
+                    "Routes": {
+                        "corp.internal": null,
+                        "svc.internal": [{"Addr": "100.64.0.2:53"}]
+                    },
+                    "FallbackResolvers": null,
+                    "Domains": ["tailnet.example"],
+                    "Nameservers": null,
+                    "ExtraRecords": null
+                }
+            }"#,
+        )
+        .expect("Go nil slices/maps in MapResponse must deserialize cleanly");
+
+        let dns = resp.dns_config.as_ref().unwrap();
+        assert!(dns.resolvers.is_empty());
+        assert!(dns.routes["corp.internal"].is_empty());
+        assert_eq!(dns.routes["svc.internal"].len(), 1);
+
+        let dns_null_routes: DnsConfigWire =
+            serde_json::from_str(r#"{"Routes": null}"#).expect("Routes: null must succeed");
+        assert!(dns_null_routes.routes.is_empty());
     }
 }

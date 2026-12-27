@@ -1784,6 +1784,7 @@ struct DataplaneState {
     chained_udp_tx: mpsc::Sender<(SocketAddr, Bytes)>,
     local_endpoints: Vec<SocketAddr>,
     stun_reflexive: HashSet<SocketAddr>,
+    advertised_endpoints: Vec<SocketAddr>,
     last_stun_at: Option<Instant>,
     last_timer_at: Instant,
 }
@@ -1905,15 +1906,14 @@ async fn run_dataplane_actor(
         chained_udp_tx,
         local_endpoints: Vec::new(),
         stun_reflexive: HashSet::new(),
+        advertised_endpoints: Vec::new(),
         last_stun_at: None,
         last_timer_at: Instant::now(),
     };
 
     refresh_local_endpoints(&mut state);
 
-    let mut recv_v4_buf = vec![0u8; 65536];
-    let mut recv_v6_buf = vec![0u8; 65536];
-    let mut actions = Vec::with_capacity(64);
+    let mut actions = Vec::with_capacity(128);
 
     loop {
         service_dataplane_pass(&mut state, &mut actions).await;
@@ -1947,27 +1947,27 @@ async fn run_dataplane_actor(
             }
             res4 = async {
                 match state.udp_v4.as_mut() {
-                    Some(ep) => ep.recv_from(&mut recv_v4_buf).await,
+                    Some(ep) => ep.recv_from_bytes().await,
                     None => std::future::pending().await,
                 }
             } => {
-                if let Ok((n, src)) = res4 {
+                if let Ok((pkt, src)) = res4 {
                     let now = Instant::now();
-                    state.magicsock.handle_udp_datagram(src, &recv_v4_buf[..n], now, &mut actions);
-                    drain_nonblocking_udp_v4(&mut state, &mut recv_v4_buf, now, &mut actions);
+                    state.magicsock.handle_udp_datagram(src, &pkt, now, &mut actions);
+                    drain_nonblocking_udp_v4(&mut state, now, &mut actions);
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
             res6 = async {
                 match state.udp_v6.as_mut() {
-                    Some(ep) => ep.recv_from(&mut recv_v6_buf).await,
+                    Some(ep) => ep.recv_from_bytes().await,
                     None => std::future::pending().await,
                 }
             } => {
-                if let Ok((n, src)) = res6 {
+                if let Ok((pkt, src)) = res6 {
                     let now = Instant::now();
-                    state.magicsock.handle_udp_datagram(src, &recv_v6_buf[..n], now, &mut actions);
-                    drain_nonblocking_udp_v6(&mut state, &mut recv_v6_buf, now, &mut actions);
+                    state.magicsock.handle_udp_datagram(src, &pkt, now, &mut actions);
+                    drain_nonblocking_udp_v6(&mut state, now, &mut actions);
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
@@ -1990,20 +1990,20 @@ async fn run_dataplane_actor(
     state.chained_udp_assocs.clear();
 }
 
+const RX_BURST_DRAIN_CAP: usize = 8 * WIRE_DRAIN_BUDGET;
+const TX_PASS_DRAIN_CAP: usize = 2 * TX_DRAIN_BUDGET;
+
 fn drain_nonblocking_udp_v4(
     state: &mut DataplaneState,
-    buf: &mut [u8],
     now: Instant,
     actions: &mut Vec<MagicsockAction>,
 ) {
     let Some(ep) = state.udp_v4.as_mut() else {
         return;
     };
-    for _ in 0..WIRE_DRAIN_BUDGET {
-        match ep.try_recv_from(buf) {
-            Ok((n, src)) => state
-                .magicsock
-                .handle_udp_datagram(src, &buf[..n], now, actions),
+    for _ in 0..RX_BURST_DRAIN_CAP {
+        match ep.try_recv_from_bytes() {
+            Ok((pkt, src)) => state.magicsock.handle_udp_datagram(src, &pkt, now, actions),
             Err(_) => break,
         }
     }
@@ -2011,18 +2011,15 @@ fn drain_nonblocking_udp_v4(
 
 fn drain_nonblocking_udp_v6(
     state: &mut DataplaneState,
-    buf: &mut [u8],
     now: Instant,
     actions: &mut Vec<MagicsockAction>,
 ) {
     let Some(ep) = state.udp_v6.as_mut() else {
         return;
     };
-    for _ in 0..WIRE_DRAIN_BUDGET {
-        match ep.try_recv_from(buf) {
-            Ok((n, src)) => state
-                .magicsock
-                .handle_udp_datagram(src, &buf[..n], now, actions),
+    for _ in 0..RX_BURST_DRAIN_CAP {
+        match ep.try_recv_from_bytes() {
+            Ok((pkt, src)) => state.magicsock.handle_udp_datagram(src, &pkt, now, actions),
             Err(_) => break,
         }
     }
@@ -2046,35 +2043,29 @@ fn refresh_local_endpoints(state: &mut DataplaneState) {
     publish_combined_endpoints(state);
 }
 
-fn publish_combined_endpoints(state: &DataplaneState) {
+fn publish_combined_endpoints(state: &mut DataplaneState) {
     let mut combined: Vec<(SocketAddr, i32)> = Vec::new();
+    let mut flat_addrs: Vec<SocketAddr> = Vec::new();
     let mut seen = HashSet::new();
     for &sa in &state.stun_reflexive {
         if seen.insert(sa) {
             combined.push((sa, ENDPOINT_TYPE_STUN));
+            flat_addrs.push(sa);
         }
     }
     for &sa in &state.local_endpoints {
         if seen.insert(sa) {
             combined.push((sa, ENDPOINT_TYPE_LOCAL));
+            flat_addrs.push(sa);
         }
     }
+    state.advertised_endpoints = flat_addrs;
     let mut guard = state.shared.discovered_endpoints.write();
     if *guard != combined {
         *guard = combined;
         drop(guard);
         state.shared.endpoint_update_notify.notify_one();
     }
-}
-
-fn advertised_endpoints_vec(state: &DataplaneState) -> Vec<SocketAddr> {
-    let mut out: Vec<SocketAddr> = state.stun_reflexive.iter().copied().collect();
-    for &loc in &state.local_endpoints {
-        if !out.contains(&loc) {
-            out.push(loc);
-        }
-    }
-    out
 }
 
 fn program_stack_addresses(
@@ -2155,11 +2146,12 @@ async fn handle_dataplane_cmd(
             sync_runtime_status_snapshot(state);
         }
         DataplaneCmd::Ping { target, reply } => {
-            let eps = advertised_endpoints_vec(state);
-            match state
-                .magicsock
-                .initiate_diagnostic_ping(&target, &eps, Instant::now(), actions)
-            {
+            match state.magicsock.initiate_diagnostic_ping(
+                &target,
+                &state.advertised_endpoints,
+                Instant::now(),
+                actions,
+            ) {
                 Ok(waiter) => {
                     dispatch_magicsock_actions(state, actions).await;
                     tokio::spawn(async move {
@@ -2292,19 +2284,20 @@ async fn service_dataplane_pass(state: &mut DataplaneState, actions: &mut Vec<Ma
         &mut noop_hb,
     );
 
-    let eps = advertised_endpoints_vec(state);
     let now = Instant::now();
-    for _ in 0..TX_DRAIN_BUDGET {
+    for _ in 0..TX_PASS_DRAIN_CAP {
         let Some(pkt_vec) = state.device.tx_queue.pop_front() else {
             break;
         };
-        route_egress_inner_slice(state, &pkt_vec, &eps, now, actions);
+        route_egress_inner_slice(state, &pkt_vec, now, actions);
         state.device.return_tx_buf(pkt_vec);
     }
 
     if state.last_timer_at.elapsed() >= WG_TIMER_INTERVAL {
         state.last_timer_at = now;
-        state.magicsock.tick(&eps, now, actions);
+        state
+            .magicsock
+            .tick(&state.advertised_endpoints, now, actions);
         state.derp_pool.tick_maintenance().await;
         maybe_fire_stun_probes(state, actions);
         sync_runtime_status_snapshot(state);
@@ -2342,14 +2335,12 @@ fn route_egress_inner_packet(
     pkt: &[u8],
     actions: &mut Vec<MagicsockAction>,
 ) {
-    let eps = advertised_endpoints_vec(state);
-    route_egress_inner_slice(state, pkt, &eps, Instant::now(), actions);
+    route_egress_inner_slice(state, pkt, Instant::now(), actions);
 }
 
 fn route_egress_inner_slice(
     state: &mut DataplaneState,
     pkt: &[u8],
-    eps: &[SocketAddr],
     now: Instant,
     actions: &mut Vec<MagicsockAction>,
 ) {
@@ -2358,9 +2349,13 @@ fn route_egress_inner_slice(
     };
     match state.router.lookup(dst_ip) {
         RouteDecision::Peer { node_id } => {
-            state
-                .magicsock
-                .encapsulate_to_peer(node_id, pkt, eps, now, actions);
+            state.magicsock.encapsulate_to_peer(
+                node_id,
+                pkt,
+                &state.advertised_endpoints,
+                now,
+                actions,
+            );
         }
         RouteDecision::LocalSelf => {
             state.device.push_rx(Bytes::copy_from_slice(pkt));
@@ -2376,7 +2371,7 @@ async fn dispatch_magicsock_actions(
     if actions.is_empty() {
         return;
     }
-    for act in std::mem::take(actions) {
+    for act in actions.drain(..) {
         match act {
             MagicsockAction::SendUdp { dst, data } => {
                 send_underlay_udp(state, dst, data).await;
@@ -2410,12 +2405,12 @@ async fn send_underlay_udp(state: &mut DataplaneState, dst: SocketAddr, data: By
         match canonical {
             SocketAddr::V4(_) => {
                 if let Some(ep) = &state.udp_v4 {
-                    let _ = ep.try_send_to(&data, canonical);
+                    let _ = ep.try_send_bytes_to(data, canonical);
                 }
             }
             SocketAddr::V6(_) => {
                 if let Some(ep) = &state.udp_v6 {
-                    let _ = ep.try_send_to(&data, canonical);
+                    let _ = ep.try_send_bytes_to(data, canonical);
                 }
             }
         }

@@ -37,8 +37,18 @@ const DISCO_VERSION_V0: u8 = 0x00;
 pub const ENDPOINT_TYPE_LOCAL: i32 = 1;
 pub const ENDPOINT_TYPE_STUN: i32 = 2;
 
-const DIRECT_PATH_TRUST_DURATION: Duration = Duration::from_secs(15);
+/// Matches official Tailscale `magicsock`'s `trustUDPAddrDuration = 6.5s`
+/// (`1.5s` grace past the `5s` DISCO heartbeat).
+const DIRECT_PATH_TRUST_DURATION: Duration = Duration::from_millis(6500);
 const DISCO_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// When packets are actively transmitted over direct UDP without any inbound
+/// UDP packet arriving for this window, fire an immediate verification DISCO
+/// Ping to `best_addr`.
+const BLACKHOLE_TX_SILENCE_PROBE_AFTER: Duration = Duration::from_millis(2000);
+/// If the verification DISCO Ping receives neither a Pong nor any verified WG
+/// UDP packet within this grace window (`2.0s + 1.5s = 3.5s` total silence
+/// under active TX), revoke direct trust immediately and fail over to DERP.
+const BLACKHOLE_PROBE_GRACE: Duration = Duration::from_millis(1500);
 const DISCO_IDLE_SLEEP_AFTER: Duration = Duration::from_secs(120);
 const CALL_ME_MAYBE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const HANDSHAKE_RATE_LIMIT: u64 = 32;
@@ -372,6 +382,8 @@ struct PeerSlot {
     candidates: HashSet<SocketAddr>,
     best_addr: Option<SocketAddr>,
     trust_best_addr_until: Option<Instant>,
+    unacked_direct_tx_since: Option<Instant>,
+    blackhole_probe_sent_at: Option<Instant>,
     last_rtt: Option<Duration>,
     last_call_me_maybe: Option<Instant>,
     last_disco_ping: Option<Instant>,
@@ -387,6 +399,12 @@ impl PeerSlot {
         let addr = self.best_addr?;
         let until = self.trust_best_addr_until?;
         (now < until).then_some(addr)
+    }
+
+    fn note_direct_rx_alive(&mut self, now: Instant) {
+        self.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
+        self.unacked_direct_tx_since = None;
+        self.blackhole_probe_sent_at = None;
     }
 
     fn allows_src_ip(&self, src_ip: IpAddr) -> bool {
@@ -538,6 +556,8 @@ impl MagicsockEngine {
                     candidates: HashSet::new(),
                     best_addr: None,
                     trust_best_addr_until: None,
+                    unacked_direct_tx_since: None,
+                    blackhole_probe_sent_at: None,
                     last_rtt: None,
                     last_call_me_maybe: None,
                     last_disco_ping: None,
@@ -563,6 +583,8 @@ impl MagicsockEngine {
     pub fn on_interface_handoff(&mut self) {
         for peer in self.slots.iter_mut().flatten() {
             peer.trust_best_addr_until = None;
+            peer.unacked_direct_tx_since = None;
+            peer.blackhole_probe_sent_at = None;
             peer.last_call_me_maybe = None;
             peer.last_disco_ping = None;
         }
@@ -608,6 +630,7 @@ impl MagicsockEngine {
             }
         }
 
+        self.check_active_direct_blackhole(slot, now, actions);
         if let Some(pkt) = wire_pkt {
             self.emit_peer_wire(slot, pkt, now, actions);
         }
@@ -694,7 +717,9 @@ impl MagicsockEngine {
                                     peer.best_addr = Some(canonical_src);
                                     peer.last_rtt = Some(rtt);
                                 }
-                                peer.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
+                                if peer.best_addr == Some(canonical_src) {
+                                    peer.note_direct_rx_alive(now);
+                                }
                                 if let Some(waiter) = pending.waiter {
                                     if let Some(tx) = waiter.lock().take() {
                                         let _ = tx.send(TailscalePingResult {
@@ -992,6 +1017,8 @@ impl MagicsockEngine {
             let mut should_heartbeat_addr: Option<(SocketAddr, PrecomputedBox)> = None;
             let mut needs_reprobe = false;
 
+            self.check_active_direct_blackhole(slot, now, actions);
+
             if let Some(peer) = self.slots[slot].as_mut() {
                 if let Some(tunn) = peer.tunn.as_mut() {
                     if let TunnResult::WriteToNetwork(b) =
@@ -1005,7 +1032,7 @@ impl MagicsockEngine {
                     .last_data_activity
                     .is_some_and(|t| now.saturating_duration_since(t) < DISCO_IDLE_SLEEP_AFTER);
                 if recently_active {
-                    if let Some(best) = peer.best_addr {
+                    if let Some(best) = peer.has_trusted_direct_path(now) {
                         let due = peer.last_disco_ping.is_none_or(|t| {
                             now.saturating_duration_since(t) >= DISCO_HEARTBEAT_INTERVAL
                         });
@@ -1201,7 +1228,7 @@ impl MagicsockEngine {
                     }
                     if let Some(addr) = udp_src {
                         if peer.best_addr == Some(addr) {
-                            peer.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
+                            peer.note_direct_rx_alive(now);
                         }
                     }
                 }
@@ -1213,7 +1240,7 @@ impl MagicsockEngine {
                         if let Some(addr) = udp_src {
                             if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
                                 peer.best_addr = Some(addr);
-                                peer.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
+                                peer.note_direct_rx_alive(now);
                             }
                         }
                         delivered = Some((
@@ -1232,7 +1259,7 @@ impl MagicsockEngine {
                         if let Some(addr) = udp_src {
                             if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
                                 peer.best_addr = Some(addr);
-                                peer.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
+                                peer.note_direct_rx_alive(now);
                             }
                         }
                         delivered = Some((
@@ -1265,17 +1292,82 @@ impl MagicsockEngine {
         }
     }
 
+    fn check_active_direct_blackhole(
+        &mut self,
+        slot: usize,
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        let mut probe_target: Option<(SocketAddr, PrecomputedBox)> = None;
+        if let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+            let Some(best) = peer.has_trusted_direct_path(now) else {
+                return;
+            };
+            if let Some(probe_at) = peer.blackhole_probe_sent_at {
+                if now.saturating_duration_since(probe_at) >= BLACKHOLE_PROBE_GRACE {
+                    // Direct UDP remained completely silent past both the 2.0s
+                    // active-TX silence window and the 1.5s verification DISCO
+                    // Ping grace period — fail over to DERP immediately.
+                    peer.trust_best_addr_until = None;
+                    peer.unacked_direct_tx_since = None;
+                    peer.blackhole_probe_sent_at = None;
+                }
+                return;
+            }
+            if peer.unacked_direct_tx_since.is_some_and(|tx| {
+                now.saturating_duration_since(tx) >= BLACKHOLE_TX_SILENCE_PROBE_AFTER
+            }) {
+                peer.blackhole_probe_sent_at = Some(now);
+                peer.last_disco_ping = Some(now);
+                if let Some(b) = &peer.disco_box {
+                    probe_target = Some((best, b.clone()));
+                } else {
+                    // Peer lacks DISCO support; cannot probe, wait out normal 6.5s trust.
+                    peer.blackhole_probe_sent_at = None;
+                }
+            }
+        }
+        if let Some((addr, box_key)) = probe_target {
+            let tx_id: [u8; 12] = rand::random();
+            self.pending_pings.insert(
+                tx_id,
+                PendingPing {
+                    slot,
+                    sent_at: now,
+                    via_derp: false,
+                    target_label: String::new(),
+                    waiter: None,
+                },
+            );
+            let ping = encode_disco_packet(
+                &self.disco_pub_bytes,
+                &box_key,
+                &DiscoMessage::Ping {
+                    tx_id,
+                    node_key: self.node_pub_bytes,
+                },
+            );
+            actions.push(MagicsockAction::SendUdp {
+                dst: addr,
+                data: Bytes::from(ping),
+            });
+        }
+    }
+
     fn emit_peer_wire(
-        &self,
+        &mut self,
         slot: usize,
         data: Bytes,
         now: Instant,
         actions: &mut Vec<MagicsockAction>,
     ) {
-        let Some(peer) = self.slots.get(slot).and_then(Option::as_ref) else {
+        let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
         if let Some(dst) = peer.has_trusted_direct_path(now) {
+            if peer.unacked_direct_tx_since.is_none() {
+                peer.unacked_direct_tx_since = Some(now);
+            }
             actions.push(MagicsockAction::SendUdp { dst, data });
         } else {
             actions.push(MagicsockAction::SendDerp {
@@ -1795,5 +1887,195 @@ mod tests {
             .expect("DERP fallback Pong must resolve shared waiter");
         assert_eq!(res_derp.path, "derp");
         assert_eq!(res_derp.endpoint, "derp-7");
+    }
+
+    #[test]
+    fn active_tx_blackhole_fails_over_to_derp_in_3_5s_without_false_positive_on_one_way_udp() {
+        let sk1 = StaticSecret::from([0x51; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x52; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x61; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x62; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let addr1: SocketAddr = "127.0.0.1:42641".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:42642".parse().unwrap();
+        let t0 = Instant::now();
+
+        let make_node =
+            |id: i64, name: &str, v4: &str, pk: [u8; 32], dpk: [u8; 32], ep: SocketAddr| NodeWire {
+                id,
+                name: format!("{name}.tailnet.example."),
+                key: format_prefixed_key(KEY_PREFIX_NODE, &pk),
+                disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk)),
+                addresses: vec![format!("{v4}/32").parse().unwrap()],
+                endpoints: vec![ep],
+                home_derp: Some(9),
+                online: Some(true),
+                ..NodeWire::default()
+            };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(make_node(1, "n1", "100.64.0.1", pk1, dpk1, addr1)),
+            ..NetmapState::default()
+        };
+        nm1.peers
+            .insert(2, make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2));
+
+        let mut nm2 = NetmapState {
+            self_node: Some(make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2)),
+            ..NetmapState::default()
+        };
+        nm2.peers
+            .insert(1, make_node(1, "n1", "100.64.0.1", pk1, dpk1, addr1));
+
+        let mut eng1 = MagicsockEngine::new(sk1, dsk1, true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+
+        // Upgrade eng1 -> eng2 to direct UDP first.
+        let inner = [
+            0x45, 0x00, 0x00, 0x1c, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, 1, 100, 64, 0, 2, 0x10,
+            0x00, 0x20, 0x00, 0x00, 0x08, 0, 0,
+        ];
+        let mut acts1 = Vec::new();
+        eng1.encapsulate_to_peer(2, &inner, &[addr1], t0, &mut acts1);
+        let mut acts2 = Vec::new();
+        for act in acts1 {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, t0, &mut acts2);
+            }
+        }
+        let mut acts1_b = Vec::new();
+        for act in acts2 {
+            match act {
+                MagicsockAction::SendUdp { dst, data } if dst == addr1 => {
+                    eng1.handle_udp_datagram(addr2, &data, t0, &mut acts1_b);
+                }
+                MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } => {
+                    eng1.handle_derp_packet(region_id, pk2, &data, t0, &mut acts1_b);
+                }
+                _ => {}
+            }
+        }
+        let mut acts2_b = Vec::new();
+        for act in acts1_b {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 {
+                    eng2.handle_udp_datagram(addr1, &data, t0, &mut acts2_b);
+                }
+            }
+        }
+        // Complete initial DISCO Ping from eng1 -> eng2 so eng1 has trusted direct path.
+        let mut ping_acts = Vec::new();
+        let _ = eng1.initiate_diagnostic_ping("n2", &[addr1], t0, &mut ping_acts);
+        let mut pong_acts = Vec::new();
+        for act in ping_acts {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 {
+                    eng2.handle_udp_datagram(addr1, &data, t0, &mut pong_acts);
+                }
+            }
+        }
+        let mut ignore = Vec::new();
+        for act in pong_acts {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(addr2, &data, t0, &mut ignore);
+                }
+            }
+        }
+        assert_eq!(eng1.peer_statuses(None, t0)[0].active_path, "direct");
+
+        // Subcase A: One-way UDP stream where peer sends zero WG packets back,
+        // but answers the t+2.1s verification DISCO Ping -> stays on "direct"!
+        let mut tx_acts = Vec::new();
+        eng1.encapsulate_to_peer(
+            2,
+            &inner,
+            &[addr1],
+            t0 + Duration::from_millis(100),
+            &mut tx_acts,
+        );
+        tx_acts.clear();
+        let t_probe = t0 + Duration::from_millis(2200);
+        eng1.tick(&[addr1], t_probe, &mut tx_acts);
+        // Verification DISCO Ping emitted to addr2; deliver & return Pong!
+        let mut pongs = Vec::new();
+        for act in tx_acts {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr2 && is_disco_packet(&data) {
+                    eng2.handle_udp_datagram(addr1, &data, t_probe, &mut pongs);
+                }
+            }
+        }
+        assert!(
+            !pongs.is_empty(),
+            "expected active-silence DISCO probe at 2.1s"
+        );
+        for act in pongs {
+            if let MagicsockAction::SendUdp { dst, data } = act {
+                if dst == addr1 {
+                    eng1.handle_udp_datagram(
+                        addr2,
+                        &data,
+                        t_probe + Duration::from_millis(5),
+                        &mut ignore,
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            eng1.peer_statuses(None, t_probe + Duration::from_millis(1600))[0].active_path,
+            "direct",
+            "one-way UDP stream with live DISCO Pong must not falsely fail over"
+        );
+
+        // Subcase B: Firewall drops ALL UDP starting at t_bh -> must fail over to DERP by t_bh + 3.6s!
+        let t_bh = t0 + Duration::from_secs(4);
+        let mut bh_acts = Vec::new();
+        eng1.encapsulate_to_peer(2, &inner, &[addr1], t_bh, &mut bh_acts);
+        assert!(bh_acts
+            .iter()
+            .any(|a| matches!(a, MagicsockAction::SendUdp { .. })));
+        bh_acts.clear();
+
+        // At t_bh + 2.1s, verification DISCO Ping fires (and is dropped by firewall).
+        eng1.tick(&[addr1], t_bh + Duration::from_millis(2100), &mut bh_acts);
+        assert_eq!(
+            eng1.peer_statuses(None, t_bh + Duration::from_millis(2100))[0].active_path,
+            "direct"
+        );
+        bh_acts.clear();
+
+        // At t_bh + 3.7s (1.6s after unanswered probe), direct trust is revoked -> DERP!
+        eng1.tick(&[addr1], t_bh + Duration::from_millis(3700), &mut bh_acts);
+        assert_eq!(
+            eng1.peer_statuses(None, t_bh + Duration::from_millis(3700))[0].active_path,
+            "derp",
+            "blackholed direct UDP must fail over to DERP in ~3.5s instead of 13s"
+        );
+        eng1.encapsulate_to_peer(
+            2,
+            &inner,
+            &[addr1],
+            t_bh + Duration::from_millis(3750),
+            &mut bh_acts,
+        );
+        assert!(
+            bh_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::SendDerp { .. })),
+            "post-failover data must route over DERP immediately"
+        );
     }
 }

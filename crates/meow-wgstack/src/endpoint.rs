@@ -1882,6 +1882,20 @@ impl BridgedEndpoint {
         }
     }
 
+    /// Zero-copy nonblocking receive returning the owned [`Bytes`] buffer from
+    /// the RX bridge without copying into a caller staging slice.
+    pub fn try_recv_from_bytes(&mut self) -> io::Result<(Bytes, SocketAddr)> {
+        match self.rx.try_recv() {
+            Ok((src, pkt)) => Ok((pkt, src)),
+            Err(mpsc::error::TryRecvError::Empty) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            }
+        }
+    }
+
     /// See [`BatchEndpoint::recv`]: the async form awaits the RX
     /// channel instead of the kernel socket — a closed channel (RX
     /// bridge exit) reports `ConnectionReset`.
@@ -1904,6 +1918,15 @@ impl BridgedEndpoint {
                 buf[..n].copy_from_slice(&pkt[..n]);
                 Ok((n, src))
             }
+            None => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+        }
+    }
+
+    /// Zero-copy async receive returning the owned [`Bytes`] buffer directly
+    /// from the RX bridge channel.
+    pub async fn recv_from_bytes(&mut self) -> io::Result<(Bytes, SocketAddr)> {
+        match self.rx.recv().await {
+            Some((src, pkt)) => Ok((pkt, src)),
             None => Err(io::Error::from(io::ErrorKind::ConnectionReset)),
         }
     }
@@ -1945,6 +1968,21 @@ impl BridgedEndpoint {
     /// bridge is gone.
     pub fn try_send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.send_one(addr, buf)
+    }
+
+    /// Zero-copy variant of [`try_send_to`](Self::try_send_to) for callers that
+    /// already hold an owned [`Bytes`] frame.
+    pub fn try_send_bytes_to(&self, pkt: Bytes, addr: SocketAddr) -> io::Result<usize> {
+        let len = pkt.len();
+        match self.tx.try_send((addr, pkt)) {
+            Ok(()) => Ok(len),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            }
+        }
     }
 
     /// The shared `try_send` core.
