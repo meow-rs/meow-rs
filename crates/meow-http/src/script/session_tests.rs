@@ -1,0 +1,169 @@
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+async fn run(source: &str, options: &str) -> String {
+    let mut policy = PolicyBuilder::default();
+    add(&mut policy, options, source).unwrap();
+    let mut req = request();
+    let mut url = "https://example.org/abc".to_owned();
+    policy
+        .scripts
+        .request(&mut req, &mut url, "id")
+        .await
+        .unwrap();
+    req.headers()
+        .get("result")
+        .map(|s| s.to_str().unwrap().to_owned())
+        .unwrap_or_default()
+}
+
+async fn receive(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut data = Vec::new();
+    while !data.ends_with(b"\r\n\r\n") {
+        data.push(stream.read_u8().await.unwrap());
+    }
+    stream
+}
+
+async fn respond(mut stream: TcpStream) {
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn timers_deliver_arguments_in_order_and_drain_nested_jobs() {
+    let result = run(
+        r#"
+        let order = [];
+        const cancelled = setTimeout(() => $done(), 0);
+        clearTimeout(cancelled);
+        clearTimeout(cancelled);
+        Promise.resolve().then(() => order.push("start"));
+        setTimeout(async (a, b) => {
+            order.push(a);
+            await Promise.resolve();
+            await Promise.resolve();
+            order.push(b);
+            setTimeout(() => {
+                $done({headers:{result:order.join("-")}});
+                $done();
+            }, 0);
+        }, 0, "one", "two");
+        setTimeout(() => order.push("three"), 0);
+        setTimeout(() => $done(), 30000);
+    "#,
+        "",
+    )
+    .await;
+    assert_eq!(result, "start-one-two-three");
+}
+
+#[tokio::test]
+async fn http_requests_overlap_and_callbacks_can_schedule_promises_and_timers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = format!("argument=http://{}/", listener.local_addr().unwrap());
+    let script = run(
+        r#"
+        let count = 0;
+        const fetch = () => new Promise((resolve, reject) => {
+            $httpClient.get($argument, (err, _, data) => err ? reject(err) : resolve(data));
+        });
+        Promise.all(Array.from({length: 4}, fetch)).then(values => {
+            setTimeout(() => $done({headers:{result:values.join("")}}), 1);
+        });
+    "#,
+        &options,
+    );
+    let server = async {
+        // No connection receives a response until all four requests arrive.
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            streams.push(receive(&listener).await);
+        }
+        for stream in streams {
+            respond(stream).await;
+        }
+    };
+    timeout(Duration::from_secs(6), async {
+        let (value, ()) = tokio::join!(script, server);
+        assert_eq!(value, "okokokok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn suspended_sessions_release_execution_slots_and_cancel_sockets_on_drop() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = format!(
+        "timeout=20,argument=http://{}/",
+        listener.local_addr().unwrap()
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    timeout(Duration::from_secs(10), async {
+        let mut sockets = Vec::new();
+        for _ in 0..4 {
+            let options = options.clone();
+            tasks.spawn(async move {
+                run(
+                    r#"$httpClient.get({url:$argument,timeout:20}, () => $done())"#,
+                    &options,
+                )
+                .await
+            });
+            sockets.push(receive(&listener).await);
+        }
+        // The four connections still need a response. A fifth invocation
+        // must be able to run while the first four are suspended.
+        assert_eq!(run("$done({headers:{result:'live'}})", "").await, "live");
+        tasks.shutdown().await;
+        for mut socket in sockets {
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn completion_cancels_pending_work_and_limits_bound_admission() {
+    let value = run(
+        r#"
+        const timers = Array.from({length:64}, () => setTimeout(() => $done(), 20000));
+        if (setTimeout(() => {}, 0) !== 0) throw Error();
+        clearTimeout(timers[0]);
+        if (!setTimeout(() => {}, 30000)) throw Error();
+        let errors = 0;
+        for (let i = 0; i < 17; i++) {
+            $httpClient.get("invalid", err => {
+                if (err && ++errors === 17) $done({headers:{result:"bounded"}});
+            });
+        }
+    "#,
+        "",
+    )
+    .await;
+    assert_eq!(value, "bounded");
+}
+
+#[tokio::test]
+async fn deadline_bounds_timer_wait_and_synchronous_callbacks() {
+    for script in [
+        "setTimeout(() => $done({headers:{result:'late'}}), 30000)",
+        "setTimeout(() => { for (;;) {} }, 0)",
+        "setTimeout(() => { const spin = () => Promise.resolve().then(spin); spin(); }, 0)",
+    ] {
+        assert_eq!(run(script, "timeout=0.1").await, "");
+    }
+    for _ in 0..20 {
+        assert_eq!(
+            run("setTimeout(() => $done({headers:{result:'ok'}}), 0)", "").await,
+            "ok"
+        );
+    }
+}

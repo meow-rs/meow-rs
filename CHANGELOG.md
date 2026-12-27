@@ -26,6 +26,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- **Asynchronous script sessions** — Run concurrent HTTP requests and one-shot timers with a shared deadline and bounded transfer budget.
 - **HTTP hook diagnostics** — Inspect active scripts and recent MITM events with `meow-cli script list` and `script logs`. Run a local JSON fixture with `script test`.
 
 - **Surge modules and scripts** — The full build loads `module` sources with parameter substitution, rule priority, cached updates and hot reload. Optional `mitm` enables native TLS termination and HTTP/1.1 header rewrites. QuickJS-NG on Linux and JavaScriptCore on macOS and iOS run module and standalone `script` hooks for matched HTTPS requests and responses. [Configuration and compatibility](docs/specs/surge-modules.md)

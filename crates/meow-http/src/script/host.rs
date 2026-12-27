@@ -1,3 +1,4 @@
+use super::events::{Budget, Events};
 use super::{headers, BodyValue, Fields, Storage, MAX_BODY};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
@@ -47,7 +48,15 @@ enum Call {
         subtitle: String,
         body: String,
     },
+    Timer {
+        id: u32,
+        delay: u64,
+    },
+    Clear {
+        id: u32,
+    },
     Http {
+        id: Option<u32>,
         method: String,
         options: HttpOptions,
     },
@@ -55,7 +64,7 @@ enum Call {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct HttpOptions {
+pub(super) struct HttpOptions {
     url: String,
     headers: Option<Fields>,
     #[serde(skip)]
@@ -101,6 +110,7 @@ impl std::fmt::Display for InvalidOutput {
 
 pub(super) struct Session {
     pub deadline: Instant,
+    pub events: Events,
     pub storage: Arc<dyn Storage>,
     pub calls: usize,
     pub requests: usize,
@@ -110,6 +120,10 @@ pub(super) struct Session {
 
 impl Session {
     pub fn remaining(&self) -> Result<Duration> {
+        ensure!(
+            self.events.cancelled.has_changed().is_ok(),
+            "script cancelled"
+        );
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
@@ -137,6 +151,15 @@ impl Session {
                 return Ok(reply);
             }
         }
+        if input == "event" {
+            let value = self.events.take().context("missing script event")?;
+            return Ok(Reply::Json(serde_json::to_string(&value)?));
+        }
+        if input == "complete" {
+            self.events.complete();
+            return Ok(Reply::Json("true".into()));
+        }
+        let size = input.len() + bytes.as_ref().map_or(0, Vec::len);
         let body = bytes.map(|data| BodyValue(Bytes::from(data)));
         if self.output.is_none() && matches!(input, "done" | "done-response") {
             let body = body.context("missing script body")?;
@@ -149,7 +172,9 @@ impl Session {
         }
         self.calls += 1;
         ensure!(self.calls <= 256, "script host call limit");
-        let result = match super::decode_message(input, self.deadline)? {
+        let message = super::decode_message(input, self.deadline)?;
+        self.remaining()?;
+        let result = match message {
             Call::Read { key } => json!(self.storage.read(key.as_deref())),
             Call::Write { key, data } => {
                 json!(self.storage.write(key.as_deref(), data.as_deref()))
@@ -174,12 +199,20 @@ impl Session {
                 });
                 Value::Null
             }
+            Call::Timer { id, delay } => {
+                self.events.timer(id, delay)?;
+                Value::Bool(true)
+            }
+            Call::Clear { id } => {
+                self.events.clear(id);
+                Value::Bool(true)
+            }
             Call::Http {
+                id,
                 method,
                 mut options,
             } => {
                 options.body = body;
-                self.pending = None;
                 self.requests += 1;
                 ensure!(
                     self.requests <= super::MAX_HTTP_REQUESTS,
@@ -190,21 +223,20 @@ impl Session {
                     .checked_add(timeout)
                     .unwrap_or(self.deadline)
                     .min(self.deadline);
-                // The script worker is a blocking task. The socket and TLS futures
-                // use the daemon's runtime and its resolver and protector hooks.
-                let (metadata, data) = tokio::runtime::Handle::current().block_on(async {
-                    tokio::time::timeout_at(deadline.into(), fetch(&method, options, deadline))
-                        .await?
-                })?;
-                self.pending = Some(data);
-                metadata
+                self.events.submit(id, method, options, deadline, size)?;
+                Value::Bool(true)
             }
         };
         Ok(Reply::Json(serde_json::to_string(&result)?))
     }
 }
 
-async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<(Value, Reply)> {
+pub(super) async fn fetch(
+    method: &str,
+    options: HttpOptions,
+    deadline: Instant,
+    budget: &Budget,
+) -> Result<(Value, Reply)> {
     ensure!(
         matches!(method, "GET" | "POST"),
         "invalid script HTTP method"
@@ -261,16 +293,21 @@ async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<
         ensure!(Instant::now() < deadline, "script HTTP deadline exceeded");
         let response = sender.send_request(request).await?;
         let (parts, body) = response.into_parts();
-        let bytes: Bytes = Limited::new(body, MAX_BODY)
-            .collect()
-            .await
-            .map_err(|_| anyhow::anyhow!("script HTTP body error"))?
-            .to_bytes();
+        let mut body = Limited::new(body, MAX_BODY);
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| anyhow::anyhow!("script HTTP body error"))?;
+            if let Some(chunk) = frame.data_ref() {
+                budget.charge(chunk.len())?;
+                bytes.extend_from_slice(chunk);
+            }
+        }
         let metadata = json!({
             "status": parts.status.as_u16(),
             "headers": headers(&parts.headers, options.full_header_mode),
         });
-        Ok((metadata, Reply::body(bytes, options.binary_mode)?))
+        budget.charge(serde_json::to_vec(&metadata)?.len())?;
+        Ok((metadata, Reply::body(bytes.into(), options.binary_mode)?))
     };
     tokio::pin!(exchange);
     tokio::select! {

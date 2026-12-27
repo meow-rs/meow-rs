@@ -21,20 +21,34 @@ pub(super) fn validate(source: &str) -> Result<()> {
     Ok(())
 }
 
+struct Events<'a>(&'a mut Session);
+
+impl meow_quickjs::EventHandler for Events<'_> {
+    fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<meow_quickjs::Reply> {
+        Some(match self.0.call(message, body).ok()? {
+            Reply::Json(json) => meow_quickjs::Reply::Json(json),
+            Reply::Text(text) => meow_quickjs::Reply::Text(text),
+            Reply::Binary(bytes) => meow_quickjs::Reply::Binary(bytes),
+        })
+    }
+
+    fn next_turn(&mut self) -> Result<Option<&'static str>, meow_quickjs::Error> {
+        let ready = self
+            .0
+            .next_turn()
+            .map_err(|_| meow_quickjs::Error::Execution)?;
+        Ok(ready.then_some("__meowDispatch()"))
+    }
+}
+
 pub(super) fn run(source: &str, input: &str, mut session: Session) -> Result<super::Output> {
-    let output = limits(session.deadline).run_with_bytes(
+    let output = limits(session.deadline).run_with_events(
         input,
         include_str!("globals.js"),
         source,
         "__meowResult()",
         MAX_BODY,
-        |message, body| {
-            Some(match session.call(message, body).ok()? {
-                Reply::Json(json) => meow_quickjs::Reply::Json(json),
-                Reply::Text(text) => meow_quickjs::Reply::Text(text),
-                Reply::Binary(bytes) => meow_quickjs::Reply::Binary(bytes),
-            })
-        },
+        Events(&mut session),
     )?;
     session.finish(&output)
 }

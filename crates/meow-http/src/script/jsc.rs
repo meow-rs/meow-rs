@@ -243,6 +243,30 @@ pub(super) fn run(source: &str, input: &str, session: Session) -> Result<super::
     vm.install(input)?;
     vm.eval(include_str!("globals.js"))?;
     vm.eval(source)?;
+    while SESSION.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .context("missing session")?
+            .next_turn()
+    })? {
+        let remaining = SESSION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .context("missing session")?
+                .remaining()
+        })?;
+        // The previous turn may have spent most of the wall budget waiting.
+        // SAFETY: the group belongs to this thread's live VM.
+        unsafe {
+            JSContextGroupSetExecutionTimeLimit(
+                JSContextGetGroup(vm.0),
+                remaining.as_secs_f64(),
+                None,
+                null_mut(),
+            );
+        }
+        vm.eval("__meowDispatch()")?;
+    }
     let json = vm.result()?;
     SESSION.with(|session| session.take().context("missing session")?.finish(&json))
 }

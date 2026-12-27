@@ -14,6 +14,30 @@ fn eval(source: &str) -> Result<String, Error> {
 }
 
 #[test]
+fn host_events_follow_nested_promises_and_respect_the_deadline() {
+    struct Turns(u8);
+    impl EventHandler for Turns {
+        fn call(&mut self, _: &str, _: Option<Vec<u8>>) -> Option<Reply> {
+            Some(Reply::Json(self.0.to_string()))
+        }
+
+        fn next_turn(&mut self) -> Result<Option<&'static str>, Error> {
+            self.0 += 1;
+            Ok((self.0 <= 2).then_some("dispatch()"))
+        }
+    }
+    let value = limits().run_with_events(
+        "null",
+        "let order = ''; const dispatch = () => Promise.resolve().then(async () => { await 0; order += __meowHost('') })",
+        "dispatch()",
+        "order",
+        0,
+        Turns(0),
+    ).unwrap();
+    assert_eq!(value, "012");
+}
+
+#[test]
 fn validation_never_runs_source_and_rejects_truncated_input() {
     limits().validate("throw Error('never executed')").unwrap();
     limits().validate("while (true) {}").unwrap();

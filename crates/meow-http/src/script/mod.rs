@@ -4,6 +4,7 @@ mod body;
 #[cfg_attr(target_os = "linux", path = "quickjs.rs")]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), path = "jsc.rs")]
 mod engine;
+mod events;
 mod fixture;
 mod host;
 use crate::diagnostics::{label, Event, History};
@@ -39,6 +40,7 @@ const MAX_BODY: usize = if cfg!(target_os = "ios") {
 };
 const MAX_MESSAGE: usize = 2 * MAX_BODY + 128 * 1024;
 const MAX_HTTP_REQUESTS: usize = 16;
+static SESSIONS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 4 } else { 8 });
 static SLOTS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 2 } else { 4 });
 
 /// Keys are scoped and resolved by the host. The guest never sees a path.
@@ -394,19 +396,27 @@ impl Hook {
         // frames must never reserve a JavaScript worker.
         let queued = Instant::now();
         let deadline = queued + self.timeout;
-        let Ok(permit) = tokio::time::timeout_at(deadline.into(), SLOTS.acquire()).await else {
+        let admission = async {
+            let resident = SESSIONS.acquire().await?;
+            Ok::<_, tokio::sync::AcquireError>((resident, SLOTS.acquire().await?))
+        };
+        let Ok(permits) = tokio::time::timeout_at(deadline.into(), admission).await else {
             event.result = "queue-timeout";
             event.fields()["queue_us"] = json!(queued.elapsed().as_micros());
             tracing::warn!(kind, "script worker queue timed out");
             return Ok(Output::default());
         };
-        let permit = permit?;
+        let (resident, permit) = permits?;
+        // Dropping this future closes the channel, including during a reload
+        // or when the client disconnects while a script is suspended.
+        let (_alive, cancelled) = tokio::sync::watch::channel(());
         let session_id = event.fields()["session_id"].clone();
         event.fields()["queue_us"] = json!(queued.elapsed().as_micros());
         let started = Instant::now();
         let hook = Arc::clone(self);
         let worker = tokio::task::spawn_blocking(move || -> Result<Output> {
-            let _permit = permit;
+            let _resident = resident;
+            ensure!(cancelled.has_changed().is_ok(), "script cancelled");
             #[derive(serde::Serialize)]
             #[serde(rename_all = "camelCase")]
             struct Input<'a> {
@@ -437,6 +447,7 @@ impl Hook {
             })?;
             let session = host::Session {
                 deadline,
+                events: events::Events::new(permit, cancelled),
                 storage: Arc::clone(&hook.storage),
                 calls: 0,
                 requests: 0,
