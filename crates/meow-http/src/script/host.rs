@@ -1,19 +1,13 @@
-use super::events::{Budget, Events};
-use super::{headers, BodyValue, Fields, Storage, MAX_BODY};
+use super::client::HttpOptions;
+use super::events::Events;
+use super::{BodyValue, Storage};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
-use http::header;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
-use meow_transport::tls::{TlsConfig, TlsLayer};
-use meow_transport::{Stream, Transport};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use url::Url;
 
 /// The embedding app owns notification permissions and presentation.
 #[derive(Clone)]
@@ -60,22 +54,6 @@ enum Call {
         method: String,
         options: HttpOptions,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) struct HttpOptions {
-    url: String,
-    headers: Option<Fields>,
-    #[serde(skip)]
-    body: Option<BodyValue>,
-    timeout: Option<f64>,
-    #[serde(default)]
-    binary_mode: bool,
-    #[serde(default)]
-    full_header_mode: bool,
-    policy: Option<String>,
-    policy_descriptor: Option<String>,
 }
 
 #[derive(Debug)]
@@ -228,95 +206,5 @@ impl Session {
             }
         };
         Ok(Reply::Json(serde_json::to_string(&result)?))
-    }
-}
-
-pub(super) async fn fetch(
-    method: &str,
-    options: HttpOptions,
-    deadline: Instant,
-    budget: &Budget,
-) -> Result<(Value, Reply)> {
-    ensure!(
-        matches!(method, "GET" | "POST"),
-        "invalid script HTTP method"
-    );
-    ensure!(
-        options.policy.as_deref().is_none_or(|s| s == "DIRECT")
-            && options.policy_descriptor.is_none(),
-        "unsupported script HTTP policy"
-    );
-    let url = Url::parse(&options.url)?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url[url::Position::BeforeUsername..url::Position::BeforeHost].is_empty(),
-        "invalid script URL"
-    );
-    let host = url
-        .host_str()
-        .context("missing script HTTP host")?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let port = url.port_or_known_default().context("missing port")?;
-    let mut request = http::Request::builder()
-        .method(method)
-        .uri(&url[url::Position::BeforePath..url::Position::AfterQuery])
-        .header(
-            header::HOST,
-            &url[url::Position::BeforeHost..url::Position::AfterPort],
-        )
-        .body(Full::new(
-            options
-                .body
-                .map(BodyValue::bytes)
-                .transpose()?
-                .unwrap_or_default(),
-        ))?;
-    if let Some(fields) = options.headers {
-        fields.replace(request.headers_mut())?;
-    }
-    request.headers_mut().insert(
-        header::ACCEPT_ENCODING,
-        header::HeaderValue::from_static("identity"),
-    );
-    // Body conversion runs synchronously before the first await.
-    ensure!(Instant::now() < deadline, "script HTTP deadline exceeded");
-    let socket = meow_common::connect_tcp_host(host, port).await?;
-    let mut stream: Box<dyn Stream> = Box::new(socket);
-    if url.scheme() == "https" {
-        let mut tls = TlsConfig::new(host);
-        tls.alpn.push("http/1.1".to_owned());
-        stream = TlsLayer::with_system_roots(&tls)?.connect(stream).await?;
-    }
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-    let exchange = async {
-        ensure!(Instant::now() < deadline, "script HTTP deadline exceeded");
-        let response = sender.send_request(request).await?;
-        let (parts, body) = response.into_parts();
-        let mut body = Limited::new(body, MAX_BODY);
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| anyhow::anyhow!("script HTTP body error"))?;
-            if let Some(chunk) = frame.data_ref() {
-                budget.charge(chunk.len())?;
-                bytes.extend_from_slice(chunk);
-            }
-        }
-        let metadata = json!({
-            "status": parts.status.as_u16(),
-            "headers": headers(&parts.headers, options.full_header_mode),
-        });
-        budget.charge(serde_json::to_vec(&metadata)?.len())?;
-        Ok((metadata, Reply::body(bytes.into(), options.binary_mode)?))
-    };
-    tokio::pin!(exchange);
-    tokio::select! {
-        result = &mut exchange => result,
-        result = connection => {
-            if result.is_err() {
-                bail!("script HTTP connection error");
-            }
-            exchange.await
-        }
     }
 }

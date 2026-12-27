@@ -208,5 +208,9 @@
             };
         };
     }
-    globalThis.$httpClient = { get: client("GET"), post: client("POST") };
+    globalThis.$httpClient = {
+        get: client("GET"), post: client("POST"), put: client("PUT"),
+        delete: client("DELETE"), patch: client("PATCH"),
+        head: client("HEAD"), options: client("OPTIONS")
+    };
 })(globalThis.__meowHost, globalThis.__meowInput);

@@ -24,6 +24,9 @@ pub use scripts::ScriptList;
 ))]
 pub use meow_http::script::test_script;
 
+type ScriptProxies =
+    std::collections::HashMap<smol_str::SmolStr, std::sync::Arc<dyn meow_common::Proxy>>;
+
 pub(crate) struct Compiled {
     pub rules: Vec<Box<dyn Rule>>,
     pub https: meow_common::conn::HttpsPolicy,
@@ -125,6 +128,7 @@ fn check_disabled(raw: &RawConfig) -> Result<()> {
 pub(crate) fn compile(
     raw: &RawConfig,
     _: Option<&Path>,
+    _: Option<&ScriptProxies>,
     _: impl Fn(&str) -> bool,
 ) -> Result<Compiled> {
     check_disabled(raw)?;
