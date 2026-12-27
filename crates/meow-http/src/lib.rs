@@ -1,5 +1,6 @@
 //! Host-scoped HTTPS processing on a pair of streams already routed by Meow.
 mod ca;
+mod diagnostics;
 mod policy;
 #[cfg(all(
     feature = "scripts",
@@ -84,6 +85,19 @@ impl HttpsHandler for Processor {
         self.policy.matches(host, port)
     }
 
+    fn recent_events(&self) -> Vec<serde_json::Value> {
+        self.policy.history.recent()
+    }
+
+    #[cfg(all(
+        feature = "scripts",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
+    fn script_list(&self) -> Vec<serde_json::Value> {
+        self.policy.scripts.list()
+    }
+
     async fn serve(
         &self,
         host: &str,
@@ -91,11 +105,13 @@ impl HttpsHandler for Processor {
         client: &mut dyn ClientStream,
         remote: Box<dyn ProxyConn>,
     ) -> io::Result<()> {
+        let mut event = self.policy.history.event(host, "tls");
+        event.result = "session-limit";
         let _slot = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.slots.acquire())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MITM connection limit"))?
             .map_err(io::Error::other)?;
-        self.process(host, port, client, remote)
+        self.process(host, port, client, remote, &mut event)
             .await
             .map_err(io::Error::other)
     }
@@ -108,20 +124,29 @@ impl Processor {
         port: u16,
         client: &mut dyn ClientStream,
         remote: Box<dyn ProxyConn>,
+        event: &mut diagnostics::Event<'_>,
     ) -> Result<()> {
-        ensure!(self.matches(host, port), "host outside MITM policy");
+        event.result = "outside-policy";
+        ensure!(
+            self.policy.selected(host, port) == Some(true),
+            "host outside MITM policy"
+        );
         let host = dns_name(host);
         let (client, upstream) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            event.result = "leaf-failed";
             let acceptor = self.authority.acceptor(host).await?;
+            event.result = "client-tls-failed";
             let client = tokio_boring::accept(&acceptor, client)
                 .await
                 .map_err(|_| anyhow::anyhow!("MITM client TLS handshake failed"))?;
+            event.result = "sni-mismatch";
             if let Some(sni) = client.ssl().servername(NameType::HOST_NAME) {
                 ensure!(
                     dns_name(sni).eq_ignore_ascii_case(host),
                     "MITM SNI mismatch"
                 );
             }
+            event.result = "upstream-tls-failed";
             let mut tls = TlsConfig::new(host);
             tls.alpn.push("http/1.1".to_owned());
             tls.additional_roots
@@ -134,7 +159,10 @@ impl Processor {
             Ok::<_, anyhow::Error>((client, upstream))
         })
         .await
+        .inspect_err(|_| event.result = "handshake-timeout")
         .context("MITM handshake timeout")??;
+        event.result = "established";
+        event.finish();
 
         let (sender, upstream) = http1::Builder::new()
             .max_buf_size(MAX_BUFFER)

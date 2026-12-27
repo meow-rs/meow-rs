@@ -83,6 +83,10 @@ meow-cli dns query example.com --type AAAA
 meow-cli dns cache --search example --limit 20
 meow-cli provider list               # proxy and rule providers, usage and expiry
 meow-cli subscription list
+meow-cli script list                 # active HTTP hooks in policy order per phase
+meow-cli script logs                 # recent MITM and script results
+meow-cli script logs --follow        # poll the current policy every second
+meow-cli script test reply.js --input fixture.json  # trusted files, local sibling meow, can issue HTTP calls
 meow-cli logbook                     # notable engine events, newest first
 meow-cli logbook --level warning --limit 20
 meow-cli logbook --kind config       # config.reload, config.change

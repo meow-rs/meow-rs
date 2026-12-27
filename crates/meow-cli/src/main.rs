@@ -14,6 +14,7 @@ mod events;
 mod format;
 mod providers;
 mod proxies;
+mod script;
 
 use std::io::Write as _;
 use std::num::NonZeroUsize;
@@ -79,6 +80,9 @@ enum Command {
         #[command(flatten)]
         probe: Probe,
     },
+    /// Inspect HTTP hooks or run a trusted local fixture
+    #[command(subcommand)]
+    Script(script::Command),
     /// Routing rules
     #[command(subcommand)]
     Rule(RuleCommand),
@@ -431,6 +435,9 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Command::Script(script::Command::Test { script, input }) = &cli.command {
+        return script::test(script, input);
+    }
     let endpoint = cli.target.resolve()?;
     let config = endpoint.config.clone();
     let ctx = Ctx {
@@ -439,6 +446,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cli.command {
         Command::Status => engine::status(&ctx).await,
+        Command::Script(command) => script::run(&ctx, command).await,
         Command::Mode { mode } => engine::mode(&ctx, mode).await,
         Command::LogLevel { level } => engine::log_level(&ctx, level).await,
         Command::Tun { state } => engine::tun(&ctx, state).await,

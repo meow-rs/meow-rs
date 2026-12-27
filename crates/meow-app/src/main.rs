@@ -226,6 +226,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Evaluate a trusted local HTTP hook against a JSON fixture
+    #[cfg(all(
+        feature = "surge-module",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
+    ScriptTest {
+        script: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Send one unicast ARP reply to a selected LAN client (Linux only)
     #[cfg(target_os = "linux")]
     ArpReply {

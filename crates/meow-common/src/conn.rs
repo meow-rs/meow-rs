@@ -102,6 +102,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ClientStream for T {}
 pub trait HttpsHandler: Send + Sync {
     fn matches(&self, host: &str, port: u16) -> bool;
 
+    /// Read-only, policy-local controller views. Embedders can omit diagnostics.
+    fn script_list(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    fn recent_events(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
     async fn serve(
         &self,
         host: &str,

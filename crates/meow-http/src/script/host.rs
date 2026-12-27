@@ -91,6 +91,14 @@ pub(super) enum OutputBody {
     LocalResponse(BodyValue),
 }
 
+#[derive(Debug)]
+pub(super) struct InvalidOutput;
+impl std::fmt::Display for InvalidOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid script result")
+    }
+}
+
 pub(super) struct Session {
     pub deadline: Instant,
     pub storage: Arc<dyn Storage>,
@@ -109,7 +117,8 @@ impl Session {
     }
 
     pub fn finish(&mut self, json: &str) -> Result<super::Output> {
-        let mut result: super::Output = super::decode_message(json, self.deadline)?;
+        let mut result: super::Output =
+            super::decode_message(json, self.deadline).context(InvalidOutput)?;
         match (self.output.take(), result.response.as_mut()) {
             (None, _) => {}
             (Some(OutputBody::Message(body)), None) => result.changes.body = Some(body),
