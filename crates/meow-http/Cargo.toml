@@ -13,7 +13,7 @@ default = ["scripts"]
 # Keep the original feature name for Apple embedders.
 jsc = ["scripts"]
 scripts = [
-    "dep:base64", "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util",
+    "dep:bytes", "dep:flate2", "dep:futures-util", "dep:http-body-util",
     "dep:javascriptcore-sys", "dep:meow-quickjs", "dep:serde", "dep:serde_json", "dep:tracing",
     "dep:url", "dep:uuid",
 ]
@@ -44,7 +44,6 @@ meow-quickjs = { workspace = true, optional = true }
 javascriptcore-sys = { version = "0.0.6", optional = true }
 
 [target.'cfg(all(not(target_env = "ohos"), any(target_os = "linux", target_os = "macos", target_os = "ios")))'.dependencies]
-base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 futures-util = { workspace = true, optional = true }

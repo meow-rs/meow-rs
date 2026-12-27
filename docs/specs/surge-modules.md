@@ -170,6 +170,10 @@ $done({body: JSON.stringify(data)});
   `binary-body-mode=true`. Empty bodies produce an empty string or a
   zero-length array. Meow requests identity encoding and can decode a single
   gzip or deflate coding. Other or stacked codings skip the body hook.
+  The engines exchange native strings and byte views separately from JSON
+  metadata. Body limits count bytes (UTF-8 for text). A typed view transfers
+  its selected range. `$done` and queued `$httpClient` calls capture a snapshot
+  so subsequent mutations cannot change it or the original wire body.
   `full-header-mode=true` uses an array of `{field, value}` entries to retain
   duplicate fields.
 - `max-size` bounds buffered input including decompression. The hard limit

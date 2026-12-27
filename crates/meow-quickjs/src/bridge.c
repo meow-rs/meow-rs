@@ -10,11 +10,18 @@ void meow_qjs_latch_interrupt(JSContext *ctx) {
     ctx->interrupt_counter = 1;
 }
 
+struct payload {
+    uint8_t *data;
+    size_t len;
+    uint8_t kind; // 0 = NUL-terminated JSON, 1 = UTF-8, 2 = bytes
+};
+
 struct bridge {
     size_t max_string_units;
+    size_t max_bytes;
     void *data;
-    char *(*call)(void *, const char *, size_t);
-    void (*free_reply)(char *);
+    struct payload (*call)(void *, const char *, size_t, const uint8_t *, size_t, bool);
+    void (*free_reply)(struct payload);
 };
 
 static const char *read_string(JSContext *ctx, JSValueConst value, size_t *len) {
@@ -28,18 +35,50 @@ static const char *read_string(JSContext *ctx, JSValueConst value, size_t *len) 
 
 static JSValue host_call(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     (void)self;
-    if (argc != 1)
+    const struct bridge *bridge = JS_GetContextOpaque(ctx);
+    if (argc != 1 && !(argc == 2 && bridge->max_bytes))
         return JS_NULL;
     size_t len;
     const char *message = read_string(ctx, argv[0], &len);
     if (!message)
         return JS_HasException(ctx) ? JS_EXCEPTION : JS_NULL;
-    const struct bridge *bridge = JS_GetContextOpaque(ctx);
-    char *reply = bridge->call(bridge->data, message, len);
+
+    const char *text = NULL;
+    const uint8_t *body = NULL;
+    size_t size = 0;
+    if (argc == 2) {
+        if (JS_IsString(argv[1])) {
+            int64_t units;
+            if (JS_GetLength(ctx, argv[1], &units) == 0 && units >= 0 &&
+                (uint64_t)units <= bridge->max_bytes)
+                text = JS_ToCStringLen(ctx, &size, argv[1]);
+            body = (const uint8_t *)text;
+        } else {
+            // QuickJS returns the start of the view, including its offset.
+            body = JS_GetUint8Array(ctx, &size, argv[1]);
+            if (!body && !size && !JS_HasException(ctx))
+                body = (const uint8_t *)"";
+        }
+    }
+    struct payload reply = {0};
+    if (argc == 1 || (body && size <= bridge->max_bytes))
+        reply = bridge->call(bridge->data, message, len, body, size, text != NULL);
+    if (text)
+        JS_FreeCString(ctx, text);
     JS_FreeCString(ctx, message);
+    if (JS_HasException(ctx))
+        return JS_EXCEPTION;
+
     JSValue result = JS_NULL;
-    if (reply) {
-        result = JS_ParseJSON(ctx, reply, strlen(reply), "<host>");
+    if (reply.data) {
+        // Empty boxed slices may have a non-dereferenceable sentinel pointer.
+        const uint8_t *data = reply.len ? reply.data : (const uint8_t *)"";
+        if (reply.kind == 0)
+            result = JS_ParseJSON(ctx, (const char *)reply.data, reply.len - 1, "<host>");
+        else if (reply.kind == 1)
+            result = JS_NewStringLen(ctx, (const char *)data, reply.len);
+        else
+            result = JS_NewUint8ArrayCopy(ctx, data, reply.len);
         bridge->free_reply(reply);
     }
     // A timed-out host call must interrupt the guest immediately, even

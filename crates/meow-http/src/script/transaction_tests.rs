@@ -50,6 +50,10 @@ async fn invalid_request_or_local_reply_preserves_uri_headers_and_wire_body() {
         ),
         (
             "requires-body=true",
+            r#"{response:{status:201,body:"reply"},body:"request"}"#,
+        ),
+        (
+            "requires-body=true",
             r#"{url:$request.url+"/new",headers:{ok:"x"},body:"x".repeat(10485761)}"#,
         ),
     ] {

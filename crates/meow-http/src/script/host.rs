@@ -58,6 +58,7 @@ enum Call {
 struct HttpOptions {
     url: String,
     headers: Option<Fields>,
+    #[serde(skip)]
     body: Option<BodyValue>,
     timeout: Option<f64>,
     #[serde(default)]
@@ -68,11 +69,35 @@ struct HttpOptions {
     policy_descriptor: Option<String>,
 }
 
+#[derive(Debug)]
+pub(super) enum Reply {
+    Json(String),
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Reply {
+    pub fn body(bytes: Bytes, binary: bool) -> Result<Self> {
+        if binary {
+            Ok(Self::Binary(bytes.into()))
+        } else {
+            Ok(Self::Text(String::from_utf8(bytes.into())?))
+        }
+    }
+}
+
+pub(super) enum OutputBody {
+    Message(BodyValue),
+    LocalResponse(BodyValue),
+}
+
 pub(super) struct Session {
     pub deadline: Instant,
     pub storage: Arc<dyn Storage>,
     pub calls: usize,
     pub requests: usize,
+    pub pending: Option<Reply>,
+    pub output: Option<OutputBody>,
 }
 
 impl Session {
@@ -83,8 +108,36 @@ impl Session {
             .context("script deadline exceeded")
     }
 
-    pub fn call(&mut self, input: &str) -> Result<String> {
+    pub fn finish(&mut self, json: &str) -> Result<super::Output> {
+        let mut result: super::Output = super::decode_message(json, self.deadline)?;
+        match (self.output.take(), result.response.as_mut()) {
+            (None, _) => {}
+            (Some(OutputBody::Message(body)), None) => result.changes.body = Some(body),
+            (Some(OutputBody::LocalResponse(body)), Some(local)) => local.body = Some(body),
+            _ => bail!("script body destination changed"),
+        }
+        Ok(result)
+    }
+
+    pub fn call(&mut self, input: &str, bytes: Option<Vec<u8>>) -> Result<Reply> {
         self.remaining()?;
+        // Private bootstrap operations transfer one snapshot at a time.
+        // They do not consume the guest's host API call quota.
+        if input == "body" && bytes.is_none() {
+            if let Some(reply) = self.pending.take() {
+                return Ok(reply);
+            }
+        }
+        let body = bytes.map(|data| BodyValue(Bytes::from(data)));
+        if self.output.is_none() && matches!(input, "done" | "done-response") {
+            let body = body.context("missing script body")?;
+            self.output = Some(if input == "done" {
+                OutputBody::Message(body)
+            } else {
+                OutputBody::LocalResponse(body)
+            });
+            return Ok(Reply::Json("true".into()));
+        }
         self.calls += 1;
         ensure!(self.calls <= 256, "script host call limit");
         let result = match super::decode_message(input, self.deadline)? {
@@ -112,9 +165,17 @@ impl Session {
                 });
                 Value::Null
             }
-            Call::Http { method, options } => {
+            Call::Http {
+                method,
+                mut options,
+            } => {
+                options.body = body;
+                self.pending = None;
                 self.requests += 1;
-                ensure!(self.requests <= 16, "script HTTP request limit");
+                ensure!(
+                    self.requests <= super::MAX_HTTP_REQUESTS,
+                    "script HTTP request limit"
+                );
                 let timeout = Duration::try_from_secs_f64(options.timeout.unwrap_or(5.0))?;
                 let deadline = Instant::now()
                     .checked_add(timeout)
@@ -122,17 +183,19 @@ impl Session {
                     .min(self.deadline);
                 // The script worker is a blocking task. The socket and TLS futures
                 // use the daemon's runtime and its resolver and protector hooks.
-                tokio::runtime::Handle::current().block_on(async {
+                let (metadata, data) = tokio::runtime::Handle::current().block_on(async {
                     tokio::time::timeout_at(deadline.into(), fetch(&method, options, deadline))
                         .await?
-                })?
+                })?;
+                self.pending = Some(data);
+                metadata
             }
         };
-        Ok(serde_json::to_string(&result)?)
+        Ok(Reply::Json(serde_json::to_string(&result)?))
     }
 }
 
-async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<Value> {
+async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<(Value, Reply)> {
     ensure!(
         matches!(method, "GET" | "POST"),
         "invalid script HTTP method"
@@ -194,11 +257,11 @@ async fn fetch(method: &str, options: HttpOptions, deadline: Instant) -> Result<
             .await
             .map_err(|_| anyhow::anyhow!("script HTTP body error"))?
             .to_bytes();
-        Ok(json!({
+        let metadata = json!({
             "status": parts.status.as_u16(),
             "headers": headers(&parts.headers, options.full_header_mode),
-            "data": super::body_text(&bytes, options.binary_mode)?
-        }))
+        });
+        Ok((metadata, Reply::body(bytes, options.binary_mode)?))
     };
     tokio::pin!(exchange);
     tokio::select! {
