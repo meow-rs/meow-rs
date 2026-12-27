@@ -173,11 +173,12 @@ impl Buffer {
         let required = self.data.len() + bytes.len();
         let capacity = self.data.capacity();
         if required > capacity {
-            // Prefer geometric growth for small frames, but accept an exact
-            // fit under pressure. Both targets are bounded by MAX_BODY.
+            // Even under pressure, grow geometrically. Reserving just the
+            // next byte of a chunked stream could repeatedly copy the prefix.
             let preferred = required.max((capacity * 2).min(limit));
+            let minimum = required.max((capacity + capacity / 8).min(limit));
             let reserve = |size: usize| self.budget.try_acquire_many((size - capacity) as u32);
-            let Ok(extra) = reserve(preferred).or_else(|_| reserve(required)) else {
+            let Ok(extra) = reserve(preferred).or_else(|_| reserve(minimum)) else {
                 return false;
             };
             let target = capacity + extra.num_permits();

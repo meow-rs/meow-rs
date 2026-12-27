@@ -2,6 +2,28 @@ use super::*;
 use flate2::{write::GzEncoder, Compression};
 use std::io::Write;
 
+#[test]
+fn tiny_frames_keep_geometric_growth_under_pressure() {
+    static BUDGET: Semaphore = Semaphore::const_new(1536);
+    let mut buffer = Buffer::new(&BUDGET);
+    assert!(buffer.extend(&[0; 1024], 2048));
+    let mut growths = 0;
+    for _ in 0..512 {
+        let before = buffer.data.capacity();
+        if !buffer.extend(&[1], 2048) {
+            break;
+        }
+        if buffer.data.capacity() > before {
+            growths += 1;
+            assert!(buffer.data.capacity() >= before + before / 8);
+        }
+    }
+    assert!((1..=4).contains(&growths));
+    assert_eq!(buffer.data.capacity() + BUDGET.available_permits(), 1536);
+    drop(buffer);
+    assert_eq!(BUDGET.available_permits(), 1536);
+}
+
 #[tokio::test]
 async fn exhausted_budget_replays_prefix_overflow_remainder_and_trailers() {
     static BUDGET: Semaphore = Semaphore::const_new(5);
