@@ -39,6 +39,58 @@ meow-rs is the engine of the meow apps:
 - **uTLS Fingerprinting** -- Chrome, Firefox, Safari, iOS, Android, Edge profiles to bypass TLS fingerprint detection
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
 
+### Surge modules, MITM and HTTP Capture
+
+The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
+
+For HTTPS, point `mitm` at your local PKCS#12 CA with its private key and a separate passphrase file. Trust the CA certificate on the test client. Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
+
+```yaml
+mixed-port: 7890
+external-controller: 127.0.0.1:9090
+secret: "replace-with-a-random-controller-secret"
+mitm:
+  ca-p12-file: private/ca.p12
+  ca-passphrase-file: private/ca.pass
+  hostname: [api.example.org]
+module:
+  - name: Probe
+    type: inline
+    content: |
+      [Header Rewrite]
+      http-request ^https://api\.example\.org/probe header-add X-Probe meow
+script:
+  - 'reply = type=http-response, pattern=^https://api\.example\.org/probe, script-path=reply.js, requires-body=true'
+rules: [ "MATCH,DIRECT" ]
+```
+
+For a JSON test endpoint, put this `reply.js` next to the profile. Replace `api.example.org` in the profile and commands with your test host.
+
+```js
+const data = JSON.parse($response.body);
+data.probe = "verified";
+$done({body: JSON.stringify(data)});
+```
+
+**HTTP Capture** starts off. Set a non-empty controller `secret`, then open **HTTP Capture** in the built-in dashboard or use the CLI. Plain HTTP through the HTTP or mixed proxy needs only the listener and authenticated controller. HTTPS capture requires an existing MITM match. Inspect the original request, the request sent upstream, the origin response and the response after scripts. Use the request ID to find the corresponding script event.
+
+```sh
+meow-cli script list
+meow-cli capture start --host api.example.org --keyword /probe
+# Send the test request through the mixed proxy from a client that trusts the CA.
+curl --http1.1 --proxy http://127.0.0.1:7890 https://api.example.org/probe
+meow-cli capture stop
+meow-cli capture list
+meow-cli capture show 0
+meow-cli script logs
+meow-cli capture export > probe.ndjson
+meow-cli capture clear
+```
+
+Defaults are 180 seconds, 100 requests, an 8 MiB session budget (4 MiB on iOS) and 64 KiB per body preview. Use `--body-bytes 0` for headers only. Common credentials and cookies are redacted. URLs, other headers and bodies can contain secrets. Sessions stay in memory until cleared, replaced or the daemon exits. Run `meow-cli capture save` before clearing to keep a stopped session on disk. The archive holds the five most recent saves.
+
+See [Surge configuration and script APIs](docs/specs/surge-modules.md) and [HTTP Capture limits, storage and API](docs/specs/surge-modules.md#http-capture).
+
 ### Proxy Groups
 - **Selector** -- Manual proxy selection via REST API or web UI
 - **URLTest** -- Automatic selection based on latency with tolerance threshold
@@ -170,6 +222,7 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 - **Overview** -- Mode selector, listening ports, live traffic stats
 - **Proxies** -- Click-to-switch selector groups, view all proxy group members
+- **HTTP Capture** -- Filter by host and URL, inspect headers and body previews, compare script changes, export NDJSON and manage saved sessions
 - **Subscriptions** -- Add/refresh/delete Clash YAML subscription URLs (auto-cached to disk)
 - **Proxy Groups** -- Create/edit/delete selector, url-test, fallback groups
 - **Rules** -- Add/delete/reorder rules with drag-and-drop, search/filter
@@ -199,6 +252,13 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 | `/rules/reorder` | POST | Reorder rules |
 | `/connections` | GET/DELETE | Active TCP and UDP connections (GET also supports WS upgrade) |
 | `/connections/{id}` | GET/DELETE | Get a connection with its notes, or close it |
+| `/scripts`, `/scripts/logs` | GET | Active HTTP hooks and recent MITM/script diagnostics |
+| `/capture` | GET/POST | Inspect or start an HTTP capture session |
+| `/capture/{id}/stop`, `/capture/{id}/save` | POST | Freeze or archive a session |
+| `/capture/{id}/{index}` | GET | Inspect one exchange |
+| `/capture/{id}` | DELETE | Clear the current session |
+| `/capture/saved`, `/capture/saved/{id}`, `/capture/saved/{id}/{index}` | GET | List archives, inspect a saved session or read one entry |
+| `/capture/saved/{id}` | DELETE | Delete a saved session |
 | `/configs` | GET/PATCH/PUT | Get config, patch live settings, or reload config |
 | `/traffic` | GET | Upload/download statistics (also supports WS upgrade) |
 | `/traffic/ledger` | GET/DELETE | Persistent per-day traffic totals by host, policy, and interface (or clear) |
@@ -302,7 +362,7 @@ flowchart TD
     outbounds --> remote["Remote server / DIRECT"]
 ```
 
-17 workspace crates with clear separation of concerns:
+20 workspace crates with clear separation of concerns:
 
 | Crate | Purpose |
 |-------|---------|
@@ -315,6 +375,9 @@ flowchart TD
 | `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade |
 | `meow-proxy` | Proxy protocol implementations and groups |
 | `meow-rules` | Rule matching engine and parser |
+| `meow-module` | Surge module and script declaration parser |
+| `meow-quickjs` | QuickJS-NG engine and Rust bindings for Linux scripts |
+| `meow-http` | Host-scoped HTTPS MITM, header rewrites, script hooks and HTTP capture |
 | `meow-dns` | DNS resolver, cache, DNS snooping, FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing, TCP/UDP relay, compiled rule IR dispatch, statistics |
 | `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir/TUN + feature-gated SS/WireGuard/AnyTLS/VLESS) |

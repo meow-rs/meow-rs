@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
+http-capture = ["meow-common/http-capture", "meow-tunnel?/http-capture"]
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = ["dep:meow-tunnel"]
 listener-socks5 = ["dep:meow-tunnel", "dep:bytes"]

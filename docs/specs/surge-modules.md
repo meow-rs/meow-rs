@@ -267,6 +267,69 @@ Omit `response` to exercise a request hook.
 {"request":{"url":"https://api.example.org/probe"},"response":{"status":200,"body":"{}"},"argument":"verified"}
 ```
 
+### HTTP Capture
+
+The `http-capture` build feature ships in `full`. It can also run with
+`minimal,http-capture`, which includes MITM and header rewrites. Recording
+starts only on demand. All capture operations require a non-empty controller
+secret and Bearer authentication, including on loopback. Use the built-in
+dashboard's **HTTP Capture** tab or run:
+
+```sh
+meow-cli capture start --host api.example.org --keyword /probe
+# Exercise the endpoint through Meow.
+meow-cli capture stop
+meow-cli capture list
+meow-cli capture show 0
+meow-cli capture save
+meow-cli capture clear
+meow-cli capture saved
+meow-cli capture export --saved "$SESSION_ID" > trace.ndjson
+meow-cli capture clear --saved "$SESSION_ID"
+```
+
+Set `SESSION_ID` to a UUID from `capture saved`. Each tunnel holds one
+current session. Starting replaces a stopped session. Stop freezes partial
+entries immediately. Clear discards the current session, including active
+entries. Old stream observers cannot update a later session. Export reads a
+stopped session one record at a time. A save writes a transaction to
+`capture/sessions.db` under the Meow home. Repeated saves of the same
+session are idempotent. The sixth distinct save evicts the oldest. Treat
+the database and exports as private plaintext. Keep `external-ui` in a
+separate directory. Meow rejects a save within the public UI root. If the
+UI root contains an existing archive at startup, Meow serves its built-in
+dashboard instead.
+
+| Start option | Default | Meaning |
+| --- | --- | --- |
+| `--host` | any | Exact hostname without a port, case insensitive |
+| `--keyword` | any | Case-sensitive substring of the original URL |
+| `--seconds` | 180 | Recording time, 1–3600 seconds |
+| `--limit` | 100 | 1–500 exchanges. At the limit, admit no more and finish in-flight responses within the time and byte limits. |
+| `--max-bytes` | 8388608 | Combined preview, header and URL budget, 1024–33554432 bytes. iOS uses 4194304 as default and maximum. |
+| `--body-bytes` | 65536 | Prefix per stage, 0–1048576 bytes. Zero retains headers and byte counts. |
+
+Both filters must match. The budget counts data across stages, including
+duplicate previews, and excludes allocator overhead and API serialization.
+The recorder redacts Authorization, Proxy-Authorization, Cookie, Set-Cookie
+and X-Api-Key values before storing headers. Paths, query strings, other
+fields and body previews can still contain secrets.
+
+- Plain HTTP on HTTP and mixed listeners records the client request and
+  final response. Interim responses, chunk framing, trailers and bytes
+  following a protocol upgrade are excluded.
+- HTTPS records only HTTP/1.1 already handled by the MITM policy. A normal
+  exchange includes the request before rewrites, the upstream request,
+  the origin response and the final response. A local script reply omits
+  both upstream stages. Match `request_id` to `/scripts/logs` when present.
+- The recorder observes frames consumed during forwarding. It never drains
+  an unread upload. Content encodings such as gzip remain on the observed
+  bytes. A message can be complete and its retained preview truncated.
+  An interrupted response keeps `complete: false`.
+
+See the [controller reference](../../website/reference/rest-api.md#http-capture)
+for session and record endpoints.
+
 ### Native HTTPS processing
 
 Configure the local signing identity to enable HTTPS processing. The first
@@ -364,6 +427,7 @@ The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
 | Case | Class | Behavior |
 | --- | --- | --- |
 | Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
+| HTTP Capture | A | Opt-in client diagnostics require controller authentication, redact credential headers and persist only explicit saves. |
 | HTTPS directives | A | Process selected DNS destinations over TLS and HTTP/1.1. Unsupported MITM keys and header operations fail validation when HTTPS processing is enabled. |
 | `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on Linux, macOS and iOS. Retain other script types as declarations. |
 | Other sections, including `[URL Rewrite]`, `[Body Rewrite]` and `[Map Local]` | A | Report the ignored section and source line. |

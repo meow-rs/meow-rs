@@ -807,6 +807,19 @@ tbody tr:hover {
   background: var(--bg-hover);
 }
 
+.capture-controls { margin-top: 16px; }
+#capture-session { max-width: 100%; }
+#capture-detail { overflow-wrap: anywhere; scroll-margin-top: 140px; }
+#capture-detail h3 { margin: 20px 0 8px; font-size: 14px; }
+#capture-detail pre {
+  white-space: pre-wrap;
+  max-height: 320px;
+  overflow: auto;
+  background: var(--bg-input);
+  padding: 12px;
+  border-radius: var(--radius-md);
+}
+
 .cell-url {
   max-width: 280px;
   overflow: hidden;
@@ -1552,6 +1565,7 @@ tbody tr:hover {
       <button class="active" onclick="switchTab('overview', this)">Overview</button>
       <button onclick="switchTab('proxies', this)">Proxies</button>
       <button onclick="switchTab('connections', this)">Connections</button>
+      <button onclick="switchTab('capture', this)">HTTP Capture</button>
       <button onclick="switchTab('rules', this)">Rules</button>
       <button onclick="switchTab('logs', this)">Logs</button>
       <button onclick="switchTab('dns', this)">DNS</button>
@@ -1636,6 +1650,42 @@ tbody tr:hover {
       <div id="conn-empty" class="empty">No active connections</div>
       <div id="conn-pagination" class="pager hidden"></div>
     </div>
+  </section>
+
+  <!-- HTTP Capture Tab -->
+  <section id="tab-capture" class="tab-panel hidden">
+    <div class="card">
+      <div class="card-header">
+        <h2>HTTP Capture</h2>
+        <div class="toolbar">
+          <select id="capture-session" aria-label="Capture session" onchange="loadCapture()">
+            <option value="">Current session</option>
+          </select>
+          <button class="btn btn-muted btn-sm" onclick="loadCapture()">Refresh</button>
+        </div>
+      </div>
+      <div id="capture-filters" class="form-row">
+        <input id="capture-host" aria-label="Exact host" placeholder="Exact host (optional)" maxlength="253" />
+        <input id="capture-keyword" aria-label="URL contains" placeholder="URL contains (optional)" maxlength="512" />
+        <button id="capture-start" class="btn btn-primary" disabled onclick="changeCapture('start')">Start</button>
+      </div>
+      <div class="card-header capture-controls">
+        <span class="muted" role="status" id="capture-status"></span>
+        <div class="toolbar">
+          <button id="capture-stop" class="btn btn-primary btn-sm hidden" onclick="changeCapture('stop')">Stop</button>
+          <button id="capture-save" class="btn btn-muted btn-sm hidden" onclick="changeCapture('save')">Save session</button>
+          <button id="capture-export" class="btn btn-muted btn-sm hidden" onclick="exportCapture()">Export NDJSON</button>
+          <button id="capture-clear" class="btn btn-danger btn-sm hidden" onclick="changeCapture('clear')">Clear</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Method</th><th>URL</th><th>Status</th><th>Duration</th><th></th></tr></thead>
+          <tbody id="capture-list"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card hidden" id="capture-detail"></div>
   </section>
 
   <!-- Subscriptions Tab -->
@@ -1817,6 +1867,7 @@ function setHidden(el, hidden) {
 }
 
 function switchTab(name, btn) {
+  if (activeTab === 'capture' && name !== 'capture') resetCapture();
   activeTab = name;
   document.querySelectorAll('main > .tab-panel').forEach(d => setHidden(d, true));
   setHidden(document.getElementById('tab-' + name), false);
@@ -1832,6 +1883,7 @@ function switchTab(name, btn) {
   } else {
     disconnectLogs();
   }
+  if (name === 'capture') loadCapture();
   if (name === 'overview') loadOverview();
   if (name === 'proxies') loadProxySelector();
   if (name === 'connections') loadConnections();
@@ -1882,6 +1934,193 @@ async function api(path, opts) {
 function esc(s) {
   if (s === null || s === undefined) return '';
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+// ── HTTP Capture ─────────────────────────────────────────────────
+
+const captureEl = name => document.getElementById('capture-' + name);
+let captureView = null;
+let captureGeneration = 0;
+let captureDetailId = 0;
+let captureBusy = false;
+
+function clearCaptureDetail() {
+  captureDetailId++;
+  captureEl('detail').replaceChildren();
+  setHidden(captureEl('detail'), true);
+}
+
+function renderCapture(view, error) {
+  if (!view || view.id !== captureView?.id) clearCaptureDetail();
+  captureView = view;
+  const saved = !!captureEl('session').value;
+  const running = view && !view.stopped;
+  setHidden(captureEl('filters'), saved || running);
+  captureEl('start').disabled = !!error;
+  setHidden(captureEl('stop'), !running || saved);
+  setHidden(captureEl('save'), !view || running || saved);
+  setHidden(captureEl('clear'), !view || running);
+  setHidden(captureEl('export'), !view?.entries.length || running);
+  captureEl('export').disabled = false;
+  captureEl('clear').textContent = saved ? 'Delete session' : 'Clear';
+  let status = 'Ready · 3 minutes or 100 requests · URLs and body previews may contain secrets';
+  if (view) {
+    const state = running ? 'Recording' : 'Stopped (' + view.stopped + ')';
+    status = [state, view.options.host, view.options.keyword, view.entries.length + ' requests',
+      formatBytes(view.bytes)].filter(Boolean).join(' · ');
+  }
+  captureEl('status').textContent = error || status;
+  captureEl('list').innerHTML = (view?.entries || []).map(entry =>
+    '<tr><td>' + esc(entry.method) + '</td><td class="cell-url mono" title="' + esc(entry.url) + '">' +
+    esc(entry.url) + '</td><td>' + esc(entry.status ?? '—') + '</td><td>' +
+    (entry.complete ? esc(entry.elapsed_ms) + ' ms' : 'Incomplete') +
+    '</td><td><button class="btn btn-muted btn-sm" onclick="showCapture(' +
+    Number(entry.index) + ')">Inspect</button></td></tr>').join('');
+}
+
+async function loadCapture(poll = false) {
+  if (poll && (captureBusy || !captureView || captureView.stopped)) return;
+  const select = captureEl('session');
+  const generation = ++captureGeneration;
+  captureBusy = true;
+  try {
+    if (!poll) {
+      renderCapture(null, 'Loading…');
+      const saved = select.value;
+      try {
+        const sessions = await api('/capture/saved');
+        if (generation !== captureGeneration) return;
+        select.replaceChildren(new Option('Current session', ''));
+        for (const s of sessions) {
+          select.add(new Option(new Date(s.started_ms).toLocaleString() + ' · ' + s.count + ' requests', s.id));
+        }
+        // Another controller may have deleted the selection or evicted it
+        // with a newer save. Resolve the view and its actions together.
+        if (sessions.some(s => s.id === saved)) select.value = saved;
+      } catch (e) {
+        if (generation !== captureGeneration) return;
+        if (saved) throw e;
+        toast('Failed to load saved sessions: ' + e.message, 'error');
+      }
+    }
+    const path = select.value ? '/capture/saved/' + encodeURIComponent(select.value) : '/capture';
+    const view = await api(path);
+    if (generation === captureGeneration) renderCapture(view);
+  } catch (e) {
+    if (generation === captureGeneration) renderCapture(null, e.message || 'HTTP Capture unavailable in this build');
+  } finally {
+    if (generation === captureGeneration) captureBusy = false;
+  }
+}
+
+function resetCapture() {
+  captureGeneration++;
+  captureBusy = false;
+  captureEl('session').replaceChildren(new Option('Current session', ''));
+  captureEl('host').value = '';
+  captureEl('keyword').value = '';
+  renderCapture(null);
+}
+
+async function changeCapture(action) {
+  const saved = !!captureEl('session').value;
+  const options = { method: 'POST' };
+  let path = '/capture';
+  if (action === 'start') {
+    if (captureView && !confirm('Replace the current in-memory session?')) return;
+    options.body = JSON.stringify({ host: captureEl('host').value.trim(), keyword: captureEl('keyword').value });
+  } else {
+    if (!captureView) return;
+    path = capturePath();
+    if (action === 'clear') {
+      if (!confirm(saved ? 'Delete this saved session?' : 'Clear the in-memory session?')) return;
+      options.method = 'DELETE';
+    } else path += '/' + action;
+  }
+  const generation = ++captureGeneration;
+  captureBusy = true;
+  try {
+    await api(path, options);
+    if (generation !== captureGeneration) return;
+    if (action === 'clear') captureEl('session').value = '';
+    if (action === 'save') toast('Session saved', 'success');
+  } catch (e) {
+    if (generation === captureGeneration) toast(e.message, 'error');
+  } finally {
+    if (generation === captureGeneration) loadCapture();
+  }
+}
+
+function capturePath() {
+  const prefix = captureEl('session').value ? '/capture/saved/' : '/capture/';
+  return prefix + encodeURIComponent(captureView.id);
+}
+
+async function exportCapture() {
+  const generation = captureGeneration;
+  const view = captureView;
+  const path = capturePath();
+  const parts = [];
+  captureEl('export').disabled = true;
+  try {
+    for (const entry of view.entries) {
+      const record = await api(path + '/' + entry.index);
+      if (generation !== captureGeneration) return;
+      parts.push(new Blob([JSON.stringify(record), '\n']));
+    }
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(parts, { type: 'application/x-ndjson' }));
+    link.download = 'capture-' + view.id + '.ndjson';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (e) {
+    if (generation === captureGeneration) toast(e.message, 'error');
+  } finally {
+    if (generation === captureGeneration) captureEl('export').disabled = false;
+  }
+}
+
+function captureBody(data) {
+  if (!data) return '';
+  try {
+    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (!text.includes('\0')) return text;
+  } catch (_) {}
+  return 'Base64\n' + data;
+}
+
+async function showCapture(index) {
+  clearCaptureDetail();
+  const token = captureDetailId;
+  try {
+    const record = await api(capturePath() + '/' + index);
+    if (token !== captureDetailId) return;
+    const detail = captureEl('detail');
+    const title = document.createElement('h2');
+    title.textContent = record.method + ' ' + record.url;
+    detail.append(title);
+    if (record.request_id) detail.append('Request ID · ' + record.request_id);
+    for (const [key, label, extra] of [
+      ['request', 'Request'], ['upstream_request', 'Upstream request', record.upstream_url],
+      ['origin_response', 'Origin response', record.origin_status], ['response', 'Response', record.status]
+    ]) {
+      const message = record[key];
+      if (!message) continue;
+      const heading = document.createElement('h3');
+      heading.textContent = [label, extra, formatBytes(message.bytes), message.truncated && 'Truncated',
+        !message.complete && 'Incomplete'].filter(Boolean).join(' · ');
+      const pre = document.createElement('pre');
+      pre.className = 'mono';
+      pre.textContent = message.headers.map(([k, v]) => k + ': ' + v).join('\n') +
+        '\n\n' + captureBody(message.body_base64);
+      detail.append(heading, pre);
+    }
+    setHidden(detail, false);
+    detail.scrollIntoView({ block: 'start' });
+  } catch (e) {
+    if (token === captureDetailId) toast(e.message, 'error');
+  }
 }
 
 // ── Overview ─────────────────────────────────────────────────────
@@ -2708,6 +2947,7 @@ function connectTraffic() {
   };
 }
 window.addEventListener('pagehide', () => {
+  if (activeTab === 'capture') resetCapture();
   clearTimeout(trafficReconnect);
   if (trafficSocket) {
     trafficSocket.onclose = null;
@@ -2715,7 +2955,14 @@ window.addEventListener('pagehide', () => {
   }
   disconnectLogs();
 });
+window.addEventListener('storage', event => {
+  if (activeTab === 'capture' && (event.key === 'meow-secret' || event.key === null)) {
+    resetCapture();
+    loadCapture();
+  }
+});
 window.addEventListener('pageshow', () => {
+  if (activeTab === 'capture') loadCapture();
   connectTraffic();
   if (activeTab === 'logs') connectLogs();
 });
@@ -2735,6 +2982,10 @@ const secretInput = document.getElementById('api-secret');
 secretInput.value = localStorage.getItem('meow-secret') || '';
 secretInput.addEventListener('change', e => {
   localStorage.setItem('meow-secret', e.target.value);
+  if (activeTab === 'capture') {
+    resetCapture();
+    loadCapture();
+  }
   connectTraffic();
   if (activeTab === 'overview') loadOverview();
   else if (activeTab === 'proxies') loadProxySelector();
@@ -2756,6 +3007,8 @@ setInterval(async () => {
       const memEl = document.getElementById('stat-memory');
       if (memEl) memEl.textContent = formatBytes((conns && conns.memory) || 0);
     } catch (e) {}
+  } else if (activeTab === 'capture') {
+    loadCapture(true);
   } else if (activeTab === 'connections') {
     loadConnections({ silent: true });
   }

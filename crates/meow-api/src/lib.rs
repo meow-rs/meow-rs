@@ -1,5 +1,7 @@
 //! REST API server for runtime control.
 
+#[cfg(feature = "http-capture")]
+mod capture;
 pub mod cors;
 pub mod endpoint;
 pub mod external_ui;

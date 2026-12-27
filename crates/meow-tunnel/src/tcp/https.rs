@@ -114,6 +114,8 @@ pub(super) async fn run<C: ClientStream>(
         Box::new(upstream),
     );
     let timeout = inner.tcp_idle_timeout().unwrap_or(Duration::from_secs(60));
+    #[cfg(feature = "http-capture")]
+    let serve = inner.capture.scope(serve);
     https_idle::watch(timeout, serve).await
 }
 

@@ -34,6 +34,28 @@ const test = base.extend({
       if (endpoint === '/configs') {
         if (method === 'PATCH') state.mode = body.mode;
         result = { mode: state.mode, 'mixed-port': 7890, 'external-controller': '127.0.0.1:9090' };
+      } else if (endpoint === '/capture') {
+        if (method === 'POST') state.capture = {
+          id: 'session', options: body, stopped: null, bytes: 80,
+          entries: [{ index: 0, method: 'GET', url: 'http://local/<img src=x>', status: 200, complete: true, elapsed_ms: 5 }],
+        };
+        result = state.capture ?? null;
+      } else if (endpoint === '/capture/session/stop') {
+        state.capture.stopped = 'manual';
+        result = state.capture;
+      } else if (endpoint === '/capture/session/save') {
+        state.saved = state.capture;
+      } else if (endpoint === '/capture/session' && method === 'DELETE') {
+        state.capture = null;
+      } else if (endpoint === '/capture/saved') {
+        result = state.saved ? [{ id: state.saved.id, started_ms: 1000, count: 1 }] : [];
+      } else if (endpoint === '/capture/saved/session') {
+        if (method === 'DELETE') state.saved = null;
+        else result = state.saved;
+      } else if (endpoint === '/capture/session/0' || endpoint === '/capture/saved/session/0') {
+        const message = { bytes: 40, complete: true, headers: [['X-Test', '<img src=x>']], body_base64: '5Lit5paH' };
+        result = { ...(state.saved || state.capture).entries[0], request: message, upstream_request: message,
+          origin_response: message, response: { ...message, truncated: true, body_base64: '/w==' } };
       } else if (endpoint === '/connections') result = { connections: [{ id: 'one' }] };
       else if (endpoint === '/traffic') {
         // Never produce a finite JSON response: this catches the original
@@ -115,6 +137,62 @@ test('all tabs load their empty states and mode changes reach the controller', a
   await page.getByRole('button', { name: 'Global', exact: true }).click();
   await expect(page.locator('#mode-selector .active')).toHaveText('Global');
   expect(d.mutations()).toContainEqual(expect.objectContaining({ endpoint: '/configs', method: 'PATCH', body: { mode: 'global' } }));
+});
+
+test('HTTP Capture filters, inspects escaped data and manages saved sessions', async ({ page, dashboard: d }) => {
+  await d.open();
+  await d.tab('HTTP Capture');
+  const panel = page.locator('#tab-capture');
+  const click = name => panel.getByRole('button', { name, exact: true }).click();
+  await panel.getByLabel('Exact host').fill('local');
+  await click('Start');
+  await click('Inspect');
+  expect(d.capture.options).toEqual({ host: 'local', keyword: '' });
+  const detail = panel.locator('#capture-detail');
+  await expect(detail).toContainText('中文');
+  await expect(detail).toContainText('Upstream request');
+  await expect(detail).toContainText('Origin response');
+  await expect(detail).toContainText('Truncated');
+  await expect(detail).toContainText('/w==');
+  await expect(panel.locator('img')).toHaveCount(0);
+  await click('Stop');
+  const file = page.waitForEvent('download');
+  await click('Export NDJSON');
+  const download = await file;
+  expect(download.suggestedFilename()).toBe('capture-session.ndjson');
+  expect(JSON.parse(fs.readFileSync(await download.path(), 'utf8')).response.body_base64).toBe('/w==');
+  await click('Save session');
+  const sessions = panel.getByLabel('Capture session');
+  await expect(sessions.locator('option')).toHaveCount(2);
+  page.on('dialog', dialog => dialog.accept());
+  await click('Clear');
+  await expect(panel.locator('#capture-status')).toContainText('Ready');
+  await sessions.selectOption('session');
+  await click('Inspect');
+  await expect(detail).toContainText('中文');
+  await click('Delete session');
+  await expect(sessions.locator('option')).toHaveCount(1);
+  await expect(detail).toBeEmpty();
+  expect(d.saved).toBeNull();
+});
+
+test('refresh returns to the current capture when a saved session was evicted', async ({ page, dashboard: d }) => {
+  d.saved = { id: 'session', stopped: 'manual', options: {}, bytes: 80,
+    entries: [{ index: 0, method: 'GET', url: 'http://local/test', status: 200, complete: true, elapsed_ms: 5 }] };
+  await d.open();
+  await d.tab('HTTP Capture');
+  const panel = page.locator('#tab-capture');
+  const sessions = panel.getByLabel('Capture session');
+  await sessions.selectOption('session');
+  await panel.getByRole('button', { name: 'Inspect' }).click();
+  await expect(panel.locator('#capture-detail')).toContainText('中文');
+  d.saved = null;
+  d.failures.set('/capture/saved/session', 404);
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await expect(sessions).toHaveValue('');
+  await expect(panel.locator('#capture-status')).toContainText('Ready');
+  await expect(panel.locator('#capture-detail')).toBeEmpty();
+  await expect(panel.getByRole('button', { name: 'Start' })).toBeEnabled();
 });
 
 test('API errors are visible and updating the secret authenticates HTTP and WebSocket', async ({ page, dashboard: d }) => {

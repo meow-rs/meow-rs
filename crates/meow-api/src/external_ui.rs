@@ -37,7 +37,16 @@ pub(crate) fn mount_routes(
     router: Router<Arc<AppState>>,
     config: Option<ExternalUiConfig>,
 ) -> Router<Arc<AppState>> {
-    let Some(cfg) = config else {
+    // A previously saved recording can predate this UI configuration, even
+    // when the running binary no longer includes the recorder.
+    let Some(cfg) = config.filter(|cfg| {
+        let archive = meow_common::resolved_home_dir().join("capture");
+        if archive.join("sessions.db").exists() && serves_directory(&cfg.root, &archive) {
+            tracing::warn!("external-ui overlaps the capture archive, serving the built-in UI");
+            return false;
+        }
+        true
+    }) else {
         return router
             .route("/ui", get(crate::ui::serve_ui))
             .route("/ui/", get(crate::ui::serve_ui))
@@ -176,11 +185,11 @@ pub async fn resolve_download_proxy(
     }
 }
 
-#[cfg(all(
-    feature = "external-ui-download",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn normalize_lock_key(target: &Path) -> PathBuf {
+pub(crate) fn serves_directory(root: &Path, dir: &Path) -> bool {
+    normalized_path(dir).starts_with(normalized_path(root))
+}
+
+fn normalized_path(target: &Path) -> PathBuf {
     // Canonicalize the longest existing ancestor prefix so the lock key stays
     // identical before and after `target` is first created (e.g. `/tmp` ->
     // `/private/tmp` on macOS).
@@ -216,7 +225,7 @@ fn upgrade_lock_for(target: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    let key = normalize_lock_key(target);
+    let key = normalized_path(target);
     let mut guard = LOCKS.lock();
     guard.retain(|_, weak| weak.strong_count() > 0);
     if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
@@ -498,6 +507,23 @@ fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_directory_cannot_be_published_by_a_parent_ui_root() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("capture");
+        assert!(serves_directory(root.path(), &archive));
+        assert!(serves_directory(&archive, &archive));
+        assert!(!serves_directory(&root.path().join("ui"), &archive));
+        std::fs::create_dir(&archive).unwrap();
+        assert!(serves_directory(root.path(), &archive));
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("ui");
+            std::os::unix::fs::symlink(&archive, &alias).unwrap();
+            assert!(serves_directory(&alias, &archive));
+        }
+    }
 
     #[test]
     fn escapes_html_and_encodes_path_segments() {

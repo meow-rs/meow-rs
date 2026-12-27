@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -34,6 +36,7 @@ rusqlite = { version = "0.41", default-features = false, features = [
 psl = { workspace = true, optional = true }
 
 [features]
+http-capture = ["dep:base64", "dep:uuid", "dep:rusqlite"]
 # Persistent logbook (`meow_common::logbook`, ADR-0014). Off, the logbook
 # API stays and records nothing.
 logbook = ["dep:rusqlite"]

@@ -2469,6 +2469,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2476,6 +2477,7 @@ name = "meow-common"
 version = "0.33.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "httparse",
@@ -2495,6 +2497,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 

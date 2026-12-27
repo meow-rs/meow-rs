@@ -799,6 +799,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners));
+    #[cfg(feature = "http-capture")]
+    let api = api.merge(crate::capture::router(state.has_secret()));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(

@@ -1,5 +1,9 @@
 //! Host-scoped HTTPS processing on a pair of streams already routed by Meow.
 mod ca;
+#[cfg(feature = "http-capture")]
+mod capture;
+#[cfg(feature = "http-capture")]
+use meow_common::capture::Stage;
 mod diagnostics;
 mod policy;
 #[cfg(all(
@@ -17,25 +21,7 @@ pub use policy::PolicyBuilder;
 use anyhow::{ensure, Context, Result};
 use boring::ssl::NameType;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Version};
-#[cfg(all(
-    feature = "scripts",
-    not(target_env = "ohos"),
-    any(target_os = "linux", target_os = "macos", target_os = "ios")
-))]
-use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
-#[cfg(all(
-    feature = "scripts",
-    not(target_env = "ohos"),
-    any(target_os = "linux", target_os = "macos", target_os = "ios")
-))]
-use script::HttpBody;
-#[cfg(not(all(
-    feature = "scripts",
-    not(target_env = "ohos"),
-    any(target_os = "linux", target_os = "macos", target_os = "ios")
-)))]
-type HttpBody = Incoming;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -45,6 +31,22 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
+
+#[cfg(any(feature = "scripts", feature = "http-capture"))]
+type HttpBody = http_body_util::combinators::UnsyncBoxBody<hyper::body::Bytes, hyper::Error>;
+#[cfg(not(any(feature = "scripts", feature = "http-capture")))]
+type HttpBody = Incoming;
+
+fn forward_body(body: Incoming) -> HttpBody {
+    #[cfg(any(feature = "scripts", feature = "http-capture"))]
+    {
+        http_body_util::BodyExt::boxed_unsync(body)
+    }
+    #[cfg(not(any(feature = "scripts", feature = "http-capture")))]
+    {
+        body
+    }
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,6 +175,8 @@ impl Processor {
             .handshake(TokioIo::new(upstream))
             .await?;
         let origin = Origin {
+            #[cfg(feature = "http-capture")]
+            host,
             authority: if port == 443 {
                 host.to_owned()
             } else {
@@ -206,13 +210,15 @@ impl Processor {
 }
 
 struct Origin<'a> {
+    #[cfg(feature = "http-capture")]
+    host: &'a str,
     authority: String,
     policy: &'a policy::Policy,
     sender: Mutex<SendRequest<HttpBody>>,
 }
 
 impl Origin<'_> {
-    async fn forward(&self, mut request: Request<Incoming>) -> Result<Response<HttpBody>> {
+    async fn forward(&self, request: Request<Incoming>) -> Result<Response<HttpBody>> {
         ensure!(
             request.method() != Method::CONNECT
                 && request.uri().authority().is_none()
@@ -227,6 +233,9 @@ impl Origin<'_> {
             "MITM Host mismatch"
         );
         let url = format!("https://{}{}", self.authority, request.uri());
+        let mut request = request.map(forward_body);
+        #[cfg(feature = "http-capture")]
+        let exchange = capture::begin(self.host, &url, &mut request);
         strip_hop_headers(request.version(), request.headers_mut())?;
         self.policy.rewrite(&url, false, request.headers_mut())?;
         #[cfg(all(
@@ -235,19 +244,42 @@ impl Origin<'_> {
             any(target_os = "linux", target_os = "macos", target_os = "ios")
         ))]
         let (request, url, reply) = {
-            let mut request = request.map(BodyExt::boxed_unsync);
             let mut url = url;
             let scripts = &self.policy.scripts;
             let id = scripts.request_id();
+            #[cfg(feature = "http-capture")]
+            if let Some(exchange) = &exchange {
+                exchange.request_id(&id);
+            }
             if let Some(local) = scripts.request(&mut request, &mut url, &id).await? {
+                #[cfg(feature = "http-capture")]
+                let local = {
+                    let mut local = local;
+                    if let Some(exchange) = &exchange {
+                        capture::observe_response(exchange, Stage::Response, &mut local);
+                    }
+                    local
+                };
                 return Ok(local);
             }
             let reply = scripts.response_hook(&url, &id, &mut request);
             (request, url, reply)
         };
+        #[cfg(feature = "http-capture")]
+        let request = {
+            let mut request = request;
+            if let Some(exchange) = &exchange {
+                capture::observe_request(exchange, Stage::UpstreamRequest, &url, &mut request);
+            }
+            request
+        };
         let mut sender = self.sender.lock().await;
         sender.ready().await?;
-        let mut response = sender.send_request(request).await?;
+        let mut response = sender.send_request(request).await?.map(forward_body);
+        #[cfg(feature = "http-capture")]
+        if let Some(exchange) = &exchange {
+            capture::observe_response(exchange, Stage::OriginResponse, &mut response);
+        }
         // One upstream socket backs the entire session. Signal its last
         // response before the downstream can reuse the connection.
         let close_delimited = !response.body().is_end_stream()
@@ -260,17 +292,17 @@ impl Origin<'_> {
             not(target_env = "ohos"),
             any(target_os = "linux", target_os = "macos", target_os = "ios")
         ))]
-        let mut response = {
-            let mut response = response.map(BodyExt::boxed_unsync);
-            if let Some(hook) = reply {
-                hook.apply(&mut response).await?;
-            }
-            response
-        };
+        if let Some(hook) = reply {
+            hook.apply(&mut response).await?;
+        }
         if close || close_delimited {
             response
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        #[cfg(feature = "http-capture")]
+        if let Some(exchange) = &exchange {
+            capture::observe_response(exchange, Stage::Response, &mut response);
         }
         Ok(response)
     }

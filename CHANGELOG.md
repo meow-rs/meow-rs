@@ -26,6 +26,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- **HTTP Capture** — Record bounded HTTP proxy and MITM HTTPS exchanges through the dashboard, `meow-cli capture` or the authenticated REST API. Inspect script changes, export NDJSON and explicitly save stopped sessions. [Usage and limits](docs/specs/surge-modules.md#http-capture)
 - **Script HTTP client** — Add PUT, DELETE, PATCH, HEAD and OPTIONS, named policies and connection reuse. Redirects and session cookies default to enabled. Set `auto-redirect` and `auto-cookie` to false to opt out.
 - **Asynchronous script sessions** — Run concurrent HTTP requests and one-shot timers with a shared deadline and bounded transfer budget.
 - **HTTP hook diagnostics** — Inspect active scripts and recent MITM events with `meow-cli script list` and `script logs`. Run a local JSON fixture with `script test`.
