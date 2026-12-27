@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::{
-    alloc_tcp_buffers, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
+    alloc_tcp_buffers_pair, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
     SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
 };
 
@@ -147,8 +147,12 @@ pub struct OutboundConfig {
     pub label: &'static str,
     /// Node name, for the same diagnostics.
     pub name: String,
-    /// Per-direction TCP socket buffer bytes for every dial.
+    /// Per-socket TCP RX buffer ceiling (and default TX ceiling when
+    /// `tcp_tx_socket_buf` is `None`).
     pub tcp_socket_buf: usize,
+    /// Optional per-socket TCP TX buffer ceiling. When set, caps the send
+    /// buffer independently of the advertised RX window.
+    pub tcp_tx_socket_buf: Option<usize>,
     /// Inner MTU the conn-facing copies size their scratch against.
     pub inner_mtu: usize,
     /// Tunnel source addresses per family (smoltcp `IpAddress`).
@@ -204,6 +208,7 @@ pub struct OutboundStack {
     label: &'static str,
     name: String,
     tcp_buf_budget: TcpBufBudget,
+    tcp_tx_cap: Option<usize>,
     /// Demand-paged OS VM backings for live TCP sockets.
     ///
     /// SAFETY: MUST stay declared after `sockets` so Rust drops every
@@ -239,6 +244,7 @@ impl OutboundStack {
             label: config.label,
             name: config.name,
             tcp_buf_budget: TcpBufBudget::new(config.tcp_socket_buf),
+            tcp_tx_cap: config.tcp_tx_socket_buf,
             tcp_bufs: HashMap::new(),
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
@@ -335,11 +341,12 @@ impl OutboundStack {
             ))));
             return;
         };
-        let sock_buf = self.tcp_buf_budget.next_buf_size();
+        let rx_cap = self.tcp_buf_budget.next_buf_size();
+        let tx_cap = self.tcp_tx_cap.map_or(rx_cap, |cap| cap.min(rx_cap));
         // SAFETY: `self.sockets` is declared before `self.tcp_bufs` (dropped
         // first on Drop/unwind), and `remove_tcp_socket` drops the removed
         // `Socket` before releasing its `SparseSocketBuf`.
-        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(sock_buf) };
+        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers_pair(rx_cap, tx_cap) };
         let mut socket = tcp::Socket::new(rx_buf, tx_buf);
         // TCP_NODELAY: a proxy stream wants latency over tinygram batching.
         socket.set_nagle_enabled(false);
@@ -377,7 +384,7 @@ impl OutboundStack {
             let prev = self.tcp_bufs.insert(handle, backing);
             debug_assert!(prev.is_none(), "recycled SocketHandle leaked prior backing");
         }
-        self.tcp_buf_budget.account_add(sock_buf, sock_buf);
+        self.tcp_buf_budget.account_add(rx_cap, tx_cap);
         self.tcp.insert(
             handle,
             TcpState {
@@ -1471,6 +1478,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1637,6 +1645,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1686,6 +1695,7 @@ mod tests {
                 label: "test",
                 name: "t".into(),
                 tcp_socket_buf: 4096,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: Some("2001:db8::2".parse().unwrap()),
@@ -1759,6 +1769,7 @@ mod tests {
                 label: "wireguard",
                 name: "test".into(),
                 tcp_socket_buf: TCP_SOCKET_BUF,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
                 src_v6: None,
@@ -1827,6 +1838,7 @@ mod tests {
                 label: "wireguard",
                 name: "v6".into(),
                 tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1280,
                 src_v4: None,
                 src_v6: Some(v6),
@@ -1865,6 +1877,7 @@ mod tests {
                 label: "wireguard",
                 name: "udp-flush".into(),
                 tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1356,
                 src_v4: Some(v4),
                 src_v6: None,
@@ -1943,6 +1956,7 @@ mod tests {
                 label: "wireguard",
                 name: "tw".into(),
                 tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
                 inner_mtu: 1356,
                 src_v4: Some(c_ip),
                 src_v6: None,

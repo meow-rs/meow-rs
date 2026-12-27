@@ -2360,6 +2360,7 @@ impl MasqueDriver {
                 label: "masque",
                 name: self.wire.name.clone(),
                 tcp_socket_buf: self.tcp_socket_buf,
+                tcp_tx_socket_buf: None,
                 inner_mtu: freeze.effective_mtu,
                 src_v4: src_v4.map(Into::into),
                 src_v6: src_v6.map(Into::into),

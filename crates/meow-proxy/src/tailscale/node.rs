@@ -4,7 +4,7 @@
 //! netstack, MagicDNS / Split-DNS resolution, and `TailscaleControlHandle`
 //! REST / CLI operations.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ use meow_common::{
 use meow_wgstack::outbound::{OutboundConfig, OutboundStack, TcpDialReply};
 use meow_wgstack::{
     enlarge_recv_buffer, enlarge_send_buffer, BridgedEndpoint, ChannelDevice, CHAINED_TCP_SOCK_BUF,
-    TCP_SOCKET_BUF, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    TCP_SOCKET_BUF, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
@@ -60,6 +60,17 @@ const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(4);
 const DIAGNOSTIC_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_ACTOR_SLEEP: Duration = Duration::from_millis(40);
 const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Direct Tailscale TCP TX buffer ceiling (256 KiB ≈ 210 inner segments at
+/// 1280 MTU), keeping RX at `TCP_SOCKET_BUF` (4 MiB, `window_scale = 7`) for
+/// full download throughput while bounding `smoltcp` Go-Back-N retransmit
+/// bursts comfortably inside local `BridgedEndpoint` and peer UDP buffers.
+const DIRECT_TCP_TX_BUF: usize = 256 * 1024;
+const UDP_OUTBOX_CAP: usize = 4096;
+const UDP_OUTBOX_DATA_CAP: usize = 3840;
+const COOPERATIVE_YIELD_PASSES: u32 = 32;
+const COOPERATIVE_YIELD_BYTES: usize = 1024 * 1024;
+const UDP_OUTBOX_STALL_BACKOFF: Duration = Duration::from_millis(1);
+const BLACKHOLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Mutable routing preferences that can be updated in-place across hot reloads
 /// or `PUT /tailscale/{name}/exit-node` without tearing down WireGuard sessions.
@@ -1779,6 +1790,9 @@ struct DataplaneState {
     netmap: NetmapState,
     udp_v4: Option<BridgedEndpoint>,
     udp_v6: Option<BridgedEndpoint>,
+    udp_outbox_v4: VecDeque<(SocketAddr, Bytes)>,
+    udp_outbox_v6: VecDeque<(SocketAddr, Bytes)>,
+    udp_outbox_stalled: bool,
     chained_udp_assocs: HashMap<SocketAddr, mpsc::Sender<Bytes>>,
     chained_udp_rx: mpsc::Receiver<(SocketAddr, Bytes)>,
     chained_udp_tx: mpsc::Sender<(SocketAddr, Bytes)>,
@@ -1787,6 +1801,9 @@ struct DataplaneState {
     advertised_endpoints: Vec<SocketAddr>,
     last_stun_at: Option<Instant>,
     last_timer_at: Instant,
+    last_blackhole_check_at: Instant,
+    passes_since_yield: u32,
+    bytes_since_yield: usize,
 }
 
 async fn bind_underlay_sockets(
@@ -1846,17 +1863,18 @@ async fn run_dataplane_actor(
     let iface = Interface::new(iface_cfg, &mut device, SmolInstant::now());
 
     let is_chained = shared.dialers.derp.is_proxy() || shared.dialers.wg.is_proxy();
-    let tcp_buf = if is_chained {
-        CHAINED_TCP_SOCK_BUF
+    let (tcp_rx_buf, tcp_tx_buf) = if is_chained {
+        (CHAINED_TCP_SOCK_BUF, CHAINED_TCP_SOCK_BUF)
     } else {
-        TCP_SOCKET_BUF
+        (TCP_SOCKET_BUF, DIRECT_TCP_TX_BUF)
     };
     let stack = OutboundStack::new(
         iface,
         OutboundConfig {
             label: "tailscale",
             name: shared.config.name.clone(),
-            tcp_socket_buf: tcp_buf,
+            tcp_socket_buf: tcp_rx_buf,
+            tcp_tx_socket_buf: Some(tcp_tx_buf),
             inner_mtu,
             src_v4: None,
             src_v6: None,
@@ -1887,6 +1905,7 @@ async fn run_dataplane_actor(
     let (udp_v4, udp_v6) =
         bind_underlay_sockets(&shared.config, shared.dialers.wg.is_proxy()).await;
     let (chained_udp_tx, chained_udp_rx) = mpsc::channel::<(SocketAddr, Bytes)>(512);
+    let started_at = Instant::now();
 
     let mut state = DataplaneState {
         shared,
@@ -1901,6 +1920,9 @@ async fn run_dataplane_actor(
         netmap: NetmapState::default(),
         udp_v4,
         udp_v6,
+        udp_outbox_v4: VecDeque::new(),
+        udp_outbox_v6: VecDeque::new(),
+        udp_outbox_stalled: false,
         chained_udp_assocs: HashMap::new(),
         chained_udp_rx,
         chained_udp_tx,
@@ -1908,7 +1930,10 @@ async fn run_dataplane_actor(
         stun_reflexive: HashSet::new(),
         advertised_endpoints: Vec::new(),
         last_stun_at: None,
-        last_timer_at: Instant::now(),
+        last_timer_at: started_at,
+        last_blackhole_check_at: started_at,
+        passes_since_yield: 0,
+        bytes_since_yield: 0,
     };
 
     refresh_local_endpoints(&mut state);
@@ -1919,6 +1944,10 @@ async fn run_dataplane_actor(
         service_dataplane_pass(&mut state, &mut actions).await;
 
         let sleep_dur = compute_dataplane_delay(&mut state);
+        if !sleep_dur.is_zero() {
+            state.passes_since_yield = 0;
+            state.bytes_since_yield = 0;
+        }
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
@@ -1939,9 +1968,6 @@ async fn run_dataplane_actor(
             derp_ev = state.derp_rx.recv() => {
                 if let Some(ev) = derp_ev {
                     handle_derp_event(&mut state, ev, &mut actions);
-                    while let Ok(more) = state.derp_rx.try_recv() {
-                        handle_derp_event(&mut state, more, &mut actions);
-                    }
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
@@ -1954,7 +1980,6 @@ async fn run_dataplane_actor(
                 if let Ok((pkt, src)) = res4 {
                     let now = Instant::now();
                     state.magicsock.handle_udp_datagram(src, &pkt, now, &mut actions);
-                    drain_nonblocking_udp_v4(&mut state, now, &mut actions);
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
@@ -1967,7 +1992,6 @@ async fn run_dataplane_actor(
                 if let Ok((pkt, src)) = res6 {
                     let now = Instant::now();
                     state.magicsock.handle_udp_datagram(src, &pkt, now, &mut actions);
-                    drain_nonblocking_udp_v6(&mut state, now, &mut actions);
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
@@ -1975,9 +1999,6 @@ async fn run_dataplane_actor(
                 if let Some((src, data)) = proxied_dgram {
                     let now = Instant::now();
                     state.magicsock.handle_udp_datagram(src, &data, now, &mut actions);
-                    while let Ok((msrc, mdata)) = state.chained_udp_rx.try_recv() {
-                        state.magicsock.handle_udp_datagram(msrc, &mdata, now, &mut actions);
-                    }
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
             }
@@ -1990,8 +2011,8 @@ async fn run_dataplane_actor(
     state.chained_udp_assocs.clear();
 }
 
-const RX_BURST_DRAIN_CAP: usize = 8 * WIRE_DRAIN_BUDGET;
-const TX_PASS_DRAIN_CAP: usize = 2 * TX_DRAIN_BUDGET;
+const RX_BURST_DRAIN_CAP: usize = WIRE_DRAIN_BUDGET;
+const TX_PASS_DRAIN_CAP: usize = WIRE_DRAIN_BUDGET;
 
 fn drain_nonblocking_udp_v4(
     state: &mut DataplaneState,
@@ -2170,6 +2191,9 @@ async fn handle_dataplane_cmd(
             state.magicsock.on_interface_handoff();
             state.stun_reflexive.clear();
             state.chained_udp_assocs.clear();
+            state.udp_outbox_v4.clear();
+            state.udp_outbox_v6.clear();
+            state.udp_outbox_stalled = false;
             if !state.shared.dialers.wg.is_proxy() {
                 let (v4, v6) = bind_underlay_sockets(&state.shared.config, false).await;
                 state.udp_v4 = v4;
@@ -2184,6 +2208,9 @@ async fn handle_dataplane_cmd(
             disco_secret,
         } => {
             state.derp_pool.shutdown_all();
+            state.udp_outbox_v4.clear();
+            state.udp_outbox_v6.clear();
+            state.udp_outbox_stalled = false;
             state.derp_pool = DerpPool::new(
                 Arc::clone(&state.shared.dialers.derp),
                 x25519_dalek::StaticSecret::from(node_secret),
@@ -2263,6 +2290,29 @@ fn handle_derp_event(
 }
 
 async fn service_dataplane_pass(state: &mut DataplaneState, actions: &mut Vec<MagicsockAction>) {
+    flush_udp_outboxes(state);
+
+    if state.udp_v4.is_some() || state.udp_v6.is_some() {
+        let rx_now = Instant::now();
+        drain_nonblocking_udp_v4(state, rx_now, actions);
+        drain_nonblocking_udp_v6(state, rx_now, actions);
+    }
+    for _ in 0..RX_BURST_DRAIN_CAP {
+        let Ok((msrc, mdata)) = state.chained_udp_rx.try_recv() else {
+            break;
+        };
+        state
+            .magicsock
+            .handle_udp_datagram(msrc, &mdata, Instant::now(), actions);
+    }
+    for _ in 0..RX_BURST_DRAIN_CAP {
+        let Ok(ev) = state.derp_rx.try_recv() else {
+            break;
+        };
+        handle_derp_event(state, ev, actions);
+    }
+    dispatch_magicsock_actions(state, actions).await;
+
     let mut service_bytes = 0usize;
     let mut noop_hb = |_: &mut ChannelDevice| {};
 
@@ -2285,26 +2335,53 @@ async fn service_dataplane_pass(state: &mut DataplaneState, actions: &mut Vec<Ma
     );
 
     let now = Instant::now();
+    let mut tx_wire_bytes = 0usize;
     for _ in 0..TX_PASS_DRAIN_CAP {
+        if !udp_outbox_has_data_room(state) {
+            break;
+        }
         let Some(pkt_vec) = state.device.tx_queue.pop_front() else {
             break;
         };
+        tx_wire_bytes = tx_wire_bytes.saturating_add(pkt_vec.len());
         route_egress_inner_slice(state, &pkt_vec, now, actions);
         state.device.return_tx_buf(pkt_vec);
+        if !actions.is_empty() {
+            dispatch_magicsock_actions(state, actions).await;
+        }
     }
 
     if state.last_timer_at.elapsed() >= WG_TIMER_INTERVAL {
         state.last_timer_at = now;
+        state.last_blackhole_check_at = now;
         state
             .magicsock
             .tick(&state.advertised_endpoints, now, actions);
         state.derp_pool.tick_maintenance().await;
         maybe_fire_stun_probes(state, actions);
         sync_runtime_status_snapshot(state);
+    } else if state.magicsock.has_pending_blackhole_check(now)
+        && state.last_blackhole_check_at.elapsed() >= BLACKHOLE_CHECK_INTERVAL
+    {
+        state.last_blackhole_check_at = now;
+        state.magicsock.tick_blackhole_checks(now, actions);
     }
 
     dispatch_magicsock_actions(state, actions).await;
     state.stack.log_socket_stats();
+
+    let moved = service_bytes.saturating_add(tx_wire_bytes);
+    if moved > 0 || !state.device.tx_queue.is_empty() {
+        state.passes_since_yield = state.passes_since_yield.saturating_add(1);
+        state.bytes_since_yield = state.bytes_since_yield.saturating_add(moved);
+        if state.passes_since_yield >= COOPERATIVE_YIELD_PASSES
+            || state.bytes_since_yield >= COOPERATIVE_YIELD_BYTES
+        {
+            state.passes_since_yield = 0;
+            state.bytes_since_yield = 0;
+            tokio::task::yield_now().await;
+        }
+    }
 }
 
 fn sync_runtime_status_snapshot(state: &DataplaneState) {
@@ -2399,20 +2476,104 @@ async fn dispatch_magicsock_actions(
     }
 }
 
+fn udp_outbox_has_data_room(state: &DataplaneState) -> bool {
+    state.udp_outbox_v4.len() < UDP_OUTBOX_DATA_CAP
+        && state.udp_outbox_v6.len() < UDP_OUTBOX_DATA_CAP
+}
+
+fn flush_family_outbox(
+    ep_opt: Option<&BridgedEndpoint>,
+    outbox: &mut VecDeque<(SocketAddr, Bytes)>,
+) -> bool {
+    let Some(ep) = ep_opt else {
+        outbox.clear();
+        return false;
+    };
+    while let Some((dst, pkt)) = outbox.pop_front() {
+        match ep.try_send_bytes_to(pkt, dst) {
+            Ok(_) => {}
+            Err((io::ErrorKind::WouldBlock, pkt)) => {
+                outbox.push_front((dst, pkt));
+                return true;
+            }
+            Err((_kind, _pkt)) => {
+                outbox.clear();
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn flush_udp_outboxes(state: &mut DataplaneState) {
+    let stalled_v4 = flush_family_outbox(state.udp_v4.as_ref(), &mut state.udp_outbox_v4);
+    let stalled_v6 = flush_family_outbox(state.udp_v6.as_ref(), &mut state.udp_outbox_v6);
+    state.udp_outbox_stalled = stalled_v4 || stalled_v6;
+}
+
+fn send_or_queue_family_udp(
+    ep_opt: Option<&BridgedEndpoint>,
+    outbox: &mut VecDeque<(SocketAddr, Bytes)>,
+    dst: SocketAddr,
+    data: Bytes,
+    outbox_dropped: &mut u64,
+) -> bool {
+    let Some(ep) = ep_opt else {
+        return false;
+    };
+    if !outbox.is_empty() && flush_family_outbox(Some(ep), outbox) {
+        if outbox.len() < UDP_OUTBOX_CAP {
+            outbox.push_back((dst, data));
+        } else {
+            *outbox_dropped = outbox_dropped.saturating_add(1);
+        }
+        return true;
+    }
+    match ep.try_send_bytes_to(data, dst) {
+        Ok(_) => false,
+        Err((io::ErrorKind::WouldBlock, pkt)) => {
+            if outbox.len() < UDP_OUTBOX_CAP {
+                outbox.push_back((dst, pkt));
+            } else {
+                *outbox_dropped = outbox_dropped.saturating_add(1);
+            }
+            true
+        }
+        Err((_kind, _pkt)) => false,
+    }
+}
+
 async fn send_underlay_udp(state: &mut DataplaneState, dst: SocketAddr, data: Bytes) {
     let canonical = meow_common::canonical_socket_addr(dst);
     if !state.shared.dialers.wg.is_proxy() {
+        let mut dropped = 0u64;
         match canonical {
             SocketAddr::V4(_) => {
-                if let Some(ep) = &state.udp_v4 {
-                    let _ = ep.try_send_bytes_to(data, canonical);
+                if send_or_queue_family_udp(
+                    state.udp_v4.as_ref(),
+                    &mut state.udp_outbox_v4,
+                    canonical,
+                    data,
+                    &mut dropped,
+                ) {
+                    state.udp_outbox_stalled = true;
                 }
             }
             SocketAddr::V6(_) => {
-                if let Some(ep) = &state.udp_v6 {
-                    let _ = ep.try_send_bytes_to(data, canonical);
+                if send_or_queue_family_udp(
+                    state.udp_v6.as_ref(),
+                    &mut state.udp_outbox_v6,
+                    canonical,
+                    data,
+                    &mut dropped,
+                ) {
+                    state.udp_outbox_stalled = true;
                 }
             }
+        }
+        if dropped > 0 {
+            state.stack.stats_mut().outbox_dropped =
+                state.stack.stats().outbox_dropped.saturating_add(dropped);
         }
         return;
     }
@@ -2539,12 +2700,13 @@ fn deliver_inner_packet(
 }
 
 fn compute_dataplane_delay(state: &mut DataplaneState) -> Duration {
-    if !state.device.rx_queue.is_empty()
-        || !state.device.rx_hold.is_empty()
-        || !state.device.tx_queue.is_empty()
-    {
+    let can_drain_tx = !state.device.tx_queue.is_empty()
+        && !state.udp_outbox_stalled
+        && udp_outbox_has_data_room(state);
+    if !state.device.rx_queue.is_empty() || !state.device.rx_hold.is_empty() || can_drain_tx {
         return Duration::ZERO;
     }
+    let now = Instant::now();
     let smol_delay = state
         .stack
         .poll_delay(SmolInstant::now())
@@ -2552,7 +2714,17 @@ fn compute_dataplane_delay(state: &mut DataplaneState) -> Duration {
     let wg_due = WG_TIMER_INTERVAL
         .checked_sub(state.last_timer_at.elapsed())
         .unwrap_or(Duration::ZERO);
-    smol_delay.min(wg_due).min(IDLE_ACTOR_SLEEP)
+    let mut delay = smol_delay.min(wg_due).min(IDLE_ACTOR_SLEEP);
+    if state.magicsock.has_pending_blackhole_check(now) {
+        let bh_due = BLACKHOLE_CHECK_INTERVAL
+            .checked_sub(state.last_blackhole_check_at.elapsed())
+            .unwrap_or(Duration::ZERO);
+        delay = delay.min(bh_due);
+    }
+    if state.udp_outbox_stalled {
+        delay = delay.min(UDP_OUTBOX_STALL_BACKOFF);
+    }
+    delay
 }
 
 #[cfg(test)]
@@ -2612,5 +2784,57 @@ mod tests {
         cfg_auth_changed.auth_key = Some(String::from("tskey-auth-rotated"));
         let node3 = TailscaleNode::new(cfg_auth_changed, TailscaleDialers::direct()).unwrap();
         assert_ne!(node1.identity_fingerprint(), node3.identity_fingerprint());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn underlay_udp_outbox_requeues_on_wouldblock_and_flushes_in_fifo_order() {
+        let sender_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender_std.set_nonblocking(true).unwrap();
+        let receiver_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver_std.set_nonblocking(true).unwrap();
+        let dst = receiver_std.local_addr().unwrap();
+
+        let ep = BridgedEndpoint::unconnected(tokio::net::UdpSocket::from_std(sender_std).unwrap());
+        let mut outbox = VecDeque::new();
+        let mut dropped = 0u64;
+
+        // Under `current_thread` with zero yields, BridgedEndpoint's 1024-slot
+        // mpsc channel fills deterministically and then returns WouldBlock;
+        // overflow datagrams must queue losslessly in `outbox` in strict FIFO order.
+        let total_sent = 1024 + 64;
+        for seq in 0..total_sent {
+            let payload = Bytes::copy_from_slice(&(seq as u32).to_be_bytes());
+            let _ = send_or_queue_family_udp(Some(&ep), &mut outbox, dst, payload, &mut dropped);
+        }
+        assert_eq!(dropped, 0, "bounded outbox must absorb burst without drops");
+        assert_eq!(
+            outbox.len(),
+            64,
+            "overflow past 1024-slot channel must sit in outbox"
+        );
+
+        // Yield so BridgedEndpoint's TX task drains the channel into the socket,
+        // then flush the outbox and verify all 1,088 datagrams arrive in exact order.
+        let recv_tokio = tokio::net::UdpSocket::from_std(receiver_std).unwrap();
+        let mut received = Vec::with_capacity(total_sent);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received.len() < total_sent && tokio::time::Instant::now() < deadline {
+            let _ = flush_family_outbox(Some(&ep), &mut outbox);
+            let mut buf = [0u8; 16];
+            while let Ok((n, _)) = recv_tokio.try_recv_from(&mut buf) {
+                if n == 4 {
+                    received.push(u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize);
+                }
+            }
+            tokio::task::yield_now().await;
+            if received.len() < total_sent {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        assert!(outbox.is_empty(), "outbox must drain completely");
+        assert_eq!(received.len(), total_sent);
+        for (idx, &val) in received.iter().enumerate() {
+            assert_eq!(val, idx, "FIFO packet ordering violated at index {idx}");
+        }
     }
 }

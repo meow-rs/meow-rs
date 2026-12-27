@@ -1971,16 +1971,22 @@ impl BridgedEndpoint {
     }
 
     /// Zero-copy variant of [`try_send_to`](Self::try_send_to) for callers that
-    /// already hold an owned [`Bytes`] frame.
-    pub fn try_send_bytes_to(&self, pkt: Bytes, addr: SocketAddr) -> io::Result<usize> {
+    /// already hold an owned [`Bytes`] frame, returning the original [`Bytes`]
+    /// untouched on `WouldBlock` or `ConnectionReset` so callers can requeue
+    /// into an outbox without cloning or dropping packets.
+    pub fn try_send_bytes_to(
+        &self,
+        pkt: Bytes,
+        addr: SocketAddr,
+    ) -> std::result::Result<usize, (io::ErrorKind, Bytes)> {
         let len = pkt.len();
         match self.tx.try_send((addr, pkt)) {
             Ok(()) => Ok(len),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            Err(mpsc::error::TrySendError::Full((_addr, pkt))) => {
+                Err((io::ErrorKind::WouldBlock, pkt))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            Err(mpsc::error::TrySendError::Closed((_addr, pkt))) => {
+                Err((io::ErrorKind::ConnectionReset, pkt))
             }
         }
     }

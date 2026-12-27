@@ -43,12 +43,17 @@ const DIRECT_PATH_TRUST_DURATION: Duration = Duration::from_millis(6500);
 const DISCO_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// When packets are actively transmitted over direct UDP without any inbound
 /// UDP packet arriving for this window, fire an immediate verification DISCO
-/// Ping to `best_addr`.
-const BLACKHOLE_TX_SILENCE_PROBE_AFTER: Duration = Duration::from_millis(2000);
+/// Ping to `best_addr` and mirror low-rate retries over DERP.
+const BLACKHOLE_TX_SILENCE_PROBE_AFTER: Duration = Duration::from_millis(1000);
 /// If the verification DISCO Ping receives neither a Pong nor any verified WG
-/// UDP packet within this grace window (`2.0s + 1.5s = 3.5s` total silence
+/// UDP packet within this grace window (`1.0s + 1.0s = 2.0s` total silence
 /// under active TX), revoke direct trust immediately and fail over to DERP.
-const BLACKHOLE_PROBE_GRACE: Duration = Duration::from_millis(1500);
+const BLACKHOLE_PROBE_GRACE: Duration = Duration::from_millis(1000);
+/// Maximum wire packets mirrored over DERP while a verification DISCO probe is
+/// in flight (`1.0s..2.0s` suspect window). Lets TCP SYN / request retries
+/// reach DERP within ~1s of a sudden UDP blackhole without sustained bulk
+/// duplication on healthy one-way UDP flows.
+const SUSPECT_DERP_MIRROR_CAP: u8 = 16;
 const DISCO_IDLE_SLEEP_AFTER: Duration = Duration::from_secs(120);
 const CALL_ME_MAYBE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const HANDSHAKE_RATE_LIMIT: u64 = 32;
@@ -384,6 +389,7 @@ struct PeerSlot {
     trust_best_addr_until: Option<Instant>,
     unacked_direct_tx_since: Option<Instant>,
     blackhole_probe_sent_at: Option<Instant>,
+    suspect_derp_mirrored: u8,
     last_rtt: Option<Duration>,
     last_call_me_maybe: Option<Instant>,
     last_disco_ping: Option<Instant>,
@@ -405,6 +411,7 @@ impl PeerSlot {
         self.trust_best_addr_until = Some(now + DIRECT_PATH_TRUST_DURATION);
         self.unacked_direct_tx_since = None;
         self.blackhole_probe_sent_at = None;
+        self.suspect_derp_mirrored = 0;
     }
 
     fn allows_src_ip(&self, src_ip: IpAddr) -> bool {
@@ -558,6 +565,7 @@ impl MagicsockEngine {
                     trust_best_addr_until: None,
                     unacked_direct_tx_since: None,
                     blackhole_probe_sent_at: None,
+                    suspect_derp_mirrored: 0,
                     last_rtt: None,
                     last_call_me_maybe: None,
                     last_disco_ping: None,
@@ -585,10 +593,32 @@ impl MagicsockEngine {
             peer.trust_best_addr_until = None;
             peer.unacked_direct_tx_since = None;
             peer.blackhole_probe_sent_at = None;
+            peer.suspect_derp_mirrored = 0;
             peer.last_call_me_maybe = None;
             peer.last_disco_ping = None;
         }
         self.pending_stuns.clear();
+    }
+
+    /// Returns `true` when at least one peer has an active direct-UDP silence
+    /// timer or an in-flight blackhole verification probe that needs sub-250ms
+    /// deadline servicing.
+    #[must_use]
+    pub fn has_pending_blackhole_check(&self, now: Instant) -> bool {
+        self.slots.iter().flatten().any(|p| {
+            p.has_trusted_direct_path(now).is_some()
+                && (p.unacked_direct_tx_since.is_some() || p.blackhole_probe_sent_at.is_some())
+        })
+    }
+
+    /// Fast-path blackhole probe and grace-expiry check invoked between full
+    /// 250ms WireGuard maintenance ticks while unacknowledged direct-UDP TX is
+    /// pending.
+    pub fn tick_blackhole_checks(&mut self, now: Instant, actions: &mut Vec<MagicsockAction>) {
+        let slot_count = self.slots.len();
+        for slot in 0..slot_count {
+            self.check_active_direct_blackhole(slot, now, actions);
+        }
     }
 
     pub fn start_stun_probe(&mut self, server: SocketAddr, now: Instant) -> [u8; 20] {
@@ -1305,12 +1335,13 @@ impl MagicsockEngine {
             };
             if let Some(probe_at) = peer.blackhole_probe_sent_at {
                 if now.saturating_duration_since(probe_at) >= BLACKHOLE_PROBE_GRACE {
-                    // Direct UDP remained completely silent past both the 2.0s
-                    // active-TX silence window and the 1.5s verification DISCO
+                    // Direct UDP remained completely silent past both the 1.0s
+                    // active-TX silence window and the 1.0s verification DISCO
                     // Ping grace period — fail over to DERP immediately.
                     peer.trust_best_addr_until = None;
                     peer.unacked_direct_tx_since = None;
                     peer.blackhole_probe_sent_at = None;
+                    peer.suspect_derp_mirrored = 0;
                 }
                 return;
             }
@@ -1318,6 +1349,7 @@ impl MagicsockEngine {
                 now.saturating_duration_since(tx) >= BLACKHOLE_TX_SILENCE_PROBE_AFTER
             }) {
                 peer.blackhole_probe_sent_at = Some(now);
+                peer.suspect_derp_mirrored = 0;
                 peer.last_disco_ping = Some(now);
                 if let Some(b) = &peer.disco_box {
                     probe_target = Some((best, b.clone()));
@@ -1368,7 +1400,23 @@ impl MagicsockEngine {
             if peer.unacked_direct_tx_since.is_none() {
                 peer.unacked_direct_tx_since = Some(now);
             }
+            let mirror_derp = if peer.blackhole_probe_sent_at.is_some()
+                && peer.derp_region > 0
+                && peer.suspect_derp_mirrored < SUSPECT_DERP_MIRROR_CAP
+            {
+                peer.suspect_derp_mirrored += 1;
+                Some((peer.derp_region, peer.node_pub, data.clone()))
+            } else {
+                None
+            };
             actions.push(MagicsockAction::SendUdp { dst, data });
+            if let Some((region_id, dst_key, copy)) = mirror_derp {
+                actions.push(MagicsockAction::SendDerp {
+                    region_id,
+                    dst_key,
+                    data: copy,
+                });
+            }
         } else {
             actions.push(MagicsockAction::SendDerp {
                 region_id: peer.derp_region,
@@ -1890,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn active_tx_blackhole_fails_over_to_derp_in_3_5s_without_false_positive_on_one_way_udp() {
+    fn active_tx_blackhole_mirrors_during_1s_probe_and_fails_over_in_2s_without_false_positive() {
         let sk1 = StaticSecret::from([0x51; 32]);
         let pk1 = PublicKey::from(&sk1).to_bytes();
         let dsk1 = StaticSecret::from([0x52; 32]);
@@ -1997,7 +2045,7 @@ mod tests {
         assert_eq!(eng1.peer_statuses(None, t0)[0].active_path, "direct");
 
         // Subcase A: One-way UDP stream where peer sends zero WG packets back,
-        // but answers the t+2.1s verification DISCO Ping -> stays on "direct"!
+        // but answers the t+1.1s verification DISCO Ping -> stays on "direct"!
         let mut tx_acts = Vec::new();
         eng1.encapsulate_to_peer(
             2,
@@ -2006,9 +2054,10 @@ mod tests {
             t0 + Duration::from_millis(100),
             &mut tx_acts,
         );
+        assert!(eng1.has_pending_blackhole_check(t0 + Duration::from_millis(200)));
         tx_acts.clear();
-        let t_probe = t0 + Duration::from_millis(2200);
-        eng1.tick(&[addr1], t_probe, &mut tx_acts);
+        let t_probe = t0 + Duration::from_millis(1150);
+        eng1.tick_blackhole_checks(t_probe, &mut tx_acts);
         // Verification DISCO Ping emitted to addr2; deliver & return Pong!
         let mut pongs = Vec::new();
         for act in tx_acts {
@@ -2020,7 +2069,7 @@ mod tests {
         }
         assert!(
             !pongs.is_empty(),
-            "expected active-silence DISCO probe at 2.1s"
+            "expected active-silence DISCO probe at ~1.05s"
         );
         for act in pongs {
             if let MagicsockAction::SendUdp { dst, data } = act {
@@ -2034,14 +2083,19 @@ mod tests {
                 }
             }
         }
+        assert!(!eng1.has_pending_blackhole_check(t_probe + Duration::from_millis(10)));
         assert_eq!(
-            eng1.peer_statuses(None, t_probe + Duration::from_millis(1600))[0].active_path,
+            eng1.peer_statuses(None, t_probe + Duration::from_millis(1100))[0].active_path,
             "direct",
             "one-way UDP stream with live DISCO Pong must not falsely fail over"
         );
 
-        // Subcase B: Firewall drops ALL UDP starting at t_bh -> must fail over to DERP by t_bh + 3.6s!
-        let t_bh = t0 + Duration::from_secs(4);
+        // Subcase B: Firewall drops ALL UDP starting at t_bh:
+        // - At t_bh + 1.05s, verification DISCO Ping fires AND in-flight retries
+        //   dual-mirror onto DERP immediately (recovering ~1s).
+        // - At t_bh + 2.10s (1.05s after unanswered probe), direct trust is
+        //   revoked completely -> pure DERP!
+        let t_bh = t0 + Duration::from_secs(3);
         let mut bh_acts = Vec::new();
         eng1.encapsulate_to_peer(2, &inner, &[addr1], t_bh, &mut bh_acts);
         assert!(bh_acts
@@ -2049,27 +2103,42 @@ mod tests {
             .any(|a| matches!(a, MagicsockAction::SendUdp { .. })));
         bh_acts.clear();
 
-        // At t_bh + 2.1s, verification DISCO Ping fires (and is dropped by firewall).
-        eng1.tick(&[addr1], t_bh + Duration::from_millis(2100), &mut bh_acts);
-        assert_eq!(
-            eng1.peer_statuses(None, t_bh + Duration::from_millis(2100))[0].active_path,
-            "direct"
+        let t_suspect = t_bh + Duration::from_millis(1050);
+        eng1.encapsulate_to_peer(2, &inner, &[addr1], t_suspect, &mut bh_acts);
+        assert!(
+            bh_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::SendUdp { .. })),
+            "suspect window keeps probing direct UDP"
+        );
+        assert!(
+            bh_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::SendDerp { .. })),
+            "suspect window mirrors retry packet onto DERP at ~1.0s"
         );
         bh_acts.clear();
 
-        // At t_bh + 3.7s (1.6s after unanswered probe), direct trust is revoked -> DERP!
-        eng1.tick(&[addr1], t_bh + Duration::from_millis(3700), &mut bh_acts);
+        // At t_bh + 2.1s (1.05s after unanswered probe), direct trust is revoked -> DERP!
+        let t_revoked = t_bh + Duration::from_millis(2100);
+        eng1.tick_blackhole_checks(t_revoked, &mut bh_acts);
         assert_eq!(
-            eng1.peer_statuses(None, t_bh + Duration::from_millis(3700))[0].active_path,
+            eng1.peer_statuses(None, t_revoked)[0].active_path,
             "derp",
-            "blackholed direct UDP must fail over to DERP in ~3.5s instead of 13s"
+            "blackholed direct UDP must fail over to DERP in ~2.0s"
         );
         eng1.encapsulate_to_peer(
             2,
             &inner,
             &[addr1],
-            t_bh + Duration::from_millis(3750),
+            t_bh + Duration::from_millis(2150),
             &mut bh_acts,
+        );
+        assert!(
+            bh_acts.iter().all(|a| {
+                !matches!(a, MagicsockAction::SendUdp { data, .. } if !is_disco_packet(data))
+            }),
+            "post-failover WireGuard data must route exclusively over DERP"
         );
         assert!(
             bh_acts

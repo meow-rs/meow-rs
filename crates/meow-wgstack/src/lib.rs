@@ -30,7 +30,9 @@ mod endpoint;
 pub use endpoint::{BatchEndpoint, BridgedEndpoint, Endpoint, ProxyEndpoint};
 
 mod sparse_buf;
-pub use sparse_buf::{alloc_tcp_buffers, SparseSocketBuf, SPARSE_THRESHOLD};
+pub use sparse_buf::{
+    alloc_tcp_buffers, alloc_tcp_buffers_pair, SparseSocketBuf, SPARSE_THRESHOLD,
+};
 
 pub mod outbound;
 

@@ -1174,3 +1174,245 @@ async fn interactive_auth_url_login_approval_and_logout_key_rotation_e2e() {
 
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_32_mib_single_stream_tcp_upload_over_direct_udp_completes_without_stall() {
+    use meow_wgstack::ChannelDevice;
+    use sha2::{Digest as _, Sha256};
+    use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+    use smoltcp::socket::tcp::{self, Socket as SmolTcpSocket};
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint};
+
+    const TOTAL_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    let derp = MockDerpServer::start().await;
+    let control = MockControlServer::start(derp.derp_port, derp.stun_port).await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    let node_a = TailscaleNode::new(
+        make_node_config(
+            "ts-up-sender",
+            "sender",
+            tmp.path().join("sender.json"),
+            control.url(),
+            Some("tskey-auth-valid"),
+            false,
+            false,
+        ),
+        TailscaleDialers::direct(),
+    )
+    .unwrap();
+
+    let node_b = TailscaleNode::new(
+        make_node_config(
+            "ts-up-receiver",
+            "receiver",
+            tmp.path().join("receiver.json"),
+            control.url(),
+            Some("tskey-auth-valid"),
+            true,
+            false,
+        ),
+        TailscaleDialers::direct(),
+    )
+    .unwrap();
+
+    let mut b_bridge = node_b.attach_inbound().expect("attach inbound on receiver");
+
+    node_a.ensure_started().await.unwrap();
+    node_b.ensure_started().await.unwrap();
+
+    let receiver_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2));
+    for _ in 0..60 {
+        if node_a.route_handle().snapshot().matches_ip(receiver_ip)
+            && node_b
+                .route_handle()
+                .snapshot()
+                .matches_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Upgrade Peer A <-> Peer B to direct DISCO UDP so the 32 MiB burst hits
+    // the exact `BridgedEndpoint` underlay UDP path.
+    for _ in 0..5 {
+        if let Ok(p) = node_a.ping("receiver").await {
+            if p.path == "direct" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Spawn an in-stack smoltcp TCP sink on Peer B (`100.64.0.2:9100`) that
+    // absorbs all 32 MiB, hashes every byte with SHA-256, and replies with
+    // `[len_be_u64 (8B) || sha256 (32B)]`.
+    let b_sink_task = tokio::spawn(async move {
+        let mut dev = ChannelDevice::new(1280);
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 0x9100_beef;
+        let mut iface = Interface::new(cfg, &mut dev, SmolInstant::now());
+        let b_v4 = smoltcp::wire::Ipv4Address::new(100, 64, 0, 2);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(b_v4.into(), 32));
+        });
+        iface.routes_mut().add_default_ipv4_route(b_v4).unwrap();
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut srv_sock = SmolTcpSocket::new(
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        srv_sock.set_nagle_enabled(false);
+        srv_sock.set_ack_delay(None);
+        srv_sock
+            .listen(IpListenEndpoint {
+                addr: None,
+                port: 9100,
+            })
+            .unwrap();
+        let srv_h = sockets.add(srv_sock);
+
+        let mut hasher = Sha256::new();
+        let mut received_total = 0usize;
+        let mut reply_buf = Vec::new();
+        let mut reply_off = 0usize;
+        let mut close_queued = false;
+
+        loop {
+            while let Ok(in_pkt) = b_bridge.rx.try_recv() {
+                dev.push_rx(in_pkt.packet);
+            }
+            for _ in 0..64 {
+                dev.fill_rx_queue();
+                if matches!(
+                    iface.poll(SmolInstant::now(), &mut dev, &mut sockets),
+                    smoltcp::iface::PollResult::None
+                ) && dev.rx_hold.is_empty()
+                {
+                    break;
+                }
+            }
+
+            {
+                let sock = sockets.get_mut::<SmolTcpSocket>(srv_h);
+                while sock.can_recv() {
+                    let _ = sock.recv(|data| {
+                        let n = data.len();
+                        hasher.update(&*data);
+                        received_total += n;
+                        (n, ())
+                    });
+                }
+                if reply_buf.is_empty()
+                    && received_total > 0
+                    && !sock.may_recv()
+                    && !sock.can_recv()
+                {
+                    let digest: [u8; 32] = hasher.finalize_reset().into();
+                    reply_buf.extend_from_slice(&(received_total as u64).to_be_bytes());
+                    reply_buf.extend_from_slice(&digest);
+                }
+                if !reply_buf.is_empty() && reply_off < reply_buf.len() && sock.can_send() {
+                    if let Ok(n) = sock.send_slice(&reply_buf[reply_off..]) {
+                        reply_off += n;
+                    }
+                }
+                if !reply_buf.is_empty() && reply_off == reply_buf.len() && !close_queued {
+                    sock.close();
+                    close_queued = true;
+                }
+            }
+
+            for _ in 0..16 {
+                if matches!(
+                    iface.poll(SmolInstant::now(), &mut dev, &mut sockets),
+                    smoltcp::iface::PollResult::None
+                ) {
+                    break;
+                }
+            }
+
+            while let Some(tx_pkt) = dev.tx_queue.pop_front() {
+                if b_bridge.tx.send(Bytes::from(tx_pkt)).await.is_err() {
+                    return;
+                }
+            }
+
+            if close_queued
+                && matches!(
+                    sockets.get::<SmolTcpSocket>(srv_h).state(),
+                    tcp::State::Closed | tcp::State::TimeWait
+                )
+            {
+                return;
+            }
+
+            let poll_delay = iface
+                .poll_delay(SmolInstant::now(), &sockets)
+                .map_or(Duration::from_millis(10), Duration::from)
+                .min(Duration::from_millis(10));
+
+            tokio::select! {
+                biased;
+                maybe_pkt = b_bridge.rx.recv() => {
+                    let Some(in_pkt) = maybe_pkt else { return; };
+                    dev.push_rx(in_pkt.packet);
+                }
+                () = tokio::time::sleep(poll_delay) => {}
+            }
+        }
+    });
+
+    // Deterministic patterned 64 KiB chunk so any dropped/reordered byte fails SHA-256.
+    let mut chunk = vec![0u8; CHUNK_SIZE];
+    for (i, b) in chunk.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131)).wrapping_add(17) & 0xFF) as u8;
+    }
+
+    let adapter_a = TailscaleAdapter::new(Arc::clone(&node_a));
+    let meta = Metadata {
+        network: Network::Tcp,
+        host: "receiver.tailnet.example".into(),
+        dst_ip: Some(receiver_ip),
+        dst_port: 9100,
+        ..Metadata::default()
+    };
+
+    let (got_len, got_sha, want_sha) = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut conn = adapter_a.dial_tcp(&meta).await.unwrap();
+        let mut want_hasher = Sha256::new();
+        let mut remaining = TOTAL_UPLOAD_BYTES;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            conn.write_all(&chunk[..n]).await.unwrap();
+            want_hasher.update(&chunk[..n]);
+            remaining -= n;
+        }
+        conn.shutdown().await.unwrap();
+
+        let mut ack = [0u8; 40];
+        conn.read_exact(&mut ack).await.unwrap();
+        let len = u64::from_be_bytes(ack[0..8].try_into().unwrap()) as usize;
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&ack[8..40]);
+        let want: [u8; 32] = want_hasher.finalize().into();
+        (len, sha, want)
+    })
+    .await
+    .expect("32 MiB burst TCP upload must not stall or hit RTO deadlock");
+
+    assert_eq!(got_len, TOTAL_UPLOAD_BYTES);
+    assert_eq!(
+        got_sha, want_sha,
+        "32 MiB burst TCP upload SHA-256 mismatch"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), b_sink_task).await;
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

@@ -1169,6 +1169,7 @@ impl WgPump {
                 label: "wireguard",
                 name: config.name.clone(),
                 tcp_socket_buf,
+                tcp_tx_socket_buf: None,
                 inner_mtu,
                 src_v4: config.ip.map(Into::into),
                 src_v6: config.ipv6.map(Into::into),

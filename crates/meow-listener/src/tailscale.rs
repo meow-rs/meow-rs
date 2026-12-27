@@ -28,8 +28,8 @@ use meow_common::{
 };
 use meow_tunnel::{MatchedRule, PreHandleVerdict, ResolvedTarget, Tunnel, TunnelInner, UsingProxy};
 use meow_wgstack::{
-    alloc_tcp_buffers, ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream,
-    POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE,
+    alloc_tcp_buffers_pair, ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo,
+    WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE,
     TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use smol_str::SmolStr;
@@ -45,12 +45,14 @@ use crate::sniffer::SnifferRuntime;
 use crate::stream_sniff::sniff_first_payload;
 
 const LISTEN_POOL_CAP: usize = 64;
+const INBOUND_TCP_TX_CAP: usize = 256 * 1024;
 const TCP_READ_CHUNK: usize = 65536;
 const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_ORPHAN_GRACE: Duration = Duration::from_secs(10);
 const RX_HOLD_CAP_PACKETS: usize = 2048;
 const RX_HOLD_CAP_BYTES: usize = 8 * 1024 * 1024;
 const OUTBOX_CAP: usize = 2048;
+const OUTBOX_STALL_BACKOFF: Duration = Duration::from_millis(1);
 const UDP_FLOW_QUEUE: usize = 64;
 const UDP_DATAGRAM_BUF: usize = 64 * 1024;
 
@@ -429,6 +431,7 @@ impl TailscaleInboundActor {
     }
 
     fn service_pass(&mut self) {
+        self.flush_outbox();
         for _ in 0..WIRE_DRAIN_BUDGET {
             match self.bridge_rx.try_recv() {
                 Ok(pkt) => self.handle_inbound_packet(&pkt),
@@ -442,17 +445,23 @@ impl TailscaleInboundActor {
     }
 
     fn next_delay(&mut self) -> Duration {
+        let can_drain_tx = !self.device.tx_queue.is_empty() && self.outbox.len() < OUTBOX_CAP;
         if !self.device.rx_queue.is_empty()
             || !self.device.rx_hold.is_empty()
             || !self.dead_dying.is_empty()
-            || !self.device.tx_queue.is_empty()
+            || can_drain_tx
         {
             return Duration::ZERO;
         }
         let now = SmolInstant::now();
-        match self.iface.poll_delay(now, &self.sockets) {
+        let base = match self.iface.poll_delay(now, &self.sockets) {
             Some(d) => Duration::from(d).min(WG_TIMER_INTERVAL),
             None => WG_TIMER_INTERVAL,
+        };
+        if self.outbox.is_empty() {
+            base
+        } else {
+            base.min(OUTBOX_STALL_BACKOFF)
         }
     }
 
@@ -539,11 +548,12 @@ impl TailscaleInboundActor {
             self.remove_tcp_socket(victim_handle);
         }
 
-        let per_dir = self.tcp_buf_budget.next_buf_size();
+        let rx_cap = self.tcp_buf_budget.next_buf_size();
+        let tx_cap = rx_cap.min(INBOUND_TCP_TX_CAP);
         // SAFETY: `self.sockets` is declared before `self.tcp_bufs` and
         // `remove_tcp_socket` drops the `Socket` strictly before removing its
         // `SparseSocketBuf` entry.
-        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(per_dir) };
+        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers_pair(rx_cap, tx_cap) };
         let mut sock = SmolTcpSocket::new(rx_buf, tx_buf);
         if sock
             .listen(IpListenEndpoint {
@@ -558,7 +568,7 @@ impl TailscaleInboundActor {
         sock.set_ack_delay(None);
 
         let handle = self.sockets.add(sock);
-        self.tcp_buf_budget.account_add(per_dir, per_dir);
+        self.tcp_buf_budget.account_add(rx_cap, tx_cap);
         if let Some(b) = backing {
             self.tcp_bufs.insert(handle, b);
         }
@@ -995,14 +1005,11 @@ impl TailscaleInboundActor {
 
     fn drain_device_tx(&mut self) {
         let mut drained = 0usize;
-        while drained < TX_DRAIN_BUDGET {
+        while drained < TX_DRAIN_BUDGET && self.outbox.len() < OUTBOX_CAP {
             let Some(pkt) = self.device.tx_queue.pop_front() else {
                 break;
             };
             drained += 1;
-            if self.outbox.len() >= OUTBOX_CAP {
-                self.outbox.pop_front();
-            }
             self.outbox.push_back(Bytes::from(pkt));
         }
     }
