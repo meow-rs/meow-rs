@@ -194,7 +194,7 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
 
 1. **Cross-Platform Parity**:
    - **Linux (`x86_64` / `aarch64`, glibc & musl)**: Full pipeline active (`WgStream` split + adaptive 3-phase `CryptoPool` + single-thread `meow-ts-dp` direct batched TX + microburst-paced `TcpTxPacer` with `timerfd` `HighResTimer` + `UDP_SEGMENT` GSO + 1-copy unique `UDP_GRO`).
-   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active over zero-delay `recvmsg_x` + direct `sendmsg_x` batch syscalls + nested `kqueue` `EVFILT_TIMER(NOTE_NSECONDS)` `HighResTimer`.
+   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active over zero-delay `recvmsg_x` + direct `sendmsg_x` batch syscalls + nested `kqueue` `kevent64` `EVFILT_TIMER(NOTE_NSECONDS | NOTE_CRITICAL | NOTE_LEEWAY)` `HighResTimer`.
    - **Windows / Android / Other**: Full userspace pipeline active over `BatchEndpoint`'s portable non-blocking batch loop (`timerfd` on Android, Tokio timer fallback on Windows); zero Linux/macOS `libc` symbol leakage across `#[cfg]` boundaries.
 2. **ADR Invariants**:
    - **ADR-0007 (Binary Size)**: Zero new crate dependencies; `minimal` remains 100% free of `meow-wireguard`, `meow-wgstack`, and `smoltcp`.

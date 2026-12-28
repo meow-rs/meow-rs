@@ -10,8 +10,9 @@
 //! - **Linux / Android**: `timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)`
 //!   registered on the actor runtime's `epoll` reactor via [`AsyncFd`].
 //! - **macOS / iOS / tvOS**: nested `kqueue()` armed with one-shot
-//!   `EVFILT_TIMER` (`NOTE_NSECONDS`) registered on the actor runtime's outer
-//!   `kqueue` reactor via [`AsyncFd`].
+//!   `EVFILT_TIMER` (`NOTE_NSECONDS | NOTE_CRITICAL | NOTE_LEEWAY`, `0 ns`
+//!   leeway via `kevent64`) registered on the actor runtime's outer `kqueue`
+//!   reactor via [`AsyncFd`].
 //! - **Other targets**: seamless fallback to `tokio::time::sleep`.
 
 use std::time::Duration;
@@ -238,7 +239,7 @@ mod imp {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
 
-    const TIMER_IDENT: libc::uintptr_t = 1;
+    const TIMER_IDENT: u64 = 1;
     static ZERO_TS: libc::timespec = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -256,31 +257,34 @@ mod imp {
     impl Drop for DisarmGuard {
         fn drop(&mut self) {
             if self.armed {
-                let del = libc::kevent {
+                let del = libc::kevent64_s {
                     ident: TIMER_IDENT,
                     filter: libc::EVFILT_TIMER,
                     flags: libc::EV_DELETE,
                     fflags: 0,
                     data: 0,
-                    udata: std::ptr::null_mut(),
+                    udata: 0,
+                    ext: [0, 0],
                 };
-                let mut sink = unsafe { std::mem::zeroed::<libc::kevent>() };
+                let mut sink = unsafe { std::mem::zeroed::<libc::kevent64_s>() };
                 // SAFETY: `self.raw_fd` is a live `kqueue` fd outliving `DisarmGuard`.
                 unsafe {
-                    let _ = libc::kevent(
+                    let _ = libc::kevent64(
                         self.raw_fd,
                         &raw const del,
                         1,
                         std::ptr::null_mut(),
                         0,
+                        0,
                         &raw const ZERO_TS,
                     );
-                    let _ = libc::kevent(
+                    let _ = libc::kevent64(
                         self.raw_fd,
                         std::ptr::null(),
                         0,
                         &raw mut sink,
                         1,
+                        0,
                         &raw const ZERO_TS,
                     );
                 }
@@ -312,23 +316,28 @@ mod imp {
             // Drain any stale event before arming a fresh one-shot deadline.
             let _ = drain_kqueue_timer(raw_fd);
 
-            let max_ns = u128::try_from(isize::MAX).unwrap_or(u128::from(u32::MAX));
-            let nanos = dur.as_nanos().clamp(1, max_ns) as libc::intptr_t;
-            let arm = libc::kevent {
+            let nanos = dur.as_nanos().clamp(1, i64::MAX as u128) as i64;
+            // `NOTE_CRITICAL | NOTE_LEEWAY` with `ext[1] = 0` disables XNU's
+            // default power-saving timer coalescing window (which otherwise
+            // stretches sub-millisecond timers toward ~0.6–1 ms under load or
+            // inside virtualized macOS runners).
+            let arm = libc::kevent64_s {
                 ident: TIMER_IDENT,
                 filter: libc::EVFILT_TIMER,
                 flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-                fflags: libc::NOTE_NSECONDS,
+                fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL | libc::NOTE_LEEWAY,
                 data: nanos,
-                udata: std::ptr::null_mut(),
+                udata: 0,
+                ext: [0, 0],
             };
             // SAFETY: `raw_fd` is a valid `kqueue` fd and `arm` is initialized.
             let ret = unsafe {
-                libc::kevent(
+                libc::kevent64(
                     raw_fd,
                     &raw const arm,
                     1,
                     std::ptr::null_mut(),
+                    0,
                     0,
                     &raw const ZERO_TS,
                 )
@@ -360,17 +369,18 @@ mod imp {
     }
 
     fn drain_kqueue_timer(raw_fd: RawFd) -> io::Result<()> {
-        let mut out = unsafe { std::mem::zeroed::<libc::kevent>() };
+        let mut out = unsafe { std::mem::zeroed::<libc::kevent64_s>() };
         loop {
-            // SAFETY: `ZERO_TS` makes `kevent` strictly non-blocking; `out` is
-            // valid for 1 `kevent` entry.
+            // SAFETY: `ZERO_TS` makes `kevent64` strictly non-blocking; `out` is
+            // valid for 1 `kevent64_s` entry.
             let got = unsafe {
-                libc::kevent(
+                libc::kevent64(
                     raw_fd,
                     std::ptr::null(),
                     0,
                     &raw mut out,
                     1,
+                    0,
                     &raw const ZERO_TS,
                 )
             };
@@ -408,6 +418,10 @@ mod tests {
         let target = Duration::from_nanos(65_536);
         // Warm lazy FD registration.
         timer.sleep(target).await;
+        assert!(
+            timer.inner.is_some(),
+            "OS high-resolution timer FD must initialize on Unix targets"
+        );
 
         let mut samples = Vec::with_capacity(21);
         for _ in 0..21 {
@@ -417,9 +431,19 @@ mod tests {
         }
         samples.sort();
         let median = samples[samples.len() / 2];
+
+        let mut tokio_samples = Vec::with_capacity(11);
+        for _ in 0..11 {
+            let t0 = Instant::now();
+            tokio::time::sleep(target).await;
+            tokio_samples.push(t0.elapsed());
+        }
+        tokio_samples.sort();
+        let tokio_median = tokio_samples[tokio_samples.len() / 2];
+
         assert!(
-            median < Duration::from_micros(600),
-            "expected sub-millisecond HighResTimer median wakeup (<600 µs), got {median:?}"
+            median < Duration::from_millis(1) && median < tokio_median,
+            "expected sub-millisecond HighResTimer median wakeup beating Tokio timer wheel (<1 ms and < {tokio_median:?}), got {median:?} (samples={samples:?})"
         );
     }
 
