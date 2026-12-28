@@ -135,8 +135,8 @@ The script below runs on matched HTTP/1.1 responses after TLS termination.
 
 ```yaml
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  ca-p12: "<Base64 PKCS#12>"
+  ca-passphrase: "<passphrase>"
   hostname:
     - api.example.org
 script:
@@ -339,16 +339,17 @@ for session and record endpoints.
 
 ### Native HTTPS processing
 
-Configure the local signing identity to enable HTTPS processing. The first
-file holds a binary PKCS#12 CA and private key. The second holds its
-UTF-8 passphrase with an optional trailing newline. Clients must trust the
-CA. An optional `upstream-ca-file` adds PEM roots for private origins.
+Configure the signing identity directly in the local profile. `ca-p12` is
+a standard Base64 string containing a PKCS#12 archive with the CA certificate
+and private key. `ca-passphrase` is its nonempty passphrase. Quote both
+strings to preserve their exact values. Clients must trust the public CA.
+An optional `upstream-ca-file` adds PEM roots for private origins.
 Meow also accepts `surge-mitm` on input and saves the section as `mitm`.
 
 ```yaml
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  ca-p12: "<Base64 PKCS#12>"
+  ca-passphrase: "<passphrase>"
 module:
   - name: Example
     type: inline
@@ -362,15 +363,15 @@ rules:
   - MATCH,DIRECT
 ```
 
-The [local CLI](../../website/guide/meow-cli.md#mitm-certificates) can generate
-the two files with `meow-cli -f ./config.yaml mitm generate`. This creates
-a ten-year, self-signed P-256 CA with a path length of zero and a random
-256-bit passphrase. On Unix, the private files use mode `0600`. Windows grants file access to the owner only. Generation
-uses the same path containment and PKCS#12 checks as startup. The
-`mitm export FILE` and `mitm install` commands use only the signing CA's public
-certificate. An `upstream-ca-file` supplies separate trust for origin servers.
+To create a CA, omit both fields and run
+`meow-cli -f ./config.yaml mitm generate`. The [local CLI](../../website/guide/meow-cli.md#mitm-certificates)
+creates a ten-year, self-signed P-256 CA with a path length of zero and a
+random 256-bit passphrase. It validates the identity with the startup
+importer and writes both strings into the profile in one atomic update.
+Keep the profile and its backups private. The `mitm export FILE` and
+`mitm install` commands export or install only the public certificate.
 
-- Only the local profile selects key files and upstream trust. A profile
+- Only the local profile selects the signing identity and upstream trust. A profile
   without `mitm` keeps ordinary TCP forwarding and warns about
   inactive HTTPS directives.
 - `hostname` replaces the list. `%APPEND%` adds entries at the end and

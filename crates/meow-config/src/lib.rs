@@ -1852,8 +1852,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     let raw = meow_common::yaml::run_on_parse_stack(
         content,
         |doc| -> Result<raw::RawConfig, anyhow::Error> {
-            let root: yaml_tree::SpannedNode =
-                serde_saphyr::from_str_with_options(doc, yaml_options())?;
+            // Nearby lines can contain the inline signing key and passphrase.
+            let mut options = yaml_options();
+            options.with_snippet = false;
+            let root: yaml_tree::SpannedNode = serde_saphyr::from_str_with_options(doc, options)?;
             yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
         },
     )

@@ -43,17 +43,17 @@ test("module request + standalone response through CONNECT and config reload", {
             "-nodes", "-days", "1", "-subj", "/CN=" + name, "-keyout", name + ".key",
             "-out", name + ".pem", "-addext", "basicConstraints=critical,CA:TRUE");
     }
-    openssl("pkcs12", "-export", "-inkey", "proxy.key", "-in", "proxy.pem",
-        "-out", "proxy.p12", "-passout", "pass:test");
-    write("pass", "test\n");
-    // An externally created PKCS#12 must export the same CA, including with the legacy key.
+    const archive = openssl("pkcs12", "-export", "-inkey", "proxy.key", "-in", "proxy.pem",
+        "-passout", "pass:012345").toString("base64");
+    // Import an external identity with a numeric-looking string passphrase.
     const ca = async (profile, ...args) => JSON.parse((await run(resolve(binary, "../meow-cli"),
         ["--json", "-f", profile, "mitm", "-d", root, ...args], { cwd: root })).stdout);
-    write("legacy.yaml", "surge-mitm: {ca-p12-file: proxy.p12, ca-passphrase-file: pass}\n");
-    await ca("legacy.yaml", "export", "external.pem");
+    write("external.yaml", `mitm:\n  ca-p12: "${archive}"\n  ca-passphrase: "012345"\n`);
+    const external = await ca("external.yaml", "export", "external.pem");
     assert.deepEqual(read("external.pem"), read("proxy.pem"));
-    await assert.rejects(ca("legacy.yaml", "export", "pass"));
-    assert.equal(read("pass").toString(), "test\n");
+    assert.deepEqual(await ca("external.yaml", "generate"), external);
+    await assert.rejects(ca("external.yaml", "export", "external.yaml"));
+    assert.equal(external.generated, false);
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-nodes", "-subj", "/CN=fixture.test", "-keyout", "leaf.key", "-out", "leaf.csr");
     write("extensions", "subjectAltName=DNS:fixture.test,IP:127.0.0.1\n");
@@ -100,8 +100,6 @@ proxy-groups:
   - {name: ScriptRoute, type: select, proxies: [DIRECT, REJECT]}
 rules: ['MATCH,DIRECT']
 mitm:
-  ca-p12-file: private/client.p12
-  ca-passphrase-file: private/client.pass
   upstream-ca-file: origin.pem
 module:
   - name: Local
@@ -117,6 +115,11 @@ script: |
 `);
     const generated = await ca("config.yaml", "generate");
     assert.equal(generated.generated, true);
+    const profile = read("config.yaml").toString();
+    const p12 = profile.match(/^  ca-p12: "([^"]+)"$/m)?.[1];
+    const passphrase = profile.match(/^  ca-passphrase: "([^"]+)"$/m)?.[1];
+    assert.ok(p12 && passphrase);
+    assert.equal(existsSync(join(root, "private")), false);
     const exported = await ca("config.yaml", "export", "client.pem");
     const cert = new X509Certificate(read("client.pem"));
     assert.ok(cert.ca && cert.verify(cert.publicKey));
@@ -124,6 +127,7 @@ script: |
     assert.equal(generated.sha256, cert.fingerprint256.replaceAll(":", "").toLowerCase());
     assert.deepEqual(exported, { generated: false, sha256: generated.sha256 });
     assert.deepEqual(await ca("config.yaml", "generate"), exported);
+    assert.ok(read("config.yaml").toString() === profile);
     write("request.js", `
         if (!$persistentStore.write($request.id, "id")) throw Error();
         $done({url: $request.url + "/changed", headers: {"X-System": $environment.system},
@@ -206,6 +210,8 @@ script: |
         return result.json();
     }
     const hooks = await get("/scripts");
+    const settings = JSON.stringify(await get("/configs"));
+    assert.ok(!settings.includes(p12) && !settings.includes(passphrase));
     assert.deepEqual(hooks.map(h => h.name), ["request", "reply"]);
     assert.equal(hooks[0].module, "Local");
     const records = await get("/scripts/logs");

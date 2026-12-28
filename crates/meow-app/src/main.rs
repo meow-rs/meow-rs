@@ -242,7 +242,7 @@ enum Command {
     /// Read the public signing CA from a local profile for meow-cli
     #[cfg(feature = "surge-module-core")]
     MitmCa {
-        /// Create a missing identity and add its paths to the profile
+        /// Generate a missing signing identity in the profile
         #[arg(long)]
         generate: bool,
     },

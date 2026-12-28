@@ -9,57 +9,6 @@ pub(crate) fn save_config(path: &Path, yaml: &str) -> io::Result<()> {
     stage_config(path, yaml)?.publish(None)
 }
 
-/// Keep each new file provisional until the pair imports and the profile is committed.
-#[cfg(feature = "surge-module-core")]
-pub(crate) struct NewPrivateFile {
-    path: PathBuf,
-    committed: bool,
-}
-
-#[cfg(feature = "surge-module-core")]
-impl NewPrivateFile {
-    pub(crate) fn keep(mut self) {
-        self.committed = true;
-    }
-}
-
-#[cfg(feature = "surge-module-core")]
-impl Drop for NewPrivateFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-#[cfg(feature = "surge-module-core")]
-pub(crate) fn create_private(path: &Path, bytes: &[u8]) -> io::Result<NewPrivateFile> {
-    let mut dirs = fs::DirBuilder::new();
-    #[cfg(not(windows))]
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-        dirs.mode(0o700);
-        options.mode(OWNER_READ_WRITE);
-    }
-    if let Some(parent) = path.parent() {
-        dirs.recursive(true).create(parent)?;
-    }
-    #[cfg(windows)]
-    let mut file = meow_common::fs_util::OwnerSecurity::create_file(path)?;
-    #[cfg(not(windows))]
-    let mut file = options.write(true).create_new(true).open(path)?;
-    let pending = NewPrivateFile {
-        path: path.to_owned(),
-        committed: false,
-    };
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    result?;
-    Ok(pending)
-}
-
 // Keep the lock independent of the profile inode, which changes on each
 // publication. Hold it only across the final disk check and atomic renames.
 #[cfg(feature = "surge-module-core")]
@@ -260,7 +209,9 @@ fn stage_write(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<StagedWrite> {
     meow_common::fs_util::sweep_scratch_siblings(path, meow_common::fs_util::SCRATCH_STALE_AGE);
+    #[cfg(not(windows))]
     let mut options = OpenOptions::new();
+    #[cfg(not(windows))]
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -276,7 +227,11 @@ fn stage_write(
 
     let (scratch, mut file) = loop {
         let scratch = crate::unique_scratch_path(path);
-        match options.open(&scratch) {
+        #[cfg(windows)]
+        let opened = meow_common::fs_util::OwnerSecurity::create_file(&scratch);
+        #[cfg(not(windows))]
+        let opened = options.open(&scratch);
+        match opened {
             Ok(file) => break (scratch, file),
             // A recent scratch file can survive a restart with the same
             // PID, notably when the process runs as PID 1 in a container.

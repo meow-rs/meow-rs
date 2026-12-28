@@ -26,7 +26,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
-- `meow-cli mitm` can generate a local signing CA, export its public certificate and install a profile’s CA on macOS, Windows and Linux.
+- `meow-cli mitm` can generate a signing CA directly in the profile as `ca-p12` and `ca-passphrase` strings, export its public certificate and install it on macOS, Windows and Linux.
 - HTTP scripts can detect the Surge API through `$environment["surge-version"]` and read the Meow kernel version from `$environment["meow-version"]`.
 - **HTTP Capture** — Record bounded HTTP proxy and MITM HTTPS exchanges through the dashboard, `meow-cli capture` or the authenticated REST API. Inspect script changes, export NDJSON and explicitly save stopped sessions. [Usage and limits](docs/specs/surge-modules.md#http-capture)
 - **Script HTTP client** — Add PUT, DELETE, PATCH, HEAD and OPTIONS, named policies and connection reuse. Redirects and session cookies default to enabled. Set `auto-redirect` and `auto-cookie` to false to opt out.

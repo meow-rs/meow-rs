@@ -19,7 +19,8 @@ real path (`cd <folder> && pwd -P`), not from the link.
 ## Local MITM certificate
 
 Use the trusted local profile and the same path spelling and home directory as the daemon.
-Generate creates missing key files and may add the MITM section. Reload the edited profile.
+Generate writes the Base64 PKCS#12 and passphrase directly to `mitm.ca-p12` and `mitm.ca-passphrase`.
+Keep the profile and its backup private. Reload the edited profile.
 Only install when the user asks to change local trust. The public PEM can also be used with curl.
 
 ```bash

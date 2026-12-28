@@ -43,15 +43,18 @@ meow-rs is the engine of the meow apps:
 
 The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
 
-For HTTPS, point `mitm` at your local PKCS#12 CA with its private key and a separate passphrase file. Trust the CA certificate on the test client. Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
+For HTTPS, set `mitm.ca-p12` to the Base64-encoded PKCS#12 containing your CA certificate and private key. Set `mitm.ca-passphrase` to its passphrase. Both are strings, so you can copy the values from a Surge profile. Keep the profile private and trust the public CA certificate on the test client.
+
+Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
 
 ```yaml
 mixed-port: 7890
 external-controller: 127.0.0.1:9090
 secret: "replace-with-a-random-controller-secret"
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  # Uncomment and fill in both strings to use an existing CA.
+  # ca-p12: "<Base64 PKCS#12>"
+  # ca-passphrase: "<passphrase>"
   hostname: [api.example.org]
 module:
   - name: Probe
@@ -64,7 +67,7 @@ script:
 rules: [ "MATCH,DIRECT" ]
 ```
 
-Run these commands with the `meow` and `meow-cli` binaries from the same release. If you already have a signing identity configured, start with `install`. On a new profile, `generate` creates the CA and adds the file paths if needed. Reload the profile after generation.
+Use `meow` and `meow-cli` from the same release. For a new CA, leave both fields commented out as shown above. `generate` writes both strings directly into the profile. Reload the profile after generation. If you already configured a CA, start with `install`.
 
 ```sh
 meow-cli -f ./config.yaml mitm generate

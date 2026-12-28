@@ -205,6 +205,10 @@ pub(super) async fn prepare(
     let Some(mitm) = raw.mitm.as_mut() else {
         return Ok(());
     };
+    if paths.is_empty() {
+        mitm.scripts = Sources::default();
+        return Ok(());
+    }
     let root = dir.context("scripts require a config directory")?;
     let mut files = BTreeMap::new();
     let mut total = 0;
@@ -389,7 +393,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/hook.js", listener.local_addr().unwrap());
         let yaml = format!(
-            "mitm: {{ca-p12-file: test.p12, ca-passphrase-file: test.pass}}\n\
+            "mitm: {{ca-p12: dGVzdA==, ca-passphrase: test}}\n\
              script: ['hook = type=http-request,pattern=^https://,script-path={url}']"
         );
         let server = tokio::spawn(async move {

@@ -96,7 +96,7 @@ dns-quic = ["dns-encrypted", "meow-dns/quic-dns"]
 boring = { workspace = true, optional = true }
 meow-module = { workspace = true, optional = true }
 meow-http = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true, features = ["serde"] }
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
 meow-dns = { workspace = true, default-features = false }

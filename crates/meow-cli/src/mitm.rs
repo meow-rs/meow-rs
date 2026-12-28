@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Match the daemon's -d base for the profile and its CA paths
+    /// Match the daemon's -d directory for the profile and relative paths
     #[arg(short = 'd', long)]
     directory: Option<PathBuf>,
     #[command(subcommand)]
@@ -15,7 +15,7 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Action {
-    /// Create a missing CA and record the paths in the profile, or reuse its CA
+    /// Write ca-p12 and ca-passphrase into the profile, or reuse its existing CA
     Generate,
     /// Save only the public CA as a new PEM file
     Export { file: PathBuf },

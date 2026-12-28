@@ -1,7 +1,10 @@
 //! Offline profile operations. Only public certificate data crosses the process boundary.
-use crate::{parse_raw_yaml, private_file, resource_cache_dir_for_config_path, safe_path};
+use crate::{parse_raw_yaml, private_file, resource_cache_dir_for_config_path};
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use boring::asn1::{Asn1Integer, Asn1Time};
 use boring::bn::{BigNum, MsbOption};
 use boring::ec::{EcGroup, EcKey};
@@ -21,50 +24,21 @@ use zeroize::Zeroizing;
 pub fn mitm_certificate(config: &str, generate: bool) -> Result<serde_json::Value> {
     let profile = Path::new(config);
     let base = resource_cache_dir_for_config_path(config);
-    let bytes = fs::read(profile).context("reading MITM profile")?;
+    let bytes = Zeroizing::new(fs::read(profile).context("reading MITM profile")?);
     let yaml = crate::persist::decode_config_utf8(config, &bytes)?;
-    let (mitm, updated) = match parse_raw_yaml(yaml).map(|raw| raw.mitm) {
-        Ok(Some(mitm)) => (mitm, None),
-        _ if generate => add_identity(yaml, bytes.len() != yaml.len())?,
-        Ok(_) => anyhow::bail!("profile has no MITM CA, run mitm generate first"),
-        Err(_) => anyhow::bail!(
-            "check the profile with meow -t or use mitm generate to add missing CA paths"
-        ),
-    };
-    let resolve =
-        |path: &Path| safe_path::resolve_contained(&base, path).map_err(anyhow::Error::msg);
-    let archive = resolve(&mitm.ca_p12_file)?;
-    let secret = resolve(&mitm.ca_passphrase_file)?;
-    let present = (archive.try_exists()?, secret.try_exists()?);
-    ensure!(
-        present.0 == present.1,
-        "incomplete MITM identity, restore the missing CA or passphrase file"
-    );
-    let generated = !present.0;
-    let authority = if generated {
-        ensure!(generate, "missing MITM files, run mitm generate first");
-        let mut random = Zeroizing::new([0u8; 32]);
-        rand_bytes(random.as_mut())?;
-        let passphrase = Zeroizing::new(URL_SAFE_NO_PAD.encode(random.as_slice()));
-        let pkcs12 = Zeroizing::new(create_archive(&passphrase)?);
-        let archive_file =
-            private_file::create_private(&archive, &pkcs12).context("creating ca-p12-file")?;
-        let secret_file = private_file::create_private(&secret, passphrase.as_bytes())
-            .context("creating ca-passphrase-file")?;
-        // Exercise the same importer and upstream-CA checks as startup before committing.
-        let authority = mitm.load(Some(&base))?;
-        if let Some(edited) = updated {
+    let (authority, generated) = match parse_raw_yaml(yaml).map(|raw| raw.mitm) {
+        Ok(Some(mitm)) => (mitm.load(Some(&base))?, false),
+        // A section containing only hostnames is also missing the two required fields.
+        _ if generate => {
+            let (mitm, edited) = add_identity(yaml, bytes.len() != yaml.len())?;
+            let authority = mitm.load(Some(&base))?;
             private_file::save_config_if_unchanged(profile, &bytes, &edited)?;
+            (authority, true)
         }
-        archive_file.keep();
-        secret_file.keep();
-        authority
-    } else {
-        ensure!(
-            updated.is_none(),
-            "generated identity path already exists, retry"
-        );
-        mitm.load(Some(&base))?
+        Ok(None) => anyhow::bail!("profile has no MITM CA, run mitm generate first"),
+        Err(_) => {
+            anyhow::bail!("check the profile with meow -t or use mitm generate to add a missing CA")
+        }
     };
     let cert = authority.certificate();
     let sha256 = crate::sha256_bytes(&cert.to_der()?)
@@ -78,9 +52,9 @@ pub fn mitm_certificate(config: &str, generate: bool) -> Result<serde_json::Valu
     }))
 }
 
-// Insert only the paths. Serializing a RawConfig would lose comments, anchors,
+// Insert only the two signing fields. Serializing a RawConfig would lose comments, anchors,
 // unknown fields and original scalar spellings.
-fn add_identity(yaml: &str, bom: bool) -> Result<(super::Mitm, Option<String>)> {
+fn add_identity(yaml: &str, bom: bool) -> Result<(super::Mitm, Zeroizing<String>)> {
     use serde_saphyr::Spanned;
     use std::collections::BTreeMap;
     type Profile = Spanned<BTreeMap<String, Spanned<serde_json::Value>>>;
@@ -99,26 +73,29 @@ fn add_identity(yaml: &str, bom: bool) -> Result<(super::Mitm, Option<String>)> 
         .into_iter()
         .map(|(key, value)| (key, value.value))
         .collect::<serde_json::Map<_, _>>();
-    let mut id = [0; 8];
-    rand_bytes(&mut id)?;
-    let stem = format!("private/meow-{}", id.map(|b| format!("{b:02x}")).concat());
-    let p12 = format!("{stem}.p12");
-    let pass = format!("{stem}.pass");
-    let mut edited = insert_paths(yaml, loc, expected.get(name), &p12, &pass)?;
-    let section = expected.entry(name).or_insert(serde_json::Value::Null);
+    let section = expected.get(name);
     ensure!(
-        section.is_null() || section.is_object(),
+        section.is_none_or(|value| value.is_null() || value.is_object()),
         "expected a MITM mapping"
     );
     ensure!(
-        section.get("ca-p12-file").is_none() && section.get("ca-passphrase-file").is_none(),
-        "check both CA paths in the MITM profile"
+        section.is_none_or(
+            |value| value.get("ca-p12").is_none() && value.get("ca-passphrase").is_none()
+        ),
+        "check ca-p12 and ca-passphrase in the MITM profile"
     );
-    section["ca-p12-file"] = p12.into();
-    section["ca-passphrase-file"] = pass.into();
+    let mut random = Zeroizing::new([0u8; 32]);
+    rand_bytes(random.as_mut())?;
+    let passphrase = Zeroizing::new(URL_SAFE_NO_PAD.encode(random.as_slice()));
+    let archive = Zeroizing::new(create_archive(&passphrase)?);
+    let p12 = Zeroizing::new(STANDARD.encode(archive.as_slice()));
+    let mut edited = Zeroizing::new(insert_identity(yaml, loc, section, &p12, &passphrase)?);
+    let section = expected.entry(name).or_insert(serde_json::Value::Null);
+    section["ca-p12"] = p12.as_str().into();
+    section["ca-passphrase"] = passphrase.as_str().into();
     ensure!(
         crate::parse_yaml_value(&edited).ok() == Some(expected.into()),
-        "cannot safely add CA paths to this profile"
+        "cannot safely add a CA to this profile"
     );
     let mitm = parse_raw_yaml(&edited)
         .ok()
@@ -127,12 +104,12 @@ fn add_identity(yaml: &str, bom: bool) -> Result<(super::Mitm, Option<String>)> 
     if bom {
         edited.insert(0, '\u{feff}');
     }
-    Ok((mitm, Some(edited)))
+    Ok((mitm, edited))
 }
 
 // The parser locates the opening brace, first block key or null token.
-// Verify the resulting document above before any files are created.
-fn insert_paths(
+// The generated Base64 alphabets are safe inside double-quoted YAML and JSON.
+fn insert_identity(
     yaml: &str,
     loc: serde_saphyr::Location,
     section: Option<&serde_json::Value>,
@@ -143,7 +120,7 @@ fn insert_paths(
     let start = usize::try_from(span.byte_offset().context("missing YAML position")?)?;
     let rest = yaml.get(start..).context("invalid YAML position")?;
     let mut edited = yaml.to_owned();
-    let fields = format!("\"ca-p12-file\":\"{p12}\",\"ca-passphrase-file\":\"{pass}\"");
+    let fields = format!("\"ca-p12\":\"{p12}\",\"ca-passphrase\":\"{pass}\"");
     if section.is_some_and(serde_json::Value::is_null) {
         if rest.starts_with(':') {
             edited.insert_str(start + 1, &format!(" {{{fields}}}"));
@@ -169,7 +146,7 @@ fn insert_paths(
         if section.is_some() {
             edited.insert_str(
                 start,
-                &format!("ca-p12-file: {p12}{nl}{pad}ca-passphrase-file: {pass}{nl}{pad}"),
+                &format!("ca-p12: \"{p12}\"{nl}{pad}ca-passphrase: \"{pass}\"{nl}{pad}"),
             );
         } else {
             let end: usize = yaml
@@ -183,7 +160,7 @@ fn insert_paths(
                 nl
             };
             edited.insert_str(end, &format!(
-                "{separator}{pad}mitm:{nl}{pad}  ca-p12-file: {p12}{nl}{pad}  ca-passphrase-file: {pass}{nl}"
+                "{separator}{pad}mitm:{nl}{pad}  ca-p12: \"{p12}\"{nl}{pad}  ca-passphrase: \"{pass}\"{nl}"
             ));
         }
     }

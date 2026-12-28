@@ -150,13 +150,15 @@ meow-cli -f ./config.yaml mitm export meow.crt
 meow-cli -f ./config.yaml mitm install
 ```
 
-- **Generate** creates a P-256 signing CA and a random passphrase when both files are missing. It reuses a valid pair. If just one file exists or the pair fails validation, restore the original files. For a profile without a `mitm` section, the command adds the two paths under `private/` and saves the original profile as a `.bak` file. Windows keeps a reusable empty `.meow.lock` file beside the profile to coordinate saves. Reload after generation to activate any configured HTTPS modules and scripts.
-- **Export** writes the public certificate in PEM format to a new file. Use `curl --cacert meow.crt` to trust this CA for one request, or transfer the public certificate to another test client. Keep the PKCS#12 and passphrase files private.
+- **Generate** creates a P-256 signing CA when both credentials are absent. It writes the Base64-encoded PKCS#12 to `mitm.ca-p12` and a random passphrase to `mitm.ca-passphrase`, adding the `mitm` section if needed. It reuses a valid CA and stops on incomplete or invalid credentials. Reload the profile after generation to activate configured HTTPS modules and scripts.
+- **Export** writes the public certificate in PEM format to a new file. Use `curl --cacert meow.crt` to trust this CA for one request, or transfer the public certificate to another test client.
 - **Install** adds the public CA to the local trust store. macOS uses the current user's default keychain with SSL trust. Windows installs self-signed CAs in the current user's Trusted Root Certification Authorities store. Linux requires a self-signed CA, administrator access and a matching system trust directory and refresh tool (Debian, openSUSE, Red Hat or Arch layout). For an intermediate CA on Windows or Linux, use `export` and configure its chain separately. Applications with their own CA store may require a separate import.
+
+Keep the profile and its `.bak` backup private. The profile contains both the signing key and its passphrase. Windows keeps a reusable empty `.meow.lock` file beside the profile to coordinate saves.
 
 Each command prints the certificate's SHA-256 fingerprint. Use `--json` for the `sha256` and `generated` fields.
 
-For `meow -d /etc/meow -f config.yaml`, run `meow-cli -f config.yaml mitm -d /etc/meow install`. Without `-d`, `./config.yaml` resolves relative CA paths beside the profile. A bare `config.yaml` uses the daemon's XDG home directory. Use an absolute profile path when installing as another user.
+For `meow -d /etc/meow -f config.yaml`, run `meow-cli -f config.yaml mitm -d /etc/meow install`. Use an absolute profile path when installing as another user.
 
 ## Checking a dialer-proxy chain
 

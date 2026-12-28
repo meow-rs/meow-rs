@@ -57,7 +57,7 @@ fn process_user_sid() -> io::Result<String> {
     Ok(sid)
 }
 
-/// Owner-only Windows security attributes shared by controller pipes and CA files.
+/// Owner-only Windows security attributes shared by controller pipes and private files.
 pub struct OwnerSecurity {
     attrs: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
     /// The `LocalAlloc`'d security descriptor `attrs` points at.
