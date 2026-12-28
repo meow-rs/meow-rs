@@ -36,6 +36,33 @@ async fn respond(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn surge_host_detection_selects_storage_and_completion_apis() {
+    let result = run(
+        r#"
+        const env = globalThis.$environment;
+        if (env?.["surge-version"]) {
+            if (typeof env["surge-version"] !== "string") throw Error();
+            $persistentStore.write(env["meow-version"], "version");
+            $done({headers: {result: [env.system, env["surge-version"],
+                                     $persistentStore.read("version")].join("/")}});
+        }
+        "#,
+        "",
+    )
+    .await;
+    let system = match std::env::consts::OS {
+        "ios" => "iOS",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        result,
+        format!("{system}/0.0.0/{}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[tokio::test]
 async fn timers_deliver_arguments_in_order_and_drain_nested_jobs() {
     let result = run(
         r#"

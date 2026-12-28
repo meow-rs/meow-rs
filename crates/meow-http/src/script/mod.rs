@@ -446,6 +446,7 @@ impl Hook {
                 max_requests: usize,
                 argument: Option<&'a str>,
                 system: &'static str,
+                meow_version: &'static str,
                 script: Value,
             }
             let input = serde_json::to_string(&Input {
@@ -455,6 +456,7 @@ impl Hook {
                 max_body: MAX_BODY,
                 max_requests: MAX_HTTP_REQUESTS,
                 argument: hook.argument.as_deref(),
+                meow_version: env!("CARGO_PKG_VERSION"),
                 system: match std::env::consts::OS {
                     "ios" => "iOS",
                     "macos" => "macOS",

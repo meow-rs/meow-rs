@@ -58,7 +58,12 @@
         if (message.body === null) throw Error("body transfer failed");
     }
     globalThis.$script = { ...script, startTime: Date.now() / 1000 };
-    globalThis.$environment = { system };
+    globalThis.$environment = {
+        system,
+        // Libraries select the Surge API by presence. Keep numeric version gates conservative.
+        "surge-version": "0.0.0",
+        "meow-version": input.meowVersion
+    };
     if (argument !== null) globalThis.$argument = argument;
     globalThis.console = {
         log(...args) {
