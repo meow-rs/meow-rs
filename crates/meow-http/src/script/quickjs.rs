@@ -25,6 +25,10 @@ struct Events<'a>(&'a mut Session);
 
 impl meow_quickjs::EventHandler for Events<'_> {
     type Error = anyhow::Error;
+    fn execution_deadline(&self) -> Option<Instant> {
+        Some(self.0.execution_deadline)
+    }
+
     fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<meow_quickjs::Reply> {
         Some(match self.0.call(message, body).ok()? {
             Reply::Json(json) => meow_quickjs::Reply::Json(json),
@@ -46,6 +50,7 @@ pub(super) fn run(source: &str, input: &str, mut session: Session) -> Result<sup
         "__meowResult()",
         MAX_BODY,
         Events(&mut session),
-    )?;
-    session.finish(&output)
+    );
+    session.remaining()?;
+    session.finish(&output?)
 }

@@ -57,6 +57,70 @@ fn host_events_follow_nested_promises() {
 }
 
 #[test]
+fn active_deadlines_bound_initial_code_callbacks_jobs_and_results() {
+    struct Events {
+        deadline: Instant,
+        dispatch: Option<&'static str>,
+    }
+    impl EventHandler for Events {
+        type Error = Error;
+
+        fn call(&mut self, _: &str, _: Option<Vec<u8>>) -> Option<Reply> {
+            None
+        }
+
+        fn execution_deadline(&self) -> Option<Instant> {
+            Some(self.deadline)
+        }
+
+        fn next_turn(&mut self) -> Result<Option<&'static str>, Error> {
+            self.deadline = Instant::now() + Duration::from_millis(50);
+            Ok(self.dispatch.take())
+        }
+    }
+
+    let expired = Events {
+        deadline: Instant::now(),
+        dispatch: None,
+    };
+    assert_eq!(
+        limits().run_with_events("null", "", "throw Error()", "''", 0, expired),
+        Err(Error::Deadline)
+    );
+
+    for (dispatch, result) in [
+        (Some("for (;;) {}"), "''"),
+        (
+            Some("function spin(){ Promise.resolve().then(spin) } spin()"),
+            "''",
+        ),
+        (None, "for (;;) {}"),
+    ] {
+        let limits = limits();
+        let events = Events {
+            deadline: limits.deadline,
+            dispatch,
+        };
+        let outcome = limits.run_with_events("null", "", "", result, 0, events);
+        assert_eq!(outcome, Err(Error::Deadline));
+        assert!(Instant::now() < limits.deadline);
+    }
+
+    let events = Events {
+        deadline: limits().deadline,
+        dispatch: None,
+    };
+    let expired = Limits {
+        deadline: Instant::now(),
+        ..limits()
+    };
+    assert_eq!(
+        expired.run_with_events("null", "", "", "''", 0, events),
+        Err(Error::Deadline)
+    );
+}
+
+#[test]
 fn validation_never_runs_source_and_rejects_truncated_input() {
     limits().validate("throw Error('never executed')").unwrap();
     limits().validate("while (true) {}").unwrap();
@@ -233,7 +297,8 @@ fn expired_host_return_interrupts_instead_of_running_the_failure_callback() {
         free_reply,
     };
     let limits = limits();
-    let vm = Vm::new(&limits).unwrap();
+    let deadline = Deadline(Cell::new(limits.deadline));
+    let vm = Vm::new(&limits, &deadline).unwrap();
     // SAFETY: both pointers stay valid for the lifetime of this VM.
     unsafe {
         JS_SetInterruptHandler(vm.runtime, expired, bridge.data);

@@ -37,6 +37,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
+- HTTP scripts accept `timeout` up to 120 seconds for slow network calls. Active execution across all callbacks stays capped at 30 seconds.
 - **Pass script bodies as native JavaScript values.** QuickJS-NG and JavaScriptCore exchange strings and byte views directly for HTTPS hooks and `$httpClient`. Control characters and binary payloads now use the full body allowance.
 - **Bound script body buffering across HTTPS connections.** Wire data, replay buffers and decompressed input share 128 MiB on Linux and macOS or 16 MiB on iOS. Under pressure, requests that require buffering fail and responses stream through.
 - **Default health-check `lazy` to `true` (upstream mihomo parity):** Checkable `proxy-groups` (`url-test`, `fallback`, `load-balance`) and `proxy-providers` (`health-check.lazy`) now default to `lazy: true` instead of `false` when `lazy` is omitted, matching upstream mihomo and preventing immediate startup probe storms across all nodes from tripping upstream subscription IP/device connection limits. Set `health-check-lazy: false` at the top level (or `lazy: false` per group/provider) to restore eager probing.

@@ -72,16 +72,19 @@ impl Vm {
         }
     }
 
-    fn eval(&self, source: &str) -> Result<JSValueRef> {
-        let script = Text::new(source);
-        // Each entry, including the result reader after callback-free I/O,
-        // uses only the time left on the invocation's absolute deadline.
-        let remaining = SESSION.with(|cell| {
+    fn remaining() -> Result<Duration> {
+        SESSION.with(|cell| {
             cell.borrow()
                 .as_ref()
                 .context("missing session")?
                 .remaining()
-        })?;
+        })
+    }
+
+    fn eval(&self, source: &str) -> Result<JSValueRef> {
+        let script = Text::new(source);
+        // All entries, including the result reader, share the execution budget.
+        let remaining = Self::remaining()?;
         // SAFETY: this group belongs to the current thread's live context.
         unsafe {
             JSContextGroupSetExecutionTimeLimit(
@@ -95,7 +98,10 @@ impl Vm {
         // deliberately opaque because they can contain data from a request.
         let value =
             unsafe { JSEvaluateScript(self.0, script.0, null_mut(), null_mut(), 1, null_mut()) };
-        ensure!(!value.is_null(), "script exception or execution limit");
+        if value.is_null() {
+            Self::remaining()?;
+            anyhow::bail!("script exception or execution limit");
+        }
         Ok(value)
     }
 

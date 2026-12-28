@@ -167,6 +167,43 @@ async fn guest_cannot_replace_the_result_reader_after_a_wait() {
 }
 
 #[tokio::test]
+async fn waiting_pauses_the_execution_budget_without_refilling_it() {
+    let permit = SLOTS.acquire().await.unwrap();
+    let (_alive, cancelled) = tokio::sync::watch::channel(());
+    tokio::task::spawn_blocking(move || {
+        let mut session = host::Session {
+            events: events::Events::new(permit, cancelled, Arc::default()),
+            storage: Arc::new(Memory::default()),
+            calls: 0,
+            requests: 0,
+            pending: None,
+            output: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+            execution_deadline: Instant::now() + Duration::from_millis(100),
+        };
+        for id in 1..=2 {
+            session.events.timer(id, 150).unwrap();
+            let before = session.remaining().unwrap();
+            assert!(session.next_turn().unwrap());
+            assert!(session.remaining().unwrap() <= before);
+            assert_eq!(session.events.take().unwrap()["id"], id);
+        }
+
+        // The callback must be interrupted by the shorter execution limit.
+        let deadline = session.deadline;
+        let result = engine::run(
+            "setTimeout(() => { for (;;) {} }, 1)",
+            r#"{"request":{"headers":{}},"script":{},"argument":null}"#,
+            session,
+        );
+        assert!(result.err().unwrap().is::<host::DeadlineExceeded>());
+        assert!(Instant::now() < deadline);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn deadline_bounds_timer_wait_and_synchronous_callbacks() {
     for script in [
         "setTimeout(() => $done({headers:{result:'late'}}), 30000)",

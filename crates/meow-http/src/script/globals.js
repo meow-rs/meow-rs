@@ -141,7 +141,7 @@
         if (result !== undefined) return 0;
         if (typeof callback !== "function") throw TypeError("expected a function");
         const id = ++nextId;
-        delay = Math.trunc(Math.min(31000, Math.max(0, Number(delay) || 0)));
+        delay = Math.trunc(Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number(delay) || 0)));
         if (!call({ __proto__: null, op: "timer", id, delay })) return 0;
         callbacks[id] = () => callback(...args);
         timers[id] = true;
