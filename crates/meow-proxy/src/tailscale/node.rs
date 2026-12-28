@@ -3255,6 +3255,7 @@ mod tests {
         assert_eq!(dropped, 5);
     }
 
+    #[cfg(unix)]
     fn build_ipv4_dummy_packet(src: Ipv4Addr, dst: Ipv4Addr, seq: u16) -> Bytes {
         let mut pkt = [0u8; 28];
         pkt[0] = 0x45;
