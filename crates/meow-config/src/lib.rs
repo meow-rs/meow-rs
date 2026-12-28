@@ -1883,7 +1883,7 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
 
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config_async(Path::new(path), yaml).await?;
+    private_file::save_config_async(Path::new(path), yaml, None).await?;
     info!("Config saved to {}", path);
     Ok(())
 }

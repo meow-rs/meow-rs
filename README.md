@@ -64,6 +64,15 @@ script:
 rules: [ "MATCH,DIRECT" ]
 ```
 
+Run these commands with the `meow` and `meow-cli` binaries from the same release. If you already have a signing identity configured, start with `install`. On a new profile, `generate` creates the CA and adds the file paths if needed. Reload the profile after generation.
+
+```sh
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f ./config.yaml mitm install
+```
+
+Installation trusts the CA for the current user on macOS and Windows, and system-wide on supported Linux distributions. To trust it for a single test, use `meow-cli -f ./config.yaml mitm export meow.crt` and pass `--cacert meow.crt` to curl. [Profile paths and trust stores](website/guide/meow-cli.md#mitm-certificates)
+
 For a JSON test endpoint, put this `reply.js` next to the profile. Replace `api.example.org` in the profile and commands with your test host.
 
 ```js

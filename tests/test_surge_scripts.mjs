@@ -1,6 +1,7 @@
 // Run against a built meow binary. All keys, traffic and state are local to this test.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
@@ -45,6 +46,14 @@ test("module request + standalone response through CONNECT and config reload", {
     openssl("pkcs12", "-export", "-inkey", "proxy.key", "-in", "proxy.pem",
         "-out", "proxy.p12", "-passout", "pass:test");
     write("pass", "test\n");
+    // An externally created PKCS#12 must export the same CA, including with the legacy key.
+    const ca = async (profile, ...args) => JSON.parse((await run(resolve(binary, "../meow-cli"),
+        ["--json", "-f", profile, "mitm", "-d", root, ...args], { cwd: root })).stdout);
+    write("legacy.yaml", "surge-mitm: {ca-p12-file: proxy.p12, ca-passphrase-file: pass}\n");
+    await ca("legacy.yaml", "export", "external.pem");
+    assert.deepEqual(read("external.pem"), read("proxy.pem"));
+    await assert.rejects(ca("legacy.yaml", "export", "pass"));
+    assert.equal(read("pass").toString(), "test\n");
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-nodes", "-subj", "/CN=fixture.test", "-keyout", "leaf.key", "-out", "leaf.csr");
     write("extensions", "subjectAltName=DNS:fixture.test,IP:127.0.0.1\n");
@@ -91,8 +100,8 @@ proxy-groups:
   - {name: ScriptRoute, type: select, proxies: [DIRECT, REJECT]}
 rules: ['MATCH,DIRECT']
 mitm:
-  ca-p12-file: proxy.p12
-  ca-passphrase-file: pass
+  ca-p12-file: private/client.p12
+  ca-passphrase-file: private/client.pass
   upstream-ca-file: origin.pem
 module:
   - name: Local
@@ -106,6 +115,15 @@ module:
 script: |
   reply = type=http-response,pattern=/probe/changed$,requires-body=true,script-path=reply.js
 `);
+    const generated = await ca("config.yaml", "generate");
+    assert.equal(generated.generated, true);
+    const exported = await ca("config.yaml", "export", "client.pem");
+    const cert = new X509Certificate(read("client.pem"));
+    assert.ok(cert.ca && cert.verify(cert.publicKey));
+    assert.ok(Date.parse(cert.validFrom) <= Date.now() - 23 * 3600_000);
+    assert.equal(generated.sha256, cert.fingerprint256.replaceAll(":", "").toLowerCase());
+    assert.deepEqual(exported, { generated: false, sha256: generated.sha256 });
+    assert.deepEqual(await ca("config.yaml", "generate"), exported);
     write("request.js", `
         if (!$persistentStore.write($request.id, "id")) throw Error();
         $done({url: $request.url + "/changed", headers: {"X-System": $environment.system},
@@ -153,7 +171,7 @@ script: |
     assert.ok(mixed > 0, "missing mixed listener");
     async function check(expected) {
         const { stdout } = await run("curl", ["-q", "-fsS", "--max-time", "5", "--http1.1",
-            "--noproxy", "", "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem"),
+            "--noproxy", "", "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "client.pem"),
             "--data", "input", "-w", " %{http_code}", "https://fixture.test:" + port + "/probe"]);
         assert.deepEqual(seen.shift(), ["/probe/changed", system, "INPUT"]);
         assert.equal(stdout, expected + " 201");
@@ -272,7 +290,7 @@ script: |
     await cli("start", "--limit", "2", "--body-bytes", "17");
     const streamUrl = "https://fixture.test:" + port + "/stream";
     const curl = ["-q", "-fsS", "--max-time", "5", "--http1.1", "--noproxy", "",
-        "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem")];
+        "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "client.pem")];
     const downloads = await run("curl", [...curl, "-w", "%{num_connects} %{size_download}\\n",
         "-o", "one", streamUrl, "-o", "two", streamUrl], { cwd: root });
     assert.equal(downloads.stdout, "1 200004\n0 200004\n");

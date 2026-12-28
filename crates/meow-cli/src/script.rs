@@ -23,9 +23,7 @@ pub enum Command {
 }
 
 pub fn test(script: &Path, input: &Path) -> Result<()> {
-    let binary =
-        std::env::current_exe()?.with_file_name(format!("meow{}", std::env::consts::EXE_SUFFIX));
-    let status = std::process::Command::new(binary)
+    let status = crate::kernel_command()?
         .arg("script-test")
         .arg("--input")
         .arg(std::path::absolute(input)?)

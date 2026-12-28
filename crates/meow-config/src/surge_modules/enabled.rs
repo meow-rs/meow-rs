@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 ))]
 mod javascript;
 
+mod certificate;
+pub use certificate::mitm_certificate;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Mitm {

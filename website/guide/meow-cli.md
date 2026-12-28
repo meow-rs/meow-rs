@@ -3,14 +3,15 @@
 `meow-cli` controls a running meow from a shell or a script. It talks to the
 [REST API](../reference/rest-api) that `external-controller` serves, so it
 works with any meow that has the API on: a service, a desktop GUI's core, a
-router. It starts and stops nothing.
+router. [MITM certificate commands](#mitm-certificates) and local script tests
+run offline through the sibling `meow` executable.
 
 The desktop release archives (Windows, macOS, and Linux glibc and musl on x86_64
 and aarch64) ship it beside `meow`, with its [agent skill](#agent-skill) in
 `skills/meow-cli/`. From a checkout:
 
 ```bash
-cargo build --release -p meow-cli
+cargo build --release -p meow-app -p meow-cli
 ./target/release/meow-cli --help
 ```
 
@@ -88,6 +89,7 @@ older unit for meow to publish there.
 | `group test G` | Delay-test every member of a group |
 | `proxy list` / `show P` / `test P` | Proxies, provider members included; one proxy's delay history; a delay test |
 | `chain-health P DIALER` | Which members of a group can carry a proxy as its `dialer-proxy`, see [below](#checking-a-dialer-proxy-chain) |
+| `mitm generate` / `export FILE` / `install` | Manage the signing CA of a [local profile](#mitm-certificates) with `-f FILE` |
 | `rule list` | Rules in match order, with their index |
 | `conn list` / `show ID` | Open connections with the rule and route; one connection with its notes |
 | `conn close ID…` / `--all` | Close connections by id or unique id prefix, or all of them |
@@ -137,6 +139,24 @@ What a change does:
   nothing to probe with (test its nodes one by one with `proxy test`).
 - `subscription list` shows only the scheme and host of each URL: the rest
   usually carries an access token.
+
+## MITM certificates
+
+Use the sibling `meow` binary from the same release, built with `surge-module-core` or `full`. These commands read a trusted local profile offline. Supply `-f` or `MEOW_CONFIG` even when the daemon is running. Use the same path and `-d` directory as the daemon.
+
+```bash
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f ./config.yaml mitm export meow.crt
+meow-cli -f ./config.yaml mitm install
+```
+
+- **Generate** creates a P-256 signing CA and a random passphrase when both files are missing. It reuses a valid pair. If just one file exists or the pair fails validation, restore the original files. For a profile without a `mitm` section, the command adds the two paths under `private/` and saves the original profile as a `.bak` file. Windows keeps a reusable empty `.meow.lock` file beside the profile to coordinate saves. Reload after generation to activate any configured HTTPS modules and scripts.
+- **Export** writes the public certificate in PEM format to a new file. Use `curl --cacert meow.crt` to trust this CA for one request, or transfer the public certificate to another test client. Keep the PKCS#12 and passphrase files private.
+- **Install** adds the public CA to the local trust store. macOS uses the current user's default keychain with SSL trust. Windows installs self-signed CAs in the current user's Trusted Root Certification Authorities store. Linux requires a self-signed CA, administrator access and a matching system trust directory and refresh tool (Debian, openSUSE, Red Hat or Arch layout). For an intermediate CA on Windows or Linux, use `export` and configure its chain separately. Applications with their own CA store may require a separate import.
+
+Each command prints the certificate's SHA-256 fingerprint. Use `--json` for the `sha256` and `generated` fields.
+
+For `meow -d /etc/meow -f config.yaml`, run `meow-cli -f config.yaml mitm -d /etc/meow install`. Without `-d`, `./config.yaml` resolves relative CA paths beside the profile. A bare `config.yaml` uses the daemon's XDG home directory. Use an absolute profile path when installing as another user.
 
 ## Checking a dialer-proxy chain
 

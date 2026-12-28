@@ -224,8 +224,28 @@ struct Args {
     command: Option<Command>,
 }
 
+impl Args {
+    fn config_path(&self) -> String {
+        let Some(dir) = &self.directory else {
+            return self.config.clone();
+        };
+        meow_common::set_home_dir(PathBuf::from(dir));
+        PathBuf::from(dir)
+            .join(&self.config)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Read the public signing CA from a local profile for meow-cli
+    #[cfg(feature = "surge-module-core")]
+    MitmCa {
+        /// Create a missing identity and add its paths to the profile
+        #[arg(long)]
+        generate: bool,
+    },
     /// Evaluate a trusted local HTTP hook against a JSON fixture
     #[cfg(all(
         feature = "surge-module",
@@ -602,23 +622,7 @@ fn run_application_inner(
     #[cfg(unix)]
     raise_nofile_limit();
 
-    if let Some(dir) = &args.directory {
-        meow_common::set_home_dir(std::path::PathBuf::from(dir));
-    }
-
-    let config_path = if let Some(dir) = &args.directory {
-        let config = std::path::Path::new(&args.config);
-        if config.is_absolute() {
-            args.config.clone()
-        } else {
-            std::path::Path::new(dir)
-                .join(config)
-                .to_string_lossy()
-                .to_string()
-        }
-    } else {
-        args.config.clone()
-    };
+    let config_path = args.config_path();
 
     if args.test {
         // Offline mode avoids blocking `meow -t` on unreachable subscription fetches.

@@ -28,7 +28,7 @@ pub struct Target {
     #[arg(short = 'c', long, env = "MEOW_CONTROLLER", global = true)]
     pub controller: Option<String>,
 
-    /// meow config file to read external-controller and secret from
+    /// Local meow profile for controller discovery and MITM commands
     #[arg(short = 'f', long = "config", env = "MEOW_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 

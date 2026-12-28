@@ -391,3 +391,138 @@ rules:
             .contains("valid.test"));
     }
 }
+
+#[cfg(feature = "surge-module-core")]
+mod certificate {
+    use super::MITM;
+    use meow_config::surge_modules::mitm_certificate;
+    use std::fs;
+
+    #[tokio::test]
+    async fn generate_preserves_profile_and_round_trips_through_startup() {
+        for original in [
+            "\u{feff}---\r\n# keep\r\nmode: rule\r\nrules: ['MATCH,DIRECT']\r\n...\r\n",
+            "{\"mode\":\"rule\"}",
+            "x-extra: &port 7890\nmixed-port: *port\n# trailing comment",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.yaml");
+            let file = path.to_str().unwrap();
+            fs::write(&path, original).unwrap();
+            assert!(mitm_certificate(file, false).is_err());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            let generated = mitm_certificate(file, true).unwrap();
+            assert_eq!(generated["generated"], true);
+            assert_eq!(generated["self_signed"], true);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("test.yaml.bak")).unwrap(),
+                original
+            );
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(original.trim_end_matches("...\r\n").trim_start_matches('{')));
+            if original.contains("\r\n") {
+                assert!(!saved.replace("\r\n", "").contains('\n'));
+            }
+            meow_config::load_config(file).await.unwrap();
+            let existing = mitm_certificate(file, true).unwrap();
+            assert_eq!(existing["generated"], false);
+            assert_eq!(generated["pem"], existing["pem"]);
+            assert_eq!(existing, mitm_certificate(file, false).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+            let private = dir.path().join("private");
+            assert_eq!(fs::read_dir(&private).unwrap().count(), 2);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    fs::metadata(&private).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+                for entry in fs::read_dir(private).unwrap() {
+                    let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generate_can_fill_an_empty_or_hostname_only_section() {
+        for yaml in [
+            "",
+            "# profile defaults",
+            "---\n...\n",
+            "  mode: rule\n",
+            "mitm: # empty\n",
+            "mitm: null\n",
+            "'mitm': {}\n",
+            "{\"mitm\":{\"hostname\":[\"api.example.org\"]}}",
+            "mitm: &scope\n  hostname: [api.example.org]\n",
+            "surge-mitm: # scope\n    hostname: [api.example.org]\n",
+            "mitm: {}\n",
+            "mitm: {hostname: [api.example.org]}\n",
+            "# profile\n{mode: rule}\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.yaml");
+            fs::write(&path, yaml).unwrap();
+            let result = mitm_certificate(path.to_str().unwrap(), true).unwrap();
+            assert_eq!(result["generated"], true);
+            let edited = fs::read_to_string(path).unwrap();
+            if yaml.starts_with("surge-mitm") {
+                assert!(edited.contains("surge-mitm: # scope"));
+                assert!(edited.contains("    hostname: [api.example.org]"));
+            }
+        }
+    }
+
+    #[test]
+    fn generate_respects_configured_files_and_never_rotates_a_broken_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.yaml");
+        let file = path.to_str().unwrap();
+        let archive = dir.path().join("private/ca.p12");
+        let pass = dir.path().join("private/ca.pass");
+        fs::write(&path, MITM).unwrap();
+        assert!(mitm_certificate(file, false).is_err());
+        let result = mitm_certificate(file, true).unwrap();
+        let original = fs::read(&archive).unwrap();
+        let secret = fs::read_to_string(&pass).unwrap();
+        assert!(!result.to_string().contains(&secret));
+        assert_eq!(fs::read_to_string(&path).unwrap(), MITM);
+        assert!(!dir.path().join("test.yaml.bak").exists());
+        fs::write(&pass, "incorrect-secret").unwrap();
+        for generate in [true, false] {
+            let err = mitm_certificate(file, generate).unwrap_err();
+            assert!(!format!("{err:#}").contains("incorrect-secret"));
+        }
+        assert_eq!(fs::read_to_string(&pass).unwrap(), "incorrect-secret");
+        fs::remove_file(&pass).unwrap();
+        assert!(mitm_certificate(file, true).is_err());
+        assert!(!pass.exists());
+        assert_eq!(fs::read(&archive).unwrap(), original);
+    }
+
+    #[test]
+    fn failure_removes_new_private_files_and_preserves_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.yaml");
+        for invalid in [
+            "mode: [".to_string(),
+            "mitm: true".to_string(),
+            "other: &scope {hostname: [test.example]}\nmitm: *scope\n".to_string(),
+            MITM.replace("ca.pass", "ca.p12"),
+            MITM.replace(
+                "  hostname:",
+                "  upstream-ca-file: missing.pem\n  hostname:",
+            ),
+            MITM.replace("  ca-passphrase-file: private/ca.pass\n", ""),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            assert!(mitm_certificate(path.to_str().unwrap(), true).is_err());
+            assert!(!dir.path().join("private/ca.p12").exists());
+            assert!(!dir.path().join("private/ca.pass").exists());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+}

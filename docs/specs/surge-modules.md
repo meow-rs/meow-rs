@@ -362,6 +362,14 @@ rules:
   - MATCH,DIRECT
 ```
 
+The [local CLI](../../website/guide/meow-cli.md#mitm-certificates) can generate
+the two files with `meow-cli -f ./config.yaml mitm generate`. This creates
+a ten-year, self-signed P-256 CA with a path length of zero and a random
+256-bit passphrase. On Unix, the private files use mode `0600`. Windows grants file access to the owner only. Generation
+uses the same path containment and PKCS#12 checks as startup. The
+`mitm export FILE` and `mitm install` commands use only the signing CA's public
+certificate. An `upstream-ca-file` supplies separate trust for origin servers.
+
 - Only the local profile selects key files and upstream trust. A profile
   without `mitm` keeps ordinary TCP forwarding and warns about
   inactive HTTPS directives.
@@ -435,6 +443,7 @@ The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
 | --- | --- | --- |
 | Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
 | HTTP Capture | A | Opt-in client diagnostics require controller authentication, redact credential headers and persist only explicit saves. |
+| Local MITM CA management | A | Only an explicit CLI install changes client trust. Generation reuses a valid signing identity and stops on partial or invalid credentials. |
 | HTTPS directives | A | Process selected DNS destinations over TLS and HTTP/1.1. Unsupported MITM keys and header operations fail validation when HTTPS processing is enabled. |
 | `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on Linux, macOS and iOS. Retain other script types as declarations. |
 | Other sections, including `[URL Rewrite]`, `[Body Rewrite]` and `[Map Local]` | A | Report the ignored section and source line. |

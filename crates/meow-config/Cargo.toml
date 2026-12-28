@@ -10,7 +10,7 @@ homepage.workspace = true
 
 [features]
 http-capture = ["surge-module-core", "meow-http/http-capture"]
-surge-module-core = ["dep:meow-module", "dep:meow-http", "dep:zeroize"]
+surge-module-core = ["dep:meow-module", "dep:meow-http", "dep:zeroize", "dep:boring"]
 surge-module = ["surge-module-core", "meow-http/scripts"]
 default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "dns-encrypted"]
 ss = ["meow-proxy/ss"]
@@ -93,6 +93,7 @@ dns-encrypted = ["meow-dns/encrypted"]
 dns-quic = ["dns-encrypted", "meow-dns/quic-dns"]
 
 [dependencies]
+boring = { workspace = true, optional = true }
 meow-module = { workspace = true, optional = true }
 meow-http = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }

@@ -11,7 +11,7 @@ mod enabled;
 #[cfg(feature = "surge-module-core")]
 pub(crate) use enabled::{compile, deserialize_entries};
 #[cfg(feature = "surge-module-core")]
-pub use enabled::{prepare, Entry, Mitm, Refresh};
+pub use enabled::{mitm_certificate, prepare, Entry, Mitm, Refresh};
 #[cfg(feature = "surge-module-core")]
 mod scripts;
 #[cfg(feature = "surge-module-core")]

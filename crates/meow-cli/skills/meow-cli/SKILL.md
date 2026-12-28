@@ -2,19 +2,31 @@
 name: meow-cli
 description: Inspect and control a running meow (meow-rs, the Rust mihomo / Clash Meta kernel) from the shell with meow-cli. Use when the user asks why traffic goes where it goes, which node a proxy group uses, to switch a group's node or the routing mode, to look at or close connections, to test node delays, to query or flush DNS, to update providers or subscriptions, to read the logbook or follow the log, or to reload the config.
 license: MIT
-compatibility: Needs the meow-cli binary and a running meow with external-controller set.
+compatibility: Controller commands need a running meow with external-controller. Local certificate and script tests use the sibling meow executable.
 ---
 
 # meow-cli
 
 `meow-cli` talks to a running meow over its REST API (the `external-controller`).
-It never starts or stops meow; every command is one or a few HTTP requests.
+Local MITM CA commands and script tests also work offline.
 `meow-cli --help` and `meow-cli <command> --help` list every option.
 
 If `meow-cli` is not on PATH, use the one that ships with this skill, two
 directories above its folder: `<dir>/meow-cli` (`meow-cli.exe` on Windows)
 beside `<dir>/skills/meow-cli/`. The folder may be a link; go up from its
 real path (`cd <folder> && pwd -P`), not from the link.
+
+## Local MITM certificate
+
+Use the trusted local profile and the same path spelling and home directory as the daemon.
+Generate creates missing key files and may add the MITM section. Reload the edited profile.
+Only install when the user asks to change local trust. The public PEM can also be used with curl.
+
+```bash
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f config.yaml mitm -d /etc/meow export meow.crt
+meow-cli -f ./config.yaml mitm install
+```
 
 ## Connecting
 
