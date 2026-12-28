@@ -39,7 +39,7 @@ meow-rs is the engine of the meow apps:
 - **uTLS Fingerprinting** -- Chrome, Firefox, Safari, iOS, Android, Edge profiles to bypass TLS fingerprint detection
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
 
-### Surge modules, MITM and HTTP Capture
+### Modules (surge compatible), MITM and HTTP Capture
 
 The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
 

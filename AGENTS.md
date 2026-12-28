@@ -6,6 +6,13 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject), transparent proxy (nftables/pf) and TUN, DNS with snooping/FakeIP/DoH/DoT/DoQ, and a REST API for runtime control. Licensed under MIT.
 
+## Commit Scope
+
+Use `module` as the Conventional Commits scope for changes to Meow's module system.
+Meow uses the Surge Module format for compatibility with the Surge ecosystem.
+
+For example, write `fix(module): handle script timeouts`. Avoid `fix(surge)`.
+
 ## Build Commands
 
 ```bash
