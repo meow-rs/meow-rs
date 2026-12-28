@@ -6,14 +6,58 @@ use std::time::SystemTime;
 const OWNER_READ_WRITE: u32 = 0o600;
 
 pub(crate) fn save_config(path: &Path, yaml: &str) -> io::Result<()> {
-    stage_config(path, yaml)?.publish()
+    stage_config(path, yaml)?.publish(None)
 }
 
-pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Result<()> {
+// Keep the lock independent of the profile inode, which changes on each
+// publication. Hold it only across the final disk check and atomic renames.
+#[cfg(feature = "surge-module-core")]
+fn profile_lock(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // LockFileEx needs a regular file. Reuse the empty sibling even after
+        // a crash and disallow replacement while a writer holds it open.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_READ_WRITE: u32 = 3;
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".meow.lock");
+        OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(lock)
+    }
+    #[cfg(not(windows))]
+    {
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        File::open(parent.unwrap_or_else(|| Path::new(".")))
+    }
+}
+
+#[cfg(feature = "surge-module-core")]
+pub(crate) fn save_config_if_unchanged(path: &Path, original: &[u8], yaml: &str) -> io::Result<()> {
+    let staged = stage_config(path, yaml)?;
+    let lock = profile_lock(path)?;
+    lock.try_lock()?;
+    if !fs::symlink_metadata(path)?.is_file() || fs::read(path)? != original {
+        return Err(io::Error::other("profile changed during generation, retry"));
+    }
+    staged.publish_locked()
+}
+
+pub(crate) async fn save_config_async(
+    path: &Path,
+    yaml: String,
+    expected: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
     let path = path.to_path_buf();
     let config =
         crate::spawn_blocking_with_current_dispatcher(move || stage_config(&path, &yaml)).await??;
-    crate::spawn_blocking_with_current_dispatcher(move || config.publish()).await??;
+    crate::spawn_blocking_with_current_dispatcher(move || config.publish(expected)).await??;
     Ok(())
 }
 
@@ -75,7 +119,22 @@ struct StagedConfig {
 }
 
 impl StagedConfig {
-    fn publish(self) -> io::Result<()> {
+    fn publish(self, expected: Option<[u8; 32]>) -> io::Result<()> {
+        #[cfg(feature = "surge-module-core")]
+        let lock = profile_lock(&self.config.target)?;
+        #[cfg(feature = "surge-module-core")]
+        lock.lock()?;
+        if let Some(hash) = expected {
+            // A CLI generation may have committed after the daemon merged
+            // the on-disk profile into its in-memory changes.
+            if crate::sha256_bytes(&fs::read(&self.config.target)?) != hash {
+                return Err(io::Error::other("profile changed during save, retry"));
+            }
+        }
+        self.publish_locked()
+    }
+
+    fn publish_locked(self) -> io::Result<()> {
         if let Some(backup) = self.backup {
             let _ = backup.publish();
         }
@@ -150,7 +209,9 @@ fn stage_write(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<StagedWrite> {
     meow_common::fs_util::sweep_scratch_siblings(path, meow_common::fs_util::SCRATCH_STALE_AGE);
+    #[cfg(not(windows))]
     let mut options = OpenOptions::new();
+    #[cfg(not(windows))]
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -166,7 +227,11 @@ fn stage_write(
 
     let (scratch, mut file) = loop {
         let scratch = crate::unique_scratch_path(path);
-        match options.open(&scratch) {
+        #[cfg(windows)]
+        let opened = meow_common::fs_util::OwnerSecurity::create_file(&scratch);
+        #[cfg(not(windows))]
+        let opened = options.open(&scratch);
+        match opened {
             Ok(file) => break (scratch, file),
             // A recent scratch file can survive a restart with the same
             // PID, notably when the process runs as PID 1 in a container.
@@ -201,6 +266,32 @@ fn private_mode(metadata: &fs::Metadata) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "surge-module-core")]
+    #[test]
+    fn concurrent_or_stale_generation_preserves_the_current_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meow.yaml");
+        fs::write(&path, "mode: rule").unwrap();
+        let lock = profile_lock(&path).unwrap();
+        lock.lock().unwrap();
+        assert!(save_config_if_unchanged(&path, b"mode: rule", "mode: global").is_err());
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mode: rule");
+        let stale = stage_config(&path, "mode: global").unwrap();
+        save_config_if_unchanged(&path, b"mode: rule", "mode: direct").unwrap();
+        assert!(save_config_if_unchanged(&path, b"mode: rule", "mode: global").is_err());
+        assert!(stale
+            .publish(Some(crate::sha256_bytes(b"mode: rule")))
+            .is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mode: direct");
+        assert_eq!(
+            fs::read(dir.path().join("meow.yaml.bak")).unwrap(),
+            b"mode: rule"
+        );
+        let count = if cfg!(windows) { 3 } else { 2 };
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count);
+    }
 
     #[test]
     fn discarded_save_leaves_live_files_and_removes_scratch() {

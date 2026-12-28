@@ -1852,8 +1852,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     let raw = meow_common::yaml::run_on_parse_stack(
         content,
         |doc| -> Result<raw::RawConfig, anyhow::Error> {
-            let root: yaml_tree::SpannedNode =
-                serde_saphyr::from_str_with_options(doc, yaml_options())?;
+            // Nearby lines can contain the inline signing key and passphrase.
+            let mut options = yaml_options();
+            options.with_snippet = false;
+            let root: yaml_tree::SpannedNode = serde_saphyr::from_str_with_options(doc, options)?;
             yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
         },
     )
@@ -1883,7 +1885,7 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
 
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config_async(Path::new(path), yaml).await?;
+    private_file::save_config_async(Path::new(path), yaml, None).await?;
     info!("Config saved to {}", path);
     Ok(())
 }

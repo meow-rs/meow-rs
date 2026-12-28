@@ -135,8 +135,8 @@ The script below runs on matched HTTP/1.1 responses after TLS termination.
 
 ```yaml
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  ca-p12: "<Base64 PKCS#12>"
+  ca-passphrase: "<passphrase>"
   hostname:
     - api.example.org
 script:
@@ -339,16 +339,17 @@ for session and record endpoints.
 
 ### Native HTTPS processing
 
-Configure the local signing identity to enable HTTPS processing. The first
-file holds a binary PKCS#12 CA and private key. The second holds its
-UTF-8 passphrase with an optional trailing newline. Clients must trust the
-CA. An optional `upstream-ca-file` adds PEM roots for private origins.
+Configure the signing identity directly in the local profile. `ca-p12` is
+a standard Base64 string containing a PKCS#12 archive with the CA certificate
+and private key. `ca-passphrase` is its nonempty passphrase. Quote both
+strings to preserve their exact values. Clients must trust the public CA.
+An optional `upstream-ca-file` adds PEM roots for private origins.
 Meow also accepts `surge-mitm` on input and saves the section as `mitm`.
 
 ```yaml
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  ca-p12: "<Base64 PKCS#12>"
+  ca-passphrase: "<passphrase>"
 module:
   - name: Example
     type: inline
@@ -362,7 +363,15 @@ rules:
   - MATCH,DIRECT
 ```
 
-- Only the local profile selects key files and upstream trust. A profile
+To create a CA, omit both fields and run
+`meow-cli -f ./config.yaml mitm generate`. The [local CLI](../../website/guide/meow-cli.md#mitm-certificates)
+creates a ten-year, self-signed P-256 CA with a path length of zero and a
+random 256-bit passphrase. It validates the identity with the startup
+importer and writes both strings into the profile in one atomic update.
+Keep the profile and its backups private. The `mitm export FILE` and
+`mitm install` commands export or install only the public certificate.
+
+- Only the local profile selects the signing identity and upstream trust. A profile
   without `mitm` keeps ordinary TCP forwarding and warns about
   inactive HTTPS directives.
 - `hostname` replaces the list. `%APPEND%` adds entries at the end and
@@ -435,6 +444,7 @@ The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
 | --- | --- | --- |
 | Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
 | HTTP Capture | A | Opt-in client diagnostics require controller authentication, redact credential headers and persist only explicit saves. |
+| Local MITM CA management | A | Only an explicit CLI install changes client trust. Generation reuses a valid signing identity and stops on partial or invalid credentials. |
 | HTTPS directives | A | Process selected DNS destinations over TLS and HTTP/1.1. Unsupported MITM keys and header operations fail validation when HTTPS processing is enabled. |
 | `[Script]` | A | Execute `http-request` and `http-response` on selected HTTPS connections on Linux, macOS and iOS. Retain other script types as declarations. |
 | Other sections, including `[URL Rewrite]`, `[Body Rewrite]` and `[Map Local]` | A | Report the ignored section and source line. |

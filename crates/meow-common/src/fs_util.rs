@@ -7,6 +7,11 @@
 //! orphan one — which is why cleanup is a best-effort sweep at the next
 //! open/write rather than a guarantee.
 
+#[cfg(windows)]
+mod owner_security;
+#[cfg(windows)]
+pub use owner_security::OwnerSecurity;
+
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 

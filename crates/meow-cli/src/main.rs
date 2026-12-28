@@ -1,7 +1,7 @@
 //! `meow-cli`: control a running meow over its REST API.
 //!
-//! Every command is one or a few requests to the daemon's
-//! `external-controller`; nothing here links the engine. `--json` prints
+//! Local certificate and script operations use the sibling meow executable.
+//! Controller commands use the REST API. `--json` prints
 //! what the API answered, for scripts and agents; the text output puts
 //! names last so wide characters cannot break its columns.
 
@@ -13,6 +13,7 @@ mod dns;
 mod engine;
 mod events;
 mod format;
+mod mitm;
 mod providers;
 mod proxies;
 mod script;
@@ -38,7 +39,7 @@ const SKILL: &str = include_str!("../skills/meow-cli/SKILL.md");
 #[command(
     name = "meow-cli",
     version,
-    about = "Control a running meow over its REST API",
+    about = "Control meow and manage local MITM certificates",
     after_help = "Environment: MEOW_CONTROLLER (host:port), MEOW_CONFIG (config file), \
                   MEOW_SECRET (API secret)."
 )]
@@ -88,6 +89,8 @@ enum Command {
     /// Inspect HTTP hooks or run a trusted local fixture
     #[command(subcommand)]
     Script(script::Command),
+    /// Generate, export or trust the signing CA of a local profile (-f)
+    Mitm(mitm::Args),
     /// Routing rules
     #[command(subcommand)]
     Rule(RuleCommand),
@@ -442,9 +445,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn kernel_command() -> anyhow::Result<std::process::Command> {
+    let binary =
+        std::env::current_exe()?.with_file_name(format!("meow{}", std::env::consts::EXE_SUFFIX));
+    Ok(std::process::Command::new(binary))
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Command::Script(script::Command::Test { script, input }) = &cli.command {
         return script::test(script, input);
+    }
+    if let Command::Mitm(args) = cli.command {
+        let profile = cli
+            .target
+            .config
+            .context("mitm requires a local profile, pass -f FILE or set MEOW_CONFIG")?;
+        return mitm::run(args, &profile, cli.json);
     }
     let endpoint = cli.target.resolve()?;
     let config = endpoint.config.clone();
@@ -453,6 +469,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         json: cli.json,
     };
     match cli.command {
+        Command::Mitm(_) => unreachable!("handled before resolving the controller"),
         Command::Status => engine::status(&ctx).await,
         Command::Capture(command) => capture::run(&ctx, command).await,
         Command::Script(command) => script::run(&ctx, command).await,

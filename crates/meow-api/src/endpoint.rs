@@ -1648,76 +1648,8 @@ pub async fn bind_unix(path: &str) -> Result<(UnixEndpoint, UnixSocketGuard)> {
 
 // ── Windows named pipe (external-controller-pipe) ──────────────────
 
-/// The restricted ACL every pipe instance carries (issue #974): a
-/// protected DACL granting GENERIC_ALL to the object owner only —
-/// upstream posture is a per-owner pipe, not a shared one. Built once
-/// per endpoint; `CreateNamedPipeW` copies the descriptor into each
-/// kernel object, so the owned buffer only needs to outlive each create
-/// call.
 #[cfg(windows)]
-struct PipeSecurity {
-    attrs: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
-    /// The `LocalAlloc`'d security descriptor `attrs` points at.
-    sd: *mut std::ffi::c_void,
-}
-
-// SAFETY: `sd` is an immutable kernel-owned descriptor read only inside
-// synchronous `CreateNamedPipeW` calls; no interior mutability crosses
-// the send boundary.
-#[cfg(windows)]
-unsafe impl Send for PipeSecurity {}
-#[cfg(windows)]
-unsafe impl Sync for PipeSecurity {}
-
-#[cfg(windows)]
-impl PipeSecurity {
-    /// SDDL `D:P(A;;GA;;;OW)` → `SECURITY_ATTRIBUTES` for
-    /// `ServerOptions::create_with_security_attributes_raw`.
-    fn new() -> std::io::Result<Self> {
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-        };
-        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-        // "D:P(A;;GA;;;OW)" as UTF-16 + NUL.
-        let sddl: Vec<u16> = "D:P(A;;GA;;;OW)".encode_utf16().chain([0]).collect();
-        let mut sd = std::ptr::null_mut();
-        // SAFETY: `sddl` is a valid NUL-terminated UTF-16 string; `sd`
-        // receives a LocalAlloc'd descriptor on success.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            attrs: SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd,
-                bInheritHandle: 0,
-            },
-            sd,
-        })
-    }
-
-    fn as_raw(&self) -> *mut std::ffi::c_void {
-        &self.attrs as *const _ as *mut std::ffi::c_void
-    }
-}
-
-#[cfg(windows)]
-impl Drop for PipeSecurity {
-    fn drop(&mut self) {
-        if !self.sd.is_null() {
-            // SAFETY: `sd` came from ConvertSDDL's LocalAlloc.
-            unsafe { windows_sys::Win32::Foundation::LocalFree(self.sd) };
-        }
-    }
-}
+use meow_common::fs_util::OwnerSecurity as PipeSecurity;
 
 /// A bound `external-controller-pipe` listener. One `NamedPipeServer`
 /// instance per connection: each `accept` waits on the pending instance's

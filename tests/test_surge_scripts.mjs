@@ -1,6 +1,7 @@
 // Run against a built meow binary. All keys, traffic and state are local to this test.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
@@ -42,9 +43,17 @@ test("module request + standalone response through CONNECT and config reload", {
             "-nodes", "-days", "1", "-subj", "/CN=" + name, "-keyout", name + ".key",
             "-out", name + ".pem", "-addext", "basicConstraints=critical,CA:TRUE");
     }
-    openssl("pkcs12", "-export", "-inkey", "proxy.key", "-in", "proxy.pem",
-        "-out", "proxy.p12", "-passout", "pass:test");
-    write("pass", "test\n");
+    const archive = openssl("pkcs12", "-export", "-inkey", "proxy.key", "-in", "proxy.pem",
+        "-passout", "pass:012345").toString("base64");
+    // Import an external identity with a numeric-looking string passphrase.
+    const ca = async (profile, ...args) => JSON.parse((await run(resolve(binary, "../meow-cli"),
+        ["--json", "-f", profile, "mitm", "-d", root, ...args], { cwd: root })).stdout);
+    write("external.yaml", `mitm:\n  ca-p12: "${archive}"\n  ca-passphrase: "012345"\n`);
+    const external = await ca("external.yaml", "export", "external.pem");
+    assert.deepEqual(read("external.pem"), read("proxy.pem"));
+    assert.deepEqual(await ca("external.yaml", "generate"), external);
+    await assert.rejects(ca("external.yaml", "export", "external.yaml"));
+    assert.equal(external.generated, false);
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-nodes", "-subj", "/CN=fixture.test", "-keyout", "leaf.key", "-out", "leaf.csr");
     write("extensions", "subjectAltName=DNS:fixture.test,IP:127.0.0.1\n");
@@ -91,8 +100,6 @@ proxy-groups:
   - {name: ScriptRoute, type: select, proxies: [DIRECT, REJECT]}
 rules: ['MATCH,DIRECT']
 mitm:
-  ca-p12-file: proxy.p12
-  ca-passphrase-file: pass
   upstream-ca-file: origin.pem
 module:
   - name: Local
@@ -106,6 +113,21 @@ module:
 script: |
   reply = type=http-response,pattern=/probe/changed$,requires-body=true,script-path=reply.js
 `);
+    const generated = await ca("config.yaml", "generate");
+    assert.equal(generated.generated, true);
+    const profile = read("config.yaml").toString();
+    const p12 = profile.match(/^  ca-p12: "([^"]+)"$/m)?.[1];
+    const passphrase = profile.match(/^  ca-passphrase: "([^"]+)"$/m)?.[1];
+    assert.ok(p12 && passphrase);
+    assert.equal(existsSync(join(root, "private")), false);
+    const exported = await ca("config.yaml", "export", "client.pem");
+    const cert = new X509Certificate(read("client.pem"));
+    assert.ok(cert.ca && cert.verify(cert.publicKey));
+    assert.ok(Date.parse(cert.validFrom) <= Date.now() - 23 * 3600_000);
+    assert.equal(generated.sha256, cert.fingerprint256.replaceAll(":", "").toLowerCase());
+    assert.deepEqual(exported, { generated: false, sha256: generated.sha256 });
+    assert.deepEqual(await ca("config.yaml", "generate"), exported);
+    assert.ok(read("config.yaml").toString() === profile);
     write("request.js", `
         if (!$persistentStore.write($request.id, "id")) throw Error();
         $done({url: $request.url + "/changed", headers: {"X-System": $environment.system},
@@ -153,7 +175,7 @@ script: |
     assert.ok(mixed > 0, "missing mixed listener");
     async function check(expected) {
         const { stdout } = await run("curl", ["-q", "-fsS", "--max-time", "5", "--http1.1",
-            "--noproxy", "", "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem"),
+            "--noproxy", "", "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "client.pem"),
             "--data", "input", "-w", " %{http_code}", "https://fixture.test:" + port + "/probe"]);
         assert.deepEqual(seen.shift(), ["/probe/changed", system, "INPUT"]);
         assert.equal(stdout, expected + " 201");
@@ -188,6 +210,8 @@ script: |
         return result.json();
     }
     const hooks = await get("/scripts");
+    const settings = JSON.stringify(await get("/configs"));
+    assert.ok(!settings.includes(p12) && !settings.includes(passphrase));
     assert.deepEqual(hooks.map(h => h.name), ["request", "reply"]);
     assert.equal(hooks[0].module, "Local");
     const records = await get("/scripts/logs");
@@ -272,7 +296,7 @@ script: |
     await cli("start", "--limit", "2", "--body-bytes", "17");
     const streamUrl = "https://fixture.test:" + port + "/stream";
     const curl = ["-q", "-fsS", "--max-time", "5", "--http1.1", "--noproxy", "",
-        "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "proxy.pem")];
+        "--proxy", "http://127.0.0.1:" + mixed, "--cacert", join(root, "client.pem")];
     const downloads = await run("curl", [...curl, "-w", "%{num_connects} %{size_download}\\n",
         "-o", "one", streamUrl, "-o", "two", streamUrl], { cwd: root });
     assert.equal(downloads.stdout, "1 200004\n0 200004\n");

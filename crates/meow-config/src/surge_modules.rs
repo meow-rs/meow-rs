@@ -11,7 +11,7 @@ mod enabled;
 #[cfg(feature = "surge-module-core")]
 pub(crate) use enabled::{compile, deserialize_entries};
 #[cfg(feature = "surge-module-core")]
-pub use enabled::{prepare, Entry, Mitm, Refresh};
+pub use enabled::{mitm_certificate, prepare, Entry, Mitm, Refresh};
 #[cfg(feature = "surge-module-core")]
 mod scripts;
 #[cfg(feature = "surge-module-core")]
@@ -99,7 +99,16 @@ pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
 }
 
 #[cfg(not(feature = "surge-module-core"))]
-pub type Mitm = serde_json::Value;
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Mitm(serde_json::Value);
+
+// Raw profiles can contain signing credentials even in a build that rejects MITM.
+impl std::fmt::Debug for Mitm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mitm").finish_non_exhaustive()
+    }
+}
 
 #[cfg(not(feature = "surge-module-core"))]
 pub type ScriptList = serde_json::Value;

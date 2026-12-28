@@ -1,6 +1,7 @@
 use super::{Compiled, Path, PathBuf, PendingCache, RawConfig, Result};
 use crate::{internal_http, is_offline_validate, rule_parser, safe_path, sha256_bytes};
 use anyhow::{anyhow, ensure, Context};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use meow_module::{HttpsLine, RuleLine, Script, MAX_BYTES};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -18,11 +19,14 @@ use zeroize::Zeroizing;
 ))]
 mod javascript;
 
+mod certificate;
+pub use certificate::mitm_certificate;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Mitm {
-    ca_p12_file: PathBuf,
-    ca_passphrase_file: PathBuf,
+    ca_p12: Arc<Zeroizing<String>>,
+    ca_passphrase: Arc<Zeroizing<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream_ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,41 +44,47 @@ pub struct Mitm {
 
 impl PartialEq for Mitm {
     fn eq(&self, other: &Self) -> bool {
-        self.ca_p12_file == other.ca_p12_file
-            && self.ca_passphrase_file == other.ca_passphrase_file
+        self.ca_p12 == other.ca_p12
+            && self.ca_passphrase == other.ca_passphrase
             && self.upstream_ca_file == other.upstream_ca_file
             && self.hostname == other.hostname
     }
 }
 
-impl std::fmt::Debug for Mitm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mitm").finish_non_exhaustive()
-    }
-}
-
 impl Mitm {
     fn load(&self, dir: Option<&Path>) -> Result<Arc<meow_http::Authority>> {
-        let base = dir.context("mitm requires a config directory")?;
-        let read = |file: &PathBuf| -> Result<_> {
-            let path = safe_path::resolve_contained(base, file).map_err(anyhow::Error::msg)?;
-            Ok(Zeroizing::new(read_local(&path)?.0))
-        };
-        let archive = read(&self.ca_p12_file).context("reading ca-p12-file")?;
-        let secret = read(&self.ca_passphrase_file).context("reading ca-passphrase-file")?;
-        let passphrase = std::str::from_utf8(&secret)?.trim_end_matches(['\r', '\n']);
+        ensure!(
+            !self.ca_passphrase.is_empty(),
+            "ca-passphrase must not be empty"
+        );
+        ensure!(
+            self.ca_passphrase.len() <= MAX_BYTES,
+            "ca-passphrase too large"
+        );
+        let encoded = self.ca_p12.trim();
+        ensure!(!encoded.is_empty(), "ca-p12 must not be empty");
+        ensure!(
+            encoded.len() <= MAX_BYTES.div_ceil(3) * 4,
+            "ca-p12 too large"
+        );
+        let archive = Zeroizing::new(
+            STANDARD
+                .decode(encoded)
+                .context("invalid Base64 in ca-p12")?,
+        );
+        ensure!(archive.len() <= MAX_BYTES, "ca-p12 too large");
         let upstream = self
             .upstream_ca_file
             .as_ref()
-            .map(read)
+            .map(|file| -> Result<_> {
+                let base = dir.context("upstream-ca-file requires a config directory")?;
+                let path = safe_path::resolve_contained(base, file).map_err(anyhow::Error::msg)?;
+                Ok(read_local(&path)?.0)
+            })
             .transpose()
             .context("reading upstream-ca-file")?;
-        meow_http::Authority::import(
-            &archive,
-            passphrase,
-            upstream.as_ref().map(|bytes| bytes.as_slice()),
-        )
-        .map(Arc::new)
+        meow_http::Authority::import(&archive, &self.ca_passphrase, upstream.as_deref())
+            .map(Arc::new)
     }
 }
 
@@ -596,10 +606,10 @@ impl Refresh {
 pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingCache> {
     let mut pending = PendingCache::default();
     if let Some(mitm) = &mut raw.mitm {
-        let files = mitm.clone();
+        let identity = mitm.clone();
         let root = dir.map(Path::to_owned);
         mitm.loaded = Some(
-            crate::spawn_blocking_with_current_dispatcher(move || files.load(root.as_deref()))
+            crate::spawn_blocking_with_current_dispatcher(move || identity.load(root.as_deref()))
                 .await??,
         );
     }
