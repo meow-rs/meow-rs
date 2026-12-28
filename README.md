@@ -343,6 +343,34 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 | Latency p99 | 248 µs | **237 µs** | **−4%** |
 | Connections/sec (10 s, concurrency 64) | 312 /s | **502 /s** | **+61%** |
 
+### Proxied outbound (`SOCKS5 → WireGuard → sing-box 1.13.13`)
+
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.33.3 | Delta |
+|--------|----------------------|-----------------|-------|
+| RSS idle | 36.4 MB | **12.5 MB** | **−66%** |
+| RSS under load (peak) | 216.9 MB | **42.9 MB** | **−80%** |
+| TCP throughput, 64 MB×1 | 1.99 Gbps | **2.46 Gbps** | **+23%** |
+| TCP throughput, 1 MB×10 | 2.24 Gbps | **2.64 Gbps** | **+18%** |
+| TCP throughput, 4 KB×10000 | 0.53 Gbps | 0.47 Gbps | −11% |
+| Latency p50 (connect + 1 B echo) | 257 µs | 263 µs | +2% |
+| Latency p95 | 289 µs | **286 µs** | **−1%** |
+| Latency p99 | 308 µs | **304 µs** | **−1%** |
+| Connections/sec (10 s, concurrency 64) | 568 /s | **796 /s** | **+40%** |
+
+### Proxied outbound (`SOCKS5 → Tailscale → sing-box 1.13.13`)
+
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.33.3 | Delta |
+|--------|----------------------|-----------------|-------|
+| RSS idle | 46.4 MB | **15.4 MB** | **−67%** |
+| RSS under load (peak) | 185.8 MB | **34.8 MB** | **−81%** |
+| TCP throughput, 64 MB×1 | 1.47 Gbps | **2.34 Gbps** | **+59%** |
+| TCP throughput, 1 MB×10 | 1.60 Gbps | **2.31 Gbps** | **+45%** |
+| TCP throughput, 4 KB×10000 | 0.45 Gbps | 0.43 Gbps | −6% |
+| Latency p50 (connect + 1 B echo) | 266 µs | 265 µs | 0% |
+| Latency p95 | 296 µs | **291 µs** | **−2%** |
+| Latency p99 | 311 µs | **308 µs** | **−1%** |
+| Connections/sec (10 s, concurrency 64) | 406 /s | **428 /s** | **+5%** |
+
 ### Server inbound (`meow→meow` vs `mihomo→mihomo`)
 
 | Protocol | Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
@@ -357,8 +385,12 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 | SS over AnyTLS | Latency p50 / p99 | 269 µs / 447 µs | 276 µs / **310 µs** | +2% / **−31%** |
 | SS over VLESS Vision + REALITY | Throughput (64 MB×1) | 13.78 Gbps | **24.05 Gbps** | **+75%** |
 | SS over VLESS Vision + REALITY | Latency p50 / p99 | 852 µs / 1,244 µs | **696 µs / 773 µs** | **−18%** / **−38%** |
+| WireGuard | Throughput (64 MB×1) | — | **3.97 Gbps** | — |
+| WireGuard | Latency p50 / p99 | — | **276 µs / 336 µs** | — |
+| Tailscale | Throughput (64 MB×1) | — | **0.80 Gbps** | — |
+| Tailscale | Latency p50 / p99 | — | **422 µs / 494 µs** | — |
 
-The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
+The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. WireGuard and Tailscale proxied-outbound tables and server-inbound rows report three alternating rounds (1,500 pooled latency iterations per server-inbound row) on the same host against `mihomo v1.19.36` (`with_gvisor`) and `sing-box 1.13.13` (`meow-rs v0.33.3`, MTU 1420 for WireGuard, direct UDP for Tailscale); upstream `mihomo` does not implement `wireguard` or `tailscale` server inbounds (`—`). Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
 The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes transport stalls in the benchmark endpoints and records repeated, interleaved comparisons of the two short-transfer workloads.
 
