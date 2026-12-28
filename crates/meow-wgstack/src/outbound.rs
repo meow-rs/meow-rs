@@ -1389,11 +1389,13 @@ impl OutboundStack {
         self.stats.rx_queue_max = 0;
     }
 
-    /// smoltcp's next timer deadline, for the caller's park decision.
+    /// smoltcp's next timer deadline, preserving microsecond precision so
+    /// sub-millisecond delayed-ACK windows (`1..999 µs`) park cleanly instead
+    /// of truncating to `Duration::ZERO` and busy-spinning the actor loop.
     pub fn poll_delay(&mut self, now: SmolInstant) -> Option<Duration> {
         self.iface
             .poll_delay(now, &self.sockets)
-            .map(|d| Duration::from_millis(d.total_millis()))
+            .map(Duration::from)
     }
 
     /// Test/diagnostic accessor for the gate counters.
@@ -2138,6 +2140,88 @@ mod tests {
         let mut out = Vec::new();
         conn.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"buffered-tail-bytes");
+    }
+
+    #[test]
+    fn poll_delay_preserves_sub_millisecond_ack_delay_without_zero_truncation() {
+        let mut c_dev = ChannelDevice::new(1420);
+        let c_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 2);
+        let s_ip = smoltcp::wire::IpAddress::v4(10, 0, 0, 1);
+        let mut c_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        c_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1))
+            .unwrap();
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "tailscale",
+                name: "subms".into(),
+                tcp_socket_buf: crate::TCP_SOCKET_BUF_MIN,
+                tcp_tx_socket_buf: None,
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let (tx, _rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        let mut sb = 0usize;
+        for _ in 0..6 {
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::ZERO, &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::ZERO, &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+        }
+
+        // Deliver one payload segment to trigger smoltcp's 1 ms delayed-ACK timer,
+        // then query `poll_delay` 400 µs later (600 µs remaining < 1 ms).
+        s_sockets
+            .get_mut::<tcp::Socket>(s_h)
+            .send_slice(b"one-seg")
+            .unwrap();
+        s_iface.poll(SmolInstant::from_micros(100), &mut s_dev, &mut s_sockets);
+        while let Some(pkt) = s_dev.tx_queue.pop_front() {
+            c_dev.push_rx(Bytes::from(pkt));
+        }
+        stack.poll_stack(&mut c_dev, SmolInstant::from_micros(100), &mut |_| {});
+
+        let rem = stack
+            .poll_delay(SmolInstant::from_micros(500))
+            .expect("1 ms delayed-ACK timer active");
+        assert_eq!(rem, Duration::from_micros(600));
     }
 
     /// silence unused-import warnings for helpers used across tests

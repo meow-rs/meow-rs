@@ -562,17 +562,39 @@ impl BatchEndpoint {
         all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
     )))]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
-        let mut sent = 0;
-        for t in pkts {
-            let (addr, buf) = get(t);
-            let r = if self.connected {
-                self.inner.try_send(buf)
-            } else {
-                self.inner.try_send_to(buf, addr)
-            };
-            match r {
-                Ok(_) => sent += 1,
-                Err(_) => break,
+        self.send_batch_inner_chunked(pkts, WIRE_DRAIN_BUDGET, get)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    )))]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
+        let chunk_cap = chunk_cap.clamp(1, WIRE_DRAIN_BUDGET);
+        let mut sent = 0usize;
+        while sent < pkts.len() {
+            let n = (pkts.len() - sent).min(chunk_cap);
+            let mut round_sent = 0usize;
+            for t in &pkts[sent..sent + n] {
+                let (addr, buf) = get(t);
+                let r = if self.connected {
+                    self.inner.try_send(buf)
+                } else {
+                    self.inner.try_send_to(buf, addr)
+                };
+                match r {
+                    Ok(_) => round_sent += 1,
+                    Err(_) => break,
+                }
+            }
+            sent += round_sent;
+            if round_sent < n {
+                break;
             }
         }
         sent
@@ -750,7 +772,18 @@ impl BatchEndpoint {
     /// mixed-destination packets into `sendmmsg`.
     #[cfg(target_os = "linux")]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+        self.send_batch_inner_chunked(pkts, WIRE_DRAIN_BUDGET, get)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
         use std::os::fd::AsRawFd;
+        let chunk_cap = chunk_cap.clamp(1, WIRE_DRAIN_BUDGET);
         let mut sent = 0usize;
         while sent < pkts.len() {
             if !self.gso_disabled.load(Ordering::Relaxed) {
@@ -777,7 +810,7 @@ impl BatchEndpoint {
             // When GSO is active, only emit up to the start of the next
             // GSO-eligible run via `sendmmsg` so mixed control + bulk batches
             // still coalesce the bulk tail.
-            let max_mmsg = (pkts.len() - sent).min(WIRE_DRAIN_BUDGET);
+            let max_mmsg = (pkts.len() - sent).min(chunk_cap);
             let n = if self.gso_disabled.load(Ordering::Relaxed) {
                 max_mmsg
             } else {
@@ -916,10 +949,21 @@ impl BatchEndpoint {
     /// per chunk, per-datagram addressing preserved.
     #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+        self.send_batch_inner_chunked(pkts, Self::MSGX_CHUNK, get)
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
         use std::os::fd::AsRawFd;
+        let chunk_cap = chunk_cap.clamp(1, Self::MSGX_CHUNK);
         let mut sent = 0usize;
         while sent < pkts.len() {
-            let n = (pkts.len() - sent).min(Self::MSGX_CHUNK);
+            let n = (pkts.len() - sent).min(chunk_cap);
             // SAFETY: `iovec`, `msghdr_x` and `sockaddr_storage` are C
             // PODs — the all-zero bit pattern is valid for every field
             // (null pointer, zero length, family AF_UNSPEC) and zeroed
@@ -2969,38 +3013,40 @@ mod tests {
         let a = ep(a_sock, true);
         let b = ep(b_sock, false);
 
-        // > 2 × the per-call chunk ⇒ ≥3 kernel rounds on either backend
-        // (mmsg chunks at `WIRE_DRAIN_BUDGET`, msgx at `MSGX_CHUNK`).
-        // On unprivileged Linux with stock `wmem_max = rmem_max = 212992`,
-        // `sk_sndbuf = 425,984 B` holds ~450–500 `sk_buff`s (~896 B truesize
-        // each), so one call still crosses `> WIRE_DRAIN_BUDGET` (≥2 chunks)
-        // before hitting kernel `EAGAIN`; draining `b` then completes the tail.
-        const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
-        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
+        // Phase 1: exercise the public `WIRE_DRAIN_BUDGET` (256) stack-array
+        // boundary while staying safely within stock unprivileged Linux
+        // `net.core.rmem_max = 212992` (`sk_rcvbuf = 425,984 B`, ~416 small
+        // `sk_buff`s at ~896–1,024 B truesize each — `514` silently tail-drops
+        // in `b`'s receive queue because Linux loopback `sendmmsg` immediately
+        // orphans sender `sk_buff`s without returning `EAGAIN`).
+        const N_BOUND: usize = WIRE_DRAIN_BUDGET + 32;
+        let payloads: Vec<Vec<u8>> = (0..N_BOUND).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-        let sndbuf = socket2::SockRef::from(&a.inner)
-            .send_buffer_size()
-            .unwrap_or(usize::MAX);
         a.writable().await.expect("sender writable");
-        let first_sent = a.send_batch(&refs, b_addr);
-        if sndbuf >= N * 1536 {
-            assert_eq!(first_sent, N, "all chunks sent in one call");
-        } else {
-            assert!(
-                first_sent > WIRE_DRAIN_BUDGET,
-                "must cross the first stack-array chunk bound before SO_SNDBUF ({sndbuf} B) fills, got {first_sent}"
-            );
-        }
-        let mut got = drain_all(&b, first_sent).await;
-        let mut sent = first_sent;
-        while sent < N {
-            a.writable().await.expect("sender writable");
-            let step = a.send_batch(&refs[sent..], b_addr);
-            assert!(step > 0, "send_batch must make progress after drain");
-            got.extend(drain_all(&b, step).await);
-            sent += step;
-        }
-        assert_eq!(got, payloads, "every datagram exactly once, in order");
+        assert_eq!(a.send_batch(&refs, b_addr), N_BOUND);
+        let got = drain_all(&b, N_BOUND).await;
+        assert_eq!(
+            got, payloads,
+            "every datagram across WIRE_DRAIN_BUDGET bound in order"
+        );
+
+        // Phase 2: exercise >= 4 chunk iterations (`80 + 80 + 80 + 5 = 245`)
+        // to pin multi-round `pkts[sent..sent + n]` slice advancement even
+        // under a 208 KiB socket buffer ceiling.
+        const CHUNK: usize = 80;
+        const N_MULTI: usize = 3 * CHUNK + 5;
+        let multi_payloads: Vec<Vec<u8>> = (0..N_MULTI)
+            .map(|i| vec![(i ^ 0x5A) as u8; 12 + i % 24])
+            .collect();
+        let multi_refs: Vec<&[u8]> = multi_payloads.iter().map(Vec::as_slice).collect();
+        a.writable().await.expect("sender writable");
+        let sent_multi = a.send_batch_inner_chunked(&multi_refs, CHUNK, |buf| (b_addr, *buf));
+        assert_eq!(sent_multi, N_MULTI);
+        let got_multi = drain_all(&b, N_MULTI).await;
+        assert_eq!(
+            got_multi, multi_payloads,
+            "every datagram across 4 chunks in order"
+        );
     }
 
     /// The unconnected half of the same pin: `send_batch_to` carries
@@ -3012,33 +3058,36 @@ mod tests {
         let b_addr = b_sock.local_addr().expect("addr");
         let b = ep(b_sock, false);
 
-        const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
-        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
+        const N_BOUND: usize = WIRE_DRAIN_BUDGET + 32;
+        let payloads: Vec<Vec<u8>> = (0..N_BOUND).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<(SocketAddr, &[u8])> =
             payloads.iter().map(|p| (b_addr, p.as_slice())).collect();
-        let sndbuf = socket2::SockRef::from(&a.inner)
-            .send_buffer_size()
-            .unwrap_or(usize::MAX);
         a.writable().await.expect("sender writable");
-        let first_sent = a.send_batch_to(&refs);
-        if sndbuf >= N * 1536 {
-            assert_eq!(first_sent, N, "all chunks sent in one call");
-        } else {
-            assert!(
-                first_sent > WIRE_DRAIN_BUDGET,
-                "must cross the first stack-array chunk bound before SO_SNDBUF ({sndbuf} B) fills, got {first_sent}"
-            );
-        }
-        let mut got = drain_all(&b, first_sent).await;
-        let mut sent = first_sent;
-        while sent < N {
-            a.writable().await.expect("sender writable");
-            let step = a.send_batch_to(&refs[sent..]);
-            assert!(step > 0, "send_batch_to must make progress after drain");
-            got.extend(drain_all(&b, step).await);
-            sent += step;
-        }
-        assert_eq!(got, payloads, "every datagram exactly once, in order");
+        assert_eq!(a.send_batch_to(&refs), N_BOUND);
+        let got = drain_all(&b, N_BOUND).await;
+        assert_eq!(
+            got, payloads,
+            "every datagram across WIRE_DRAIN_BUDGET bound in order"
+        );
+
+        const CHUNK: usize = 80;
+        const N_MULTI: usize = 3 * CHUNK + 5;
+        let multi_payloads: Vec<Vec<u8>> = (0..N_MULTI)
+            .map(|i| vec![(i ^ 0xA5) as u8; 12 + i % 24])
+            .collect();
+        let multi_refs: Vec<(SocketAddr, &[u8])> = multi_payloads
+            .iter()
+            .map(|p| (b_addr, p.as_slice()))
+            .collect();
+        a.writable().await.expect("sender writable");
+        let sent_multi =
+            a.send_batch_inner_chunked(&multi_refs, CHUNK, |(addr, buf)| (*addr, *buf));
+        assert_eq!(sent_multi, N_MULTI);
+        let got_multi = drain_all(&b, N_MULTI).await;
+        assert_eq!(
+            got_multi, multi_payloads,
+            "every datagram across 4 chunks in order"
+        );
     }
 
     /// The third `recv_batch` clamp: a slot set wider than

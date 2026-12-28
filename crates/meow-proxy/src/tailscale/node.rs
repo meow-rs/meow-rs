@@ -2060,7 +2060,7 @@ async fn run_dataplane_actor(
                     break;
                 }
             }
-            reply_pkt = inbound_reply_rx.recv() => {
+            reply_pkt = inbound_reply_rx.recv(), if !state.udp_outbox_stalled && udp_outbox_has_data_room(&state) => {
                 if let Some(pkt) = reply_pkt {
                     drain_inbound_reply_burst(&mut state, pkt, &mut inbound_reply_rx, &mut actions).await;
                 }
@@ -2450,10 +2450,12 @@ async fn drain_inbound_reply_burst(
     let now = Instant::now();
     state.magicsock.begin_tx_batch();
     stage_egress_owned_bytes(state, first, now, actions);
-    for _ in 1..TX_PASS_DRAIN_CAP {
+    let mut drained = 1usize;
+    while drained < TX_PASS_DRAIN_CAP && udp_outbox_has_data_room(state) {
         let Ok(more) = inbound_reply_rx.try_recv() else {
             break;
         };
+        drained += 1;
         stage_egress_owned_bytes(state, more, now, actions);
     }
     let DataplaneState {
@@ -2622,7 +2624,14 @@ async fn service_dataplane_pass(
     let mut drained_tx = 0usize;
     state.magicsock.begin_tx_batch();
 
-    while drained_tx < TX_PASS_DRAIN_CAP && udp_outbox_has_data_room(state) {
+    // Split the per-pass TX cap fairly when both inbound replies and outbound
+    // stack segments are queued so bidirectional transfers never starve ACKs.
+    let first_reply_cap = if state.device.tx_queue.is_empty() {
+        TX_PASS_DRAIN_CAP
+    } else {
+        TX_PASS_DRAIN_CAP / 2
+    };
+    while drained_tx < first_reply_cap && udp_outbox_has_data_room(state) {
         let Ok(reply_pkt) = inbound_reply_rx.try_recv() else {
             break;
         };
@@ -2665,6 +2674,15 @@ async fn service_dataplane_pass(
                 state.device.return_tx_buf(pkt_vec);
             }
         }
+    }
+
+    while drained_tx < TX_PASS_DRAIN_CAP && udp_outbox_has_data_room(state) {
+        let Ok(reply_pkt) = inbound_reply_rx.try_recv() else {
+            break;
+        };
+        drained_tx += 1;
+        tx_wire_bytes = tx_wire_bytes.saturating_add(reply_pkt.len());
+        stage_egress_owned_bytes(state, reply_pkt, now, actions);
     }
     {
         let DataplaneState {
@@ -2992,6 +3010,7 @@ fn compute_dataplane_delay(
     state: &mut DataplaneState,
     inbound_reply_rx: &mpsc::Receiver<Bytes>,
 ) -> Duration {
+    let can_drain_egress = !state.udp_outbox_stalled && udp_outbox_has_data_room(state);
     let has_wire_rx = state
         .udp_v4
         .as_ref()
@@ -3001,15 +3020,11 @@ fn compute_dataplane_delay(
             .as_ref()
             .is_some_and(BridgedEndpoint::has_pending_rx)
         || !state.derp_rx.is_empty()
-        || !state.chained_udp_rx.is_empty()
-        || !inbound_reply_rx.is_empty();
+        || !state.chained_udp_rx.is_empty();
     if has_wire_rx || !state.device.rx_queue.is_empty() || !state.device.rx_hold.is_empty() {
         return Duration::ZERO;
     }
-    let can_drain_tx = !state.device.tx_queue.is_empty()
-        && !state.udp_outbox_stalled
-        && udp_outbox_has_data_room(state);
-    if can_drain_tx {
+    if can_drain_egress && (!state.device.tx_queue.is_empty() || !inbound_reply_rx.is_empty()) {
         return Duration::ZERO;
     }
     let now = Instant::now();

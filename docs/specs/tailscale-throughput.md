@@ -101,7 +101,7 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
 2. **Inbound Owned Relay & `1 ms` Delayed ACK (`crates/meow-listener/src/tailscale.rs`)**:
    - Switch `spawn_tcp_route_task` from `route_inbound_tcp(&inner, &mut stream, ...)` to `route_inbound_tcp_conn(&inner, Box::new(stream), metadata, &prefix)` so inbound Tailscale flows upgrade past `32 KiB` into `relay_split_phase2`.
    - Align `TailscaleListener` listen sockets to `sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)))` (matching `OutboundStack` and `WireGuardListener`), cutting reverse encrypted ACK packet rate in half (`1` ACK per `2` MSS segments per RFC 9293) without adding `10 ms` request-response stalls.
-   - Raise `attach_inbound` bridge channels (`inbound_tx` and `inbound_reply_tx`) from `512` to `4096` packets.
+   - Raise `attach_inbound` bridge channels (`inbound_tx` and `inbound_reply_tx`) from `512` to `4096` packets, drive `TailscaleInboundActor::run`'s `delay.is_zero()` fast path with direct `yield_now()` continuation (tracking periodic `udp_flows` cleanup via `last_sweep_at` instead of a blocking `interval` inside `tokio::select!`), await `bridge_tx.reserve()` on outbox backpressure instead of `1 ms` timer polling, and gate `TailscaleNode`'s `inbound_reply_rx` drain on `!udp_outbox_stalled && udp_outbox_has_data_room` with fair 50/50 per-pass TX sharing alongside `OutboundStack`.
 
 ### 3.2 Three-Phase Multi-Peer `CryptoPool` AEAD, Adaptive ACK Inline Fast Path & Bounded Buffer Recycling (`magicsock.rs`, `crypto_pool.rs`)
 
@@ -146,6 +146,7 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
      - Only kernel `EAGAIN`/`WouldBlock` remainders stay in `udp_outbox_v4`/`v6`, arming `ep.writable()` in `run_dataplane_actor`'s `tokio::select!` for zero-polling kernel readiness wakeup.
 2. **Per-Round `poll_stack` ACK Clocking & Mid-Pass `rx_heartbeat`**:
    - During multi-round `RX_FLOOD_ROUNDS` (`up to 4 × 256` packets) in `TailscaleNode` and `INBOUND_RX_DRAIN_BUDGET` rounds in `TailscaleListener`, `smoltcp` is polled per `256`-packet round rather than holding TCP ACKs across all `1,024` packets (`1.28 MiB`), keeping the remote sender's congestion window smoothly ACK-clocked.
+   - `OutboundStack::poll_delay` preserves full microsecond resolution (`Duration::from(d)`) rather than truncating sub-millisecond `1 ms` delayed-ACK timers (`1..999 µs`) to `Duration::ZERO`, avoiding busy-spin loops while a delayed ACK is pending.
    - `OutboundStack::service_sockets` and `poll_stack` execute a mid-pass `rx_heartbeat` drain so kernel `SO_RCVBUF` stays serviced during multi-socket passes.
 
 ### 3.4 Linux `UDP_SEGMENT` (GSO), 1-Copy Unique-Ownership `UDP_GRO` & Zero-Delay `BridgedEndpoint` (`endpoint.rs`)
@@ -212,7 +213,7 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
    - `meow-wgstack`:
      - `WgStream` split (`can_split() == true`, `into_split()`) concurrent full-duplex `AsyncRead` + zero-copy `WriteBytes`, half-close, and abrupt writer drop.
      - `TcpTxPacer` slow-start with ABC cap, causal `min(current_send_queue, time_paced_debt)` `128 KiB` microburst clamp (`0 µs` ACK-clocked refill when `send_queue` drains + zero double-credit on in-flight time-paced batches), `250 ms` stall backoff, and `1 s` idle decay.
-     - Linux `UDP_SEGMENT` run coalescer & runtime fallback tests; 1-copy unique-ownership `UDP_GRO` stride splitter tests proving `Bytes::try_into_mut().is_ok()` on every emitted segment; stock `208 KiB` `rmem_max = wmem_max = 212992`-safe `send_batch*_chunks_past_stack_bound` tests.
+     - Linux `UDP_SEGMENT` run coalescer & runtime fallback tests; 1-copy unique-ownership `UDP_GRO` stride splitter tests proving `Bytes::try_into_mut().is_ok()` on every emitted segment; sub-millisecond `OutboundStack::poll_delay` precision test; and stock `208 KiB` `rmem_max = wmem_max = 212992`-safe `send_batch*_chunks_past_stack_bound` (`N_BOUND = 288` + 4-chunk `N_MULTI = 245`) tests; plus `meow-listener` `tailscale_listener_e2e` full two-node `meow1 <-> meow2` 32/64 MiB upload/download and `208 KiB` bidirectional UDP bottleneck tests.
    - `meow-proxy` (`tailscale`): Multi-peer 3-phase `CryptoPool` RX/TX batch tests and direct non-blocking `udp_outbox` backpressure retry tests.
 2. **Integration & E2E Benchmarks**:
    - Full `tailscale_e2e` suite including:

@@ -57,7 +57,6 @@ const TCP_ORPHAN_GRACE: Duration = Duration::from_secs(10);
 const RX_HOLD_CAP_PACKETS: usize = 4096;
 const RX_HOLD_CAP_BYTES: usize = 8 * 1024 * 1024;
 const OUTBOX_CAP: usize = 4096;
-const OUTBOX_STALL_BACKOFF: Duration = Duration::from_millis(1);
 const UDP_FLOW_QUEUE: usize = 64;
 const UDP_DATAGRAM_BUF: usize = 64 * 1024;
 
@@ -328,6 +327,7 @@ struct TailscaleInboundActor {
 
     outbox: VecDeque<Bytes>,
     udp_flows: HashMap<UdpFlowKey, UdpFlowEntry>,
+    last_sweep_at: Instant,
 }
 
 impl TailscaleInboundActor {
@@ -396,13 +396,11 @@ impl TailscaleInboundActor {
             in_flight_syns: HashSet::new(),
             outbox: VecDeque::new(),
             udp_flows: HashMap::new(),
+            last_sweep_at: Instant::now(),
         })
     }
 
     async fn run(mut self, mut stop_rx: watch::Receiver<bool>) {
-        let mut sweep_tick = tokio::time::interval(WG_TIMER_INTERVAL);
-        sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -413,28 +411,36 @@ impl TailscaleInboundActor {
             }
 
             let delay = self.next_delay();
-            if delay.is_zero() && self.outbox.is_empty() {
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = sweep_tick.tick() => {
-                        self.udp_flows.retain(|_, f| !f.tx.is_closed());
-                    }
-                    else => {}
-                }
+            if delay.is_zero() {
                 tokio::task::yield_now().await;
                 continue;
             }
 
+            let outbox_wait_tx = (!self.outbox.is_empty()).then(|| self.bridge_tx.clone());
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         break;
+                    }
+                }
+                res = async {
+                    match outbox_wait_tx.as_ref() {
+                        Some(tx) => tx.reserve().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(permit) => {
+                            if let Some(pkt) = self.outbox.pop_front() {
+                                permit.send(pkt);
+                            }
+                            self.flush_outbox();
+                        }
+                        Err(_) => {
+                            self.outbox.clear();
+                            break;
+                        }
                     }
                 }
                 maybe_pkt = self.bridge_rx.recv() => {
@@ -444,9 +450,6 @@ impl TailscaleInboundActor {
                     }
                 }
                 () = self.wake.notified() => {}
-                _ = sweep_tick.tick() => {
-                    self.udp_flows.retain(|_, f| !f.tx.is_closed());
-                }
                 () = tokio::time::sleep(delay) => {}
             }
         }
@@ -484,6 +487,12 @@ impl TailscaleInboundActor {
         }
         self.drain_device_tx();
         self.flush_outbox();
+        if self.last_sweep_at.elapsed() >= WG_TIMER_INTERVAL {
+            self.last_sweep_at = Instant::now();
+            if !self.udp_flows.is_empty() {
+                self.udp_flows.retain(|_, f| !f.tx.is_closed());
+            }
+        }
     }
 
     fn paced_tx_delay(&self, now: Instant) -> Option<Duration> {
@@ -508,7 +517,7 @@ impl TailscaleInboundActor {
     }
 
     fn next_delay(&mut self) -> Duration {
-        let can_drain_tx = !self.device.tx_queue.is_empty() && self.outbox.len() < OUTBOX_CAP;
+        let can_drain_tx = !self.device.tx_queue.is_empty() && self.outbox.is_empty();
         if !self.bridge_rx.is_empty()
             || !self.device.rx_queue.is_empty()
             || !self.device.rx_hold.is_empty()
@@ -530,14 +539,14 @@ impl TailscaleInboundActor {
             Some(d) => Duration::from(d).min(WG_TIMER_INTERVAL),
             None => WG_TIMER_INTERVAL,
         };
+        if !self.udp_flows.is_empty() {
+            let sweep_due = WG_TIMER_INTERVAL.saturating_sub(self.last_sweep_at.elapsed());
+            base = base.min(sweep_due.max(Duration::from_millis(1)));
+        }
         if let Some(pd) = paced {
             base = base.min(pd);
         }
-        if self.outbox.is_empty() {
-            base
-        } else {
-            base.min(OUTBOX_STALL_BACKOFF)
-        }
+        base
     }
 
     fn at_live_capacity(&self) -> bool {
