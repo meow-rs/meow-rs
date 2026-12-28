@@ -30,16 +30,17 @@ use meow_common::{
 };
 use meow_tunnel::{MatchedRule, PreHandleVerdict, ResolvedTarget, Tunnel, TunnelInner, UsingProxy};
 use meow_wgstack::{
-    alloc_tcp_buffers_pair, ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo,
-    TcpTxPacer, TcpTxPacerConfig, WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE,
-    TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    alloc_tcp_buffers_pair, ChannelDevice, HighResTimer, SparseSocketBuf, StreamEvent,
+    TcpBufBudget, TcpIo, TcpTxPacer, TcpTxPacerConfig, WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET,
+    TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL,
+    WIRE_DRAIN_BUDGET,
 };
 use smol_str::SmolStr;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, Socket as SmolTcpSocket};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, Instant as TokioInstant};
 use tracing::{debug, info, warn};
 
@@ -156,6 +157,7 @@ impl TailscaleListener {
 
         let main_rt = tokio::runtime::Handle::current();
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
         let wake = Arc::new(Notify::new());
         let wake_actor = Arc::clone(&wake);
         let inner = Arc::clone(self.tunnel.inner());
@@ -176,6 +178,7 @@ impl TailscaleListener {
                     Ok(rt) => rt,
                     Err(e) => {
                         warn!("tailscale listener '{name}': failed to build actor runtime: {e}");
+                        let _ = done_tx.send(());
                         return;
                     }
                 };
@@ -195,6 +198,8 @@ impl TailscaleListener {
                         Err(e) => warn!("tailscale listener '{name}': actor init failed: {e}"),
                     }
                 });
+                drop(rt);
+                let _ = done_tx.send(());
             })?;
 
         info!(
@@ -207,6 +212,7 @@ impl TailscaleListener {
             name: self.name,
             stop_tx,
             wake,
+            done_rx: Some(done_rx),
             join: Some(join),
         })
     }
@@ -217,6 +223,7 @@ pub struct TailscaleListenerGuard {
     name: String,
     stop_tx: watch::Sender<bool>,
     wake: Arc<Notify>,
+    done_rx: Option<oneshot::Receiver<()>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -231,15 +238,15 @@ impl TailscaleListenerGuard {
         self.wake.notify_one();
     }
 
-    /// Signal shutdown and join the actor OS thread without blocking an async
-    /// runtime worker.
+    /// Signal shutdown and join the actor OS thread without coupling to the
+    /// caller runtime's `spawn_blocking` pool.
     pub async fn wait(mut self) {
         self.shutdown();
+        if let Some(done_rx) = self.done_rx.take() {
+            let _ = done_rx.await;
+        }
         if let Some(join) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = join.join();
-            })
-            .await;
+            let _ = join.join();
         }
     }
 }
@@ -401,6 +408,7 @@ impl TailscaleInboundActor {
     }
 
     async fn run(mut self, mut stop_rx: watch::Receiver<bool>) {
+        let mut timer = HighResTimer::new();
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -450,7 +458,7 @@ impl TailscaleInboundActor {
                     }
                 }
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(delay) => {}
+                () = timer.sleep(delay) => {}
             }
         }
         debug!("tailscale inbound listener '{}' stopped", self.name);

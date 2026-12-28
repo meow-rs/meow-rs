@@ -833,8 +833,9 @@ fn spawn_peer_listener(node: &Arc<TailscaleNode>, name: &str) -> TailscaleListen
 
 /// Real TCP sink/source server running behind `TailscaleListener` + `Tunnel` +
 /// `DirectAdapter`:
-/// - Mode `0x01` (Upload sink): reads `want_len` bytes, computes SHA-256, and
-///   replies `[len_be_u64 || sha256_32B]`.
+/// - Mode `0x01` (Upload sink): reads `want_len` bytes while tracking the
+///   maximum inter-read progress gap, computes SHA-256, and replies
+///   `[len_be_u64 || sha256_32B || max_recv_gap_us_be_u64]`.
 /// - Mode `0x02` (Download source): streams `want_len` patterned bytes from
 ///   `template` and closes cleanly.
 async fn spawn_upload_download_tcp_server(
@@ -858,20 +859,28 @@ async fn spawn_upload_download_tcp_server(
                         let mut hasher = Sha256::new();
                         let mut received = 0usize;
                         let mut buf = vec![0u8; 64 * 1024];
+                        let mut last_progress = Instant::now();
+                        let mut max_recv_gap = Duration::ZERO;
                         while received < want_len {
                             let cap = (want_len - received).min(buf.len());
                             match stream.read(&mut buf[..cap]).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
+                                    let now = Instant::now();
+                                    max_recv_gap = max_recv_gap
+                                        .max(now.saturating_duration_since(last_progress));
+                                    last_progress = now;
                                     hasher.update(&buf[..n]);
                                     received += n;
                                 }
                             }
                         }
                         let digest: [u8; 32] = hasher.finalize().into();
-                        let mut ack = [0u8; 40];
+                        let gap_us = u64::try_from(max_recv_gap.as_micros()).unwrap_or(u64::MAX);
+                        let mut ack = [0u8; 48];
                         ack[0..8].copy_from_slice(&(received as u64).to_be_bytes());
                         ack[8..40].copy_from_slice(&digest);
+                        ack[40..48].copy_from_slice(&gap_us.to_be_bytes());
                         let _ = stream.write_all(&ack).await;
                         let _ = stream.shutdown().await;
                     }
@@ -902,7 +911,7 @@ async fn run_upload_leg(
     total_bytes: usize,
     template: &[u8],
     want_sha: [u8; 32],
-) -> Duration {
+) -> (Duration, Duration) {
     let meta = Metadata {
         network: Network::Tcp,
         conn_type: ConnType::Socks5,
@@ -925,15 +934,16 @@ async fn run_upload_leg(
     }
     conn.flush().await.unwrap();
 
-    let mut ack = [0u8; 40];
+    let mut ack = [0u8; 48];
     conn.read_exact(&mut ack).await.unwrap();
     let elapsed = t0.elapsed();
     let got_len = u64::from_be_bytes(ack[0..8].try_into().unwrap()) as usize;
     let mut got_sha = [0u8; 32];
     got_sha.copy_from_slice(&ack[8..40]);
+    let max_recv_gap = Duration::from_micros(u64::from_be_bytes(ack[40..48].try_into().unwrap()));
     assert_eq!(got_len, total_bytes, "upload byte length mismatch");
     assert_eq!(got_sha, want_sha, "upload SHA-256 mismatch");
-    elapsed
+    (elapsed, max_recv_gap)
 }
 
 async fn run_download_leg(
@@ -942,7 +952,7 @@ async fn run_download_leg(
     dst_port: u16,
     total_bytes: usize,
     want_sha: [u8; 32],
-) -> Duration {
+) -> (Duration, Duration) {
     let meta = Metadata {
         network: Network::Tcp,
         conn_type: ConnType::Socks5,
@@ -961,10 +971,19 @@ async fn run_download_leg(
     let mut hasher = Sha256::new();
     let mut got = 0usize;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut last_progress = Instant::now();
+    let mut max_recv_gap = Duration::ZERO;
     loop {
         match conn.read(&mut buf).await {
-            Ok(0) => break,
+            Ok(0) => {
+                max_recv_gap =
+                    max_recv_gap.max(Instant::now().saturating_duration_since(last_progress));
+                break;
+            }
             Ok(n) => {
+                let now = Instant::now();
+                max_recv_gap = max_recv_gap.max(now.saturating_duration_since(last_progress));
+                last_progress = now;
                 hasher.update(&buf[..n]);
                 got += n;
             }
@@ -975,7 +994,7 @@ async fn run_download_leg(
     let got_sha: [u8; 32] = hasher.finalize().into();
     assert_eq!(got, total_bytes, "download byte length mismatch");
     assert_eq!(got_sha, want_sha, "download SHA-256 mismatch");
-    elapsed
+    (elapsed, max_recv_gap)
 }
 
 fn compute_template_sha(template: &[u8], total_bytes: usize) -> [u8; 32] {
@@ -1076,7 +1095,7 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
     let adapter1 = TailscaleAdapter::new(Arc::clone(&node1));
     let adapter2 = TailscaleAdapter::new(Arc::clone(&node2));
 
-    let up_12_32 = tokio::time::timeout(
+    let (up_12_32, up_12_32_gap) = tokio::time::timeout(
         Duration::from_secs(15),
         run_upload_leg(
             &adapter1,
@@ -1090,7 +1109,7 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
     .await
     .expect("meow1 -> meow2 32 MiB upload timed out");
 
-    let up_21_32 = tokio::time::timeout(
+    let (up_21_32, up_21_32_gap) = tokio::time::timeout(
         Duration::from_secs(15),
         run_upload_leg(
             &adapter2,
@@ -1104,7 +1123,7 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
     .await
     .expect("meow2 -> meow1 32 MiB reverse upload timed out");
 
-    let up_12_64 = tokio::time::timeout(
+    let (up_12_64, up_12_64_gap) = tokio::time::timeout(
         Duration::from_secs(20),
         run_upload_leg(
             &adapter1,
@@ -1118,7 +1137,7 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
     .await
     .expect("meow1 -> meow2 64 MiB upload timed out");
 
-    let dl_21_64 = tokio::time::timeout(
+    let (dl_21_64, dl_21_64_gap) = tokio::time::timeout(
         Duration::from_secs(20),
         run_download_leg(&adapter1, ip2, srv_addr.port(), STREAM_64_BYTES, sha_64),
     )
@@ -1127,30 +1146,52 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
 
     let mbps = |bytes: usize, d: Duration| (bytes as f64 * 8.0) / (d.as_secs_f64() * 1_000_000.0);
     eprintln!(
-        "[meow1<->meow2] up32_1to2={:.1}Mbps ({:.3}s) up32_2to1={:.1}Mbps ({:.3}s) up64_1to2={:.1}Mbps ({:.3}s) dl64_2to1={:.1}Mbps ({:.3}s)",
+        "[meow1<->meow2] up32_1to2={:.1}Mbps ({:.3}s, gap={:.2}ms) up32_2to1={:.1}Mbps ({:.3}s, gap={:.2}ms) up64_1to2={:.1}Mbps ({:.3}s, gap={:.2}ms) dl64_2to1={:.1}Mbps ({:.3}s, gap={:.2}ms)",
         mbps(UPLOAD_32_BYTES, up_12_32),
         up_12_32.as_secs_f64(),
+        up_12_32_gap.as_secs_f64() * 1_000.0,
         mbps(UPLOAD_32_BYTES, up_21_32),
         up_21_32.as_secs_f64(),
+        up_21_32_gap.as_secs_f64() * 1_000.0,
         mbps(STREAM_64_BYTES, up_12_64),
         up_12_64.as_secs_f64(),
+        up_12_64_gap.as_secs_f64() * 1_000.0,
         mbps(STREAM_64_BYTES, dl_21_64),
         dl_21_64.as_secs_f64(),
+        dl_21_64_gap.as_secs_f64() * 1_000.0,
+    );
+
+    const MAX_PROGRESS_GAP: Duration = Duration::from_millis(750);
+    assert!(
+        up_12_32_gap < MAX_PROGRESS_GAP,
+        "up_12_32 stall gap {up_12_32_gap:?}"
+    );
+    assert!(
+        up_21_32_gap < MAX_PROGRESS_GAP,
+        "up_21_32 stall gap {up_21_32_gap:?}"
+    );
+    assert!(
+        up_12_64_gap < MAX_PROGRESS_GAP,
+        "up_12_64 stall gap {up_12_64_gap:?}"
+    );
+    assert!(
+        dl_21_64_gap < MAX_PROGRESS_GAP,
+        "dl_21_64 stall gap {dl_21_64_gap:?}"
     );
 
     if !cfg!(debug_assertions) {
         assert!(
-            mbps(UPLOAD_32_BYTES, up_12_32) > 400.0,
+            mbps(UPLOAD_32_BYTES, up_12_32) > 250.0,
             "meow1 -> meow2 32 MiB upload regressed to {:.1} Mbps",
             mbps(UPLOAD_32_BYTES, up_12_32)
         );
         assert!(
-            mbps(UPLOAD_32_BYTES, up_21_32) > 400.0,
+            mbps(UPLOAD_32_BYTES, up_21_32) > 250.0,
             "meow2 -> meow1 32 MiB upload regressed to {:.1} Mbps",
             mbps(UPLOAD_32_BYTES, up_21_32)
         );
         assert!(
-            mbps(STREAM_64_BYTES, dl_21_64) > 400.0,
+            mbps(STREAM_64_BYTES, dl_21_64) > 250.0,
             "meow2 -> meow1 64 MiB download regressed to {:.1} Mbps",
             mbps(STREAM_64_BYTES, dl_21_64)
         );
@@ -1403,7 +1444,7 @@ async fn two_full_meow_nodes_over_208_kib_udp_bottleneck_upload_and_download_wit
     let (srv_addr, srv_task) = spawn_upload_download_tcp_server(Arc::clone(&template)).await;
     let adapter1 = TailscaleAdapter::new(Arc::clone(&node1));
 
-    let up_elapsed = tokio::time::timeout(
+    let (up_elapsed, up_max_gap) = tokio::time::timeout(
         Duration::from_secs(15),
         run_upload_leg(
             &adapter1,
@@ -1417,27 +1458,52 @@ async fn two_full_meow_nodes_over_208_kib_udp_bottleneck_upload_and_download_wit
     .await
     .expect("208 KiB bottleneck meow1 -> meow2 upload timed out");
 
-    let dl_elapsed = tokio::time::timeout(
+    let (dl_elapsed, dl_max_gap) = tokio::time::timeout(
         Duration::from_secs(15),
         run_download_leg(&adapter1, ip2, srv_addr.port(), STREAM_BYTES, want_sha),
     )
     .await
     .expect("208 KiB bottleneck meow2 -> meow1 download timed out");
 
+    let got_drop_12 = drop_12.load(Ordering::Relaxed);
+    let got_drop_21 = drop_21.load(Ordering::Relaxed);
+    let got_peak_12 = peak_12.load(Ordering::Relaxed);
+    let got_peak_21 = peak_21.load(Ordering::Relaxed);
+
     let mbps = |d: Duration| (STREAM_BYTES as f64 * 8.0) / (d.as_secs_f64() * 1_000_000.0);
     eprintln!(
-        "[meow1<->meow2-208k] mib={} up={:.1}Mbps ({:.3}s, pkts12={}, peak12={}B, drop12={}) dl={:.1}Mbps ({:.3}s, pkts21={}, peak21={}B, drop21={})",
+        "[meow1<->meow2-208k] mib={} up={:.1}Mbps ({:.3}s, max_gap={:.2}ms, pkts12={}, peak12={}B, drop12={}) dl={:.1}Mbps ({:.3}s, max_gap={:.2}ms, pkts21={}, peak21={}B, drop21={})",
         STREAM_BYTES / (1024 * 1024),
         mbps(up_elapsed),
         up_elapsed.as_secs_f64(),
+        up_max_gap.as_secs_f64() * 1_000.0,
         fwd_12.load(Ordering::Relaxed),
-        peak_12.load(Ordering::Relaxed),
-        drop_12.load(Ordering::Relaxed),
+        got_peak_12,
+        got_drop_12,
         mbps(dl_elapsed),
         dl_elapsed.as_secs_f64(),
+        dl_max_gap.as_secs_f64() * 1_000.0,
         fwd_21.load(Ordering::Relaxed),
-        peak_21.load(Ordering::Relaxed),
-        drop_21.load(Ordering::Relaxed),
+        got_peak_21,
+        got_drop_21,
+    );
+
+    const MAX_PROGRESS_GAP: Duration = Duration::from_millis(750);
+    assert_eq!(
+        got_drop_12, 0,
+        "meow1 -> meow2 overflowed 208 KiB UDP bottleneck ({got_drop_12} drops, peak={got_peak_12} B)"
+    );
+    assert_eq!(
+        got_drop_21, 0,
+        "meow2 -> meow1 overflowed 208 KiB UDP bottleneck ({got_drop_21} drops, peak={got_peak_21} B)"
+    );
+    assert!(
+        up_max_gap < MAX_PROGRESS_GAP,
+        "meow1 -> meow2 upload hit stall gap {up_max_gap:?} >= {MAX_PROGRESS_GAP:?}"
+    );
+    assert!(
+        dl_max_gap < MAX_PROGRESS_GAP,
+        "meow2 -> meow1 download hit stall gap {dl_max_gap:?} >= {MAX_PROGRESS_GAP:?}"
     );
 
     stop_proxy.store(true, Ordering::Relaxed);

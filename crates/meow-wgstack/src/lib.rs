@@ -34,6 +34,9 @@ pub use sparse_buf::{
     alloc_tcp_buffers, alloc_tcp_buffers_pair, SparseSocketBuf, SPARSE_THRESHOLD,
 };
 
+mod timer;
+pub use timer::HighResTimer;
+
 pub mod outbound;
 
 /// actor→conn stream events per TCP flow (≈64 × 64 KiB = 4 MiB of read
@@ -1279,6 +1282,16 @@ pub struct TcpTxPacer {
     max_pass_inject: usize,
     max_unpaced_burst: usize,
     unacked_burst_bytes: usize,
+    sent_since_ack: usize,
+    pace_ns_per_byte: u64,
+    best_pace_ns_per_byte: u64,
+    min_rtt_ns: u64,
+    rtt_probe_at: StdInstant,
+    rtt_probe_target: usize,
+    rtt_probe_remaining: usize,
+    has_rate_sample: bool,
+    rate_window_start: StdInstant,
+    rate_window_acked: usize,
     prev_send_queue: usize,
     last_replenish_at: StdInstant,
     last_progress_at: StdInstant,
@@ -1286,11 +1299,16 @@ pub struct TcpTxPacer {
 
 impl TcpTxPacer {
     const PACER_MSS: usize = 1280;
-    /// Time-based microburst replenishment cadence: `2 ns/byte` (`500 MB/s` =
-    /// `4.0 Gbps`), refilling a `32 KiB` GSO super-packet every `~65.5 µs`
-    /// whenever open `cwnd` credit exceeds `max_unpaced_burst` without an
-    /// intervening cumulative ACK.
-    const PACE_NS_PER_BYTE: u64 = 2;
+    /// Fastest time-based microburst replenishment cadence: `2 ns/byte`
+    /// (`500 MB/s` = `4.0 Gbps`), refilling a `32 KiB` GSO super-packet every
+    /// `~65.5 µs` on multi-gigabit links.
+    const MIN_PACE_NS_PER_BYTE: u64 = 2;
+    /// Slowest adaptive pacing cadence (`250 ns/byte` = `32 Mbps`), preventing
+    /// transient receiver CPU stalls from starving recovery while matching
+    /// slower peers (such as unoptimized debug receivers or constrained CPUs)
+    /// without overflowing stock `208 KiB` UDP `SO_RCVBUF`.
+    const MAX_PACE_NS_PER_BYTE: u64 = 250;
+    const RATE_SAMPLE_MIN_BYTES: usize = 32 * 1024;
     const STALL_BACKOFF_AFTER: Duration = Duration::from_millis(250);
     const IDLE_DECAY_AFTER: Duration = Duration::from_secs(1);
 
@@ -1308,10 +1326,51 @@ impl TcpTxPacer {
             max_pass_inject: inject,
             max_unpaced_burst: burst,
             unacked_burst_bytes: 0,
+            sent_since_ack: 0,
+            pace_ns_per_byte: Self::MIN_PACE_NS_PER_BYTE,
+            best_pace_ns_per_byte: u64::MAX,
+            min_rtt_ns: u64::MAX,
+            rtt_probe_at: now,
+            rtt_probe_target: 0,
+            rtt_probe_remaining: 0,
+            has_rate_sample: false,
+            rate_window_start: now,
+            rate_window_acked: 0,
             prev_send_queue: 0,
             last_replenish_at: now,
             last_progress_at: now,
         }
+    }
+
+    #[inline]
+    fn max_unacked_without_ack(&self) -> usize {
+        self.max_unpaced_burst.saturating_mul(2).min(self.max_cwnd)
+    }
+
+    /// Bound effective in-flight window to `2 * max_unpaced_burst + propagation_bdp`
+    /// (`192 KiB` = `< 208.5 KiB` WireGuard wire bytes on `< 2.5 ms` local/LAN
+    /// paths; scaling seamlessly up to `max_cwnd` on higher-RTT WAN links) so
+    /// sub-millisecond links never inflate `send_queue` into `1 MiB` of standing
+    /// UDP socket queue.
+    #[inline]
+    fn effective_cwnd(&self) -> usize {
+        const LOCAL_QUEUE_RTT_FLOOR_NS: u64 = 2_500_000;
+        if self.min_rtt_ns == u64::MAX {
+            return self.cwnd;
+        }
+        let prop_rtt_ns = self.min_rtt_ns.saturating_sub(LOCAL_QUEUE_RTT_FLOOR_NS);
+        let base_cap = self.max_unpaced_burst.saturating_mul(2).min(self.max_cwnd);
+        if prop_rtt_ns == 0 {
+            return self.cwnd.min(base_cap);
+        }
+        let best_pace = if self.best_pace_ns_per_byte == u64::MAX {
+            self.pace_ns_per_byte.max(Self::MIN_PACE_NS_PER_BYTE)
+        } else {
+            self.best_pace_ns_per_byte.max(Self::MIN_PACE_NS_PER_BYTE)
+        };
+        let prop_bdp = usize::try_from(prop_rtt_ns / best_pace).unwrap_or(self.max_cwnd);
+        self.cwnd
+            .min(base_cap.saturating_add(prop_bdp).min(self.max_cwnd))
     }
 
     #[inline]
@@ -1320,19 +1379,19 @@ impl TcpTxPacer {
             self.last_replenish_at = now;
             return;
         }
+        let pace_ns = self.pace_ns_per_byte.max(Self::MIN_PACE_NS_PER_BYTE);
         let elapsed_ns = now
             .saturating_duration_since(self.last_replenish_at)
             .as_nanos();
-        let drain =
-            usize::try_from(elapsed_ns / u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(usize::MAX);
+        let drain = usize::try_from(elapsed_ns / u128::from(pace_ns)).unwrap_or(usize::MAX);
         if drain > 0 {
             self.unacked_burst_bytes = self.unacked_burst_bytes.saturating_sub(drain);
             if self.unacked_burst_bytes == 0 {
                 self.last_replenish_at = now;
             } else {
                 let consumed_ns = u64::try_from(drain)
-                    .unwrap_or(u64::MAX / Self::PACE_NS_PER_BYTE)
-                    .saturating_mul(Self::PACE_NS_PER_BYTE);
+                    .unwrap_or(u64::MAX / pace_ns)
+                    .saturating_mul(pace_ns);
                 self.last_replenish_at += Duration::from_nanos(consumed_ns);
             }
         }
@@ -1348,44 +1407,119 @@ impl TcpTxPacer {
                 self.last_replenish_at = now;
             }
         }
-        let acked = self.prev_send_queue.saturating_sub(current_send_queue);
+        let prev_sq = self.prev_send_queue;
+        let acked = prev_sq.saturating_sub(current_send_queue);
         if acked > 0 {
+            if self.rtt_probe_remaining > 0 {
+                if acked >= self.rtt_probe_remaining {
+                    let rtt_ns =
+                        u64::try_from(now.saturating_duration_since(self.rtt_probe_at).as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .max(1);
+                    self.min_rtt_ns = self.min_rtt_ns.min(rtt_ns);
+                    let probe_bytes = self.rtt_probe_target.max(1) as u128;
+                    let rtt_pace_ns = u64::try_from((u128::from(rtt_ns)) / probe_bytes)
+                        .unwrap_or(Self::MAX_PACE_NS_PER_BYTE)
+                        .clamp(Self::MIN_PACE_NS_PER_BYTE, Self::MAX_PACE_NS_PER_BYTE);
+                    self.best_pace_ns_per_byte = self.best_pace_ns_per_byte.min(rtt_pace_ns);
+                    self.rtt_probe_remaining = 0;
+                } else {
+                    self.rtt_probe_remaining -= acked;
+                }
+            }
+            self.sent_since_ack = self.sent_since_ack.saturating_sub(acked.saturating_mul(2));
             self.last_progress_at = now;
-            if self.cwnd < self.ssthresh {
-                // RFC 3465 ABC cap: bound slow-start window jump on a single
-                // compressed cumulative ACK to `2 * initial_cwnd`.
-                let abc_cap = self.initial_cwnd.saturating_mul(2);
-                self.cwnd = self
-                    .cwnd
-                    .saturating_add(acked.min(abc_cap))
-                    .min(self.max_cwnd);
-            } else {
-                let inc = ((Self::PACER_MSS.saturating_mul(acked))
-                    / self.cwnd.max(Self::PACER_MSS))
-                .max(Self::PACER_MSS);
-                self.cwnd = self.cwnd.saturating_add(inc).min(self.max_cwnd);
+            self.rate_window_acked = self.rate_window_acked.saturating_add(acked);
+            let win_ns = now
+                .saturating_duration_since(self.rate_window_start)
+                .as_nanos();
+            if self.rate_window_acked >= Self::RATE_SAMPLE_MIN_BYTES && win_ns > 0 {
+                let raw_ns = u64::try_from(win_ns / (self.rate_window_acked as u128))
+                    .unwrap_or(Self::MAX_PACE_NS_PER_BYTE);
+                // Three-band BBR-style pacing control:
+                // - `< max_unpaced_burst` (96 KiB): 1.25x upward probe gain
+                // - `96..192 KiB`: 1.0x delivery-rate match
+                // - `>= 2 * max_unpaced_burst` (192 KiB): ~0.94x gentle queue
+                //   drain so standing queue inside a 208 KiB peer UDP buffer
+                //   never accumulates across rounds under CPU contention.
+                let gained_ns = if current_send_queue < self.max_unpaced_burst {
+                    (raw_ns.saturating_mul(4)) / 5
+                } else if current_send_queue < self.max_unpaced_burst.saturating_mul(2) {
+                    raw_ns
+                } else {
+                    ((raw_ns.saturating_mul(17)) / 16).max(raw_ns.saturating_add(1))
+                };
+                let sample_ns =
+                    gained_ns.clamp(Self::MIN_PACE_NS_PER_BYTE, Self::MAX_PACE_NS_PER_BYTE);
+                self.pace_ns_per_byte = if !self.has_rate_sample {
+                    self.has_rate_sample = true;
+                    sample_ns
+                } else if sample_ns > self.pace_ns_per_byte {
+                    (self.pace_ns_per_byte + sample_ns.saturating_mul(3)) / 4
+                } else {
+                    (self.pace_ns_per_byte + sample_ns) / 2
+                };
+                self.rate_window_start = now;
+                self.rate_window_acked = 0;
+            }
+            if current_send_queue == 0 {
+                self.rate_window_acked = 0;
+            }
+            if prev_sq >= self.cwnd / 2 {
+                if self.cwnd < self.ssthresh {
+                    // RFC 3465 ABC cap: bound slow-start window jump on a single
+                    // compressed cumulative ACK to `2 * initial_cwnd`.
+                    let abc_cap = self.initial_cwnd.saturating_mul(2);
+                    self.cwnd = self
+                        .cwnd
+                        .saturating_add(acked.min(abc_cap))
+                        .min(self.max_cwnd);
+                } else {
+                    let inc = ((Self::PACER_MSS.saturating_mul(acked))
+                        / self.cwnd.max(Self::PACER_MSS))
+                    .max(Self::PACER_MSS);
+                    self.cwnd = self.cwnd.saturating_add(inc).min(self.max_cwnd);
+                }
             }
         } else if current_send_queue > 0 {
             if now.saturating_duration_since(self.last_progress_at) >= Self::STALL_BACKOFF_AFTER {
                 self.ssthresh = (self.cwnd / 2).max(self.initial_cwnd);
                 self.cwnd = self.initial_cwnd;
                 self.unacked_burst_bytes = 0;
+                self.sent_since_ack = 0;
                 self.last_progress_at = now;
                 self.last_replenish_at = now;
             }
-        } else if now.saturating_duration_since(self.last_progress_at) >= Self::IDLE_DECAY_AFTER {
-            self.cwnd = self.cwnd.min(self.initial_cwnd.saturating_mul(2));
-            self.last_progress_at = now;
+        } else {
+            self.rtt_probe_remaining = 0;
+            self.sent_since_ack = 0;
+            if now.saturating_duration_since(self.last_progress_at) >= Self::IDLE_DECAY_AFTER {
+                self.cwnd = self.cwnd.min(self.initial_cwnd.saturating_mul(2));
+                self.pace_ns_per_byte = Self::MIN_PACE_NS_PER_BYTE;
+                self.best_pace_ns_per_byte = u64::MAX;
+                self.min_rtt_ns = u64::MAX;
+                self.has_rate_sample = false;
+                self.last_progress_at = now;
+            }
         }
         self.prev_send_queue = current_send_queue;
-        let win_avail = self.cwnd.saturating_sub(current_send_queue);
+        let win_avail = self.effective_cwnd().saturating_sub(current_send_queue);
+        let ack_guard_avail = self
+            .max_unacked_without_ack()
+            .saturating_sub(self.sent_since_ack);
         let burst_avail = self
             .max_unpaced_burst
             .saturating_sub(self.unacked_burst_bytes);
-        if win_avail == 0 || (burst_avail < Self::PACER_MSS && self.unacked_burst_bytes > 0) {
+        if win_avail == 0
+            || ack_guard_avail == 0
+            || (burst_avail < Self::PACER_MSS && self.unacked_burst_bytes > 0)
+        {
             return 0;
         }
-        win_avail.min(burst_avail).min(self.max_pass_inject)
+        win_avail
+            .min(burst_avail)
+            .min(ack_guard_avail)
+            .min(self.max_pass_inject)
     }
 
     /// Record the socket's `send_queue()` after injecting bytes in this pass.
@@ -1397,34 +1531,46 @@ impl TcpTxPacer {
             }
             if self.prev_send_queue == 0 {
                 self.last_progress_at = now;
+                self.rate_window_start = now;
+                self.rate_window_acked = 0;
+            }
+            if self.rtt_probe_remaining == 0 && new_send_queue > 0 {
+                self.rtt_probe_at = now;
+                self.rtt_probe_target = new_send_queue;
+                self.rtt_probe_remaining = new_send_queue;
             }
             self.unacked_burst_bytes = self.unacked_burst_bytes.saturating_add(injected_bytes);
+            self.sent_since_ack = self.sent_since_ack.saturating_add(injected_bytes);
         }
         self.prev_send_queue = new_send_queue;
     }
 
     /// When queued application data is ready to send, returns:
-    /// - `None` if `current_send_queue >= cwnd` (flight window is full; park
-    ///   at 0% CPU until incoming wire ACKs arrive),
+    /// - `None` if `current_send_queue >= effective_cwnd` or `2 * max_unpaced_burst`
+    ///   has already been injected without an incoming ACK (park at 0% CPU until
+    ///   wire ACKs arrive),
     /// - `Some(Duration::ZERO)` if both `cwnd` and microburst tokens allow
     ///   immediate injection right now,
-    /// - `Some(delay)` (`~20–131 µs`) if `cwnd` has open room but
-    ///   `max_unpaced_burst` requires a brief sub-millisecond pacing pause.
+    /// - `Some(delay)` if `cwnd` has open room and microburst tokens require a
+    ///   sub-millisecond pacing pause.
     #[must_use]
     pub fn next_inject_delay(
         &self,
         current_send_queue: usize,
         now: StdInstant,
     ) -> Option<Duration> {
-        let win_avail = self.cwnd.saturating_sub(current_send_queue);
-        if win_avail == 0 {
+        let win_avail = self.effective_cwnd().saturating_sub(current_send_queue);
+        let ack_guard_avail = self
+            .max_unacked_without_ack()
+            .saturating_sub(self.sent_since_ack);
+        if win_avail == 0 || ack_guard_avail == 0 {
             return None;
         }
+        let pace_ns = self.pace_ns_per_byte.max(Self::MIN_PACE_NS_PER_BYTE);
         let elapsed_ns = now
             .saturating_duration_since(self.last_replenish_at)
             .as_nanos();
-        let drain =
-            usize::try_from(elapsed_ns / u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(usize::MAX);
+        let drain = usize::try_from(elapsed_ns / u128::from(pace_ns)).unwrap_or(usize::MAX);
         let unacked = self
             .unacked_burst_bytes
             .saturating_sub(drain)
@@ -1436,13 +1582,13 @@ impl TcpTxPacer {
         let target = (self.max_pass_inject / 2)
             .max(Self::PACER_MSS)
             .min(self.max_unpaced_burst)
-            .min(win_avail);
+            .min(win_avail)
+            .min(ack_guard_avail);
         let needed_bytes = target.saturating_sub(burst_avail).max(1);
         let wait_ns = u64::try_from(needed_bytes)
-            .unwrap_or(u64::MAX / Self::PACE_NS_PER_BYTE)
-            .saturating_mul(Self::PACE_NS_PER_BYTE);
-        let sub_tick_ns =
-            u64::try_from(elapsed_ns % u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(0);
+            .unwrap_or(u64::MAX / pace_ns)
+            .saturating_mul(pace_ns);
+        let sub_tick_ns = u64::try_from(elapsed_ns % u128::from(pace_ns)).unwrap_or(0);
         Some(Duration::from_nanos(
             wait_ns.saturating_sub(sub_tick_ns).max(1_000),
         ))

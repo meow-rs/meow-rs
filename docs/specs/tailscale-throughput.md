@@ -172,29 +172,30 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
      - `initial_cwnd = 128 KiB`, `max_cwnd = 1 MiB` (`> 8 Gbps` at `1 ms` RTT, `> 1.6 Gbps` at `5 ms` RTT), `max_pass_inject = 64 KiB` (`~1.6` GSO super-packets per pass).
      - `max_unpaced_burst = 96 KiB` (`~102 KiB` WireGuard wire bytes, `<= 2.5` GRO super-skbs, leaving `> 100 KiB` wire-header and OS scheduler jitter margin inside unprivileged Linux `212,992 B` `rmem_max` / `425,984 B` `sk_rcvbuf`).
    - Mechanics:
-     - **Causal In-Flight Clamp (`min(current_send_queue, unacked_burst_bytes)`)**: Bytes already cumulatively ACKed by the peer TCP stack have causally exited the peer's `208 KiB` kernel UDP `SO_RCVBUF`. Clamping `unacked_burst_bytes` to `current_send_queue` grants immediate **`0 µs` ACK-clocked refill** whenever `current_send_queue < max_unpaced_burst` (never stalling on Tokio's `1 ms` timer wheel), while preventing a delayed ACK for an older flight `B_1` from double-crediting a newer time-paced flight `B_2` still unacknowledged in `current_send_queue`. Cumulative ACKs grow `cwnd` with RFC 3465 ABC slow-start bounding (`acked.min(2 * initial_cwnd)`) or additive congestion avoidance.
-     - **Sub-Millisecond Time Replenishment (`2 ns/byte`)**: Replenishes `unacked_burst_bytes` in wall-clock time at `1 B / 2 ns` (`500 MB/s = 4.0 Gbps`, i.e., `64 KiB` every `~131 µs`) using integer nanosecond arithmetic. When `send_queue < cwnd` is gated only by `max_unpaced_burst`, `pacer.next_inject_delay(send_queue, now)` returns the exact sub-millisecond `Duration` (`~20–131 µs`) so `meow-ts-dp` / `meow-ts-in` sleeps cleanly in `select!` (draining wire RX immediately on arrival) before emitting the next `64 KiB` sub-burst.
+     - **Causal In-Flight Clamp, RFC 7661 `cwnd`-Limited Growth & Measured-BDP Window Cap**: Bytes already cumulatively ACKed by the peer TCP stack have causally exited the peer's `208 KiB` kernel UDP `SO_RCVBUF`. Clamping `unacked_burst_bytes` to `current_send_queue` grants immediate **`0 µs` ACK-clocked refill** whenever `current_send_queue < max_unpaced_burst`, while preventing a delayed ACK for an older flight `B_1` from double-crediting a newer time-paced flight `B_2` still unacknowledged in `current_send_queue`. Cumulative ACKs grow `cwnd` (RFC 3465 ABC slow-start cap `acked.min(2 * initial_cwnd)` or additive congestion avoidance) only when `prev_send_queue >= cwnd / 2`, while flight-mark `min_rtt` + peak delivery-rate sampling bounds the effective window to `(BDP + max_unpaced_burst).clamp(2 * max_unpaced_burst, max_cwnd)` (`192 KiB` on sub-millisecond LAN/loopback, `< 208.5 KiB` wire bytes; up to `1 MiB` on high-RTT WAN links) so low-BDP paths never accumulate `1 MiB` of standing UDP socket queue.
+     - **Adaptive 3-Band ACK Delivery-Rate Replenishment (`2..=250 ns/byte`) & `2x`-ACK-Clocked `192 KiB` Unacked Guard**: Initializes `pace_ns_per_byte` at `2 ns/byte` (`4.0 Gbps`, `64 KiB` every `~131 µs`) and adapts to measured cumulative ACK delivery intervals using a 3-band BBR control law (`1.25x` probe when `send_queue < 96 KiB`, `1.0x` match across `96..192 KiB`, and `~0.94x` gentle queue drain when `send_queue >= 192 KiB`), paired with `max_unacked_without_ack = 2 * max_unpaced_burst` (`192 KiB` inner < `208 KiB` wire, credited at `2 * acked` bytes per RFC 5681 slow-start clock so a `1`-MSS partial ACK never unleashes a `192 KiB` burst).
      - **Stall Backoff & Idle Restart**: `250 ms` unacked stall halves `ssthresh` and resets `cwnd = initial_cwnd`; `1 s` idle period decays `cwnd` to `2 * initial_cwnd`.
 3. **Peak RSS Footprint Discipline (`<= 46 MiB` under Symmetric `32+32 MiB` Load)**:
    - Right-size `DIRECT_TCP_RX_BUF = 2 MiB` (RFC 7323 window scale `6`, `16 Gbps` at `1 ms` RTT) and `DIRECT_TCP_TX_BUF = INBOUND_TCP_TX_CAP = 1 MiB` (demand-paged `SparseSocketBuf`).
    - Scale per-flow `read_rx` / `write_rx` channel capacities in `OutboundStack::dial_tcp` and `TailscaleInboundActor::register_tcp_flow` to `(buf_cap / 64 KiB).clamp(16, TCP_READ_QUEUE)` (keeping `4 MiB` `WgPump` flows at `64` untouched while sizing `1 MiB` TX / `2 MiB` RX Tailscale flows to `16` / `32`).
    - Cap `st.out` prefetch to `TCP_PACED_OUT_PREFETCH = 4` (`256 KiB`) whenever `tx_pacer` is active (eliminating `4 MiB` of duplicate `st.out` slab buffering ahead of `write_rx`, while preserving `WgPump`'s unpaced `TCP_WRITE_QUEUE = 64` drain contract).
 
-### 3.6 Hot-Path Routing & Source-IP Fast Paths (`router.rs`, `magicsock.rs`)
+### 3.6 Hot-Path Routing & `AllowedIPs`-Filtered Source-IP Fast Paths (`router.rs`, `magicsock.rs`)
 
 1. **`AllowedIpsTable` Direct Self-IP Fields & 1-Entry Egress Flow Cache**:
    - Store `self_v4: Option<Ipv4Addr>` and `self_v6: Option<Ipv6Addr>` inline on `AllowedIpsTable` and cache `(IpAddr, RouteDecision)` on `DataplaneState`.
-2. **`PeerSlot::allows_src_ip` O(1) Primary IP Fast Path**:
+2. **`PeerSlot::allows_src_ip` O(1) Primary IP Fast Path Filtered by `effective_allowed_ips()`**:
    - Check `Some(v4) == self.primary_v4` / `Some(v6) == self.primary_v6` before scanning `self.allowed_src_nets`.
+   - `update_peer_metadata` MUST compute `peer.allowed_src_nets = wire.effective_allowed_ips()` first and populate `primary_v4` / `primary_v6` **strictly from `peer.ips` addresses covered by `peer.allowed_src_nets`**, so an explicit `AllowedIPs: Some([])` or single-family restriction immediately revokes fast-path admission on netmap refresh without spoofing bypasses.
 
 ---
 
 ## 4. Compatibility, Footprint & Safety Invariants
 
 1. **Cross-Platform Parity**:
-   - **Linux (`x86_64` / `aarch64`, glibc & musl)**: Full pipeline active (`WgStream` split + adaptive 3-phase `CryptoPool` + single-thread `meow-ts-dp` direct batched TX + microburst-paced `TcpTxPacer` + `UDP_SEGMENT` GSO + 1-copy unique `UDP_GRO`).
-   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active over zero-delay `recvmsg_x` + direct `sendmsg_x` batch syscalls.
-   - **Windows / Android / Other**: Full userspace pipeline active over `BatchEndpoint`'s portable non-blocking batch loop; zero Linux/macOS `libc` symbol leakage across `#[cfg]` boundaries.
+   - **Linux (`x86_64` / `aarch64`, glibc & musl)**: Full pipeline active (`WgStream` split + adaptive 3-phase `CryptoPool` + single-thread `meow-ts-dp` direct batched TX + microburst-paced `TcpTxPacer` with `timerfd` `HighResTimer` + `UDP_SEGMENT` GSO + 1-copy unique `UDP_GRO`).
+   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active over zero-delay `recvmsg_x` + direct `sendmsg_x` batch syscalls + nested `kqueue` `EVFILT_TIMER(NOTE_NSECONDS)` `HighResTimer`.
+   - **Windows / Android / Other**: Full userspace pipeline active over `BatchEndpoint`'s portable non-blocking batch loop (`timerfd` on Android, Tokio timer fallback on Windows); zero Linux/macOS `libc` symbol leakage across `#[cfg]` boundaries.
 2. **ADR Invariants**:
    - **ADR-0007 (Binary Size)**: Zero new crate dependencies; `minimal` remains 100% free of `meow-wireguard`, `meow-wgstack`, and `smoltcp`.
    - **ADR-0008 (Relay Setup Allocations)**: `WgStream::new` adds `0` heap allocations; `into_split` runs only after `32 KiB` on bulk flows.
@@ -206,16 +207,52 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
 
 ---
 
-## 5. Verification & Benchmark Plan
+## 5. Post-Review Hardening Architecture (`PR #1288` Review Follow-Up)
+
+1. **`AllowedIPs`-Consistent Primary Source-IP Cache (`magicsock.rs`)**:
+   - `update_peer_metadata` derives `peer.allowed_src_nets = wire.effective_allowed_ips()` prior to caching `peer.primary_v4` and `peer.primary_v6`, filtering `peer.ips` through `allowed_src_nets.iter().any(|net| net.contains(&ip))`.
+   - Ensures O(1) source verification in `PeerSlot::allows_src_ip` is algebraically equivalent to scanning `allowed_src_nets` across initial syncs, empty `AllowedIPs: Some([])` revocations, and single-family (`IPv4`-only or `IPv6`-only) refreshes.
+
+2. **Cancel-Safe Data-Plane Actor Shutdown & Zero-`spawn_blocking` Thread Reap (`node.rs`, `derp.rs`, `listener/tailscale.rs`)**:
+   - **In-Flight I/O Cancellation**: Replace `AtomicBool + Notify` with a stateful `tokio::sync::watch::channel(false)` (`dp_stop_tx` / `dp_stop_rx`), racing the entire `run_dataplane_actor` body (including `SyncNetmap -> derp_pool.update_map().await`, `tick_maintenance`, `send_packet`, and `InterfaceHandoff`) against `wait_for_stop(&mut dp_stop_rx)` via biased top-level `tokio::select!`, while still running `state.derp_pool.shutdown_all()` before `dp_rt` exits. Additionally bound `DerpClient::connect_node` dial + TLS + greeting handshake with `DERP_CONNECT_TIMEOUT = 10 s` so an unresponsive DERP relay cannot stall region probing during normal operation.
+   - **Zero Caller Blocking-Pool Coupling**: Pair each dedicated actor OS thread (`meow-ts-dp-<name>` and `meow-ts-in-<name>`) with a `tokio::sync::oneshot` completion channel (`done_tx` signaled immediately after `rt.block_on(...)` returns). `TailscaleNode::shutdown` and `TailscaleListenerGuard::wait` await `done_rx` (with `2 s` timeout on `shutdown`) purely asynchronously — **never spawning `th.join()` onto the caller Tokio runtime's `spawn_blocking` pool** — and call `th.join()` inline only once `done_rx` confirms the thread has exited (falling back to a detached `std::thread` reaper on timeout/drop), guaranteeing `tokio::runtime::Runtime::drop` never blocks on a stalled peer.
+
+3. **Stall-Gated & Staged-Budget-Accounted Egress Backpressure (`node.rs`)**:
+   - Introduce `udp_outbox_remaining_data_budget(state) -> usize`: returns `0` immediately whenever `state.udp_outbox_stalled` is `true`; otherwise returns `UDP_OUTBOX_DATA_CAP.saturating_sub(state.udp_outbox_v4.len()).min(UDP_OUTBOX_DATA_CAP.saturating_sub(state.udp_outbox_v6.len()))`.
+   - Both `service_dataplane_pass` and `drain_inbound_reply_burst` compute `pass_budget = TX_PASS_DRAIN_CAP.min(udp_outbox_remaining_data_budget(state))` up front and bound total staged packets across `inbound_reply_rx` and `device.tx_queue` strictly to `pass_budget`.
+   - Guarantees that under persistent `WouldBlock` or near-full `udp_outbox` (`e.g. 3,839` queued datagrams), staged batches never overrun `UDP_OUTBOX_DATA_CAP` (`3,840`), never consume the `256`-slot control-plane reserve (`3840..4096`), never drop excess replies (`outbox_dropped == 0`), and leave undrained packets intact in `inbound_reply_rx` / `device.tx_queue`.
+
+4. **OS-Native Sub-Millisecond `HighResTimer` for `TcpTxPacer` Wakeups (`meow-wgstack/src/timer.rs`, `node.rs`, `listener/tailscale.rs`)**:
+   - Tokio's hashed timer wheel quantizes `tokio::time::sleep` to `>= 1 ms` ticks (`~1.29 ms` median for a `65.5 µs` pacing deadline), capping pure timer-paced window fills when no intervening RX ACK arrives (e.g. during higher-RTT slow-start window expansion).
+   - Provide `meow_wgstack::HighResTimer`:
+     - Lazily opens one kernel high-resolution timer FD on the first sub-`2 ms` wait (`0` FDs allocated when idle or on `>= 2 ms` sleeps, which delegate to `tokio::time::sleep`):
+       - **Linux / Android**: `libc::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)` armed via `timerfd_settime` and polled via `tokio::io::unix::AsyncFd` directly on the actor's `epoll` reactor.
+       - **macOS / iOS / BSD**: nested `libc::kqueue()` (`FD_CLOEXEC`) armed with one-shot `EVFILT_TIMER` (`EV_ADD | EV_ENABLE | EV_ONESHOT`, `NOTE_NSECONDS`) and polled via `tokio::io::unix::AsyncFd` directly on the actor's outer `kqueue` reactor (`~89 µs` median wakeup for a `65.5 µs` deadline on Apple Silicon, zero extra threads, zero busy-spin).
+       - **Other platforms (Windows)**: clean fallback to `tokio::time::sleep`.
+     - **Cancel Safety**: Drains stale kernel expirations and clears stale `AsyncFd` readiness via non-blocking `try_io` check-and-drain loop, and disarms in-flight one-shot kernel timers on `Drop` if cancelled early by another `tokio::select!` branch (e.g. incoming wire ACK).
+
+5. **Strict Zero-Drop & Sub-RTO Progress-Gap Gates in `208 KiB` Bottleneck E2E (`tailscale_listener_e2e.rs`)**:
+   - `two_full_meow_nodes_over_208_kib_udp_bottleneck_upload_and_download_without_stalls` asserts `drop_12 == 0` and `drop_21 == 0` on both directional `212,992 B` byte-policed pipes, and instruments continuous receiver-side inter-chunk payload progress gaps in both upload (sink server read loop + client ACK completion) and download (client read loop), asserting maximum inter-progress gap `< 750 ms` (`< 1,000 ms` `smoltcp` `RTTE_MIN_RTO`) so any packet drop or `1 s` stall deterministically fails the test.
+
+---
+
+## 6. Verification & Benchmark Plan
 
 1. **Unit Tests**:
    - `meow-wireguard`: `CryptoPool` `MIN_PARALLEL_JOBS = 16` / `MIN_JOBS_PER_WORKER = 4` inline fast path + `run_serial` / `run_tx_serial` + 64-job multi-worker ordering pins.
    - `meow-wgstack`:
      - `WgStream` split (`can_split() == true`, `into_split()`) concurrent full-duplex `AsyncRead` + zero-copy `WriteBytes`, half-close, and abrupt writer drop.
-     - `TcpTxPacer` slow-start with ABC cap, causal `min(current_send_queue, time_paced_debt)` `128 KiB` microburst clamp (`0 µs` ACK-clocked refill when `send_queue` drains + zero double-credit on in-flight time-paced batches), `250 ms` stall backoff, and `1 s` idle decay.
-     - Linux `UDP_SEGMENT` run coalescer & runtime fallback tests; 1-copy unique-ownership `UDP_GRO` stride splitter tests proving `Bytes::try_into_mut().is_ok()` on every emitted segment; sub-millisecond `OutboundStack::poll_delay` precision test; and stock `208 KiB` `rmem_max = wmem_max = 212992`-safe `send_batch*_chunks_past_stack_bound` (`N_BOUND = 288` + 4-chunk `N_MULTI = 245`) tests; plus `meow-listener` `tailscale_listener_e2e` full two-node `meow1 <-> meow2` 32/64 MiB upload/download and `208 KiB` bidirectional UDP bottleneck tests.
-   - `meow-proxy` (`tailscale`): Multi-peer 3-phase `CryptoPool` RX/TX batch tests and direct non-blocking `udp_outbox` backpressure retry tests.
+     - `TcpTxPacer` slow-start with ABC cap, causal `min(current_send_queue, time_paced_debt)` `96 KiB` microburst clamp (`0 µs` ACK-clocked refill when `send_queue` drains + zero double-credit on in-flight time-paced batches), `250 ms` stall backoff, and `1 s` idle decay.
+     - `HighResTimer` sub-millisecond wakeup accuracy (`65.5 µs` deadline median `< 350 µs` vs Tokio's `> 1 ms` wheel) and `tokio::select!` cancellation + re-arm safety.
+     - Linux `UDP_SEGMENT` run coalescer & runtime fallback tests; 1-copy unique-ownership `UDP_GRO` stride splitter tests proving `Bytes::try_into_mut().is_ok()` on every emitted segment; sub-millisecond `OutboundStack::poll_delay` precision test; and stock `208 KiB` `rmem_max = wmem_max = 212992`-safe `send_batch*_chunks_past_stack_bound` (`N_BOUND = 288` + 4-chunk `N_MULTI = 245`) tests.
+   - `meow-proxy` (`tailscale`):
+     - Multi-peer 3-phase `CryptoPool` RX/TX batch tests and direct non-blocking `udp_outbox` backpressure retry tests.
+     - Explicit `AllowedIPs` refresh regression test on dual-stack peers (`Some(vec![])` empty list and single-family removal on both fast-path batch RX and serial RX).
+     - Stalled DERP handshake shutdown & caller `tokio::runtime::Runtime::drop` non-blocking exit regression test.
+     - Deterministic `udp_outbox` backpressure test (`3,839` queued IPv4 packets + `512` inbound replies under persistent `WouldBlock` -> `0` drops, `256`-slot control reserve preserved, excess replies retained in `inbound_reply_rx`).
+     - Actor sub-millisecond pacing wakeup interval test with pending writes and zero intervening wire events.
 2. **Integration & E2E Benchmarks**:
-   - Full `tailscale_e2e` suite including:
+   - `meow-proxy` `tailscale_e2e` and `meow-listener` `tailscale_listener_e2e`:
      - Single-stream `64 MiB` upload + `64 MiB` download SHA-256 benchmark.
-     - Full node-to-node `meow1 -> meow2` (`TailscaleAdapter` -> `TailscaleNode` A -> **`212,992 B` `SO_RCVBUF`/`SO_SNDBUF`-clamped UDP sockets** -> `TailscaleNode` B -> `TailscaleListener` -> `Tunnel` `DirectAdapter` -> local TCP server) `32 MiB` upload + `32 MiB` download E2E test proving **zero** `1,000 ms` `smoltcp` RTO stalls and multi-gigabit speed under stock Linux `208 KiB` socket buffer limits.
+     - Full two-node `meow1 <-> meow2` `32/64 MiB` bidirectional upload/download and `208 KiB` bidirectional byte-policed UDP bottleneck tests asserting `0` packet drops and `< 750 ms` max inter-chunk progress gap across every leg.
+

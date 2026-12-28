@@ -2440,15 +2440,25 @@ fn update_peer_metadata(peer: &mut PeerSlot, wire: &NodeWire, allow_loopback: bo
         .iter()
         .map(|n| n.addr().to_canonical())
         .collect();
-    peer.primary_v4 = peer.ips.iter().find_map(|ip| match ip {
-        IpAddr::V4(v4) => Some(*v4),
-        IpAddr::V6(_) => None,
-    });
-    peer.primary_v6 = peer.ips.iter().find_map(|ip| match ip {
-        IpAddr::V6(v6) => Some(*v6),
-        IpAddr::V4(_) => None,
-    });
     peer.allowed_src_nets = wire.effective_allowed_ips();
+    peer.primary_v4 = peer
+        .ips
+        .iter()
+        .copied()
+        .filter(|ip| peer.allowed_src_nets.iter().any(|net| net.contains(ip)))
+        .find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
+    peer.primary_v6 = peer
+        .ips
+        .iter()
+        .copied()
+        .filter(|ip| peer.allowed_src_nets.iter().any(|net| net.contains(ip)))
+        .find_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(v6),
+            IpAddr::V4(_) => None,
+        });
     peer.primary_routes = wire
         .primary_routes
         .iter()
@@ -3471,5 +3481,228 @@ mod tests {
             .collect();
         let want_seqs: Vec<u16> = (1..=8u16).flat_map(|s| [s, 100 + s]).collect();
         assert_eq!(delivered_seqs, want_seqs);
+    }
+
+    #[test]
+    fn explicit_allowed_ips_filters_primary_fast_path_across_empty_and_single_family_refreshes() {
+        let sk1 = StaticSecret::from([0x81; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x82; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x91; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x92; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let addr1: SocketAddr = "127.0.0.1:44001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:44002".parse().unwrap();
+        let now = Instant::now();
+
+        let peer1_wire = NodeWire {
+            id: 1,
+            name: String::from("n1.tailnet.example."),
+            key: format_prefixed_key(KEY_PREFIX_NODE, &pk1),
+            disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk1)),
+            addresses: vec![
+                "100.64.0.1/32".parse().unwrap(),
+                "fd7a:115c:a1e0::1/128".parse().unwrap(),
+            ],
+            endpoints: vec![addr1],
+            home_derp: Some(1),
+            online: Some(true),
+            ..NodeWire::default()
+        };
+        let make_peer2_wire = |allowed_ips: Option<Vec<IpNet>>| NodeWire {
+            id: 2,
+            name: String::from("n2.tailnet.example."),
+            key: format_prefixed_key(KEY_PREFIX_NODE, &pk2),
+            disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk2)),
+            addresses: vec![
+                "100.64.0.2/32".parse().unwrap(),
+                "fd7a:115c:a1e0::2/128".parse().unwrap(),
+            ],
+            allowed_ips,
+            endpoints: vec![addr2],
+            home_derp: Some(1),
+            online: Some(true),
+            ..NodeWire::default()
+        };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(peer1_wire.clone()),
+            ..NetmapState::default()
+        };
+        nm1.peers.insert(2, make_peer2_wire(None));
+
+        let mut nm2 = NetmapState {
+            self_node: Some(make_peer2_wire(None)),
+            ..NetmapState::default()
+        };
+        nm2.peers.insert(1, peer1_wire);
+
+        let mut eng1 = MagicsockEngine::new(sk1, dsk1, true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+
+        let build_v4_pkt = |seq: u16| -> Vec<u8> {
+            let total: u16 = 30;
+            let mut pkt = vec![0u8; usize::from(total)];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[100, 64, 0, 2]);
+            pkt[16..20].copy_from_slice(&[100, 64, 0, 1]);
+            pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&5678u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&10u16.to_be_bytes());
+            pkt[28..30].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+        let build_v6_pkt = |seq: u16| -> Vec<u8> {
+            let payload_len: u16 = 10;
+            let mut pkt = vec![0u8; 40 + usize::from(payload_len)];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            pkt[6] = 17;
+            pkt[7] = 64;
+            let src_v6: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+            let dst_v6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+            pkt[8..24].copy_from_slice(&src_v6.octets());
+            pkt[24..40].copy_from_slice(&dst_v6.octets());
+            pkt[40..42].copy_from_slice(&1234u16.to_be_bytes());
+            pkt[42..44].copy_from_slice(&5678u16.to_be_bytes());
+            pkt[44..46].copy_from_slice(&payload_len.to_be_bytes());
+            pkt[48..50].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+
+        // Complete WireGuard handshake from eng2 -> eng1.
+        let mut hs_acts = Vec::new();
+        eng2.encapsulate_to_peer(1, &build_v4_pkt(0), &[addr2], now, &mut hs_acts);
+        let mut hs_resp = Vec::new();
+        for act in hs_acts {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng1.handle_derp_packet(region_id, pk2, &data, now, &mut hs_resp);
+            }
+        }
+        let mut sink = Vec::new();
+        for act in hs_resp {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, now, &mut sink);
+            }
+        }
+
+        let seal_and_check = |eng2: &mut MagicsockEngine,
+                              eng1: &mut MagicsockEngine,
+                              inner: &[u8],
+                              via_batch: bool|
+         -> bool {
+            let mut out = Vec::new();
+            eng2.encapsulate_to_peer(1, inner, &[addr2], now, &mut out);
+            let wire = out
+                .into_iter()
+                .find_map(|a| match a {
+                    MagicsockAction::SendDerp { data, .. }
+                    | MagicsockAction::SendUdp { data, .. }
+                        if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 =>
+                    {
+                        Some(data)
+                    }
+                    _ => None,
+                })
+                .expect("encrypted WireGuard data packet");
+            let mut rx_acts = Vec::new();
+            if via_batch {
+                eng1.stage_udp_datagram_owned(addr2, wire, now, &mut rx_acts);
+                eng1.flush_rx_crypto_jobs(now, &mut rx_acts);
+            } else {
+                eng1.handle_udp_datagram(addr2, &wire, now, &mut rx_acts);
+            }
+            rx_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DeliverInner { .. }))
+        };
+
+        // 1. Default `AllowedIPs: None` falls back to `Addresses`, admitting both v4 & v6.
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v4_pkt(1), true));
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v6_pkt(2), true));
+
+        // 2. Explicit empty `AllowedIPs: Some(vec![])` must clear cached primary_v4/v6
+        //    and drop both v4 & v6 across both batch and serial RX paths.
+        nm1.peers.insert(2, make_peer2_wire(Some(Vec::new())));
+        eng1.sync_netmap(&nm1);
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(3),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(4),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(5),
+            false
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(6),
+            false
+        ));
+
+        // 3. Refresh allowing IPv4 only on a dual-stack peer: IPv4 admitted, IPv6 dropped.
+        nm1.peers.insert(
+            2,
+            make_peer2_wire(Some(vec!["100.64.0.2/32".parse().unwrap()])),
+        );
+        eng1.sync_netmap(&nm1);
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v4_pkt(7), true));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(8),
+            true
+        ));
+
+        // 4. Subsequent refresh removing IPv4 and allowing IPv6 only: IPv4 immediately
+        //    revoked from fast path, IPv6 admitted.
+        nm1.peers.insert(
+            2,
+            make_peer2_wire(Some(vec!["fd7a:115c:a1e0::2/128".parse().unwrap()])),
+        );
+        eng1.sync_netmap(&nm1);
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(9),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(10),
+            false
+        ));
+        assert!(seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(11),
+            true
+        ));
     }
 }
