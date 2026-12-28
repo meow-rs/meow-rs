@@ -47,8 +47,10 @@ use crate::sniffer::SnifferRuntime;
 use crate::stream_sniff::sniff_first_payload;
 
 const LISTEN_POOL_CAP: usize = 64;
-const INBOUND_TCP_TX_CAP: usize = 2 * 1024 * 1024;
-const INBOUND_RX_DRAIN_BUDGET: usize = 4 * WIRE_DRAIN_BUDGET;
+const INBOUND_TCP_RX_CAP: usize = 2 * 1024 * 1024;
+const INBOUND_TCP_TX_CAP: usize = 1024 * 1024;
+const INBOUND_RX_ROUNDS: usize = 4;
+const TCP_PACED_OUT_PREFETCH: usize = 4;
 const TCP_READ_CHUNK: usize = 65536;
 const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_ORPHAN_GRACE: Duration = Duration::from_secs(10);
@@ -453,10 +455,27 @@ impl TailscaleInboundActor {
 
     fn service_pass(&mut self) {
         self.flush_outbox();
-        for _ in 0..INBOUND_RX_DRAIN_BUDGET {
-            match self.bridge_rx.try_recv() {
-                Ok(pkt) => self.handle_inbound_packet(&pkt),
-                Err(_) => break,
+        for round in 0..INBOUND_RX_ROUNDS {
+            let mut drained = 0usize;
+            for _ in 0..WIRE_DRAIN_BUDGET {
+                match self.bridge_rx.try_recv() {
+                    Ok(pkt) => {
+                        drained += 1;
+                        self.handle_inbound_packet(&pkt);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if drained < WIRE_DRAIN_BUDGET {
+                break;
+            }
+            if round + 1 < INBOUND_RX_ROUNDS {
+                // Poll smoltcp and flush ACKs per 256-packet sub-round so remote
+                // senders receive smooth cumulative ACK clocking instead of one
+                // compressed ACK across 1,024 segments.
+                self.poll_stack();
+                self.drain_device_tx();
+                self.flush_outbox();
             }
         }
         self.poll_stack();
@@ -467,13 +486,25 @@ impl TailscaleInboundActor {
         self.flush_outbox();
     }
 
-    fn has_paced_tx_backlog(&self) -> bool {
-        self.tcp.iter().any(|(&handle, st)| {
-            st.spawned && matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty()) && {
+    fn paced_tx_delay(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for (&handle, st) in &self.tcp {
+            if st.spawned
+                && (matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
+                    || !st.write_rx.is_empty())
+            {
                 let sock = self.sockets.get::<SmolTcpSocket>(handle);
-                sock.can_send() && st.tx_pacer.can_inject(sock.send_queue())
+                if sock.can_send() {
+                    if let Some(d) = st.tx_pacer.next_inject_delay(sock.send_queue(), now) {
+                        if d.is_zero() {
+                            return Some(Duration::ZERO);
+                        }
+                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                    }
+                }
             }
-        })
+        }
+        earliest
     }
 
     fn next_delay(&mut self) -> Duration {
@@ -483,15 +514,25 @@ impl TailscaleInboundActor {
             || !self.device.rx_hold.is_empty()
             || !self.dead_dying.is_empty()
             || can_drain_tx
-            || (self.outbox.is_empty() && self.has_paced_tx_backlog())
         {
             return Duration::ZERO;
         }
+        let paced = if self.outbox.is_empty() {
+            self.paced_tx_delay(Instant::now())
+        } else {
+            None
+        };
+        if paced == Some(Duration::ZERO) {
+            return Duration::ZERO;
+        }
         let now = SmolInstant::now();
-        let base = match self.iface.poll_delay(now, &self.sockets) {
+        let mut base = match self.iface.poll_delay(now, &self.sockets) {
             Some(d) => Duration::from(d).min(WG_TIMER_INTERVAL),
             None => WG_TIMER_INTERVAL,
         };
+        if let Some(pd) = paced {
+            base = base.min(pd);
+        }
         if self.outbox.is_empty() {
             base
         } else {
@@ -582,7 +623,7 @@ impl TailscaleInboundActor {
             self.remove_tcp_socket(victim_handle);
         }
 
-        let rx_cap = self.tcp_buf_budget.next_buf_size();
+        let rx_cap = self.tcp_buf_budget.next_buf_size().min(INBOUND_TCP_RX_CAP);
         let tx_cap = rx_cap.min(INBOUND_TCP_TX_CAP);
         // SAFETY: `self.sockets` is declared before `self.tcp_bufs` and
         // `remove_tcp_socket` drops the `Socket` strictly before removing its
@@ -762,16 +803,20 @@ impl TailscaleInboundActor {
         local: IpEndpoint,
         remote: IpEndpoint,
     ) {
-        let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
-        let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        let (rx_cap, tx_cap) = {
+            let sock = self.sockets.get::<SmolTcpSocket>(handle);
+            (
+                sock.recv_capacity().max(1280),
+                sock.send_capacity().max(1280),
+            )
+        };
+        let read_q = (rx_cap / TCP_READ_CHUNK).clamp(16, TCP_READ_QUEUE);
+        let write_q = (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE);
+        let (read_tx, read_rx) = mpsc::channel(read_q);
+        let (write_tx, write_rx) = mpsc::channel(write_q);
         let client = SocketAddr::new(remote.addr.into(), remote.port);
         let target = SocketAddr::new(local.addr.into(), local.port);
         let key = (client.ip(), client.port(), target.ip(), target.port());
-        let tx_cap = self
-            .sockets
-            .get::<SmolTcpSocket>(handle)
-            .send_capacity()
-            .max(1280);
         let now = Instant::now();
         debug!(
             "tailscale {}: TCP flow {client} -> {target} accepted (peer '{peer_identity}')",
@@ -851,25 +896,30 @@ impl TailscaleInboundActor {
                 to_spawn.push((stream, local, remote, st.peer_identity.clone()));
             }
 
-            while st.out.len() < TCP_WRITE_QUEUE {
-                match st.write_rx.try_recv() {
-                    Ok(io) => st.out.push_back(io),
-                    Err(_) => break,
-                }
-            }
-            let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
-            if conn_gone
-                && !st.graceful_close
-                && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
-            {
-                st.out.push_back(TcpIo::Close);
-            }
-
             let now = Instant::now();
             let mut pacer_budget = st.tx_pacer.begin_pass(socket.send_queue(), now);
             let mut injected = 0usize;
+            let mut close_handled = !socket.is_open();
 
-            while let Some(front) = st.out.front_mut() {
+            loop {
+                while st.out.len() < TCP_PACED_OUT_PREFETCH {
+                    match st.write_rx.try_recv() {
+                        Ok(io) => st.out.push_back(io),
+                        Err(_) => break,
+                    }
+                }
+                if !close_handled
+                    && st.write_rx.is_closed()
+                    && st.write_rx.is_empty()
+                    && !st.graceful_close
+                    && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
+                {
+                    st.out.push_back(TcpIo::Close);
+                    close_handled = true;
+                }
+                let Some(front) = st.out.front_mut() else {
+                    break;
+                };
                 match front {
                     TcpIo::Data(b) => {
                         if b.is_empty() {
@@ -910,6 +960,7 @@ impl TailscaleInboundActor {
                             socket.abort();
                             smoltcp_dirty = true;
                         }
+                        close_handled = true;
                         st.out.pop_front();
                     }
                 }

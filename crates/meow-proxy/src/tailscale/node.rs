@@ -26,7 +26,7 @@ use meow_common::{
 use meow_wgstack::outbound::{OutboundConfig, OutboundStack, TcpDialReply};
 use meow_wgstack::{
     enlarge_recv_buffer, enlarge_send_buffer, BridgedEndpoint, ChannelDevice, TcpTxPacerConfig,
-    CHAINED_TCP_SOCK_BUF, TCP_SOCKET_BUF, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    CHAINED_TCP_SOCK_BUF, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
@@ -60,12 +60,13 @@ const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(4);
 const DIAGNOSTIC_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_ACTOR_SLEEP: Duration = Duration::from_millis(40);
 const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-/// Direct Tailscale TCP TX buffer ceiling (`2 MiB`, demand-paged via
-/// `SparseSocketBuf`), paired with `TcpTxPacerConfig::tailscale_direct` (`128 KiB`
-/// initial cwnd and per-pass sub-burst injection cap) so high-BDP paths scale
-/// past multi-gigabit rates while unprivileged `208 KiB` `rmem_max` peers never
-/// overflow `SO_RCVBUF`.
-const DIRECT_TCP_TX_BUF: usize = 2 * 1024 * 1024;
+/// Direct Tailscale TCP RX (`2 MiB`, RFC 7323 window scale 6 -> 16 Gbps at
+/// 1 ms RTT) and TX (`1 MiB` -> > 8 Gbps at 1 ms RTT) ceilings, demand-paged via
+/// `SparseSocketBuf` and paired with microburst-paced `TcpTxPacer` (`128 KiB`
+/// unpaced ceiling) so unprivileged `208 KiB` `rmem_max` peers never drop GSO
+/// super-packets while symmetric peak RSS stays below official `tailscaled`.
+const DIRECT_TCP_RX_BUF: usize = 2 * 1024 * 1024;
+const DIRECT_TCP_TX_BUF: usize = 1024 * 1024;
 const INBOUND_BRIDGE_CAP: usize = 4096;
 const UDP_OUTBOX_CAP: usize = 4096;
 const UDP_OUTBOX_DATA_CAP: usize = 3840;
@@ -570,17 +571,13 @@ impl TailscaleNode {
         let dp_stop = Arc::new(Notify::new());
         let dp_stop_actor = Arc::clone(&dp_stop);
         let thread_name = format!("meow-ts-dp-{}", self.shared.config.name);
-        let io_thread_name = format!("meow-ts-io-{}", self.shared.config.name);
 
-        // One dedicated I/O worker alongside the `block_on` actor driver thread
-        // (matching `meow-listener::wireguard`): `service_dataplane_pass` and
-        // `CryptoPool` joins run synchronously on `block_on`, so
-        // `BridgedEndpoint`'s TX bridge task needs an independent worker to
-        // drain `pump_rx` concurrently mid-pass.
-        let dp_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name(io_thread_name)
-            .thread_stack_size(1024 * 1024)
+        // Single-threaded runtime pinned to the dedicated `meow-ts-dp` OS
+        // thread: wire RX runs on `BridgedEndpoint`'s dedicated `poll(2)`
+        // thread while wire TX flushes non-blocking batches directly from
+        // `udp_outbox_v4`/`v6` via `BridgedEndpoint::send_outbox_direct` with
+        // zero intermediate channel or worker-thread hops.
+        let dp_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(MeowError::Io)?;
@@ -1873,7 +1870,6 @@ struct DataplaneState {
     udp_outbox_v4: VecDeque<(SocketAddr, Bytes)>,
     udp_outbox_v6: VecDeque<(SocketAddr, Bytes)>,
     udp_outbox_stalled: bool,
-    udp_pushed_this_pass: bool,
     chained_udp_assocs: HashMap<SocketAddr, mpsc::Sender<Bytes>>,
     chained_udp_rx: mpsc::Receiver<(SocketAddr, Bytes)>,
     chained_udp_tx: mpsc::Sender<(SocketAddr, Bytes)>,
@@ -1898,7 +1894,7 @@ async fn bind_underlay_sockets(
         Ok(sock) => {
             enlarge_recv_buffer(&sock);
             enlarge_send_buffer(&sock);
-            v4_ep = Some(BridgedEndpoint::unconnected(sock));
+            v4_ep = Some(BridgedEndpoint::unconnected_direct_tx(sock));
         }
         Err(e) => {
             tracing::warn!(
@@ -1915,13 +1911,13 @@ async fn bind_underlay_sockets(
         if let Ok(sock) = meow_common::bind_udp(bind_v6).await {
             enlarge_recv_buffer(&sock);
             enlarge_send_buffer(&sock);
-            v6_ep = Some(BridgedEndpoint::unconnected(sock));
+            v6_ep = Some(BridgedEndpoint::unconnected_direct_tx(sock));
         } else if v6_port != 0 {
             let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
             if let Ok(sock) = meow_common::bind_udp(fallback).await {
                 enlarge_recv_buffer(&sock);
                 enlarge_send_buffer(&sock);
-                v6_ep = Some(BridgedEndpoint::unconnected(sock));
+                v6_ep = Some(BridgedEndpoint::unconnected_direct_tx(sock));
             }
         }
     }
@@ -1947,7 +1943,7 @@ async fn run_dataplane_actor(
     let (tcp_rx_buf, tcp_tx_buf) = if is_chained {
         (CHAINED_TCP_SOCK_BUF, CHAINED_TCP_SOCK_BUF)
     } else {
-        (TCP_SOCKET_BUF, DIRECT_TCP_TX_BUF)
+        (DIRECT_TCP_RX_BUF, DIRECT_TCP_TX_BUF)
     };
     let mut stack = OutboundStack::new(
         iface,
@@ -2008,7 +2004,6 @@ async fn run_dataplane_actor(
         udp_outbox_v4: VecDeque::new(),
         udp_outbox_v6: VecDeque::new(),
         udp_outbox_stalled: false,
-        udp_pushed_this_pass: false,
         chained_udp_assocs: HashMap::new(),
         chained_udp_rx,
         chained_udp_tx,
@@ -2048,6 +2043,13 @@ async fn run_dataplane_actor(
             tokio::task::yield_now().await;
             continue;
         }
+
+        let stalled_v4 = (!state.udp_outbox_v4.is_empty())
+            .then(|| state.udp_v4.as_ref().map(BridgedEndpoint::batch_endpoint))
+            .flatten();
+        let stalled_v6 = (!state.udp_outbox_v6.is_empty())
+            .then(|| state.udp_v6.as_ref().map(BridgedEndpoint::batch_endpoint))
+            .flatten();
 
         tokio::select! {
             biased;
@@ -2106,6 +2108,22 @@ async fn run_dataplane_actor(
                     state.magicsock.flush_rx_crypto_jobs(now, &mut actions);
                     dispatch_magicsock_actions(&mut state, &mut actions).await;
                 }
+            }
+            Ok(()) = async {
+                match stalled_v4.as_ref() {
+                    Some(ep) => ep.writable().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                flush_udp_outboxes(&mut state);
+            }
+            Ok(()) = async {
+                match stalled_v6.as_ref() {
+                    Some(ep) => ep.writable().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                flush_udp_outboxes(&mut state);
             }
             _ = stack_wake.notified() => {}
             _ = tokio::time::sleep(sleep_dur) => {}
@@ -2448,12 +2466,6 @@ async fn drain_inbound_reply_burst(
         device.return_tx_buf(buf);
     });
     dispatch_magicsock_actions(state, actions).await;
-    if state.udp_pushed_this_pass {
-        tokio::task::yield_now().await;
-    }
-    if state.udp_outbox_stalled {
-        flush_udp_outboxes(state);
-    }
 }
 
 fn stage_egress_owned_bytes(
@@ -2530,10 +2542,9 @@ async fn service_dataplane_pass(
     inbound_reply_rx: &mut mpsc::Receiver<Bytes>,
     actions: &mut Vec<MagicsockAction>,
 ) {
-    state.udp_pushed_this_pass = false;
     flush_udp_outboxes(state);
 
-    for _ in 0..RX_FLOOD_ROUNDS {
+    for round in 0..RX_FLOOD_ROUNDS {
         let rx_now = Instant::now();
         let mut round_pkts = 0usize;
         round_pkts += drain_nonblocking_udp_v4(state, rx_now, actions);
@@ -2558,6 +2569,13 @@ async fn service_dataplane_pass(
         dispatch_magicsock_actions(state, actions).await;
         if round_pkts < RX_BURST_DRAIN_CAP {
             break;
+        }
+        if round + 1 < RX_FLOOD_ROUNDS && !state.device.rx_queue.is_empty() {
+            // Clock smoltcp cumulative ACKs per 256-packet sub-round rather than
+            // holding ACKs back across all 1,024 packets.
+            state
+                .stack
+                .poll_stack(&mut state.device, SmolInstant::now(), &mut |_| {});
         }
     }
 
@@ -2679,12 +2697,6 @@ async fn service_dataplane_pass(
     }
 
     dispatch_magicsock_actions(state, actions).await;
-    if state.udp_pushed_this_pass {
-        tokio::task::yield_now().await;
-    }
-    if state.udp_outbox_stalled {
-        flush_udp_outboxes(state);
-    }
     let _ = tx_wire_bytes;
     state.stack.log_socket_stats();
 }
@@ -2719,11 +2731,18 @@ async fn dispatch_magicsock_actions(
     if actions.is_empty() {
         return;
     }
+    let is_proxied_wg = state.shared.dialers.wg.is_proxy();
+    let mut queued_direct_udp = false;
+    let mut dropped = 0u64;
     for act in actions.drain(..) {
         match act {
             MagicsockAction::SendUdp { dst, data } => {
-                state.udp_pushed_this_pass = true;
-                send_underlay_udp(state, dst, data).await;
+                if is_proxied_wg {
+                    send_underlay_udp_proxied(state, dst, data);
+                } else {
+                    enqueue_direct_family_udp(state, dst, data, &mut dropped);
+                    queued_direct_udp = true;
+                }
             }
             MagicsockAction::SendDerp {
                 region_id,
@@ -2754,6 +2773,13 @@ async fn dispatch_magicsock_actions(
             }
         }
     }
+    if dropped > 0 {
+        state.stack.stats_mut().outbox_dropped =
+            state.stack.stats().outbox_dropped.saturating_add(dropped);
+    }
+    if queued_direct_udp {
+        flush_udp_outboxes(state);
+    }
 }
 
 fn udp_outbox_has_data_room(state: &DataplaneState) -> bool {
@@ -2764,99 +2790,82 @@ fn udp_outbox_has_data_room(state: &DataplaneState) -> bool {
 fn flush_family_outbox(
     ep_opt: Option<&BridgedEndpoint>,
     outbox: &mut VecDeque<(SocketAddr, Bytes)>,
+    dropped: &mut u64,
 ) -> bool {
     let Some(ep) = ep_opt else {
         outbox.clear();
         return false;
     };
-    while let Some((dst, pkt)) = outbox.pop_front() {
-        match ep.try_send_bytes_to(pkt, dst) {
-            Ok(_) => {}
-            Err((io::ErrorKind::WouldBlock, pkt)) => {
-                outbox.push_front((dst, pkt));
-                return true;
-            }
-            Err((_kind, _pkt)) => {
-                outbox.clear();
-                return false;
-            }
-        }
-    }
-    false
+    ep.send_outbox_direct(outbox, dropped)
 }
 
 fn flush_udp_outboxes(state: &mut DataplaneState) {
-    let stalled_v4 = flush_family_outbox(state.udp_v4.as_ref(), &mut state.udp_outbox_v4);
-    let stalled_v6 = flush_family_outbox(state.udp_v6.as_ref(), &mut state.udp_outbox_v6);
+    let mut dropped = 0u64;
+    let stalled_v4 = flush_family_outbox(
+        state.udp_v4.as_ref(),
+        &mut state.udp_outbox_v4,
+        &mut dropped,
+    );
+    let stalled_v6 = flush_family_outbox(
+        state.udp_v6.as_ref(),
+        &mut state.udp_outbox_v6,
+        &mut dropped,
+    );
+    if dropped > 0 {
+        state.stack.stats_mut().outbox_dropped =
+            state.stack.stats().outbox_dropped.saturating_add(dropped);
+    }
     state.udp_outbox_stalled = stalled_v4 || stalled_v6;
 }
 
-fn send_or_queue_family_udp(
+fn queue_family_udp(
     ep_opt: Option<&BridgedEndpoint>,
     outbox: &mut VecDeque<(SocketAddr, Bytes)>,
     dst: SocketAddr,
     data: Bytes,
     outbox_dropped: &mut u64,
-) -> bool {
-    let Some(ep) = ep_opt else {
-        return false;
-    };
-    if !outbox.is_empty() && flush_family_outbox(Some(ep), outbox) {
-        if outbox.len() < UDP_OUTBOX_CAP {
-            outbox.push_back((dst, data));
-        } else {
-            *outbox_dropped = outbox_dropped.saturating_add(1);
-        }
-        return true;
+) {
+    if ep_opt.is_none() {
+        return;
     }
-    match ep.try_send_bytes_to(data, dst) {
-        Ok(_) => false,
-        Err((io::ErrorKind::WouldBlock, pkt)) => {
-            if outbox.len() < UDP_OUTBOX_CAP {
-                outbox.push_back((dst, pkt));
-            } else {
-                *outbox_dropped = outbox_dropped.saturating_add(1);
-            }
-            true
-        }
-        Err((_kind, _pkt)) => false,
+    if outbox.len() < UDP_OUTBOX_CAP {
+        outbox.push_back((dst, data));
+    } else {
+        *outbox_dropped = outbox_dropped.saturating_add(1);
     }
 }
 
-async fn send_underlay_udp(state: &mut DataplaneState, dst: SocketAddr, data: Bytes) {
+fn enqueue_direct_family_udp(
+    state: &mut DataplaneState,
+    dst: SocketAddr,
+    data: Bytes,
+    dropped: &mut u64,
+) {
     let canonical = meow_common::canonical_socket_addr(dst);
-    if !state.shared.dialers.wg.is_proxy() {
-        let mut dropped = 0u64;
-        match canonical {
-            SocketAddr::V4(_) => {
-                if send_or_queue_family_udp(
-                    state.udp_v4.as_ref(),
-                    &mut state.udp_outbox_v4,
-                    canonical,
-                    data,
-                    &mut dropped,
-                ) {
-                    state.udp_outbox_stalled = true;
-                }
-            }
-            SocketAddr::V6(_) => {
-                if send_or_queue_family_udp(
-                    state.udp_v6.as_ref(),
-                    &mut state.udp_outbox_v6,
-                    canonical,
-                    data,
-                    &mut dropped,
-                ) {
-                    state.udp_outbox_stalled = true;
-                }
-            }
+    match canonical {
+        SocketAddr::V4(_) => {
+            queue_family_udp(
+                state.udp_v4.as_ref(),
+                &mut state.udp_outbox_v4,
+                canonical,
+                data,
+                dropped,
+            );
         }
-        if dropped > 0 {
-            state.stack.stats_mut().outbox_dropped =
-                state.stack.stats().outbox_dropped.saturating_add(dropped);
+        SocketAddr::V6(_) => {
+            queue_family_udp(
+                state.udp_v6.as_ref(),
+                &mut state.udp_outbox_v6,
+                canonical,
+                data,
+                dropped,
+            );
         }
-        return;
     }
+}
+
+fn send_underlay_udp_proxied(state: &mut DataplaneState, dst: SocketAddr, data: Bytes) {
+    let canonical = meow_common::canonical_socket_addr(dst);
 
     if !state.shared.dialers.wg.supports_udp() {
         return;
@@ -3000,10 +3009,18 @@ fn compute_dataplane_delay(
     let can_drain_tx = !state.device.tx_queue.is_empty()
         && !state.udp_outbox_stalled
         && udp_outbox_has_data_room(state);
-    if !state.udp_outbox_stalled && (state.stack.has_paced_tx_backlog() || can_drain_tx) {
+    if can_drain_tx {
         return Duration::ZERO;
     }
     let now = Instant::now();
+    let paced_delay = if state.udp_outbox_stalled {
+        None
+    } else {
+        state.stack.paced_tx_delay(now)
+    };
+    if paced_delay == Some(Duration::ZERO) {
+        return Duration::ZERO;
+    }
     let smol_delay = state
         .stack
         .poll_delay(SmolInstant::now())
@@ -3012,13 +3029,14 @@ fn compute_dataplane_delay(
         .checked_sub(state.last_timer_at.elapsed())
         .unwrap_or(Duration::ZERO);
     let mut delay = smol_delay.min(wg_due).min(IDLE_ACTOR_SLEEP);
+    if let Some(pd) = paced_delay {
+        delay = delay.min(pd);
+    }
     if let Some(deadline) = state.magicsock.next_blackhole_deadline(now) {
         delay = delay.min(deadline.saturating_duration_since(now));
     }
     if state.udp_outbox_stalled {
-        delay = delay
-            .min(UDP_OUTBOX_STALL_BACKOFF)
-            .max(Duration::from_micros(250));
+        delay = delay.min(UDP_OUTBOX_STALL_BACKOFF);
     }
     delay
 }
@@ -3083,9 +3101,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn underlay_udp_outbox_requeues_on_wouldblock_and_flushes_in_fifo_order() {
-        const TX_QUEUE_CAP: usize = 32;
-        const INITIAL_BURST: usize = 64;
+    async fn underlay_udp_direct_outbox_flushes_batches_in_fifo_order_and_respects_cap() {
+        const INITIAL_BURST: usize = 48;
         const TOTAL_SENT: usize = 80;
 
         let sender_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3096,49 +3113,50 @@ mod tests {
 
         let recv_tokio = tokio::net::UdpSocket::from_std(receiver_std).unwrap();
         enlarge_recv_buffer(&recv_tokio);
-        let ep = BridgedEndpoint::unconnected_with_tx_queue(
-            tokio::net::UdpSocket::from_std(sender_std).unwrap(),
-            TX_QUEUE_CAP,
-        );
+        let sender_tokio = tokio::net::UdpSocket::from_std(sender_std).unwrap();
+        enlarge_send_buffer(&sender_tokio);
+        let ep = BridgedEndpoint::unconnected_direct_tx(sender_tokio);
         let mut outbox = VecDeque::new();
         let mut dropped = 0u64;
 
-        // Under `current_thread` with zero yields, BridgedEndpoint's 32-slot
-        // mpsc channel fills deterministically and then returns WouldBlock.
-        // Keeping the entire burst to 80 datagrams (~103 KiB Linux `sk_buff`
-        // `truesize`) guarantees zero kernel `SO_RCVBUF` drops even on stock
-        // unprivileged Linux kernels (`net.core.rmem_max = 212992`).
-        for seq in 0..INITIAL_BURST {
-            let payload = Bytes::copy_from_slice(&(seq as u32).to_be_bytes());
-            let _ = send_or_queue_family_udp(Some(&ep), &mut outbox, dst, payload, &mut dropped);
+        // Pre-load 16 frames to simulate a partially remaining outbox prefix,
+        // append 32 more frames behind them, flush via `send_outbox_direct`,
+        // then enqueue and flush the remaining 32 frames (80 total <= 103 KiB
+        // `sk_buff` truesize, safe on stock 208 KiB `rmem_max` Linux).
+        for seq in 0..16 {
+            let mut pkt = vec![0u8; 96];
+            pkt[0..4].copy_from_slice(&(seq as u32).to_be_bytes());
+            queue_family_udp(Some(&ep), &mut outbox, dst, Bytes::from(pkt), &mut dropped);
         }
-        assert_eq!(dropped, 0, "bounded outbox must absorb burst without drops");
-        assert_eq!(
-            outbox.len(),
-            INITIAL_BURST - TX_QUEUE_CAP,
-            "overflow past 32-slot channel must sit in outbox"
-        );
-
-        // Enqueue 16 more while `outbox` is already non-empty to verify FIFO
-        // ordering is preserved across stalled non-empty outbox appends.
-        for seq in INITIAL_BURST..TOTAL_SENT {
-            let payload = Bytes::copy_from_slice(&(seq as u32).to_be_bytes());
-            let _ = send_or_queue_family_udp(Some(&ep), &mut outbox, dst, payload, &mut dropped);
+        assert_eq!(outbox.len(), 16);
+        for seq in 16..INITIAL_BURST {
+            let mut pkt = vec![0u8; 96];
+            pkt[0..4].copy_from_slice(&(seq as u32).to_be_bytes());
+            queue_family_udp(Some(&ep), &mut outbox, dst, Bytes::from(pkt), &mut dropped);
         }
         assert_eq!(dropped, 0);
-        assert_eq!(outbox.len(), TOTAL_SENT - TX_QUEUE_CAP);
+        let _ = flush_family_outbox(Some(&ep), &mut outbox, &mut dropped);
+
+        for seq in INITIAL_BURST..TOTAL_SENT {
+            let mut pkt = vec![0u8; 96];
+            pkt[0..4].copy_from_slice(&(seq as u32).to_be_bytes());
+            queue_family_udp(Some(&ep), &mut outbox, dst, Bytes::from(pkt), &mut dropped);
+        }
+        let _ = flush_family_outbox(Some(&ep), &mut outbox, &mut dropped);
+        assert_eq!(dropped, 0);
 
         let mut received = Vec::with_capacity(TOTAL_SENT);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while received.len() < TOTAL_SENT && tokio::time::Instant::now() < deadline {
-            let mut buf = [0u8; 16];
+            let mut buf = [0u8; 128];
             while let Ok((n, _)) = recv_tokio.try_recv_from(&mut buf) {
-                if n == 4 {
+                if n >= 4 {
                     received.push(u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize);
                 }
             }
-            let _ = flush_family_outbox(Some(&ep), &mut outbox);
-            tokio::task::yield_now().await;
+            if !outbox.is_empty() {
+                let _ = flush_family_outbox(Some(&ep), &mut outbox, &mut dropped);
+            }
             if received.len() < TOTAL_SENT {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -3148,5 +3166,19 @@ mod tests {
         for (idx, &val) in received.iter().enumerate() {
             assert_eq!(val, idx, "FIFO packet ordering violated at index {idx}");
         }
+
+        // Verify `UDP_OUTBOX_CAP` bounds overflow deterministically.
+        let mut capped = VecDeque::with_capacity(UDP_OUTBOX_CAP);
+        for _ in 0..UDP_OUTBOX_CAP + 5 {
+            queue_family_udp(
+                Some(&ep),
+                &mut capped,
+                dst,
+                Bytes::from_static(b"cap"),
+                &mut dropped,
+            );
+        }
+        assert_eq!(capped.len(), UDP_OUTBOX_CAP);
+        assert_eq!(dropped, 5);
     }
 }

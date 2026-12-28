@@ -264,19 +264,39 @@ impl OutboundStack {
         self.tcp_tx_pacer_cfg = cfg;
     }
 
-    /// `true` when at least one established TCP flow still has queued egress
-    /// data and open `TcpTxPacer` window credit (held back only by
-    /// `max_pass_inject` to interleave wire RX drains).
+    /// Earliest sub-millisecond wakeup (`Some(Duration::ZERO)` for immediate
+    /// emission, `Some(delay)` for microburst pacing, or `None` when every
+    /// socket is either drained or window-limited awaiting wire ACKs) across
+    /// established paced TCP flows.
+    #[must_use]
+    pub fn paced_tx_delay(&self, now: StdInstant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for (&handle, st) in &self.tcp {
+            if st.pending.is_none()
+                && (matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
+                    || !st.write_rx.is_empty())
+            {
+                if let Some(pacer) = st.tx_pacer.as_ref() {
+                    let sock = self.sockets.get::<tcp::Socket>(handle);
+                    if sock.can_send() {
+                        if let Some(d) = pacer.next_inject_delay(sock.send_queue(), now) {
+                            if d.is_zero() {
+                                return Some(Duration::ZERO);
+                            }
+                            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                        }
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
+    /// `true` when at least one established paced TCP flow can inject
+    /// additional bytes immediately (`0 µs` pacing wait).
     #[must_use]
     pub fn has_paced_tx_backlog(&self) -> bool {
-        self.tcp.iter().any(|(&handle, st)| {
-            st.pending.is_none()
-                && matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
-                && st.tx_pacer.as_ref().is_some_and(|pacer| {
-                    let sock = self.sockets.get::<tcp::Socket>(handle);
-                    sock.can_send() && pacer.can_inject(sock.send_queue())
-                })
-        })
+        self.paced_tx_delay(StdInstant::now()) == Some(Duration::ZERO)
     }
 
     /// The conn → actor work-available signal, shared by every stream
@@ -397,8 +417,16 @@ impl OutboundStack {
             ))));
             return;
         }
-        let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
-        let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        let (read_q, write_q) = if self.tcp_tx_pacer_cfg.is_some() {
+            (
+                (rx_cap / TCP_READ_CHUNK).clamp(16, TCP_READ_QUEUE),
+                (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE),
+            )
+        } else {
+            (TCP_READ_QUEUE, TCP_WRITE_QUEUE)
+        };
+        let (read_tx, read_rx) = mpsc::channel(read_q);
+        let (write_tx, write_rx) = mpsc::channel(write_q);
         if backing.is_some() {
             // Pre-allocate map capacity before inserting into `self.sockets` so
             // `tcp_bufs.insert` below cannot OOM-panic after the socket is added.
@@ -734,20 +762,12 @@ impl OutboundStack {
         socket: &mut tcp::Socket<'_>,
         service_bytes: &mut usize,
     ) {
-        while st.out.len() < TCP_WRITE_QUEUE {
-            match st.write_rx.try_recv() {
-                Ok(io) => st.out.push_back(io),
-                Err(_) => break,
-            }
-        }
-        let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
-        if conn_gone
-            && !st.graceful_close
-            && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
-        {
-            debug!("{label} {name}: TCP {handle:?} conn_gone → Close");
-            st.out.push_back(TcpIo::Close);
-        }
+        const TCP_PACED_OUT_PREFETCH: usize = 4;
+        let out_cap = if st.tx_pacer.is_some() {
+            TCP_PACED_OUT_PREFETCH
+        } else {
+            TCP_WRITE_QUEUE
+        };
 
         let now = StdInstant::now();
         let mut pacer_budget = st
@@ -755,8 +775,28 @@ impl OutboundStack {
             .as_mut()
             .map_or(usize::MAX, |p| p.begin_pass(socket.send_queue(), now));
         let mut injected = 0usize;
+        let mut close_handled = !socket.is_open();
 
-        while let Some(front) = st.out.front_mut() {
+        loop {
+            while st.out.len() < out_cap {
+                match st.write_rx.try_recv() {
+                    Ok(io) => st.out.push_back(io),
+                    Err(_) => break,
+                }
+            }
+            if !close_handled
+                && st.write_rx.is_closed()
+                && st.write_rx.is_empty()
+                && !st.graceful_close
+                && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
+            {
+                debug!("{label} {name}: TCP {handle:?} conn_gone → Close");
+                st.out.push_back(TcpIo::Close);
+                close_handled = true;
+            }
+            let Some(front) = st.out.front_mut() else {
+                break;
+            };
             match front {
                 TcpIo::Data(b) => {
                     // Never feed an empty slice to `send_slice`: smoltcp
@@ -818,6 +858,7 @@ impl OutboundStack {
                     if !st.graceful_close {
                         socket.abort();
                     }
+                    close_handled = true;
                     st.out.pop_front();
                 }
             }

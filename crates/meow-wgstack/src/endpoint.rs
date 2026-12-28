@@ -69,7 +69,7 @@ const GRO_SLOT_BYTES: usize = 65_536;
     target_os = "linux",
     all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
 ))]
-const GRO_BATCH_SLOTS: usize = 32;
+const GRO_BATCH_SLOTS: usize = 16;
 
 #[cfg(target_os = "linux")]
 const LINUX_SOL_UDP: libc::c_int = 17;
@@ -124,8 +124,14 @@ pub(crate) fn coalesce_gso_run<T>(
 }
 
 /// Split a raw UDP buffer (optionally coalesced by Linux `UDP_GRO` at
-/// `gro_stride` byte boundaries) into individual datagram [`Bytes`] handles,
-/// sharing a single backing allocation across all segments of a GRO train.
+/// `gro_stride` byte boundaries) into uniquely owned datagram [`Bytes`]
+/// handles (`refcount == 1`).
+///
+/// Copying each stride directly from the reusable kernel `recvmmsg` buffer
+/// touches the exact same total byte volume (`raw.len()`) as copying a shared
+/// slab, while guaranteeing `Bytes::try_into_mut()` succeeds 100% zero-copy
+/// during in-place `CryptoPool` decryption (avoiding a second `memcpy` on
+/// every GRO segment and preventing one retained packet from pinning 64 KiB).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn split_gro_datagram(
     raw: &[u8],
@@ -137,12 +143,11 @@ pub(crate) fn split_gro_datagram(
         let ok = emit(Bytes::copy_from_slice(raw));
         return (usize::from(ok), ok);
     }
-    let slab = Bytes::copy_from_slice(raw);
     let mut off = 0usize;
     let mut emitted = 0usize;
-    while off < slab.len() {
-        let end = (off + stride).min(slab.len());
-        if !emit(slab.slice(off..end)) {
+    while off < raw.len() {
+        let end = (off + stride).min(raw.len());
+        if !emit(Bytes::copy_from_slice(&raw[off..end])) {
             return (emitted, false);
         }
         emitted += 1;
@@ -1670,10 +1675,11 @@ pub struct BridgedEndpoint {
     /// the endpoint (each is self-terminating on channel close or the
     /// shutdown edge). RX is an OS thread where `libc::poll` reaches
     /// the fd (Linux/Android/macOS — the `libc` dependency platforms)
-    /// and a tokio task everywhere else; TX is a runtime task. `Drop`
-    /// `take`s the RX handle to join it — the socket must actually be
-    /// released when teardown returns, not ~50 ms later.
-    _bridge: (Option<RxJoin>, tokio::task::JoinHandle<()>),
+    /// and a tokio task everywhere else; TX is an optional runtime task
+    /// (`None` on `unconnected_direct_tx` callers that flush batches directly
+    /// onto the raw fd). `Drop` `take`s the RX handle to join it — the socket
+    /// must actually be released when teardown returns, not ~50 ms later.
+    _bridge: (Option<RxJoin>, Option<tokio::task::JoinHandle<()>>),
 }
 
 /// The RX leg's join handle: [`Os`](Self::Os) is the dedicated `poll`-parked
@@ -1729,6 +1735,14 @@ impl BridgedEndpoint {
         )
     }
 
+    /// Bridge an unconnected socket whose RX leg runs on the dedicated
+    /// `wg-rx-bridge` thread while TX batches flush directly and
+    /// non-blockingly from the caller's outbox via [`Self::send_outbox_direct`]
+    /// (eliminating the TX channel hop, `tx_task`, and GSO batch splitting).
+    pub fn unconnected_direct_tx(socket: tokio::net::UdpSocket) -> Self {
+        Self::spawn_with_tx_queue(BatchEndpoint::unconnected(socket), None, BRIDGE_SLOT, None)
+    }
+
     /// Bridge an unconnected socket with an explicit outbound TX channel
     /// capacity (floored at 1) so tests can exercise `WouldBlock` outbox
     /// backpressure without exceeding stock unprivileged Linux `rmem_max`.
@@ -1737,7 +1751,7 @@ impl BridgedEndpoint {
             BatchEndpoint::unconnected(socket),
             None,
             BRIDGE_SLOT,
-            tx_queue_cap.max(1),
+            Some(tx_queue_cap.max(1)),
         )
     }
 
@@ -1785,97 +1799,103 @@ impl BridgedEndpoint {
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
     fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> Self {
-        Self::spawn_with_tx_queue(ep, peer, slot_size, PROXY_ENDPOINT_QUEUE)
+        Self::spawn_with_tx_queue(ep, peer, slot_size, Some(PROXY_ENDPOINT_QUEUE))
     }
 
     fn spawn_with_tx_queue(
         ep: BatchEndpoint,
         peer: Option<SocketAddr>,
         slot_size: usize,
-        tx_queue_cap: usize,
+        tx_queue_cap: Option<usize>,
     ) -> Self {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
-        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.max(1));
+        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.unwrap_or(1).max(1));
         let shutdown_tx = Arc::new(Notify::new());
 
         let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size);
 
-        let tx_task = tokio::spawn({
-            let ep = Arc::clone(&ep);
-            let shutdown = Arc::clone(&shutdown_tx);
-            let rx_pulse = RxStopOnDrop(shutdown_rx.clone());
-            async move {
-                // Flags the RX leg after the loop on *every* exit —
-                // see `RxStopOnDrop`.
-                let _rx_pulse = rx_pulse;
-                let mut pump_rx = pump_rx;
-                let mut sendq: Vec<(SocketAddr, Bytes)> = Vec::new();
-                'outer: loop {
-                    // Wait for the first packet, then take up to one
-                    // wire drain of ready packets without adding a timer.
-                    let count = tokio::select! {
-                        biased;
-                        _ = shutdown.notified() => break,
-                        n = pump_rx.recv_many(&mut sendq, WIRE_DRAIN_BUDGET) => n,
-                    };
-                    if count == 0 {
-                        break;
-                    }
-                    let mut sent = 0;
-                    while sent < count {
-                        sent += ep
-                            .send_batch_inner(&sendq[sent..], |(addr, pkt)| (*addr, pkt.as_ref()));
-                        let Some((addr, pkt)) = sendq.get(sent) else {
+        let tx_task = if tx_queue_cap.is_some() {
+            Some(tokio::spawn({
+                let ep = Arc::clone(&ep);
+                let shutdown = Arc::clone(&shutdown_tx);
+                let rx_pulse = RxStopOnDrop(shutdown_rx.clone());
+                async move {
+                    // Flags the RX leg after the loop on *every* exit —
+                    // see `RxStopOnDrop`.
+                    let _rx_pulse = rx_pulse;
+                    let mut pump_rx = pump_rx;
+                    let mut sendq: Vec<(SocketAddr, Bytes)> = Vec::new();
+                    'outer: loop {
+                        // Wait for the first packet, then take up to one
+                        // wire drain of ready packets without adding a timer.
+                        let count = tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => break,
+                            n = pump_rx.recv_many(&mut sendq, WIRE_DRAIN_BUDGET) => n,
+                        };
+                        if count == 0 {
                             break;
-                        };
-                        // The short-count boundary datagram gets the
-                        // per-packet retry — `WouldBlock` parks on
-                        // `writable()` and preserves queue order; any
-                        // real errno drops just this datagram (the
-                        // EMSGSIZE-class rejection `flush_outbox` once
-                        // handled — now reported where it happens).
-                        let boundary = if ep.is_connected() {
-                            ep.try_send(pkt)
-                        } else {
-                            ep.try_send_to(pkt, *addr)
-                        };
-                        match boundary {
-                            Ok(_) => {
-                                sent += 1;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                let w = tokio::select! {
-                                    biased;
-                                    _ = shutdown.notified() => break 'outer,
-                                    r = ep.writable() => r,
-                                };
-                                if w.is_err() {
+                        }
+                        let mut sent = 0;
+                        while sent < count {
+                            sent += ep.send_batch_inner(&sendq[sent..], |(addr, pkt)| {
+                                (*addr, pkt.as_ref())
+                            });
+                            let Some((addr, pkt)) = sendq.get(sent) else {
+                                break;
+                            };
+                            // The short-count boundary datagram gets the
+                            // per-packet retry — `WouldBlock` parks on
+                            // `writable()` and preserves queue order; any
+                            // real errno drops just this datagram (the
+                            // EMSGSIZE-class rejection `flush_outbox` once
+                            // handled — now reported where it happens).
+                            let boundary = if ep.is_connected() {
+                                ep.try_send(pkt)
+                            } else {
+                                ep.try_send_to(pkt, *addr)
+                            };
+                            match boundary {
+                                Ok(_) => {
+                                    sent += 1;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    let w = tokio::select! {
+                                        biased;
+                                        _ = shutdown.notified() => break 'outer,
+                                        r = ep.writable() => r,
+                                    };
+                                    if w.is_err() {
+                                        break 'outer;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                                Err(e)
+                                    if ep.is_connected()
+                                        && Self::is_terminal_connected_udp_send_error(&e) =>
+                                {
+                                    tracing::debug!(
+                                        "wireguard connected endpoint send failed ({e}); closing bridge"
+                                    );
                                     break 'outer;
                                 }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e)
-                                if ep.is_connected()
-                                    && Self::is_terminal_connected_udp_send_error(&e) =>
-                            {
-                                tracing::debug!(
-                                    "wireguard connected endpoint send failed ({e}); closing bridge"
-                                );
-                                break 'outer;
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "wireguard endpoint send error (datagram dropped): {e}"
-                                );
-                                sent += 1;
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "wireguard endpoint send error (datagram dropped): {e}"
+                                    );
+                                    sent += 1;
+                                }
                             }
                         }
+                        sendq.clear();
                     }
-                    sendq.clear();
                 }
-            }
-        });
+            }))
+        } else {
+            drop(pump_rx);
+            None
+        };
 
         Self {
             rx: wire_rx,
@@ -1933,11 +1953,8 @@ impl BridgedEndpoint {
                     } else {
                         (WIRE_DRAIN_BUDGET, slot_size)
                     };
-                    let mut staged: Vec<Vec<u8>> = (0..batch_slots)
-                        .map(|_| Vec::with_capacity(buf_cap))
-                        .collect();
-                    let mut staged_addrs: Vec<SocketAddr> =
-                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); batch_slots];
+                    let mut staged: Vec<Vec<u8>> = Vec::new();
+                    let mut staged_addrs: Vec<SocketAddr> = Vec::new();
                     #[cfg(target_os = "linux")]
                     let mut staged_strides: [u16; GRO_BATCH_SLOTS] = [0u16; GRO_BATCH_SLOTS];
                     let mut consecutive_pollerr = 0u8;
@@ -1983,6 +2000,16 @@ impl BridgedEndpoint {
                         if pfds[0].revents & (libc::POLLIN | libc::POLLERR) == 0 {
                             consecutive_pollerr = 0;
                             continue;
+                        }
+                        if staged.is_empty() {
+                            staged = (0..batch_slots)
+                                .map(|_| Vec::with_capacity(buf_cap))
+                                .collect();
+                            staged_addrs =
+                                vec![
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                                    batch_slots
+                                ];
                         }
                         let mut spent = 0usize;
                         while spent < RX_WAKE_CAP {
@@ -2449,6 +2476,62 @@ impl BridgedEndpoint {
         sent
     }
 
+    /// Clone the underlying [`BatchEndpoint`] handle when a caller needs to
+    /// await [`BatchEndpoint::writable`] concurrently with mutable RX calls
+    /// inside a `tokio::select!`.
+    #[must_use]
+    pub fn batch_endpoint(&self) -> Arc<BatchEndpoint> {
+        Arc::clone(&self.endpoint)
+    }
+
+    /// Flush queued `(dst, datagram)` frames directly onto the underlying
+    /// nonblocking socket via `BatchEndpoint::send_batch_inner` (preserving
+    /// full 32-segment Linux `UDP_SEGMENT` GSO super-packets without an
+    /// intermediate `mpsc` channel or worker task).
+    ///
+    /// Returns `true` when the kernel socket reported `WouldBlock` with unsent
+    /// packets remaining at the front of `outbox`.
+    pub fn send_outbox_direct(
+        &self,
+        outbox: &mut std::collections::VecDeque<(SocketAddr, Bytes)>,
+        dropped: &mut u64,
+    ) -> bool {
+        while !outbox.is_empty() {
+            let (head, tail) = outbox.as_slices();
+            let slice = if head.is_empty() { tail } else { head };
+            let sent = self
+                .endpoint
+                .send_batch_inner(slice, |(addr, pkt)| (*addr, pkt.as_ref()));
+            if sent > 0 {
+                drop(outbox.drain(..sent));
+                continue;
+            }
+            let Some((addr, pkt)) = outbox.front() else {
+                break;
+            };
+            let boundary = if self.endpoint.is_connected() {
+                self.endpoint.try_send(pkt)
+            } else {
+                self.endpoint.try_send_to(pkt, *addr)
+            };
+            match boundary {
+                Ok(_) => {
+                    outbox.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    tracing::debug!("wireguard endpoint direct send error (datagram dropped): {e}");
+                    *dropped = dropped.saturating_add(1);
+                    outbox.pop_front();
+                }
+            }
+        }
+        false
+    }
+
     /// See [`BatchEndpoint::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
@@ -2460,7 +2543,9 @@ impl Drop for BridgedEndpoint {
         self.rx.close();
         self.shutdown_rx.stop();
         self.shutdown_tx.notify_one();
-        self._bridge.1.abort();
+        if let Some(tx_task) = &self._bridge.1 {
+            tx_task.abort();
+        }
         match self._bridge.0.take() {
             #[cfg(any(
                 target_os = "linux",
@@ -2723,10 +2808,11 @@ mod tests {
 
     fn ep(s: std::net::UdpSocket, connected: bool) -> BatchEndpoint {
         let t = tokio::net::UdpSocket::from_std(s).expect("tokio socket");
-        // Production endpoints enlarge `SO_RCVBUF`; a test socket on
-        // the stock ~208 KiB makes every flood assertion a kernel-
-        // capacity coin flip instead of a batch-semantics check.
+        // Production endpoints enlarge both `SO_RCVBUF` and `SO_SNDBUF`; a test
+        // socket left on stock ~208 KiB `wmem_default` hits `EAGAIN` mid-batch
+        // on 514-packet multi-chunk checks due to kernel `sk_buff` truesize.
         enlarge_recv_buffer(&t);
+        crate::enlarge_send_buffer(&t);
         if connected {
             BatchEndpoint::connected(t)
         } else {
@@ -2885,15 +2971,35 @@ mod tests {
 
         // > 2 × the per-call chunk ⇒ ≥3 kernel rounds on either backend
         // (mmsg chunks at `WIRE_DRAIN_BUDGET`, msgx at `MSGX_CHUNK`).
-        // Payloads stay ≤39 B so the queued batch fits a stock kernel
-        // receive buffer whole.
+        // On unprivileged Linux with stock `wmem_max = rmem_max = 212992`,
+        // `sk_sndbuf = 425,984 B` holds ~450–500 `sk_buff`s (~896 B truesize
+        // each), so one call still crosses `> WIRE_DRAIN_BUDGET` (≥2 chunks)
+        // before hitting kernel `EAGAIN`; draining `b` then completes the tail.
         const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
         let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let sndbuf = socket2::SockRef::from(&a.inner)
+            .send_buffer_size()
+            .unwrap_or(usize::MAX);
         a.writable().await.expect("sender writable");
-        assert_eq!(a.send_batch(&refs, b_addr), N, "all chunks sent");
-
-        let got = drain_all(&b, N).await;
+        let first_sent = a.send_batch(&refs, b_addr);
+        if sndbuf >= N * 1536 {
+            assert_eq!(first_sent, N, "all chunks sent in one call");
+        } else {
+            assert!(
+                first_sent > WIRE_DRAIN_BUDGET,
+                "must cross the first stack-array chunk bound before SO_SNDBUF ({sndbuf} B) fills, got {first_sent}"
+            );
+        }
+        let mut got = drain_all(&b, first_sent).await;
+        let mut sent = first_sent;
+        while sent < N {
+            a.writable().await.expect("sender writable");
+            let step = a.send_batch(&refs[sent..], b_addr);
+            assert!(step > 0, "send_batch must make progress after drain");
+            got.extend(drain_all(&b, step).await);
+            sent += step;
+        }
         assert_eq!(got, payloads, "every datagram exactly once, in order");
     }
 
@@ -2910,10 +3016,28 @@ mod tests {
         let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<(SocketAddr, &[u8])> =
             payloads.iter().map(|p| (b_addr, p.as_slice())).collect();
+        let sndbuf = socket2::SockRef::from(&a.inner)
+            .send_buffer_size()
+            .unwrap_or(usize::MAX);
         a.writable().await.expect("sender writable");
-        assert_eq!(a.send_batch_to(&refs), N, "all chunks sent");
-
-        let got = drain_all(&b, N).await;
+        let first_sent = a.send_batch_to(&refs);
+        if sndbuf >= N * 1536 {
+            assert_eq!(first_sent, N, "all chunks sent in one call");
+        } else {
+            assert!(
+                first_sent > WIRE_DRAIN_BUDGET,
+                "must cross the first stack-array chunk bound before SO_SNDBUF ({sndbuf} B) fills, got {first_sent}"
+            );
+        }
+        let mut got = drain_all(&b, first_sent).await;
+        let mut sent = first_sent;
+        while sent < N {
+            a.writable().await.expect("sender writable");
+            let step = a.send_batch_to(&refs[sent..]);
+            assert!(step > 0, "send_batch_to must make progress after drain");
+            got.extend(drain_all(&b, step).await);
+            sent += step;
+        }
         assert_eq!(got, payloads, "every datagram exactly once, in order");
     }
 
@@ -4034,7 +4158,7 @@ mod tests {
     }
 
     #[test]
-    fn split_gro_datagram_slices_super_frame_zero_copy_with_runt_tail() {
+    fn split_gro_datagram_emits_uniquely_owned_segments_with_runt_tail() {
         let mut super_frame = Vec::new();
         super_frame.extend_from_slice(&[1u8; 1340]);
         super_frame.extend_from_slice(&[2u8; 1340]);
@@ -4053,9 +4177,14 @@ mod tests {
         assert!(out[0].iter().all(|&b| b == 1));
         assert!(out[1].iter().all(|&b| b == 2));
         assert!(out[2].iter().all(|&b| b == 3));
-        // Adjacent slices come from the exact same backing Bytes slab.
-        assert_eq!(unsafe { out[0].as_ptr().add(1340) }, out[1].as_ptr());
-        assert_eq!(unsafe { out[1].as_ptr().add(1340) }, out[2].as_ptr());
+        // Every segment must hold refcount == 1 so downstream `try_into_mut()`
+        // succeeds zero-copy for in-place `CryptoPool` AEAD decryption.
+        for seg in out {
+            assert!(
+                seg.try_into_mut().is_ok(),
+                "GRO segment must be uniquely owned (refcount == 1)"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

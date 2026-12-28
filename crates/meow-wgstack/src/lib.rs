@@ -1204,8 +1204,8 @@ impl ProxyConn for WgStream {
 }
 
 /// Configuration for [`TcpTxPacer`], governing ACK-clocked flight window
-/// growth and per-pass sub-burst injection above `smoltcp`'s
-/// `CongestionControl::None`.
+/// growth, per-pass sub-burst sizing, and leaky-bucket microburst pacing above
+/// `smoltcp`'s `CongestionControl::None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpTxPacerConfig {
     /// Initial flight window in bytes (must fit inside unprivileged Linux
@@ -1217,12 +1217,19 @@ pub struct TcpTxPacerConfig {
     /// Maximum newly injected bytes fed into `socket.send_slice` in a single
     /// pass so wire emission stays interleaved with RX drains.
     pub max_pass_inject: usize,
+    /// Maximum instantaneous burst bytes injected without an intervening
+    /// cumulative ACK or sub-millisecond time-pacing interval (must stay below
+    /// stock unprivileged Linux `sk_rcvbuf = 425,984 B`, including `UDP_GRO`
+    /// compound-page `skb->truesize` overhead).
+    pub max_unpaced_burst: usize,
 }
 
 impl TcpTxPacerConfig {
     /// Default Tailscale direct-UDP pacing parameters: `128 KiB` initial
-    /// window and per-pass burst cap, scaling up to `tx_cap` (`2 MiB`) as
-    /// cumulative ACKs arrive.
+    /// window, `96 KiB` unpaced microburst ceiling (~`102 KiB` WireGuard wire
+    /// bytes, leaving `>100 KiB` jitter margin inside stock `212,992 B` Linux
+    /// `rmem_max`), and `64 KiB` per-pass GSO sub-burst, scaling up to `tx_cap`
+    /// (`1 MiB`) as cumulative ACKs arrive.
     #[must_use]
     pub const fn tailscale_direct(tx_cap: usize) -> Self {
         let init = if tx_cap < 128 * 1024 {
@@ -1230,25 +1237,39 @@ impl TcpTxPacerConfig {
         } else {
             128 * 1024
         };
+        let burst = if tx_cap < 96 * 1024 {
+            tx_cap
+        } else {
+            96 * 1024
+        };
+        let inject = if tx_cap < 64 * 1024 {
+            tx_cap
+        } else {
+            64 * 1024
+        };
         Self {
             initial_cwnd: init,
             max_cwnd: tx_cap,
-            max_pass_inject: init,
+            max_pass_inject: inject,
+            max_unpaced_burst: burst,
         }
     }
 }
 
-/// Per-flow ACK-clocked flight window and burst pacer for `smoltcp` TCP
-/// sockets.
+/// Per-flow ACK-clocked flight window and leaky-bucket microburst pacer for
+/// `smoltcp` TCP sockets.
 ///
-/// `smoltcp` 0.13's built-in `Cubic` and `Reno` controllers contain upstream
-/// window-reset and per-dup-ACK halving defects, while raw
-/// `CongestionControl::None` blasts the entire `tx_buffer` onto the wire in a
-/// single unclocked burst (overflowing stock `208 KiB` `rmem_max` peers if
-/// `tx_buffer > 256 KiB`). `TcpTxPacer` observes cumulative ACK progress directly
-/// from `socket.send_queue()` (`tx_buffer.len()`), expanding `cwnd` from
-/// `128 KiB` up to `max_cwnd` (`2 MiB`) as ACKs arrive while bounding each
-/// pass's new injection to `max_pass_inject` (`128 KiB`).
+/// `smoltcp` 0.13 does not parse TCP SACK ranges on transmit (`RTTE_MIN_RTO =
+/// 1,000 ms` Go-Back-N on any multi-segment loss), while unprivileged Linux
+/// peers (`net.core.rmem_max = 212992`, `sk_rcvbuf = 425,984 B`) hold only
+/// `~6` `64 KiB`-truesize `UDP_GRO` super-skbs (`~252 KiB` of payload) before
+/// tail-dropping an entire GSO train. `TcpTxPacer` scales `cwnd` up to
+/// `max_cwnd` on cumulative ACKs (with RFC 3465 ABC slow-start bounding) while
+/// clamping effective unpaced burst occupancy to
+/// `min(current_send_queue, time_paced_debt)`: bytes already ACKed by the peer
+/// have causally exited `SO_RCVBUF` (`0 µs` ACK-clocked refill whenever
+/// `current_send_queue < max_unpaced_burst`), whereas delayed ACKs for older
+/// flights cannot double-credit newer time-paced bursts still in flight.
 #[derive(Debug, Clone, Copy)]
 pub struct TcpTxPacer {
     cwnd: usize,
@@ -1256,12 +1277,20 @@ pub struct TcpTxPacer {
     initial_cwnd: usize,
     max_cwnd: usize,
     max_pass_inject: usize,
+    max_unpaced_burst: usize,
+    unacked_burst_bytes: usize,
     prev_send_queue: usize,
+    last_replenish_at: StdInstant,
     last_progress_at: StdInstant,
 }
 
 impl TcpTxPacer {
     const PACER_MSS: usize = 1280;
+    /// Time-based microburst replenishment cadence: `2 ns/byte` (`500 MB/s` =
+    /// `4.0 Gbps`), refilling a `32 KiB` GSO super-packet every `~65.5 µs`
+    /// whenever open `cwnd` credit exceeds `max_unpaced_burst` without an
+    /// intervening cumulative ACK.
+    const PACE_NS_PER_BYTE: u64 = 2;
     const STALL_BACKOFF_AFTER: Duration = Duration::from_millis(250);
     const IDLE_DECAY_AFTER: Duration = Duration::from_secs(1);
 
@@ -1270,25 +1299,66 @@ impl TcpTxPacer {
         let initial = cfg.initial_cwnd.max(Self::PACER_MSS);
         let max = cfg.max_cwnd.max(initial);
         let inject = cfg.max_pass_inject.max(Self::PACER_MSS).min(max);
+        let burst = cfg.max_unpaced_burst.max(inject).min(max);
         Self {
             cwnd: initial,
             ssthresh: max,
             initial_cwnd: initial,
             max_cwnd: max,
             max_pass_inject: inject,
+            max_unpaced_burst: burst,
+            unacked_burst_bytes: 0,
             prev_send_queue: 0,
+            last_replenish_at: now,
             last_progress_at: now,
+        }
+    }
+
+    #[inline]
+    fn replenish_time(&mut self, now: StdInstant) {
+        if self.unacked_burst_bytes == 0 {
+            self.last_replenish_at = now;
+            return;
+        }
+        let elapsed_ns = now
+            .saturating_duration_since(self.last_replenish_at)
+            .as_nanos();
+        let drain =
+            usize::try_from(elapsed_ns / u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(usize::MAX);
+        if drain > 0 {
+            self.unacked_burst_bytes = self.unacked_burst_bytes.saturating_sub(drain);
+            if self.unacked_burst_bytes == 0 {
+                self.last_replenish_at = now;
+            } else {
+                let consumed_ns = u64::try_from(drain)
+                    .unwrap_or(u64::MAX / Self::PACE_NS_PER_BYTE)
+                    .saturating_mul(Self::PACE_NS_PER_BYTE);
+                self.last_replenish_at += Duration::from_nanos(consumed_ns);
+            }
         }
     }
 
     /// Observe cumulative ACK progress since the previous pass and return the
     /// maximum number of new bytes `pump_tcp_tx` may inject in this pass.
     pub fn begin_pass(&mut self, current_send_queue: usize, now: StdInstant) -> usize {
+        self.replenish_time(now);
+        if current_send_queue < self.unacked_burst_bytes {
+            self.unacked_burst_bytes = current_send_queue;
+            if self.unacked_burst_bytes == 0 {
+                self.last_replenish_at = now;
+            }
+        }
         let acked = self.prev_send_queue.saturating_sub(current_send_queue);
         if acked > 0 {
             self.last_progress_at = now;
             if self.cwnd < self.ssthresh {
-                self.cwnd = self.cwnd.saturating_add(acked).min(self.max_cwnd);
+                // RFC 3465 ABC cap: bound slow-start window jump on a single
+                // compressed cumulative ACK to `2 * initial_cwnd`.
+                let abc_cap = self.initial_cwnd.saturating_mul(2);
+                self.cwnd = self
+                    .cwnd
+                    .saturating_add(acked.min(abc_cap))
+                    .min(self.max_cwnd);
             } else {
                 let inc = ((Self::PACER_MSS.saturating_mul(acked))
                     / self.cwnd.max(Self::PACER_MSS))
@@ -1299,34 +1369,91 @@ impl TcpTxPacer {
             if now.saturating_duration_since(self.last_progress_at) >= Self::STALL_BACKOFF_AFTER {
                 self.ssthresh = (self.cwnd / 2).max(self.initial_cwnd);
                 self.cwnd = self.initial_cwnd;
+                self.unacked_burst_bytes = 0;
                 self.last_progress_at = now;
+                self.last_replenish_at = now;
             }
         } else if now.saturating_duration_since(self.last_progress_at) >= Self::IDLE_DECAY_AFTER {
             self.cwnd = self.cwnd.min(self.initial_cwnd.saturating_mul(2));
             self.last_progress_at = now;
         }
         self.prev_send_queue = current_send_queue;
-        self.cwnd
-            .saturating_sub(current_send_queue)
-            .min(self.max_pass_inject)
+        let win_avail = self.cwnd.saturating_sub(current_send_queue);
+        let burst_avail = self
+            .max_unpaced_burst
+            .saturating_sub(self.unacked_burst_bytes);
+        if win_avail == 0 || (burst_avail < Self::PACER_MSS && self.unacked_burst_bytes > 0) {
+            return 0;
+        }
+        win_avail.min(burst_avail).min(self.max_pass_inject)
     }
 
     /// Record the socket's `send_queue()` after injecting bytes in this pass.
     #[inline]
     pub fn finish_pass(&mut self, new_send_queue: usize, injected_bytes: usize, now: StdInstant) {
-        if self.prev_send_queue == 0 && injected_bytes > 0 {
-            self.last_progress_at = now;
+        if injected_bytes > 0 {
+            if self.unacked_burst_bytes == 0 {
+                self.last_replenish_at = now;
+            }
+            if self.prev_send_queue == 0 {
+                self.last_progress_at = now;
+            }
+            self.unacked_burst_bytes = self.unacked_burst_bytes.saturating_add(injected_bytes);
         }
         self.prev_send_queue = new_send_queue;
     }
 
-    /// `true` when open `cwnd` credit remains (so queued data held back only by
-    /// `max_pass_inject` should trigger an immediate RX-interleaved follow-up
-    /// pass rather than sleeping on an idle timer).
+    /// When queued application data is ready to send, returns:
+    /// - `None` if `current_send_queue >= cwnd` (flight window is full; park
+    ///   at 0% CPU until incoming wire ACKs arrive),
+    /// - `Some(Duration::ZERO)` if both `cwnd` and microburst tokens allow
+    ///   immediate injection right now,
+    /// - `Some(delay)` (`~20–131 µs`) if `cwnd` has open room but
+    ///   `max_unpaced_burst` requires a brief sub-millisecond pacing pause.
+    #[must_use]
+    pub fn next_inject_delay(
+        &self,
+        current_send_queue: usize,
+        now: StdInstant,
+    ) -> Option<Duration> {
+        let win_avail = self.cwnd.saturating_sub(current_send_queue);
+        if win_avail == 0 {
+            return None;
+        }
+        let elapsed_ns = now
+            .saturating_duration_since(self.last_replenish_at)
+            .as_nanos();
+        let drain =
+            usize::try_from(elapsed_ns / u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(usize::MAX);
+        let unacked = self
+            .unacked_burst_bytes
+            .saturating_sub(drain)
+            .min(current_send_queue);
+        let burst_avail = self.max_unpaced_burst.saturating_sub(unacked);
+        if unacked == 0 || burst_avail >= Self::PACER_MSS {
+            return Some(Duration::ZERO);
+        }
+        let target = (self.max_pass_inject / 2)
+            .max(Self::PACER_MSS)
+            .min(self.max_unpaced_burst)
+            .min(win_avail);
+        let needed_bytes = target.saturating_sub(burst_avail).max(1);
+        let wait_ns = u64::try_from(needed_bytes)
+            .unwrap_or(u64::MAX / Self::PACE_NS_PER_BYTE)
+            .saturating_mul(Self::PACE_NS_PER_BYTE);
+        let sub_tick_ns =
+            u64::try_from(elapsed_ns % u128::from(Self::PACE_NS_PER_BYTE)).unwrap_or(0);
+        Some(Duration::from_nanos(
+            wait_ns.saturating_sub(sub_tick_ns).max(1_000),
+        ))
+    }
+
+    /// `true` when open `cwnd` credit AND unpaced burst tokens permit an
+    /// immediate (`0 µs`) follow-up pass right now.
     #[inline]
     #[must_use]
-    pub const fn can_inject(&self, current_send_queue: usize) -> bool {
-        current_send_queue < self.cwnd
+    pub fn can_inject_now(&self, current_send_queue: usize, now: StdInstant) -> bool {
+        self.next_inject_delay(current_send_queue, now) == Some(Duration::ZERO)
     }
 
     #[inline]
@@ -2269,29 +2396,84 @@ mod tests {
     #[test]
     fn tcp_tx_pacer_scales_on_acks_paces_sub_bursts_and_backs_off_on_stall() {
         let t0 = StdInstant::now();
-        let cfg = TcpTxPacerConfig::tailscale_direct(2 * 1024 * 1024);
+        let cfg = TcpTxPacerConfig::tailscale_direct(1024 * 1024);
         let mut pacer = TcpTxPacer::new(cfg, t0);
         assert_eq!(pacer.cwnd(), 128 * 1024);
 
-        // Cold pass grants 128 KiB (< 208 KiB rmem_max).
+        // Cold pass 1 grants 64 KiB (`max_pass_inject`), pass 2 at t0 grants
+        // the remaining 32 KiB up to `max_unpaced_burst = 96 KiB` (< 208 KiB rmem_max).
         let b1 = pacer.begin_pass(0, t0);
-        assert_eq!(b1, 128 * 1024);
-        pacer.finish_pass(128 * 1024, 128 * 1024, t0);
-        assert!(!pacer.can_inject(128 * 1024));
+        assert_eq!(b1, 64 * 1024);
+        pacer.finish_pass(64 * 1024, 64 * 1024, t0);
+        assert_eq!(pacer.next_inject_delay(64 * 1024, t0), Some(Duration::ZERO));
 
-        // Peer ACKs 128 KiB -> slow-start doubles cwnd to 256 KiB, while a single
-        // pass still caps injection to max_pass_inject (128 KiB) and signals
-        // open credit via can_inject().
-        let t1 = t0 + Duration::from_millis(1);
-        let b2 = pacer.begin_pass(0, t1);
-        assert_eq!(pacer.cwnd(), 256 * 1024);
-        assert_eq!(b2, 128 * 1024);
-        pacer.finish_pass(128 * 1024, 128 * 1024, t1);
-        assert!(pacer.can_inject(128 * 1024));
+        let b2 = pacer.begin_pass(64 * 1024, t0);
+        assert_eq!(b2, 32 * 1024);
+        pacer.finish_pass(96 * 1024, 32 * 1024, t0);
+        assert!(pacer
+            .next_inject_delay(96 * 1024, t0)
+            .is_some_and(|d| !d.is_zero()));
+
+        // Fast loopback ACK draining `send_queue` to 0 after 10 µs proves all
+        // 96 KiB already exited peer `SO_RCVBUF`: immediate `0 µs` refill up
+        // to 96 KiB without hitting Tokio's 1 ms timer wheel.
+        let t1 = t0 + Duration::from_micros(10);
+        assert_eq!(pacer.next_inject_delay(0, t1), Some(Duration::ZERO));
+        let b3 = pacer.begin_pass(0, t1);
+        assert_eq!(pacer.cwnd(), 224 * 1024);
+        assert_eq!(b3, 64 * 1024);
+        pacer.finish_pass(64 * 1024, 64 * 1024, t1);
+        let b4 = pacer.begin_pass(64 * 1024, t1);
+        assert_eq!(b4, 32 * 1024);
+        pacer.finish_pass(96 * 1024, 32 * 1024, t1);
+
+        // If a second 96 KiB flight `B_2` is time-paced onto the wire before
+        // `B_1` is ACKed (`send_queue = 192 KiB`), a delayed ACK for `B_1`
+        // arriving 10 µs after `B_2` (`send_queue` stays `96 KiB`) MUST NOT
+        // double-credit `B_2`'s burst debt.
+        let t_b2 = t1 + Duration::from_micros(220);
+        let b2_p1 = pacer.begin_pass(96 * 1024, t_b2);
+        assert_eq!(b2_p1, 64 * 1024);
+        pacer.finish_pass(160 * 1024, 64 * 1024, t_b2);
+        let b2_p2 = pacer.begin_pass(160 * 1024, t_b2);
+        assert_eq!(b2_p2, 32 * 1024);
+        pacer.finish_pass(192 * 1024, 32 * 1024, t_b2);
+
+        let t_late_ack = t_b2 + Duration::from_micros(10);
+        let b_no_double = pacer.begin_pass(96 * 1024, t_late_ack);
+        assert_eq!(pacer.cwnd(), 320 * 1024);
+        assert_eq!(b_no_double, 5_000);
+
+        // Sub-ms pacing wait check when `send_queue = 96 KiB < cwnd`:
+        let mut pacer = TcpTxPacer::new(cfg, t1);
+        let _ = pacer.begin_pass(0, t1);
+        pacer.finish_pass(96 * 1024, 96 * 1024, t1);
+        let t1 = t1 + Duration::from_micros(10);
+        let _ = pacer.begin_pass(0, t1);
+        pacer.finish_pass(96 * 1024, 96 * 1024, t1);
+
+        assert_eq!(pacer.begin_pass(96 * 1024, t1), 0);
+        let pace_wait = pacer
+            .next_inject_delay(96 * 1024, t1)
+            .expect("open cwnd credit must schedule a sub-ms pacing wakeup");
+        assert!(
+            pace_wait >= Duration::from_micros(50) && pace_wait <= Duration::from_micros(150),
+            "unexpected pacing delay: {pace_wait:?}"
+        );
+
+        // Advancing past the pacing delay replenishes tokens without needing an ACK.
+        let t_paced = t1 + pace_wait;
+        assert_eq!(
+            pacer.next_inject_delay(96 * 1024, t_paced),
+            Some(Duration::ZERO)
+        );
+        let b5 = pacer.begin_pass(96 * 1024, t_paced);
+        assert!(b5 >= 32 * 1024);
+        pacer.finish_pass(96 * 1024 + b5, b5, t_paced);
 
         // Unacked stall >= 250 ms backs cwnd down to 128 KiB initial_cwnd.
-        let t_stall = t1 + Duration::from_millis(260);
-        let b_stall = pacer.begin_pass(128 * 1024, t_stall);
+        let t_stall = t_paced + Duration::from_millis(260);
+        let b_stall = pacer.begin_pass(96 * 1024 + b5, t_stall);
         assert_eq!(pacer.cwnd(), 128 * 1024);
         assert_eq!(b_stall, 0);
     }

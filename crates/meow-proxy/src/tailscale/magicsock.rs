@@ -500,7 +500,11 @@ struct PendingPing {
 }
 
 const WIRE_SCRATCH_LEN: usize = 2048;
-const WIRE_POOL_CAP: usize = 512;
+const WIRE_POOL_CAP: usize = 128;
+/// Total batch byte threshold below which AEAD runs inline on the actor thread
+/// (e.g. pure TCP ACK trains of 84–96 B frames) to skip cross-thread `futex`
+/// wakeups and per-worker chunk allocations.
+const INLINE_CRYPTO_MAX_BYTES: usize = 12 * 1024;
 
 #[derive(Clone, Copy)]
 struct RxBatchCtx {
@@ -1014,7 +1018,12 @@ impl MagicsockEngine {
             return;
         }
         let mut jobs = std::mem::take(&mut self.tx_jobs);
-        CryptoPool::run_tx_shared(&mut jobs);
+        let total_bytes: usize = jobs.iter().map(|j| j.inner.len()).sum();
+        if jobs.len() < CryptoPool::MIN_PARALLEL_JOBS || total_bytes < INLINE_CRYPTO_MAX_BYTES {
+            CryptoPool::run_tx_serial(&mut jobs);
+        } else {
+            CryptoPool::run_tx_shared(&mut jobs);
+        }
         let batch_gen = self.tx_batch_gen;
 
         for mut job in jobs.drain(..) {
@@ -1238,7 +1247,12 @@ impl MagicsockEngine {
         }
         let mut jobs = std::mem::take(&mut self.rx_jobs);
         let mut ctxs = std::mem::take(&mut self.rx_ctxs);
-        CryptoPool::run_shared(&mut jobs);
+        let total_bytes: usize = jobs.iter().map(|j| j.wire_len).sum();
+        if jobs.len() < CryptoPool::MIN_PARALLEL_JOBS || total_bytes < INLINE_CRYPTO_MAX_BYTES {
+            CryptoPool::run_serial(&mut jobs);
+        } else {
+            CryptoPool::run_shared(&mut jobs);
+        }
 
         for mut job in jobs.drain(..) {
             let ctx = ctxs[job.tag];

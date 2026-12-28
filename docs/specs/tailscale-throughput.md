@@ -103,122 +103,96 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
    - Align `TailscaleListener` listen sockets to `sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)))` (matching `OutboundStack` and `WireGuardListener`), cutting reverse encrypted ACK packet rate in half (`1` ACK per `2` MSS segments per RFC 9293) without adding `10 ms` request-response stalls.
    - Raise `attach_inbound` bridge channels (`inbound_tx` and `inbound_reply_tx`) from `512` to `4096` packets.
 
-### 3.2 Three-Phase Multi-Peer `CryptoPool` AEAD & Zero-Copy Buffer Recycling (`magicsock.rs`)
+### 3.2 Three-Phase Multi-Peer `CryptoPool` AEAD, Adaptive ACK Inline Fast Path & Bounded Buffer Recycling (`magicsock.rs`, `crypto_pool.rs`)
 
-`MagicsockEngine` adopts a 3-phase vectorized pipeline in both directions, sharing the process-wide `meow_wireguard::CryptoPool` (`min(cores - 1, 4)` persistent `wg-crypto` threads, inline zero-channel shortcut when `jobs.len() <= 2` or `workers <= 1`):
+`MagicsockEngine` adopts a 3-phase vectorized pipeline in both directions, sharing the process-wide `meow_wireguard::CryptoPool` (`min(cores - 1, 4)` persistent `wg-crypto` threads):
 
-#### Inbound Wire RX Pipeline (`process_inbound_batch`)
+- **Adaptive Small-Batch / ACK-Train Inline Execution**:
+  - Dispatching across `std::sync::mpsc` worker threads pays `~15–40 µs` of `futex` wake/join latency plus per-worker chunk allocations, whereas BoringSSL assembly `ChaCha20-Poly1305` decrypts/seals an `84 B` TCP ACK frame in `~45 ns` (`< 1.5 µs` for a `24`-packet ACK train in hot L1 cache).
+  - `CryptoPool` enforces `MIN_PARALLEL_JOBS = 16` and `MIN_JOBS_PER_WORKER = 4` (running smaller batches inline before resolving `OnceLock`), and exposes `CryptoPool::run_serial` / `CryptoPool::run_tx_serial` so `MagicsockEngine` also runs pure-ACK / small-payload batches (`total_wire_bytes < 12 KiB`) inline with zero thread wakeups.
+- **Bounded Scratch Residency**:
+  - `rx_buf_pool` and `wire_scratch_pool` cap residency at `WIRE_POOL_CAP = 128` (`<= 256–512 KiB` per pool) so burst allocations reclaim promptly after transfers.
+
+#### Inbound Wire RX Pipeline (`stage_udp_datagram_owned` / `flush_rx_crypto_jobs`)
 1. **Phase A — Serial Demux & Session Capture**:
-   - Each incoming wire packet `(TransportSrc, Bytes)` (where `TransportSrc` is `DirectUdp(SocketAddr)` or `Derp { region_id, src_key }`) is classified in arrival order:
+   - Each incoming wire packet is classified in arrival order:
      - STUN and DISCO frames execute inline immediately (`handle_stun_packet` / `handle_disco_packet`).
      - WireGuard packets (`len >= 4`): scrub non-zero reserved bytes `[1..4]` if present, verify via `RateLimiter::verify_packet`, and resolve `slot`:
-       - Control packets (`HandshakeInit`, `HandshakeResponse`, `PacketCookieReply`) execute inline via `handle_wireguard_control_packet` (preserving exact session state before any subsequent data packet in the same batch!).
-       - Data packets (`PacketData`): validate `derp_src` pubkey binding, ensure `PeerSlot::tunn`, capture `crypto = tunn.session_handle_for(p.receiver_idx)`, convert `Bytes` into an owned `Vec<u8>` **zero-copy** via `Bytes::try_into_mut` (falling back to a recycled `Vec<u8>` from `rx_buf_pool` only when `Bytes` shares a `UDP_GRO` slab), push `RxBatchCtx { slot, src }` at index `tag`, and push `CryptoJob::new(buf, wire_len, receiver_idx, counter, crypto, tag)`.
-2. **Phase B — Parallel In-Place AEAD Open**:
-   - `CryptoPool::run_shared(&mut self.rx_jobs)` opens `job.buf[DATA_PAYLOAD_OFF..wire_len]` in place across worker threads without touching `ReplayFilter`.
+       - Control packets (`HandshakeInit`, `HandshakeResponse`, `PacketCookieReply`) flush any staged data jobs first and execute inline via `handle_wireguard_packet` (preserving strict wire causality).
+       - Data packets (`PacketData`): validate `derp_src` pubkey binding, ensure `PeerSlot::tunn`, capture `crypto = tunn.session_handle_for(p.receiver_idx)`, convert uniquely owned `Bytes` (`refcount == 1`, including `UDP_GRO`-split segments) into an owned `Vec<u8>` **zero-copy** via `Bytes::try_into_mut`, push `RxBatchCtx` at index `tag`, and push `CryptoJob::new(...)`.
+2. **Phase B — Parallel or Inline In-Place AEAD Open**:
+   - Calls `CryptoPool::run_serial` when `jobs.len() < 16` or total wire bytes `< 12 KiB`, else `CryptoPool::run_shared(&mut jobs)`, opening `job.buf[DATA_PAYLOAD_OFF..wire_len]` in place without touching `ReplayFilter`.
 3. **Phase C — Ordered Replay Mark, ACL & Zero-Copy Inner Slice Delivery**:
-   - Iterates `self.rx_jobs` in strict arrival order:
-     - Calls `job.mark_received()` and `tunn.finish_decrypted_job(job.receiver_idx, plain_len, &mut self.crypto_scratch)`.
+   - Iterates `jobs` in strict arrival order:
+     - Calls `job.mark_received()` and `tunn.finish_decrypted_job(job.receiver_idx, plain_len)`.
      - Updates peer roam/trust (`note_direct_rx_alive` / endpoint promotion) and `rx_bytes`.
      - Intercepts TSMP `DiscoKeyAdvertisement` (`IPProto == 99`); validates inner source IP via fast-pathed `PeerSlot::allows_src_ip`.
-     - Wraps `Bytes::from(job.buf).slice(DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + plain_len)` — **zero per-packet heap allocation or payload `memcpy`** — into `DeliverInner`. Failed/keepalive `job.buf` buffers return to `rx_buf_pool` (capped at `512` buffers of `<= 4096 B`).
+     - Wraps `Bytes::from(job.buf).slice(DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + plain_len)` — **zero per-packet heap allocation or payload `memcpy`** — into `DeliverInner`. Failed/keepalive `job.buf` buffers return to `rx_buf_pool`.
 
-#### Outbound Wire TX Pipeline (`encapsulate_batch`)
-1. **Phase A — Nonce Block Reservation & Scratch Pooling**:
-   - Increments `tx_batch_gen: u64`. For each routed `(node_id, inner_vec: Vec<u8>)`:
-     - Resolves `slot` via `by_node_id` (1-entry `(i64, usize)` lookup cache).
-     - Runs `check_active_direct_blackhole` once per peer per batch (`peer.last_tx_batch_gen != tx_batch_gen`).
-     - Ensures `PeerSlot::tunn`. If `tunn.current_session_handle()` returns `Some(handle)` and `inner_vec.len() + DATA_OVERHEAD_SZ <= WIRE_SCRATCH_CAP` and `handle.reserve_tx_counters(1)` returns `Some(counter)`:
-       - Pops `wire` (`Vec<u8>` of length `inner_vec.len() + DATA_OVERHEAD_SZ`, capacity `2048`) from `wire_scratch_pool` and pushes `TxCryptoJob::new(inner_vec, wire, counter, handle, slot)`.
-     - Otherwise (initial packet before handshake completion, or rekey counter exhaustion): flushes any already-staged `tx_jobs` first to preserve strict per-peer FIFO order, runs serial `encapsulate_to_peer`, and returns `inner_vec` to `ChannelDevice::return_tx_buf`.
-2. **Phase B — Parallel AEAD Seal**:
-   - `CryptoPool::run_tx_shared(&mut self.tx_jobs)` seals `type || sending_index || counter || ciphertext || tag` into `job.wire` across `wg-crypto` threads.
+#### Outbound Wire TX Pipeline (`begin_tx_batch` / `stage_tx_to_peer` / `flush_tx_crypto_jobs`)
+1. **Phase A — Nonce Reservation & Scratch Pooling**:
+   - Increments `tx_batch_gen: u64`, resolves `slot` via 1-entry `(i64, usize)` cache, runs `check_active_direct_blackhole` at most once per peer per batch, reserves session TX nonce, pops `wire` from `wire_scratch_pool`, and stages `TxCryptoJob::new(inner_pkt, wire, counter, handle, slot)` (flushing and falling back cleanly to serial `encapsulate_to_peer` on cold sessions).
+2. **Phase B — Parallel or Inline AEAD Seal**:
+   - Calls `CryptoPool::run_tx_serial` when `jobs.len() < 16` or total inner bytes `< 12 KiB`, else `CryptoPool::run_tx_shared(&mut jobs)`.
 3. **Phase C — Ordered Post-Pass, Buffer Return & Coalesced Action Emission**:
-   - Iterates `self.tx_jobs` in strict order:
-     - Always returns `job.inner` via caller callback to `ChannelDevice::return_tx_buf(job.inner)` (**zero inner `Vec<u8>` allocation churn**).
-     - On `Ok(wire_len)`: updates `peer.tx_bytes`, calls `tunn.handle_sent_data(&mut self.crypto_scratch)` (emitting any background rekey `HandshakeInit`), converts `Bytes::from(job.wire)`, and queues outbound UDP/DERP action.
-     - Deduplicates `peer.last_unacked_wire` updates and `maybe_trigger_disco` to once per touched peer at the end of the batch (retaining the latest wire packet for TSMP blackhole replay without 255 intermediate `.clone()`s).
+   - Returns every `job.inner` to `ChannelDevice::return_tx_buf`, updates `tx_bytes` and `tunn.handle_sent_data`, deduplicates `maybe_trigger_disco` to once per peer per batch, and queues outbound `SendUdp` / `SendDerp` actions in exact counter order.
 
-### 3.3 Dedicated Data-Plane OS Thread (`meow-ts-dp-<name>`) & Mid-Pass RX Heartbeat (`node.rs`)
+### 3.3 Single-Thread Data-Plane OS Thread (`meow-ts-dp-<name>`), Direct Batched Non-Blocking TX & Per-Round ACK Clocking (`node.rs`)
 
-1. **Dedicated Thread Isolation**:
-   - `TailscaleNode::start_locked` spawns `run_dataplane_actor` onto a dedicated OS thread named `meow-ts-dp-<name>` (`1 MiB` stack) driving `block_on(...)` over a dedicated 1-worker runtime (`Builder::new_multi_thread().worker_threads(1).thread_name("meow-ts-io-<name>")`, matching `meow-listener::wireguard`) inside `meow_common::dialer_opts_scope(dp_opts, ...)`. Keeping `run_dataplane_actor` on `block_on` preserves lock-free `!Send` `smoltcp` ownership while the `meow-ts-io-<name>` worker drains `BridgedEndpoint` TX batches concurrently mid-pass.
-   - `RuntimeHandles` stores a race-free `dp_stop_flag: Arc<AtomicBool>` + `dp_stop: Arc<Notify>` + `Option<std::thread::JoinHandle<()>>` alongside `control_task`. On `shutdown()` / `Drop`, setting `dp_stop_flag` and pulsing `dp_stop.notify_one()` exits the actor loop deterministically even if signaled mid-pass; async `shutdown()` joins via `spawn_blocking`, while synchronous `Drop` signals `dp_stop` and closes `cmd_tx` without blocking a runtime worker.
-   - Because `meow-ts-dp-<name>` owns its thread exclusively, `CryptoPool::run_shared` and `CryptoPool::run_tx_shared` execute without `block_in_place` migration overhead and `COOPERATIVE_YIELD_*` `yield_now()` pauses are removed.
-2. **Flood RX Loop & Real Mid-Pass `rx_heartbeat`**:
-   - Increases per-pass wire RX budget to `RX_PASS_MAX_PACKETS = 1024` (up to `4 × 256` sub-batches) and supplies a real mid-pass `rx_heartbeat` closure to `OutboundStack::service_sockets` and `OutboundStack::poll_stack` so incoming wire packets and TCP ACKs continue draining out of kernel `SO_RCVBUF` during large segmentation passes.
-   - Outbound `MagicsockAction` dispatch is executed **once per batch** outside the packet drain loop rather than per packet.
+1. **Single-Thread Actor Runtime + Direct Batched Non-Blocking TX**:
+   - `TailscaleNode::start` spawns `run_dataplane_actor` onto a dedicated OS thread named `meow-ts-dp-<name>` (`1 MiB` stack) driving a lightweight `Builder::new_current_thread().enable_all().build()` runtime inside `meow_common::dialer_opts_scope(dp_opts, ...)`.
+   - Instead of pushing outbound UDP datagrams one-by-one over an internal `mpsc` channel to a separate `BridgedEndpoint` `tx_task` (which cost `~200k/s` cross-thread channel ops + `futex` wakeups and fragmented `32`-segment `UDP_SEGMENT` GSO super-packets into partial `4..8`-segment calls whenever `tx_task` raced mid-drain), `TailscaleNode` binds `BridgedEndpoint::unconnected_direct_tx`:
+     - All `MagicsockAction::SendUdp` frames from a batch append into `udp_outbox_v4` / `udp_outbox_v6` and flush in one contiguous `BridgedEndpoint::send_outbox_direct` call directly onto `BatchEndpoint::send_batch_inner` (`32`-segment `UDP_SEGMENT` GSO / `sendmmsg` / `sendmsg_x`) from `meow-ts-dp-<name>`.
+     - Only kernel `EAGAIN`/`WouldBlock` remainders stay in `udp_outbox_v4`/`v6`, arming `ep.writable()` in `run_dataplane_actor`'s `tokio::select!` for zero-polling kernel readiness wakeup.
+2. **Per-Round `poll_stack` ACK Clocking & Mid-Pass `rx_heartbeat`**:
+   - During multi-round `RX_FLOOD_ROUNDS` (`up to 4 × 256` packets) in `TailscaleNode` and `INBOUND_RX_DRAIN_BUDGET` rounds in `TailscaleListener`, `smoltcp` is polled per `256`-packet round rather than holding TCP ACKs across all `1,024` packets (`1.28 MiB`), keeping the remote sender's congestion window smoothly ACK-clocked.
+   - `OutboundStack::service_sockets` and `poll_stack` execute a mid-pass `rx_heartbeat` drain so kernel `SO_RCVBUF` stays serviced during multi-socket passes.
 
-### 3.4 Linux `UDP_SEGMENT` (GSO) & `UDP_GRO` Offloads + Zero-Delay `BridgedEndpoint` (`endpoint.rs`)
+### 3.4 Linux `UDP_SEGMENT` (GSO), 1-Copy Unique-Ownership `UDP_GRO` & Zero-Delay `BridgedEndpoint` (`endpoint.rs`)
 
 1. **Zero-Copy Scatter-Gather `UDP_SEGMENT` (GSO) on Linux TX (`BatchEndpoint::send_batch_inner`)**:
-   - `BatchEndpoint` adds `#[cfg(target_os = "linux")] gso_disabled: AtomicBool` (`false` initially).
-   - Constants: `SOL_UDP: libc::c_int = 17`, `UDP_SEGMENT: libc::c_int = 103`, `GSO_MAX_SEGMENTS: usize = 32` (`~42 KiB` at `1340 B` wire MTU — purposefully `<= 25%` of stock Linux `208 KiB` `rmem_max`), `GSO_MAX_BYTES: usize = 65_507`.
-   - Run coalescer (`coalesce_gso_run`):
-     - Starting at index `i`, if `!gso_disabled` and `pkts.len() - i >= 2` and `first_len >= 64`:
-       - Collects up to `GSO_MAX_SEGMENTS` consecutive packets sharing the same destination `SocketAddr` (trivial on `connected` sockets; exact `SocketAddr` equality on `unconnected` sockets):
-         - Segments `0..k-1` have length `== gso_size` (`first_len`).
-         - Optional final runt segment `k-1` may have `1 <= len <= gso_size` (and terminates the run).
-         - Total bytes `<= GSO_MAX_BYTES`.
-     - When a run has `k >= 2` segments: issues **one** `libc::sendmsg(fd, &hdr, MSG_DONTWAIT)` with `msg_iov = &iov[..k]` pointing directly at the `k` encrypted packet slices (**zero userspace buffer concatenation copy**) and `msg_control` carrying `cmsghdr { cmsg_level: SOL_UDP, cmsg_type: UDP_SEGMENT, data: u16 = gso_size }`.
-     - **Lossless Runtime Fallback**:
-       - On `Ok(bytes_sent)`: advances `sent += k`.
-       - On `EAGAIN` / `EWOULDBLOCK`: returns `sent` immediately so `BridgedEndpoint` parks on `writable()` and retries without dropping a single packet.
-       - On `EIO`, `EINVAL`, `ENOPROTOOPT`, `EOPNOTSUPP`, or `EMSGSIZE` (kernel/NIC/loopback/veth lacking GSO or TX checksum offload): sets `self.gso_disabled.store(true, Ordering::Relaxed)` and **immediately falls through to `sendmmsg`** for `[sent..]` within the same call — **zero packets lost on fallback**.
-     - Non-coalesceable runs (`k == 1`, mixed peer destinations, or `gso_disabled == true`) execute batched `sendmmsg` exactly as before.
-
-2. **`UDP_GRO` on Linux RX (`BridgedEndpoint::spawn_rx`)**:
-   - Constants: `SOL_UDP: libc::c_int = 17`, `UDP_GRO: libc::c_int = 104`, `GRO_SLOT_BYTES: usize = 65_536`, `GRO_BATCH_SLOTS: usize = 32` (`32 × 64 KiB = 2 MiB` virtual, demand-paged as touched).
-   - Inside Linux `BridgedEndpoint::spawn_rx` (and **never** on raw `BatchEndpoint` callers whose buffers may be `< 64 KiB`, preventing `MSG_TRUNC` by construction):
-     - Probes `setsockopt(fd, SOL_UDP, UDP_GRO, &1i32, 4) == 0` when `slot_size <= GRO_SLOT_BYTES`.
-     - If enabled: `recvmmsg` reads into `GRO_BATCH_SLOTS` `64 KiB` buffers with per-message `msg_control` (`CMSG_SPACE(size_of::<u16>())`).
-     - For each received `mmsghdr` (`len` bytes from `src`):
-       - Reads `(SOL_UDP, UDP_GRO)` `u16` stride (`gro_stride`).
-       - When `gro_stride > 0 && len > usize::from(gro_stride)`: copies `[..len]` once into a single `Bytes` slab and pushes `slab.slice(off..end)` (`O(1)` refcount slice, **zero per-segment allocation**) for each `gro_stride` chunk into `wire_tx`!
-       - Otherwise: pushes `(src, Bytes::copy_from_slice(&buf[..len]))`.
-     - If `setsockopt(UDP_GRO)` returns an error (`ENOPROTOOPT` on kernels `< 5.0`), transparently uses the standard `WIRE_DRAIN_BUDGET × slot_size` `recvmmsg` path.
-
+   - `BatchEndpoint` tracks `#[cfg(target_os = "linux")] gso_disabled: AtomicBool` (`false` initially).
+   - `coalesce_gso_run` groups up to `GSO_MAX_SEGMENTS = 32` (`<= 65,507 B`, `first_len >= 64`) consecutive packets sharing the same destination `SocketAddr`, allowing an optional smaller final runt segment, and emits **one** scatter-gather `libc::sendmsg(MSG_DONTWAIT)` with `(SOL_UDP = 17, UDP_SEGMENT = 103)`.
+   - **Lossless Runtime Fallback**: `EIO`/`EINVAL`/`ENOPROTOOPT`/`EOPNOTSUPP`/`EMSGSIZE`/`ENOSYS` latches `gso_disabled = true` and falls straight through to `sendmmsg` at the same index with zero packet loss; `WouldBlock` returns the exact sent prefix for `udp_outbox` retention.
+2. **1-Copy Unique-Ownership `UDP_GRO` on Linux RX (`BridgedEndpoint::spawn_rx`)**:
+   - Probes `setsockopt(fd, SOL_UDP, UDP_GRO, &1i32, 4) == 0` inside Linux `BridgedEndpoint::spawn_rx`, lazily allocating `GRO_BATCH_SLOTS = 16` × `64 KiB` buffers on the first `POLLIN` event (`0 B` committed on idle sockets such as unused IPv6 listeners).
+   - **Eliminating the `refcount >= 2` Double-Copy Trap**: `split_gro_datagram` emits each `gro_stride` slice via `Bytes::copy_from_slice(&raw[off..end])` (**1 copy total** out of the reusable kernel `recvmmsg` buffer, identical byte volume to copying a shared `64 KiB` slab, while guaranteeing `refcount == 1` on every `Bytes` item). Downstream `Bytes::try_into_mut()` in `MagicsockEngine::take_rx_wire_buf` then succeeds **100% zero-copy** instead of failing on `refcount >= 2` and paying a second `memcpy` per segment, and holding one inner packet never pins a `64 KiB` GRO slab.
 3. **Eliminating the `200 µs` `rx_coalesce()` Sleep**:
-   - In `BridgedEndpoint::spawn_rx`, remove `rx_coalesce()` (`usleep(200)`): when `recv_batch` / `recv_batch_from` returns `n < batch_slots`, the kernel socket queue is already drained empty; breaking back to `libc::poll` wakes in `< 3 µs` on the next packet arrival instead of blinding `SO_RCVBUF` for `200–350 µs` and delaying TCP ACKs.
-   - Add `BridgedEndpoint::try_recv_many(&mut self, out: &mut Vec<(SocketAddr, Bytes)>, limit: usize) -> io::Result<usize>` for low-overhead batch draining.
+   - Removes `usleep(200)` on partial `recvmmsg` drains so `wg-rx-bridge` returns immediately to `libc::poll` (`< 3 µs` wake latency).
 
-### 3.5 `2 MiB` Demand-Paged Inner-TCP TX Window + `rmem_max = 208 KiB`-Safe ACK-Clocked `TcpTxPacer` (`meow-wgstack`)
+### 3.5 Right-Sized Demand-Paged TCP Windows, Microburst-Paced `TcpTxPacer` & Zero `st.out` Double-Buffering (`meow-wgstack`, `node.rs`, `listener/tailscale.rs`)
 
-To lift the `256 KiB` BDP ceiling to **`2 MiB`** (`> 10 Gbps` at `1.5 ms` RTT, `> 800 Mbps` at `20 ms` RTT) while guaranteeing **zero** `SO_RCVBUF` overflow on unprivileged Linux peers (`net.core.rmem_max = 212992` / `208 KiB`):
-
-1. **Buffer Sizing**:
-   - `DIRECT_TCP_TX_BUF` (`crates/meow-proxy/src/tailscale/node.rs`) and `INBOUND_TCP_TX_CAP` (`crates/meow-listener/src/tailscale.rs`) increase from `256 KiB` to **`2 MiB` (`2 * 1024 * 1024`)**, backed by `SparseSocketBuf` (`mmap` demand-paged anonymous memory: idle or short flows commit only the `4 KiB` pages actually written).
-2. **ACK-Clocked Flight Window & Sub-Burst Pacer (`TcpTxPacer` in `crates/meow-wgstack/src/lib.rs`)**:
-   - Opt-in via `OutboundConfig::tcp_tx_pacer: Option<TcpTxPacerConfig>` (enabled for `TailscaleNode` direct flows and `TailscaleListener` inbound flows; `None` by default so existing `WireGuard` `WgPump` whitebox tests keep exact byte-for-byte behavior).
-   - Parameters for Tailscale (`TcpTxPacerConfig::tailscale_direct(tx_cap)`):
-     - `initial_cwnd = 128 * 1024` (`128 KiB` ≈ `104` inner segments — strictly fits inside stock Linux `208 KiB` `SO_RCVBUF` even if the peer's RX thread is momentarily preempted).
-     - `max_cwnd = tx_cap` (`2 MiB`).
-     - `max_pass_inject = 128 * 1024` (`128 KiB` max new bytes injected into `socket.send_slice` per `service_sockets` pass).
-   - Mechanics per `pump_tcp_tx` pass:
-     - Let `cur_q = socket.send_queue()` (which `smoltcp` decrements strictly as cumulative ACKs arrive).
-     - `acked = pacer.prev_send_queue.saturating_sub(cur_q)`:
-       - If `acked > 0`: updates `last_progress_at = now`; grows `cwnd` via slow-start (`cwnd += acked` while `cwnd < ssthresh`) or additive congestion avoidance (`cwnd += ((MSS * acked) / cwnd).max(MSS)`), clamped to `max_cwnd`.
-       - If `cur_q > 0 && acked == 0 && now - last_progress_at >= 250 ms` (unacked stall / imminent RTO): sets `ssthresh = (cwnd / 2).max(initial_cwnd)`, resets `cwnd = initial_cwnd`, and refreshes `last_progress_at = now` so a congested link backs off cleanly.
-       - If `cur_q == 0 && now - last_progress_at >= 1 s` (idle restart, RFC 2861): decays `cwnd = cwnd.min(2 * initial_cwnd)`.
-     - Computes pass injection budget: `budget = cwnd.saturating_sub(cur_q).min(max_pass_inject)`.
-     - Feeds at most `budget` bytes from `st.out` into `socket.send_slice(&b[..b.len().min(rem)])`, then records `pacer.prev_send_queue = socket.send_queue()`.
-     - **Wake Continuation**: Whenever `!st.out.is_empty()` and `pacer.can_inject(socket.send_queue())` (`socket.send_queue() < cwnd`, meaning `max_pass_inject` paced a large burst that still has open `cwnd` credit), the stack reports `has_paced_tx_backlog() == true` so the data-plane actor immediately runs the next RX-interleaved pass without waiting on a timer, while parking at `0%` CPU whenever `socket.send_queue() >= cwnd` (waiting solely on incoming wire ACKs).
+1. **Root Cause of `smoltcp -> smoltcp` (`meow1 -> meow2`) `rmem_max = 208 KiB` RTO Collapse**:
+   - `smoltcp 0.13` does not parse TCP SACK ranges on transmit: `FastRetransmit` resends only `1` segment on `3` dup-ACKs, and any multi-packet drop stalls for **`RTTE_MIN_RTO = 1,000 ms` (`1.0 s` Go-Back-N)**.
+   - On unprivileged Linux (`net.core.rmem_max = 212,992`, `sk_rcvbuf = 425,984 B`), Linux `UDP_GRO` accounts `~65 KiB` `skb->truesize` per GRO super-skb (`425,984 / 65,536 ≈ 6.5` GRO super-skbs = `~252 KiB` of payload capacity before `udp_queue_rcv_one_skb` drops an entire `32`-segment super-skb!).
+   - When `cwnd` scales to `1–2 MiB`, returning `Duration::ZERO` between passes whenever `send_queue < cwnd` lets the dedicated `meow-ts-dp` thread inject `512 KiB – 1.5 MiB` back-to-back in `< 200 µs` without an inter-burst interval, overflowing an unprivileged `meow2` peer's `425,984 B` `sk_rcvbuf` (whereas root `tailscaled` hides the burst via `SO_RCVBUFFORCE = 7 MiB` and kernel TCP SACK/RACK).
+2. **ACK-Clocked + Leaky-Bucket Time-Paced `TcpTxPacer` (`crates/meow-wgstack/src/lib.rs`)**:
+   - Parameters (`TcpTxPacerConfig::tailscale_direct(tx_cap)` with `tx_cap = 1 MiB`):
+     - `initial_cwnd = 128 KiB`, `max_cwnd = 1 MiB` (`> 8 Gbps` at `1 ms` RTT, `> 1.6 Gbps` at `5 ms` RTT), `max_pass_inject = 64 KiB` (`~1.6` GSO super-packets per pass).
+     - `max_unpaced_burst = 96 KiB` (`~102 KiB` WireGuard wire bytes, `<= 2.5` GRO super-skbs, leaving `> 100 KiB` wire-header and OS scheduler jitter margin inside unprivileged Linux `212,992 B` `rmem_max` / `425,984 B` `sk_rcvbuf`).
+   - Mechanics:
+     - **Causal In-Flight Clamp (`min(current_send_queue, unacked_burst_bytes)`)**: Bytes already cumulatively ACKed by the peer TCP stack have causally exited the peer's `208 KiB` kernel UDP `SO_RCVBUF`. Clamping `unacked_burst_bytes` to `current_send_queue` grants immediate **`0 µs` ACK-clocked refill** whenever `current_send_queue < max_unpaced_burst` (never stalling on Tokio's `1 ms` timer wheel), while preventing a delayed ACK for an older flight `B_1` from double-crediting a newer time-paced flight `B_2` still unacknowledged in `current_send_queue`. Cumulative ACKs grow `cwnd` with RFC 3465 ABC slow-start bounding (`acked.min(2 * initial_cwnd)`) or additive congestion avoidance.
+     - **Sub-Millisecond Time Replenishment (`2 ns/byte`)**: Replenishes `unacked_burst_bytes` in wall-clock time at `1 B / 2 ns` (`500 MB/s = 4.0 Gbps`, i.e., `64 KiB` every `~131 µs`) using integer nanosecond arithmetic. When `send_queue < cwnd` is gated only by `max_unpaced_burst`, `pacer.next_inject_delay(send_queue, now)` returns the exact sub-millisecond `Duration` (`~20–131 µs`) so `meow-ts-dp` / `meow-ts-in` sleeps cleanly in `select!` (draining wire RX immediately on arrival) before emitting the next `64 KiB` sub-burst.
+     - **Stall Backoff & Idle Restart**: `250 ms` unacked stall halves `ssthresh` and resets `cwnd = initial_cwnd`; `1 s` idle period decays `cwnd` to `2 * initial_cwnd`.
+3. **Peak RSS Footprint Discipline (`<= 46 MiB` under Symmetric `32+32 MiB` Load)**:
+   - Right-size `DIRECT_TCP_RX_BUF = 2 MiB` (RFC 7323 window scale `6`, `16 Gbps` at `1 ms` RTT) and `DIRECT_TCP_TX_BUF = INBOUND_TCP_TX_CAP = 1 MiB` (demand-paged `SparseSocketBuf`).
+   - Scale per-flow `read_rx` / `write_rx` channel capacities in `OutboundStack::dial_tcp` and `TailscaleInboundActor::register_tcp_flow` to `(buf_cap / 64 KiB).clamp(16, TCP_READ_QUEUE)` (keeping `4 MiB` `WgPump` flows at `64` untouched while sizing `1 MiB` TX / `2 MiB` RX Tailscale flows to `16` / `32`).
+   - Cap `st.out` prefetch to `TCP_PACED_OUT_PREFETCH = 4` (`256 KiB`) whenever `tx_pacer` is active (eliminating `4 MiB` of duplicate `st.out` slab buffering ahead of `write_rx`, while preserving `WgPump`'s unpaced `TCP_WRITE_QUEUE = 64` drain contract).
 
 ### 3.6 Hot-Path Routing & Source-IP Fast Paths (`router.rs`, `magicsock.rs`)
 
 1. **`AllowedIpsTable` Direct Self-IP Fields & 1-Entry Egress Flow Cache**:
-   - Store `self_v4: Option<Ipv4Addr>` and `self_v6: Option<Ipv6Addr>` inline on `AllowedIpsTable` to replace per-packet `HashSet<IpAddr>` hashing in the common single-v4/single-v6 Tailnet node case (retaining `extra_self_ips: Vec<IpAddr>` only when `>1` address per family exists).
-   - Add a 1-entry `(IpAddr, RouteDecision)` flow cache on `DataplaneState` (invalidated automatically whenever `InstallNetmap` or `UpdatePrefs` replaces `state.router`), turning repeated TCP segment route lookups into an inline 16-byte register comparison.
+   - Store `self_v4: Option<Ipv4Addr>` and `self_v6: Option<Ipv6Addr>` inline on `AllowedIpsTable` and cache `(IpAddr, RouteDecision)` on `DataplaneState`.
 2. **`PeerSlot::allows_src_ip` O(1) Primary IP Fast Path**:
-   - Check `Some(v4) == self.primary_v4` / `Some(v6) == self.primary_v6` before iterating `self.allowed_src_nets` (which is needed only for subnet-router/exit-node peers).
+   - Check `Some(v4) == self.primary_v4` / `Some(v6) == self.primary_v6` before scanning `self.allowed_src_nets`.
 
 ---
 
 ## 4. Compatibility, Footprint & Safety Invariants
 
 1. **Cross-Platform Parity**:
-   - **Linux (`x86_64` / `aarch64`, glibc & musl)**: Full pipeline active (`WgStream` split + 3-phase `CryptoPool` + dedicated `meow-ts-dp` thread + `TcpTxPacer` + `UDP_SEGMENT` GSO + `UDP_GRO`).
-   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active (`WgStream` split + 3-phase `CryptoPool` + dedicated `meow-ts-dp` thread + `TcpTxPacer` + zero-delay `recvmsg_x`/`sendmsg_x` batch syscalls).
+   - **Linux (`x86_64` / `aarch64`, glibc & musl)**: Full pipeline active (`WgStream` split + adaptive 3-phase `CryptoPool` + single-thread `meow-ts-dp` direct batched TX + microburst-paced `TcpTxPacer` + `UDP_SEGMENT` GSO + 1-copy unique `UDP_GRO`).
+   - **macOS (`aarch64` / `x86_64`)**: Full userspace pipeline active over zero-delay `recvmsg_x` + direct `sendmsg_x` batch syscalls.
    - **Windows / Android / Other**: Full userspace pipeline active over `BatchEndpoint`'s portable non-blocking batch loop; zero Linux/macOS `libc` symbol leakage across `#[cfg]` boundaries.
 2. **ADR Invariants**:
    - **ADR-0007 (Binary Size)**: Zero new crate dependencies; `minimal` remains 100% free of `meow-wireguard`, `meow-wgstack`, and `smoltcp`.
@@ -234,16 +208,13 @@ To lift the `256 KiB` BDP ceiling to **`2 MiB`** (`> 10 Gbps` at `1.5 ms` RTT, `
 ## 5. Verification & Benchmark Plan
 
 1. **Unit Tests**:
+   - `meow-wireguard`: `CryptoPool` `MIN_PARALLEL_JOBS = 16` / `MIN_JOBS_PER_WORKER = 4` inline fast path + `run_serial` / `run_tx_serial` + 64-job multi-worker ordering pins.
    - `meow-wgstack`:
-     - `WgStream` split (`can_split() == true`, `into_split()`) concurrent full-duplex `AsyncRead` + zero-copy `WriteBytes`, half-close (`poll_shutdown` -> `TcpIo::Shutdown` without spurious `TcpIo::Close` on drop while `WgReadHalf` continues reading to EOF), and abrupt writer drop (`TcpIo::Close` emitted when `poll_shutdown` was not called).
-     - `TcpTxPacer` slow-start doubling (`128 KiB -> 2 MiB` on cumulative ACKs), `128 KiB` per-pass burst clamp (`max_pass_inject`), `has_paced_tx_backlog` continuation signal, `250 ms` stall backoff, and `1 s` idle window decay.
-     - Linux `UDP_SEGMENT` run coalescer unit tests: equal-sized run coalescing, trailing runt segment handling, destination-change run boundary splitting, `32`-segment cap enforcement, and runtime `gso_disabled` fallback on `EIO`/`EINVAL` with zero packet loss.
-     - Linux `UDP_GRO` stride splitter unit tests: multi-segment `gro_stride` + runt tail splitting into exact individual `Bytes` slices.
-   - `meow-proxy` (`tailscale`):
-     - Multi-peer 3-phase `CryptoPool` RX/TX batch tests (interleaved STUN, DISCO, WireGuard handshake control frames, and multi-peer `PacketData` bursts preserving strict per-peer FIFO order, replay-window marking, and TSMP `last_unacked_wire` retention).
-     - `AllowedIpsTable` fast self-IP & LPM parity tests.
-2. **Integration & E2E Tests**:
-   - Full `tailscale_e2e` suite (`3+` end-to-end tests including direct UDP hole-punching, DERP failover, and large multi-megabyte SHA-256-verified bulk transfer exercising Phase-2 split + `CryptoPool` + `TcpTxPacer`).
-   - Full `wireguard_integration` and `wireguard_listener` suites proving zero regressions on shared `meow-wgstack` primitives.
-3. **Throughput & Footprint Benchmark**:
-   - Release-build (`--release`) in-process single-stream `64 MiB` TCP upload, `64 MiB` TCP download, and node-to-node `meow1 -> meow2` bulk transfer benchmark measuring before/after Mbps and peak RSS delta.
+     - `WgStream` split (`can_split() == true`, `into_split()`) concurrent full-duplex `AsyncRead` + zero-copy `WriteBytes`, half-close, and abrupt writer drop.
+     - `TcpTxPacer` slow-start with ABC cap, causal `min(current_send_queue, time_paced_debt)` `128 KiB` microburst clamp (`0 µs` ACK-clocked refill when `send_queue` drains + zero double-credit on in-flight time-paced batches), `250 ms` stall backoff, and `1 s` idle decay.
+     - Linux `UDP_SEGMENT` run coalescer & runtime fallback tests; 1-copy unique-ownership `UDP_GRO` stride splitter tests proving `Bytes::try_into_mut().is_ok()` on every emitted segment; stock `208 KiB` `rmem_max = wmem_max = 212992`-safe `send_batch*_chunks_past_stack_bound` tests.
+   - `meow-proxy` (`tailscale`): Multi-peer 3-phase `CryptoPool` RX/TX batch tests and direct non-blocking `udp_outbox` backpressure retry tests.
+2. **Integration & E2E Benchmarks**:
+   - Full `tailscale_e2e` suite including:
+     - Single-stream `64 MiB` upload + `64 MiB` download SHA-256 benchmark.
+     - Full node-to-node `meow1 -> meow2` (`TailscaleAdapter` -> `TailscaleNode` A -> **`212,992 B` `SO_RCVBUF`/`SO_SNDBUF`-clamped UDP sockets** -> `TailscaleNode` B -> `TailscaleListener` -> `Tunnel` `DirectAdapter` -> local TCP server) `32 MiB` upload + `32 MiB` download E2E test proving **zero** `1,000 ms` `smoltcp` RTO stalls and multi-gigabit speed under stock Linux `208 KiB` socket buffer limits.
