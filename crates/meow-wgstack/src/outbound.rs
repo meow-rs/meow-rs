@@ -26,7 +26,8 @@ use tracing::debug;
 
 use crate::{
     alloc_tcp_buffers_pair, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
-    SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
+    SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, TcpTxPacer, TcpTxPacerConfig, WgStream,
+    TCP_READ_QUEUE, TCP_WRITE_QUEUE,
 };
 
 /// UDP conn-channel depths — the WG-measured values every transport
@@ -111,6 +112,7 @@ pub struct TcpState {
     /// intervals is the observable 1 s min-RTO signature.
     pub snap_txq: usize,
     pub snap_txq_at: StdInstant,
+    pub tx_pacer: Option<TcpTxPacer>,
 }
 
 pub struct UdpState {
@@ -209,6 +211,7 @@ pub struct OutboundStack {
     name: String,
     tcp_buf_budget: TcpBufBudget,
     tcp_tx_cap: Option<usize>,
+    tcp_tx_pacer_cfg: Option<TcpTxPacerConfig>,
     /// Demand-paged OS VM backings for live TCP sockets.
     ///
     /// SAFETY: MUST stay declared after `sockets` so Rust drops every
@@ -245,6 +248,7 @@ impl OutboundStack {
             name: config.name,
             tcp_buf_budget: TcpBufBudget::new(config.tcp_socket_buf),
             tcp_tx_cap: config.tcp_tx_socket_buf,
+            tcp_tx_pacer_cfg: None,
             tcp_bufs: HashMap::new(),
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
@@ -252,6 +256,27 @@ impl OutboundStack {
             udp_max_payload_v6: config.udp_max_payload_v6,
             udp_close_reaps: config.udp_close_reaps,
         }
+    }
+
+    /// Opt into ACK-clocked flight window and per-pass sub-burst pacing on
+    /// newly dialed TCP sockets.
+    pub fn set_tcp_tx_pacer(&mut self, cfg: Option<TcpTxPacerConfig>) {
+        self.tcp_tx_pacer_cfg = cfg;
+    }
+
+    /// `true` when at least one established TCP flow still has queued egress
+    /// data and open `TcpTxPacer` window credit (held back only by
+    /// `max_pass_inject` to interleave wire RX drains).
+    #[must_use]
+    pub fn has_paced_tx_backlog(&self) -> bool {
+        self.tcp.iter().any(|(&handle, st)| {
+            st.pending.is_none()
+                && matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
+                && st.tx_pacer.as_ref().is_some_and(|pacer| {
+                    let sock = self.sockets.get::<tcp::Socket>(handle);
+                    sock.can_send() && pacer.can_inject(sock.send_queue())
+                })
+        })
     }
 
     /// The conn → actor work-available signal, shared by every stream
@@ -405,6 +430,9 @@ impl OutboundStack {
                 dead_since: None,
                 snap_txq: 0,
                 snap_txq_at: StdInstant::now(),
+                tx_pacer: self
+                    .tcp_tx_pacer_cfg
+                    .map(|cfg| TcpTxPacer::new(cfg, StdInstant::now())),
             },
         );
     }
@@ -721,6 +749,13 @@ impl OutboundStack {
             st.out.push_back(TcpIo::Close);
         }
 
+        let now = StdInstant::now();
+        let mut pacer_budget = st
+            .tx_pacer
+            .as_mut()
+            .map_or(usize::MAX, |p| p.begin_pass(socket.send_queue(), now));
+        let mut injected = 0usize;
+
         while let Some(front) = st.out.front_mut() {
             match front {
                 TcpIo::Data(b) => {
@@ -749,7 +784,11 @@ impl OutboundStack {
                         );
                         break;
                     }
-                    match socket.send_slice(b) {
+                    if pacer_budget == 0 {
+                        break;
+                    }
+                    let cap = b.len().min(pacer_budget);
+                    match socket.send_slice(&b[..cap]) {
                         Ok(0) | Err(_) => {
                             debug!(
                                 "{label} {name}: TCP {handle:?} send_slice failed (state {:?})",
@@ -759,6 +798,8 @@ impl OutboundStack {
                         }
                         Ok(n) => {
                             *service_bytes += n;
+                            injected += n;
+                            pacer_budget -= n;
                             b.advance(n);
                             if b.is_empty() {
                                 st.out.pop_front();
@@ -780,6 +821,10 @@ impl OutboundStack {
                     st.out.pop_front();
                 }
             }
+        }
+
+        if let Some(p) = st.tx_pacer.as_mut() {
+            p.finish_pass(socket.send_queue(), injected, now);
         }
     }
 

@@ -387,6 +387,7 @@ Companion `meow-cli` subcommands (`crates/meow-cli`, documented with runnable ex
    - **Stripped Binary Delta (`aarch64-unknown-linux-musl`, `full`)**: `<= +300 KiB`, keeping total `full` binary well within the `18 MiB` (`aarch64-musl`) and `20 MiB` (`x86_64-musl`) hard caps, and `0 B` delta on `minimal` (`8.5 MiB` cap).
    - **Memory Footprint**: `<= 2.5 MiB` steady-state RSS for a 20-peer tailnet (`lazy Tunn` + `meow-wgstack` sparse `mmap` TCP buffers + bounded streaming `zstd` decoder).
    - **Hot-Path Allocation & Struct Sizes**: `0` added heap allocations in `meow-tunnel` relay setup (`ADR-0008`); `0 B` struct size increase on `Metadata` (`224 B`), `ConnectionInfo` (`120 B`), `UdpSession` (`40 B`), and `CacheEntry` (`72 B`) (`ADR-0011`).
+   - **High-Throughput Data-Plane Architecture**: See [`docs/specs/tailscale-throughput.md`](tailscale-throughput.md) for the multi-core `CryptoPool` AEAD pipeline, lock-free `WgStream` Phase-2 split, dedicated `meow-ts-dp` actor thread, Linux `UDP_SEGMENT` (GSO) / `UDP_GRO` offloads, and `208 KiB` `rmem_max`-safe ACK-clocked `TcpTxPacer`.
 
 ## 8. Verification Plan
 

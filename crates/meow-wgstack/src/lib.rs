@@ -16,10 +16,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use meow_common::{ProxyConn, WriteBytes};
+use meow_common::{ConnWriteHalf, ProxyConn, SplitConn, WriteBytes};
 use smoltcp::iface::{Interface, PollResult, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant as SmolInstant;
@@ -790,135 +790,37 @@ pub enum StreamEvent {
 
 /// Boxed `Sender::reserve_owned` future — the storable capacity wait
 /// whose in-semaphore waker survives `Pending` polls (see
-/// [`WgStream::write_reserve`]).
+/// [`WgWriteHalf::write_reserve`]).
 type ReserveFut =
     Pin<Box<dyn Future<Output = Result<OwnedPermit<TcpIo>, SendError<()>>> + Send + Sync>>;
-
-/// Async stream shim for a smoltcp TCP socket. Writes go to the owning
-/// actor on a per-conn channel (disconnect = conn dropped = abort); reads
-/// arrive as ordered [`StreamEvent`]s.
-pub struct WgStream {
-    pub remote: String,
-    pub rx: mpsc::Receiver<StreamEvent>,
-    pub tx: mpsc::Sender<TcpIo>,
-    /// Conn → actor work-available signal. `Notify` pulse-merges
-    /// identical to the bounded mpsc it replaced: a nudge that finds
-    /// no waiter stores a single permit, so a busy actor still wakes
-    /// promptly on its next select — while N nudges collapse to one
-    /// instead of queuing N unit items.
-    pub wake: Arc<tokio::sync::Notify>,
-    pub pending_read: Option<Bytes>,
-    /// In-flight channel-capacity reservation while the conn→actor queue
-    /// is full. The future is *stored*, not dropped on `Pending`, so its
-    /// waker stays registered in the mpsc semaphore — the wake arrives.
-    pub write_reserve: Option<ReserveFut>,
-    /// A capacity slot already won by [`WgStream::write_reserve`],
-    /// consumed by the next send instead of competing for a fresh one.
-    pub write_permit: Option<OwnedPermit<TcpIo>>,
-    /// Terminal read state: the actor sent `Closed` (or the channel died).
-    pub read_eof: bool,
-    pub write_done: bool,
-}
-
-impl WgStream {
-    /// Construct a new stream bound to a smoltcp TCP socket's channel halves.
-    pub fn new(
-        remote: String,
-        rx: mpsc::Receiver<StreamEvent>,
-        tx: mpsc::Sender<TcpIo>,
-        wake: Arc<tokio::sync::Notify>,
-    ) -> Self {
-        Self {
-            remote,
-            rx,
-            tx,
-            wake,
-            pending_read: None,
-            write_reserve: None,
-            write_permit: None,
-            read_eof: false,
-            write_done: false,
-        }
-    }
-    /// Wake the actor so it services this flow's queues now rather than at
-    /// the next timer tick. Also nudged on every read pop — that is what
-    /// re-arms a full-channel read backlog in `pending_read`.
-    fn nudge(&self) {
-        self.wake.notify_one();
-    }
-
-    /// Wait for channel capacity — an mpsc semaphore reservation, not a
-    /// `Notify`. A `Notified` future only holds its waiter registration
-    /// while it is *alive*: the old `pin!(notified()).poll()` dropped
-    /// the future on `Pending`, unregistering the waker, so an actor's
-    /// `notify_one` that landed while the route task slept on another
-    /// direction's park stored a permit nobody ever polled — the writer
-    /// slept forever with a full upstream receive buffer (measured:
-    /// 532 KB stranded mid-download). `reserve_owned` *kept in a field*
-    /// survives `Pending`, so its waker stays inside the channel's
-    /// semaphore where the actor's drain finds it, and it resolves
-    /// `Err` on a closed channel — the dead-flow exit the `tx.closed()`
-    /// arm used to provide.
-    ///
-    /// `Ready(true)` = retry the send (a slot is held in `write_permit`);
-    /// `Ready(false)` = channel gone.
-    fn poll_write_wait(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
-        if self.write_permit.is_some() {
-            return Poll::Ready(true);
-        }
-        let fut = self
-            .write_reserve
-            .get_or_insert_with(|| Box::pin(self.tx.clone().reserve_owned()));
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => {
-                self.write_reserve = None;
-                self.write_permit = Some(permit);
-                Poll::Ready(true)
-            }
-            Poll::Ready(Err(_)) => {
-                self.write_reserve = None;
-                Poll::Ready(false)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    /// Send `item`, consuming the reservation first if one is held —
-    /// the slot a parked poll waited for, not a second one.
-    fn send_item(&mut self, item: TcpIo) -> Result<(), mpsc::error::TrySendError<TcpIo>> {
-        if let Some(permit) = self.write_permit.take() {
-            permit.send(item);
-            return Ok(());
-        }
-        let res = self.tx.try_send(item);
-        if res.is_ok() {
-            // A parked reservation may already have claimed a freed slot;
-            // dropping it returns the permit to the pool instead of
-            // pinning capacity until the next `Full`.
-            self.write_reserve = None;
-        }
-        res
-    }
-}
-
-impl Drop for WgStream {
-    fn drop(&mut self) {
-        // Release any held permit/reservation first so `try_send(Close)`
-        // does not starve on a permit owned by this very stream.
-        self.write_permit = None;
-        self.write_reserve = None;
-        if !self.write_done {
-            let _ = self.tx.try_send(TcpIo::Close);
-            self.nudge();
-        }
-    }
-}
 
 fn stream_broken() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "wireguard stream closed")
 }
 
-impl AsyncRead for WgStream {
+/// Lock-free read half of a [`WgStream`].
+pub struct WgReadHalf {
+    pub rx: mpsc::Receiver<StreamEvent>,
+    pub wake: Arc<tokio::sync::Notify>,
+    pub pending_read: Option<Bytes>,
+    /// Terminal read state: the actor sent `Closed` (or the channel died).
+    pub read_eof: bool,
+}
+
+impl WgReadHalf {
+    fn nudge(&self) {
+        self.wake.notify_one();
+    }
+}
+
+impl Drop for WgReadHalf {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.nudge();
+    }
+}
+
+impl AsyncRead for WgReadHalf {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -956,7 +858,88 @@ impl AsyncRead for WgStream {
     }
 }
 
-impl AsyncWrite for WgStream {
+/// Lock-free write half of a [`WgStream`], supporting zero-copy [`WriteBytes`]
+/// slab transfers straight into the actor's `TcpIo` queue.
+pub struct WgWriteHalf {
+    pub tx: mpsc::Sender<TcpIo>,
+    /// Conn → actor work-available signal. `Notify` pulse-merges
+    /// identical to the bounded mpsc it replaced: a nudge that finds
+    /// no waiter stores a single permit, so a busy actor still wakes
+    /// promptly on its next select — while N nudges collapse to one
+    /// instead of queuing N unit items.
+    pub wake: Arc<tokio::sync::Notify>,
+    /// In-flight channel-capacity reservation while the conn→actor queue
+    /// is full. The future is *stored*, not dropped on `Pending`, so its
+    /// waker stays registered in the mpsc semaphore — the wake arrives.
+    pub write_reserve: Option<ReserveFut>,
+    /// A capacity slot already won by [`WgWriteHalf::write_reserve`],
+    /// consumed by the next send instead of competing for a fresh one.
+    pub write_permit: Option<OwnedPermit<TcpIo>>,
+    pub write_done: bool,
+}
+
+impl WgWriteHalf {
+    fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Wait for channel capacity — an mpsc semaphore reservation, not a
+    /// `Notify`. `reserve_owned` kept in a field survives `Pending`, so its
+    /// waker stays inside the channel's semaphore where the actor's drain
+    /// finds it, and resolves `Err` on a closed channel.
+    ///
+    /// `Ready(true)` = retry the send (a slot is held in `write_permit`);
+    /// `Ready(false)` = channel gone.
+    fn poll_write_wait(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        if self.write_permit.is_some() {
+            return Poll::Ready(true);
+        }
+        let fut = self
+            .write_reserve
+            .get_or_insert_with(|| Box::pin(self.tx.clone().reserve_owned()));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                self.write_reserve = None;
+                self.write_permit = Some(permit);
+                Poll::Ready(true)
+            }
+            Poll::Ready(Err(_)) => {
+                self.write_reserve = None;
+                Poll::Ready(false)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Send `item`, consuming the reservation first if one is held —
+    /// the slot a parked poll waited for, not a second one.
+    fn send_item(&mut self, item: TcpIo) -> Result<(), mpsc::error::TrySendError<TcpIo>> {
+        if let Some(permit) = self.write_permit.take() {
+            permit.send(item);
+            return Ok(());
+        }
+        let res = self.tx.try_send(item);
+        if res.is_ok() {
+            self.write_reserve = None;
+        }
+        res
+    }
+}
+
+impl Drop for WgWriteHalf {
+    fn drop(&mut self) {
+        // Release any held permit/reservation first so `try_send(Close)`
+        // does not starve on a permit owned by this very writer.
+        self.write_permit = None;
+        self.write_reserve = None;
+        if !self.write_done {
+            let _ = self.tx.try_send(TcpIo::Close);
+            self.nudge();
+        }
+    }
+}
+
+impl AsyncWrite for WgWriteHalf {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -971,9 +954,6 @@ impl AsyncWrite for WgStream {
             return Poll::Ready(Ok(0));
         }
         loop {
-            // Wait for channel capacity BEFORE copying `buf` so we never
-            // stash caller bytes across a `Pending` return (a subsequent
-            // `poll_write` may pass a different or larger slice, or cancel).
             if self.write_permit.is_none() && self.tx.capacity() == 0 {
                 match self.poll_write_wait(cx) {
                     Poll::Ready(true) => continue,
@@ -1007,7 +987,6 @@ impl AsyncWrite for WgStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // The actor applies items in order; there is no deeper flush point.
         Poll::Ready(Ok(()))
     }
 
@@ -1049,18 +1028,7 @@ impl AsyncWrite for WgStream {
     }
 }
 
-/// perf-7 P7-1: the conn→actor channel carries `TcpIo::Data(Bytes)`, so
-/// the caller's owned buffer — frozen on the way in — moves straight
-/// into a channel slot: the `poll_write` slice copy
-/// (`Bytes::copy_from_slice`) is gone on this path. The `Option` slot
-/// stays the *caller's*: on full channel the bytes are handed back into
-/// it (the relay re-presents them next poll, its `pos` having never
-/// advanced), on success `take()` leaves `None`.
-///
-/// `want_write_headroom` stays `0` — the WG framing happens in the
-/// peer's `Tunn`, not here; a reserved prefix would only ride the
-/// channel as dead bytes.
-impl WriteBytes for WgStream {
+impl WriteBytes for WgWriteHalf {
     fn want_write_headroom(&self) -> usize {
         0
     }
@@ -1074,9 +1042,6 @@ impl WriteBytes for WgStream {
             return Poll::Ready(Err(stream_broken()));
         }
         loop {
-            // The caller's slot is the in-flight marker: `None` means an
-            // earlier poll already handed the bytes to the channel (or
-            // the caller had nothing) — the write is done either way.
             match bytes.as_ref() {
                 None => return Poll::Ready(Ok(())),
                 Some(b) if b.is_empty() => {
@@ -1085,11 +1050,6 @@ impl WriteBytes for WgStream {
                 }
                 Some(_) => {}
             }
-            // Claim a send slot BEFORE taking the buffer: the channel
-            // item is `Bytes`-typed, so a `Full` bounce would have to
-            // reconstitute the caller's `BytesMut` — a whole-buffer copy
-            // under every backpressure bounce. With a reserved permit
-            // (or visible capacity) the send below cannot fail `Full`.
             if self.write_permit.is_none() && self.tx.capacity() == 0 {
                 match self.poll_write_wait(cx) {
                     Poll::Ready(true) => continue,
@@ -1103,9 +1063,6 @@ impl WriteBytes for WgStream {
             let Some(b) = bytes.take() else {
                 unreachable!("checked is_some above");
             };
-            // `TcpIo::Data` is `Bytes`-typed; freezing the caller's
-            // `BytesMut` region is a refcount bump on the same
-            // allocation, not a copy.
             match self.send_item(TcpIo::Data(b.freeze())) {
                 Ok(()) => {
                     self.nudge();
@@ -1134,13 +1091,248 @@ impl WriteBytes for WgStream {
     }
 }
 
+impl ConnWriteHalf for WgWriteHalf {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
+}
+
+/// Async stream shim for a smoltcp TCP socket. Writes go to the owning
+/// actor on a per-conn channel (disconnect = conn dropped = abort); reads
+/// arrive as ordered [`StreamEvent`]s.
+///
+/// Composes [`WgReadHalf`] and [`WgWriteHalf`] inline with zero extra heap
+/// allocations at dial time (`ADR-0008`), allowing `meow-tunnel` to upgrade
+/// bulk transfers past 32 KiB into dual-task Phase-2 split relays.
+pub struct WgStream {
+    pub remote: String,
+    pub read: WgReadHalf,
+    pub write: WgWriteHalf,
+}
+
+impl WgStream {
+    /// Construct a new stream bound to a smoltcp TCP socket's channel halves.
+    pub fn new(
+        remote: String,
+        rx: mpsc::Receiver<StreamEvent>,
+        tx: mpsc::Sender<TcpIo>,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            remote,
+            read: WgReadHalf {
+                rx,
+                wake: Arc::clone(&wake),
+                pending_read: None,
+                read_eof: false,
+            },
+            write: WgWriteHalf {
+                tx,
+                wake,
+                write_reserve: None,
+                write_permit: None,
+                write_done: false,
+            },
+        }
+    }
+
+    /// Split into independent lock-free read and write halves.
+    pub fn into_split_halves(self) -> (WgReadHalf, WgWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+impl AsyncRead for WgStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WgStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
+    }
+}
+
+impl WriteBytes for WgStream {
+    fn want_write_headroom(&self) -> usize {
+        0
+    }
+
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_write_bytes(cx, bytes)
+    }
+}
+
 impl ProxyConn for WgStream {
     fn remote_destination(&self) -> String {
         self.remote.clone()
     }
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
-        Some(self)
+        Some(&mut self.write)
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let (rd, wr) = (*self).into_split_halves();
+        Some((Box::new(rd), Box::new(wr)))
+    }
+}
+
+/// Configuration for [`TcpTxPacer`], governing ACK-clocked flight window
+/// growth and per-pass sub-burst injection above `smoltcp`'s
+/// `CongestionControl::None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpTxPacerConfig {
+    /// Initial flight window in bytes (must fit inside unprivileged Linux
+    /// `net.core.rmem_max = 212992` / `208 KiB` without overflowing a cold
+    /// peer's `SO_RCVBUF`).
+    pub initial_cwnd: usize,
+    /// Maximum flight window in bytes (typically equal to `tcp_tx_cap`).
+    pub max_cwnd: usize,
+    /// Maximum newly injected bytes fed into `socket.send_slice` in a single
+    /// pass so wire emission stays interleaved with RX drains.
+    pub max_pass_inject: usize,
+}
+
+impl TcpTxPacerConfig {
+    /// Default Tailscale direct-UDP pacing parameters: `128 KiB` initial
+    /// window and per-pass burst cap, scaling up to `tx_cap` (`2 MiB`) as
+    /// cumulative ACKs arrive.
+    #[must_use]
+    pub const fn tailscale_direct(tx_cap: usize) -> Self {
+        let init = if tx_cap < 128 * 1024 {
+            tx_cap
+        } else {
+            128 * 1024
+        };
+        Self {
+            initial_cwnd: init,
+            max_cwnd: tx_cap,
+            max_pass_inject: init,
+        }
+    }
+}
+
+/// Per-flow ACK-clocked flight window and burst pacer for `smoltcp` TCP
+/// sockets.
+///
+/// `smoltcp` 0.13's built-in `Cubic` and `Reno` controllers contain upstream
+/// window-reset and per-dup-ACK halving defects, while raw
+/// `CongestionControl::None` blasts the entire `tx_buffer` onto the wire in a
+/// single unclocked burst (overflowing stock `208 KiB` `rmem_max` peers if
+/// `tx_buffer > 256 KiB`). `TcpTxPacer` observes cumulative ACK progress directly
+/// from `socket.send_queue()` (`tx_buffer.len()`), expanding `cwnd` from
+/// `128 KiB` up to `max_cwnd` (`2 MiB`) as ACKs arrive while bounding each
+/// pass's new injection to `max_pass_inject` (`128 KiB`).
+#[derive(Debug, Clone, Copy)]
+pub struct TcpTxPacer {
+    cwnd: usize,
+    ssthresh: usize,
+    initial_cwnd: usize,
+    max_cwnd: usize,
+    max_pass_inject: usize,
+    prev_send_queue: usize,
+    last_progress_at: StdInstant,
+}
+
+impl TcpTxPacer {
+    const PACER_MSS: usize = 1280;
+    const STALL_BACKOFF_AFTER: Duration = Duration::from_millis(250);
+    const IDLE_DECAY_AFTER: Duration = Duration::from_secs(1);
+
+    #[must_use]
+    pub fn new(cfg: TcpTxPacerConfig, now: StdInstant) -> Self {
+        let initial = cfg.initial_cwnd.max(Self::PACER_MSS);
+        let max = cfg.max_cwnd.max(initial);
+        let inject = cfg.max_pass_inject.max(Self::PACER_MSS).min(max);
+        Self {
+            cwnd: initial,
+            ssthresh: max,
+            initial_cwnd: initial,
+            max_cwnd: max,
+            max_pass_inject: inject,
+            prev_send_queue: 0,
+            last_progress_at: now,
+        }
+    }
+
+    /// Observe cumulative ACK progress since the previous pass and return the
+    /// maximum number of new bytes `pump_tcp_tx` may inject in this pass.
+    pub fn begin_pass(&mut self, current_send_queue: usize, now: StdInstant) -> usize {
+        let acked = self.prev_send_queue.saturating_sub(current_send_queue);
+        if acked > 0 {
+            self.last_progress_at = now;
+            if self.cwnd < self.ssthresh {
+                self.cwnd = self.cwnd.saturating_add(acked).min(self.max_cwnd);
+            } else {
+                let inc = ((Self::PACER_MSS.saturating_mul(acked))
+                    / self.cwnd.max(Self::PACER_MSS))
+                .max(Self::PACER_MSS);
+                self.cwnd = self.cwnd.saturating_add(inc).min(self.max_cwnd);
+            }
+        } else if current_send_queue > 0 {
+            if now.saturating_duration_since(self.last_progress_at) >= Self::STALL_BACKOFF_AFTER {
+                self.ssthresh = (self.cwnd / 2).max(self.initial_cwnd);
+                self.cwnd = self.initial_cwnd;
+                self.last_progress_at = now;
+            }
+        } else if now.saturating_duration_since(self.last_progress_at) >= Self::IDLE_DECAY_AFTER {
+            self.cwnd = self.cwnd.min(self.initial_cwnd.saturating_mul(2));
+            self.last_progress_at = now;
+        }
+        self.prev_send_queue = current_send_queue;
+        self.cwnd
+            .saturating_sub(current_send_queue)
+            .min(self.max_pass_inject)
+    }
+
+    /// Record the socket's `send_queue()` after injecting bytes in this pass.
+    #[inline]
+    pub fn finish_pass(&mut self, new_send_queue: usize, injected_bytes: usize, now: StdInstant) {
+        if self.prev_send_queue == 0 && injected_bytes > 0 {
+            self.last_progress_at = now;
+        }
+        self.prev_send_queue = new_send_queue;
+    }
+
+    /// `true` when open `cwnd` credit remains (so queued data held back only by
+    /// `max_pass_inject` should trigger an immediate RX-interleaved follow-up
+    /// pass rather than sleeping on an idle timer).
+    #[inline]
+    #[must_use]
+    pub const fn can_inject(&self, current_send_queue: usize) -> bool {
+        current_send_queue < self.cwnd
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cwnd(&self) -> usize {
+        self.cwnd
     }
 }
 
@@ -1638,17 +1830,12 @@ mod tests {
 
     fn test_stream(tx: mpsc::Sender<TcpIo>) -> WgStream {
         let (_evt_tx, evt_rx) = mpsc::channel::<StreamEvent>(1);
-        WgStream {
-            remote: "test".into(),
-            rx: evt_rx,
+        WgStream::new(
+            "test".into(),
+            evt_rx,
             tx,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            pending_read: None,
-            write_reserve: None,
-            write_permit: None,
-            read_eof: false,
-            write_done: false,
-        }
+            Arc::new(tokio::sync::Notify::new()),
+        )
     }
 
     /// P7-1/B3: `poll_write_bytes` moves the caller's `BytesMut` into the
@@ -2003,5 +2190,109 @@ mod tests {
             TcpIo::Data(b) => assert_eq!(&b[..], b"new-larger-payload"),
             other => panic!("expected Data, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wg_stream_split_supports_zero_copy_write_bytes_and_graceful_half_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (read_tx, read_rx) = mpsc::channel(4);
+        let (write_tx, mut write_rx) = mpsc::channel(4);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stream: Box<dyn ProxyConn> = Box::new(WgStream::new(
+            "peer.ts.example:443".into(),
+            read_rx,
+            write_tx,
+            wake,
+        ));
+        assert!(stream.can_split());
+        let (mut rd, mut wr) = stream.into_split().expect("WgStream splits");
+
+        // Zero-copy WriteBytes works across the split ConnWriteHalf.
+        let slab = BytesMut::from(&vec![0x42u8; 8192][..]);
+        let ptr = slab.as_ptr();
+        let mut slot = Some(slab);
+        let wb = wr.write_bytes().expect("WgWriteHalf exposes WriteBytes");
+        std::future::poll_fn(|cx| Pin::new(&mut *wb).poll_write_bytes(cx, &mut slot))
+            .await
+            .unwrap();
+        assert!(slot.is_none());
+        match write_rx.recv().await.unwrap() {
+            TcpIo::Data(b) => {
+                assert_eq!(b.len(), 8192);
+                assert_eq!(
+                    b.as_ptr(),
+                    ptr,
+                    "split WriteBytes preserves zero-copy allocation"
+                );
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+
+        // Graceful shutdown + dropping writer does NOT enqueue a trailing Close (abort),
+        // while the read half continues receiving data to EOF.
+        wr.shutdown().await.unwrap();
+        drop(wr);
+        assert!(matches!(write_rx.recv().await, Some(TcpIo::Shutdown)));
+        assert!(write_rx.recv().await.is_none());
+
+        read_tx
+            .send(StreamEvent::Data(Bytes::from_static(
+                b"reply-after-half-close",
+            )))
+            .await
+            .unwrap();
+        read_tx.send(StreamEvent::Closed).await.unwrap();
+        let mut out = Vec::new();
+        rd.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"reply-after-half-close");
+    }
+
+    #[tokio::test]
+    async fn wg_stream_split_abrupt_writer_drop_emits_close() {
+        let (read_tx, read_rx) = mpsc::channel(4);
+        let (write_tx, mut write_rx) = mpsc::channel(4);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stream: Box<dyn ProxyConn> = Box::new(WgStream::new(
+            "peer.ts.example:80".into(),
+            read_rx,
+            write_tx,
+            wake,
+        ));
+        let (rd, wr) = stream.into_split().expect("WgStream splits");
+        drop(wr);
+        assert!(matches!(write_rx.recv().await, Some(TcpIo::Close)));
+        drop(rd);
+        assert!(read_tx.is_closed());
+    }
+
+    #[test]
+    fn tcp_tx_pacer_scales_on_acks_paces_sub_bursts_and_backs_off_on_stall() {
+        let t0 = StdInstant::now();
+        let cfg = TcpTxPacerConfig::tailscale_direct(2 * 1024 * 1024);
+        let mut pacer = TcpTxPacer::new(cfg, t0);
+        assert_eq!(pacer.cwnd(), 128 * 1024);
+
+        // Cold pass grants 128 KiB (< 208 KiB rmem_max).
+        let b1 = pacer.begin_pass(0, t0);
+        assert_eq!(b1, 128 * 1024);
+        pacer.finish_pass(128 * 1024, 128 * 1024, t0);
+        assert!(!pacer.can_inject(128 * 1024));
+
+        // Peer ACKs 128 KiB -> slow-start doubles cwnd to 256 KiB, while a single
+        // pass still caps injection to max_pass_inject (128 KiB) and signals
+        // open credit via can_inject().
+        let t1 = t0 + Duration::from_millis(1);
+        let b2 = pacer.begin_pass(0, t1);
+        assert_eq!(pacer.cwnd(), 256 * 1024);
+        assert_eq!(b2, 128 * 1024);
+        pacer.finish_pass(128 * 1024, 128 * 1024, t1);
+        assert!(pacer.can_inject(128 * 1024));
+
+        // Unacked stall >= 250 ms backs cwnd down to 128 KiB initial_cwnd.
+        let t_stall = t1 + Duration::from_millis(260);
+        let b_stall = pacer.begin_pass(128 * 1024, t_stall);
+        assert_eq!(pacer.cwnd(), 128 * 1024);
+        assert_eq!(b_stall, 0);
     }
 }

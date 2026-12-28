@@ -1683,7 +1683,7 @@ mod tests {
             Pin::new(&mut stream).poll_write(&mut cx, b"cc"),
             Poll::Pending
         ));
-        assert!(stream.write_reserve.is_some());
+        assert!(stream.write.write_reserve.is_some());
         // The pump drains both queued items — freed capacity is the wake
         // the reservation waits on; no separate notify exists.
         assert!(matches!(rx.try_recv(), Ok(TcpIo::Data(_))));

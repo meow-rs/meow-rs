@@ -1416,3 +1416,340 @@ async fn burst_32_mib_single_stream_tcp_upload_over_direct_udp_completes_without
     node_a.shutdown().await;
     node_b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_stream_64_mib_phase2_split_upload_and_download_over_direct_udp() {
+    use bytes::BytesMut;
+    use meow_wgstack::{ChannelDevice, TcpTxPacer, TcpTxPacerConfig};
+    use sha2::{Digest as _, Sha256};
+    use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+    use smoltcp::socket::tcp::{self, Socket as SmolTcpSocket};
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint};
+    use std::pin::Pin;
+    use std::time::Instant;
+
+    const STREAM_BYTES: usize = if cfg!(debug_assertions) {
+        4 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    const SLAB_SIZE: usize = 64 * 1024;
+
+    let derp = MockDerpServer::start().await;
+    let control = MockControlServer::start(derp.derp_port, derp.stun_port).await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    let node_a = TailscaleNode::new(
+        make_node_config(
+            "ts-bench-a",
+            "bench-a",
+            tmp.path().join("bench-a.json"),
+            control.url(),
+            Some("tskey-auth-valid"),
+            false,
+            false,
+        ),
+        TailscaleDialers::direct(),
+    )
+    .unwrap();
+
+    let node_b = TailscaleNode::new(
+        make_node_config(
+            "ts-bench-b",
+            "bench-b",
+            tmp.path().join("bench-b.json"),
+            control.url(),
+            Some("tskey-auth-valid"),
+            true,
+            false,
+        ),
+        TailscaleDialers::direct(),
+    )
+    .unwrap();
+
+    let mut b_bridge = node_b.attach_inbound().expect("attach inbound on bench-b");
+    node_a.ensure_started().await.unwrap();
+    node_b.ensure_started().await.unwrap();
+
+    let peer_b_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2));
+    for _ in 0..60 {
+        if node_a.route_handle().snapshot().matches_ip(peer_b_ip)
+            && node_b
+                .route_handle()
+                .snapshot()
+                .matches_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for _ in 0..10 {
+        if let Ok(p) = node_a.ping("bench-b").await {
+            if p.path == "direct" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let mut template = vec![0u8; SLAB_SIZE];
+    for (i, b) in template.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(197)).wrapping_add(43) & 0xff) as u8;
+    }
+    let dl_template = Arc::new(template.clone());
+    let dl_for_peer = Arc::clone(&dl_template);
+
+    let b_peer_task = tokio::spawn(async move {
+        let mut dev = ChannelDevice::new(1280);
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 0x9200_cafe;
+        let mut iface = Interface::new(cfg, &mut dev, SmolInstant::now());
+        let b_v4 = smoltcp::wire::Ipv4Address::new(100, 64, 0, 2);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(b_v4.into(), 32));
+        });
+        iface.routes_mut().add_default_ipv4_route(b_v4).unwrap();
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut srv_sock = SmolTcpSocket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 2 * 1024 * 1024]),
+        );
+        srv_sock.set_nagle_enabled(false);
+        srv_sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
+        srv_sock
+            .listen(IpListenEndpoint {
+                addr: None,
+                port: 9200,
+            })
+            .unwrap();
+        let srv_h = sockets.add(srv_sock);
+        let mut pacer = TcpTxPacer::new(
+            TcpTxPacerConfig::tailscale_direct(2 * 1024 * 1024),
+            Instant::now(),
+        );
+
+        let mut up_hasher = Sha256::new();
+        let mut up_received = 0usize;
+        let mut header = Vec::new();
+        let mut header_off = 0usize;
+        let mut dl_sent = 0usize;
+        let mut close_queued = false;
+
+        loop {
+            for _ in 0..1024 {
+                match b_bridge.rx.try_recv() {
+                    Ok(in_pkt) => dev.push_rx(in_pkt.packet),
+                    Err(_) => break,
+                }
+            }
+            for _ in 0..64 {
+                dev.fill_rx_queue();
+                if matches!(
+                    iface.poll(SmolInstant::now(), &mut dev, &mut sockets),
+                    smoltcp::iface::PollResult::None
+                ) && dev.rx_hold.is_empty()
+                {
+                    break;
+                }
+            }
+
+            let mut injected = 0usize;
+            {
+                let sock = sockets.get_mut::<SmolTcpSocket>(srv_h);
+                while sock.can_recv() {
+                    let _ = sock.recv(|data| {
+                        let n = data.len();
+                        up_hasher.update(&*data);
+                        up_received += n;
+                        (n, ())
+                    });
+                }
+                if header.is_empty() && up_received > 0 && !sock.may_recv() && !sock.can_recv() {
+                    let digest: [u8; 32] = up_hasher.finalize_reset().into();
+                    header.extend_from_slice(&digest);
+                }
+                let now = Instant::now();
+                let mut budget = pacer.begin_pass(sock.send_queue(), now);
+                if !header.is_empty() && header_off < header.len() && sock.can_send() && budget > 0
+                {
+                    let cap = (header.len() - header_off).min(budget);
+                    if let Ok(n) = sock.send_slice(&header[header_off..header_off + cap]) {
+                        header_off += n;
+                        budget -= n;
+                        injected += n;
+                    }
+                }
+                while !header.is_empty()
+                    && header_off == header.len()
+                    && dl_sent < STREAM_BYTES
+                    && sock.can_send()
+                    && budget > 0
+                {
+                    let off = dl_sent % SLAB_SIZE;
+                    let avail = (SLAB_SIZE - off).min(STREAM_BYTES - dl_sent).min(budget);
+                    match sock.send_slice(&dl_for_peer[off..off + avail]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            dl_sent += n;
+                            budget -= n;
+                            injected += n;
+                        }
+                    }
+                }
+                pacer.finish_pass(sock.send_queue(), injected, now);
+                if !header.is_empty()
+                    && header_off == header.len()
+                    && dl_sent == STREAM_BYTES
+                    && !close_queued
+                {
+                    sock.close();
+                    close_queued = true;
+                }
+            }
+
+            if injected > 0 || close_queued {
+                for _ in 0..32 {
+                    if matches!(
+                        iface.poll(SmolInstant::now(), &mut dev, &mut sockets),
+                        smoltcp::iface::PollResult::None
+                    ) {
+                        break;
+                    }
+                }
+            }
+
+            while let Some(tx_pkt) = dev.tx_queue.pop_front() {
+                if b_bridge.tx.send(Bytes::from(tx_pkt)).await.is_err() {
+                    return;
+                }
+            }
+
+            let can_pace_more = {
+                let sock = sockets.get::<SmolTcpSocket>(srv_h);
+                !header.is_empty()
+                    && dl_sent < STREAM_BYTES
+                    && sock.can_send()
+                    && pacer.can_inject(sock.send_queue())
+            };
+            if close_queued
+                && matches!(
+                    sockets.get::<SmolTcpSocket>(srv_h).state(),
+                    tcp::State::Closed | tcp::State::TimeWait
+                )
+            {
+                return;
+            }
+            if can_pace_more || !b_bridge.rx.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+
+            let poll_delay = iface
+                .poll_delay(SmolInstant::now(), &sockets)
+                .map_or(Duration::from_millis(5), Duration::from)
+                .min(Duration::from_millis(5));
+            tokio::select! {
+                biased;
+                maybe_pkt = b_bridge.rx.recv() => {
+                    let Some(in_pkt) = maybe_pkt else { return; };
+                    dev.push_rx(in_pkt.packet);
+                }
+                () = tokio::time::sleep(poll_delay) => {}
+            }
+        }
+    });
+
+    let adapter_a = TailscaleAdapter::new(Arc::clone(&node_a));
+    let meta = Metadata {
+        network: Network::Tcp,
+        host: "bench-b.tailnet.example".into(),
+        dst_ip: Some(peer_b_ip),
+        dst_port: 9200,
+        ..Metadata::default()
+    };
+
+    let conn = adapter_a.dial_tcp(&meta).await.unwrap();
+    assert!(
+        conn.can_split(),
+        "Tailscale WgStream must support Phase-2 split"
+    );
+    let (mut rd, mut wr) = conn.into_split().expect("WgStream into_split");
+
+    let t_up = Instant::now();
+    let mut want_up_sha = Sha256::new();
+    let mut rem_up = STREAM_BYTES;
+    while rem_up > 0 {
+        let n = rem_up.min(SLAB_SIZE);
+        want_up_sha.update(&template[..n]);
+        let mut slot = Some(BytesMut::from(&template[..n]));
+        let wb = wr.write_bytes().expect("WgWriteHalf exposes WriteBytes");
+        std::future::poll_fn(|cx| Pin::new(&mut *wb).poll_write_bytes(cx, &mut slot))
+            .await
+            .unwrap();
+        rem_up -= n;
+    }
+    wr.shutdown().await.unwrap();
+    drop(wr);
+
+    let mut peer_up_digest = [0u8; 32];
+    rd.read_exact(&mut peer_up_digest).await.unwrap();
+    let up_elapsed = t_up.elapsed();
+    let want_up_digest: [u8; 32] = want_up_sha.finalize().into();
+    assert_eq!(peer_up_digest, want_up_digest, "upload SHA-256 mismatch");
+
+    let t_dl = Instant::now();
+    let mut got_dl_sha = Sha256::new();
+    let mut dl_total = 0usize;
+    let mut rbuf = vec![0u8; SLAB_SIZE];
+    loop {
+        let n = rd.read(&mut rbuf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        got_dl_sha.update(&rbuf[..n]);
+        dl_total += n;
+    }
+    let dl_elapsed = t_dl.elapsed();
+    assert_eq!(dl_total, STREAM_BYTES);
+
+    let mut want_dl_sha = Sha256::new();
+    let mut rem_dl = STREAM_BYTES;
+    while rem_dl > 0 {
+        let n = rem_dl.min(SLAB_SIZE);
+        want_dl_sha.update(&dl_template[..n]);
+        rem_dl -= n;
+    }
+    let got_dl_digest: [u8; 32] = got_dl_sha.finalize().into();
+    let want_dl_digest: [u8; 32] = want_dl_sha.finalize().into();
+    assert_eq!(got_dl_digest, want_dl_digest, "download SHA-256 mismatch");
+
+    let up_mbps = (STREAM_BYTES as f64 * 8.0) / (up_elapsed.as_secs_f64() * 1_000_000.0);
+    let dl_mbps = (STREAM_BYTES as f64 * 8.0) / (dl_elapsed.as_secs_f64() * 1_000_000.0);
+    #[cfg(unix)]
+    let rss_mib = {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        #[cfg(target_os = "macos")]
+        {
+            usage.ru_maxrss as f64 / (1024.0 * 1024.0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            usage.ru_maxrss as f64 / 1024.0
+        }
+    };
+    #[cfg(not(unix))]
+    let rss_mib = 0.0f64;
+
+    eprintln!(
+        "[tailscale-bench] stream_mib={} upload_mbps={up_mbps:.1} download_mbps={dl_mbps:.1} two_node_rss_mib={rss_mib:.2}",
+        STREAM_BYTES / (1024 * 1024)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), b_peer_task).await;
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
