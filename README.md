@@ -43,6 +43,12 @@ meow-rs is the engine of the meow apps:
 
 The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
 
+List trusted HTTP(S) module URLs in one array. Meow applies their rules in order before the profile's own rules and refreshes each module every 24 hours.
+
+```yaml
+module: ["https://example.org/first.sgmodule", "https://example.org/second.sgmodule"]
+```
+
 For HTTPS, set `mitm.ca-p12` to the Base64-encoded PKCS#12 containing your CA certificate and private key. Set `mitm.ca-passphrase` to its passphrase. Both are strings, so you can copy the values from a Surge profile. Keep the profile private and trust the public CA certificate on the test client.
 
 Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
@@ -56,12 +62,6 @@ mitm:
   # ca-p12: "<Base64 PKCS#12>"
   # ca-passphrase: "<passphrase>"
   hostname: [api.example.org]
-module:
-  - name: Probe
-    type: inline
-    content: |
-      [Header Rewrite]
-      http-request ^https://api\.example\.org/probe header-add X-Probe meow
 script:
   - 'reply = type=http-response, pattern=^https://api\.example\.org/probe, script-path=reply.js, requires-body=true'
 rules: [ "MATCH,DIRECT" ]

@@ -1,11 +1,11 @@
-use super::{Compiled, Path, PathBuf, PendingCache, RawConfig, Result};
+use super::{digest, Compiled, Entry, Path, PathBuf, PendingCache, RawConfig, Result};
 use crate::{internal_http, is_offline_validate, rule_parser, safe_path, sha256_bytes};
 use anyhow::{anyhow, ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use meow_module::{HttpsLine, RuleLine, Script, MAX_BYTES};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -88,199 +88,12 @@ impl Mitm {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-enum Source {
-    Inline {
-        content: String,
-    },
-    File {
-        path: PathBuf,
-    },
-    Http {
-        url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        interval: Option<u64>,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Declaration {
-    name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    arguments: BTreeMap<String, String>,
-    #[serde(flatten)]
-    source: Source,
-}
-
-struct Loaded {
+pub(super) struct Loaded {
     rules: Vec<RuleLine>,
     https: Vec<HttpsLine>,
     scripts: Vec<Script>,
     digest: [u8; 32],
     last_attempt: Mutex<SystemTime>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SourceEntry {
-    Url(String),
-    Named(Declaration),
-}
-
-/// A pasted local [Module] URL list normalizes to the same sequence as YAML.
-/// Only the profile can declare sources. Downloaded modules cannot add feeds.
-pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<Entry>>, D::Error> {
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum List {
-        Entries(Vec<SourceEntry>),
-        Text(String),
-    }
-
-    let text = match Option::<List>::deserialize(deserializer)? {
-        None => return Ok(None),
-        Some(List::Entries(entries)) => {
-            return entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, source)| {
-                    Entry::try_from(source)
-                        .map_err(|e| D::Error::custom(format!("module[{i}]: {e}")))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some);
-        }
-        Some(List::Text(text)) => text,
-    };
-    let mut lines = text.lines().map(str::trim).enumerate().filter(|(_, line)| {
-        !line.is_empty() && !line.starts_with(['#', ';']) && !line.starts_with("//")
-    });
-    if !lines
-        .next()
-        .is_some_and(|(_, header)| header.eq_ignore_ascii_case("[Module]"))
-    {
-        return Err(D::Error::custom(
-            "expected a module list or [Module] URL list",
-        ));
-    }
-    let mut entries = Vec::new();
-    for (i, url) in lines {
-        let entry = Entry::try_from(SourceEntry::Url(url.to_owned()))
-            .map_err(|e| D::Error::custom(format!("[Module] line {}: {e}", i + 1)))?;
-        entries.push(entry);
-    }
-    Ok(Some(entries))
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(try_from = "SourceEntry")]
-pub struct Entry {
-    config: Declaration,
-    shorthand: bool,
-    loaded: Option<Arc<Loaded>>,
-}
-
-impl TryFrom<SourceEntry> for Entry {
-    type Error = &'static str;
-
-    fn try_from(input: SourceEntry) -> Result<Self, Self::Error> {
-        let shorthand = matches!(input, SourceEntry::Url(_));
-        let config = match input {
-            SourceEntry::Named(config) => config,
-            SourceEntry::Url(url) => {
-                validate_url(&url)?;
-                // Do not expose URL credentials or query strings in diagnostics.
-                let digest = sha256_bytes(url.as_bytes());
-                let id = digest.map(|b| format!("{b:02x}")).concat();
-                let id = &id[..24];
-                Declaration {
-                    name: format!("url-{id}"),
-                    enabled: None,
-                    arguments: BTreeMap::new(),
-                    source: Source::Http {
-                        url,
-                        interval: None,
-                    },
-                }
-            }
-        };
-        if let Source::Http {
-            interval: Some(seconds),
-            ..
-        } = &config.source
-        {
-            if *seconds > meow_common::MAX_DURATION_SECS {
-                return Err("module interval exceeds 10 years");
-            }
-        }
-        Ok(Self {
-            config,
-            shorthand,
-            loaded: None,
-        })
-    }
-}
-
-impl Serialize for Entry {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.shorthand {
-            if let Source::Http { url, .. } = &self.config.source {
-                return serializer.serialize_str(url);
-            }
-        }
-        self.config.serialize(serializer)
-    }
-}
-
-// Disk conflict detection compares declarations, never downloaded contents.
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.shorthand == other.shorthand && self.config == other.config
-    }
-}
-
-impl std::fmt::Debug for Entry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SurgeModule")
-            .field("name", &self.config.name)
-            .finish_non_exhaustive()
-    }
-}
-
-fn validate_url(url: &str) -> Result<(), &'static str> {
-    if !url.contains(char::is_whitespace)
-        && url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-        })
-        && url::Url::parse(url).is_ok_and(|u| u.host().is_some())
-    {
-        Ok(())
-    } else {
-        Err("expected an HTTP(S) module URL")
-    }
-}
-
-fn cache_path(dir: Option<&Path>, name: &str, url: &str) -> Result<Option<PathBuf>> {
-    validate_url(url).map_err(anyhow::Error::msg)?;
-    let Some(dir) = dir else {
-        return Ok(None);
-    };
-    // The same URL can be admitted under different names and arguments.
-    // A refresh accepted by one entry must not overwrite the other's cache.
-    let key = sha256_bytes(format!("{name}\0{url}").as_bytes())
-        .map(|byte| format!("{byte:02x}"))
-        .concat();
-    let path = PathBuf::from("surge-modules").join(format!("{key}.sgmodule"));
-    safe_path::resolve_contained(dir, &path)
-        .map(Some)
-        .map_err(anyhow::Error::msg)
 }
 
 fn read_local(path: &Path) -> std::io::Result<(Vec<u8>, SystemTime)> {
@@ -307,10 +120,20 @@ fn read_local(path: &Path) -> std::io::Result<(Vec<u8>, SystemTime)> {
     ))
 }
 
-impl Declaration {
+impl Entry {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn cache_path(&self, dir: &Path) -> Result<PathBuf> {
+        let file = format!("{}.sgmodule", digest(&self.url));
+        let path = Path::new("surge-modules").join(file);
+        safe_path::resolve_contained(dir, &path).map_err(anyhow::Error::msg)
+    }
+
     fn parse(&self, bytes: &[u8], timestamp: SystemTime) -> Result<Arc<Loaded>> {
         let text = std::str::from_utf8(bytes).context("expected UTF-8")?;
-        let mut module = meow_module::parse(text, &self.arguments, std::env::consts::OS)?;
+        let mut module = meow_module::parse(text, &Default::default(), std::env::consts::OS)?;
         if module.platform_mismatch {
             warn!(module = %self.name, "skipping module for a different platform");
         }
@@ -337,46 +160,23 @@ impl Declaration {
     // The same local-only path is used by offline validation and synchronous
     // rebuilds of fresh documents. Warm rebuilds use the admitted snapshot.
     fn local(&self, dir: Option<&Path>) -> Result<Option<Arc<Loaded>>> {
-        let path = match &self.source {
-            Source::Inline { content } => {
-                return self.parse(content.as_bytes(), SystemTime::now()).map(Some)
-            }
-            Source::File { path } => {
-                let base = dir.context("file module requires a config directory")?;
-                safe_path::resolve_contained(base, path).map_err(anyhow::Error::msg)?
-            }
-            Source::Http { url, .. } => {
-                let Some(path) = cache_path(dir, &self.name, url)? else {
-                    return Ok(None);
-                };
-                path
-            }
+        let Some(dir) = dir else {
+            return Ok(None);
         };
-        match read_local(&path) {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && matches!(self.source, Source::Http { .. }) =>
-            {
-                Ok(None)
-            }
+        match read_local(&self.cache_path(dir)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             result => {
-                let (bytes, modified) = result.context("could not read module file")?;
+                let (bytes, modified) = result.context("could not read module cache")?;
                 self.parse(&bytes, modified).map(Some)
             }
         }
-    }
-}
-
-impl Entry {
-    pub fn name(&self) -> &str {
-        &self.config.name
     }
 
     pub(super) fn rule_count(&self) -> usize {
         self.loaded.as_ref().map_or(0, |loaded| loaded.rules.len())
     }
 
-    /// Scripts in module order. Disabled and unprepared entries contribute none.
+    /// Scripts in module order. Unprepared entries contribute none.
     pub fn scripts(&self) -> &[Script] {
         self.loaded
             .as_ref()
@@ -386,13 +186,7 @@ impl Entry {
     /// Return the remaining delay, claiming the attempt when it reaches
     /// zero. Failed attempts also wait a full interval.
     pub fn poll_refresh(&self) -> Option<Duration> {
-        let Source::Http { interval, .. } = self.config.source else {
-            return None;
-        };
-        let interval = Duration::from_secs(interval.unwrap_or(86400));
-        if interval.is_zero() {
-            return None;
-        }
+        let interval = Duration::from_secs(24 * 60 * 60);
         let mut last = self.loaded.as_ref()?.last_attempt.lock();
         let delay = interval.saturating_sub(last.elapsed().unwrap_or(interval));
         if delay.is_zero() {
@@ -410,11 +204,8 @@ impl Entry {
     }
 
     pub async fn download(&self, dir: Option<&Path>) -> Result<Option<(Self, PendingCache)>> {
-        let Source::Http { url, .. } = &self.config.source else {
-            return Ok(None);
-        };
-        let path = cache_path(dir, self.name(), url)?;
-        let bytes = internal_http::fetch_capped(url, None, &[], MAX_BYTES, false)
+        let path = dir.map(|dir| self.cache_path(dir)).transpose()?;
+        let bytes = internal_http::fetch_capped(&self.url, None, &[], MAX_BYTES, false)
             .await
             .map_err(|_| anyhow!("module download failed"))?
             .body;
@@ -427,7 +218,7 @@ impl Entry {
         }
         let mut candidate = self.clone();
         let (candidate, bytes) = crate::spawn_blocking_with_current_dispatcher(move || {
-            let loaded = candidate.config.parse(&bytes, SystemTime::now())?;
+            let loaded = candidate.parse(&bytes, SystemTime::now())?;
             if candidate
                 .loaded
                 .as_ref()
@@ -471,11 +262,12 @@ impl Entry {
 }
 
 fn validate(entries: &[Entry]) -> Result<()> {
-    let mut names = HashSet::new();
+    let mut urls = HashSet::new();
     for entry in entries {
         ensure!(
-            !entry.name().trim().is_empty() && names.insert(entry.name()),
-            "module entries require unique, non-empty names"
+            urls.insert(&entry.url),
+            "duplicate module URL ({})",
+            entry.name()
         );
     }
     Ok(())
@@ -534,25 +326,18 @@ impl Refresh {
     pub async fn touch_cache(&self, dir: Option<&Path>) -> Result<()> {
         let Some(dir) = dir else { return Ok(()) };
         let path = match &self.0 {
-            Resource::Module(entry) => {
-                let Source::Http { url, .. } = &entry.config.source else {
-                    return Ok(());
-                };
-                cache_path(Some(dir), entry.name(), url)?
-            }
+            Resource::Module(entry) => entry.cache_path(dir)?,
             #[cfg(all(
                 feature = "surge-module",
                 not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
-            Resource::Script(file) => Some(file.cache_path(dir)?),
+            Resource::Script(file) => file.cache_path(dir)?,
         };
-        if let Some(path) = path {
-            ensure!(
-                crate::private_file::touch_cache(&path, SystemTime::now()).await,
-                "cannot update resource cache timestamp"
-            );
-        }
+        ensure!(
+            crate::private_file::touch_cache(&path, SystemTime::now()).await,
+            "cannot update resource cache timestamp"
+        );
         Ok(())
     }
 
@@ -615,11 +400,8 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
     }
     let entries = raw.module.as_deref_mut().unwrap_or_default();
     validate(entries)?;
-    for entry in entries
-        .iter_mut()
-        .filter(|e| e.config.enabled != Some(false))
-    {
-        let config = entry.config.clone();
+    for entry in entries {
+        let config = entry.clone();
         let root = dir.map(Path::to_owned);
         entry.loaded =
             crate::spawn_blocking_with_current_dispatcher(move || config.local(root.as_deref()))
@@ -681,12 +463,11 @@ pub(crate) fn compile(
         }
     }
     let ctx = meow_rules::ParserContext::empty();
-    for entry in entries.iter().filter(|e| e.config.enabled != Some(false)) {
+    for entry in entries {
         let name = entry.name();
         let loaded = match &entry.loaded {
             Some(loaded) => Arc::clone(loaded),
             None => match entry
-                .config
                 .local(dir)
                 .map_err(|e| anyhow!("module '{name}': {e:#}"))?
             {
@@ -704,14 +485,8 @@ pub(crate) fn compile(
                 not(target_env = "ohos"),
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             ))]
-            javascript::compile(
-                raw,
-                &loaded.scripts,
-                Some(&entry.config.source),
-                dir,
-                &mut policy,
-            )
-            .with_context(|| format!("module '{name}'"))?;
+            javascript::compile(raw, &loaded.scripts, Some(&entry.url), dir, &mut policy)
+                .with_context(|| format!("module '{name}'"))?;
         } else if !loaded.https.is_empty() {
             warn!(module = name, "HTTPS directives inactive without mitm");
         }
