@@ -195,6 +195,9 @@ pub struct DirectAdapter {
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
     /// `C.Compatible` type tag, used as GLOBAL's default member).
     adapter_type: AdapterType,
+    /// Configured name of a user-declared `type: direct` proxy. `None` for
+    /// the built-in `DIRECT` and `COMPATIBLE` adapters, which use those names.
+    name: Option<String>,
     /// Optional internal DNS resolver. When set, `dial_tcp` resolves
     /// hostnames via this resolver instead of the OS resolver — this is
     /// important when meow-rs *is* the system DNS, because routing a direct
@@ -227,6 +230,7 @@ impl DirectAdapter {
     pub fn new() -> Self {
         Self {
             adapter_type: AdapterType::Direct,
+            name: None,
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
@@ -244,6 +248,14 @@ impl DirectAdapter {
             adapter_type: AdapterType::Compatible,
             ..Self::new()
         }
+    }
+
+    /// Report `name` instead of `DIRECT`, so two user-declared direct proxies
+    /// (for example one per `interface-name`) stay distinct in groups and the
+    /// API, as in mihomo.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Wrap `resolver` in a fresh private slot — this adapter will not
@@ -825,6 +837,9 @@ where
 #[async_trait]
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
+        if let Some(name) = &self.name {
+            return name;
+        }
         match self.adapter_type {
             AdapterType::Compatible => "COMPATIBLE",
             _ => "DIRECT",

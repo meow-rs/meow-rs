@@ -1680,7 +1680,7 @@ fn parse_direct(
     use meow_trie::DomainTrie;
     use std::net::{IpAddr, SocketAddr};
 
-    let mut adapter = DirectAdapter::new();
+    let mut adapter = DirectAdapter::new().with_name(name);
     if let Some(policy) = direct_policy {
         adapter = adapter.with_direct_policy(policy.clone());
     }

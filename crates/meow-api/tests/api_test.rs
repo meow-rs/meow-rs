@@ -1401,7 +1401,6 @@ async fn state_with_file_providers(config: &str, providers: &[(&str, &str)]) -> 
 }
 
 /// A provider file of SOCKS5 nodes named `names`, all pointing at `server`.
-/// (`type: direct` would not do: a direct node always calls itself `DIRECT`.)
 fn socks5_nodes(names: &[&str], server: std::net::SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::from("proxies:\n");
