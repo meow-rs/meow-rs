@@ -2,7 +2,7 @@
 //! and only one completed event crosses into JS per turn.
 use super::client::{Client, HttpOptions, Jar};
 use super::host::{Reply, Session};
-use super::{MAX_BODY, SLOTS};
+use super::{MAX_BODY, MAX_SCRIPT_TIMEOUT, SLOTS};
 use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -77,10 +77,8 @@ impl Events {
             !self.done && self.timers.len() < MAX_TIMERS,
             "script timer limit"
         );
-        self.timers.insert((
-            Instant::now() + Duration::from_millis(delay.min(31_000)),
-            id,
-        ));
+        let delay = Duration::from_millis(delay).min(MAX_SCRIPT_TIMEOUT);
+        self.timers.insert((Instant::now() + delay, id));
         Ok(())
     }
 
@@ -151,7 +149,7 @@ impl Events {
 
 impl Session {
     pub fn next_turn(&mut self) -> Result<bool> {
-        self.remaining()?;
+        let execution_left = self.remaining()?;
         let events = &mut self.events;
         if events.timers.is_empty() && events.requests.is_empty() && events.background.is_empty() {
             return Ok(false);
@@ -174,6 +172,8 @@ impl Session {
                 result = tokio::time::timeout_at(deadline.into(), wait) => result?,
             }
         })?;
+        // Resume the unused portion, including after callback-free I/O.
+        self.execution_deadline = deadline.min(Instant::now() + execution_left);
         self.remaining()?;
         let Some((id, response)) = event else {
             return Ok(false);

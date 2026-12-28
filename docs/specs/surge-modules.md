@@ -193,9 +193,12 @@ $done({body: JSON.stringify(data)});
   or four on Linux and macOS. A session keeps its VM on the same thread
   and yields its slot while waiting for a timer or network event. At most
   four sessions on iOS or eight on Linux and macOS may be resident.
-  Queuing, execution, HTTP calls and callbacks share a single `timeout` budget, which
-  defaults to five seconds and accepts up to 30 seconds. Exceptions, missing
-  completion and timeouts leave the message intact.
+  `timeout` covers queuing, execution, HTTP calls, timers and callbacks. It
+  defaults to five seconds and accepts positive values up to 120 seconds.
+  Each hook can spend at most 30 seconds executing across all turns, including
+  Promise jobs and synchronous host calls. This budget pauses while the VM
+  yields its slot and resumes with the time left when it reacquires one.
+  Exceptions, missing completion and timeouts leave the message intact.
   Linux gives each invocation a fresh QuickJS-NG runtime with a 128 MiB
   allocation limit and a 512 KiB engine stack limit. Promise jobs and host
   callbacks share the invocation deadline. The allocation limit covers
