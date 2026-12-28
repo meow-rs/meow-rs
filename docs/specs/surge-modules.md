@@ -156,6 +156,10 @@ $done({body: JSON.stringify(data)});
 - Each invocation has a new JavaScript context. The request and response
   hooks share `$request.id`. Inputs include `$request`, `$response` on replies,
   optional `$argument`, `$script` and `$environment.system` (`Linux`, `macOS` or `iOS`).
+  `$environment["surge-version"]` is the string `"0.0.0"`. Libraries such as
+  `@nsnanocat/util` can select the Surge API by presence while version checks
+  for specific Surge releases remain conservative. Use
+  `$environment["meow-version"]` for the Meow kernel version.
 - `$done()` and `$done(null)` pass the message through. Return `headers` to
   replace editable fields, `body` to replace buffered content, `url` on requests or numeric
   `status` on replies. Meow owns Host and HTTP framing fields. A request can
