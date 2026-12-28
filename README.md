@@ -40,30 +40,42 @@ meow-rs is the engine of the meow apps:
 - **uTLS Fingerprinting** -- Chrome, Firefox, Safari, iOS, Android, Edge profiles to bypass TLS fingerprint detection
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
 
-### Surge modules, MITM and HTTP Capture
+### Modules (surge compatible), MITM and HTTP Capture
 
 The default `full` build loads Surge modules, applies rules and header rewrites, and runs `http-request` and `http-response` scripts. Linux uses QuickJS-NG. macOS and iOS use JavaScriptCore. For a build with rules, MITM and rewrites only, use `--no-default-features --features minimal,surge-module-core`. Add `http-capture` to that feature list for the recorder.
 
-For HTTPS, point `mitm` at your local PKCS#12 CA with its private key and a separate passphrase file. Trust the CA certificate on the test client. Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
+List trusted HTTP(S) module URLs in one array. Meow applies their rules in order before the profile's own rules and refreshes each module every 24 hours.
+
+```yaml
+module: ["https://example.org/first.sgmodule", "https://example.org/second.sgmodule"]
+```
+
+For HTTPS, set `mitm.ca-p12` to the Base64-encoded PKCS#12 containing your CA certificate and private key. Set `mitm.ca-passphrase` to its passphrase. Both are strings, so you can copy the values from a Surge profile. Keep the profile private and trust the public CA certificate on the test client.
+
+Meow terminates TLS for matching hosts, verifies the origin certificate and processes HTTP/1.1. The first matching hostname wins, so put exclusions before wildcards.
 
 ```yaml
 mixed-port: 7890
 external-controller: 127.0.0.1:9090
 secret: "replace-with-a-random-controller-secret"
 mitm:
-  ca-p12-file: private/ca.p12
-  ca-passphrase-file: private/ca.pass
+  # Uncomment and fill in both strings to use an existing CA.
+  # ca-p12: "<Base64 PKCS#12>"
+  # ca-passphrase: "<passphrase>"
   hostname: [api.example.org]
-module:
-  - name: Probe
-    type: inline
-    content: |
-      [Header Rewrite]
-      http-request ^https://api\.example\.org/probe header-add X-Probe meow
 script:
   - 'reply = type=http-response, pattern=^https://api\.example\.org/probe, script-path=reply.js, requires-body=true'
 rules: [ "MATCH,DIRECT" ]
 ```
+
+Use `meow` and `meow-cli` from the same release. For a new CA, leave both fields commented out as shown above. `generate` writes both strings directly into the profile. Reload the profile after generation. If you already configured a CA, start with `install`.
+
+```sh
+meow-cli -f ./config.yaml mitm generate
+meow-cli -f ./config.yaml mitm install
+```
+
+Installation trusts the CA for the current user on macOS and Windows, and system-wide on supported Linux distributions. To trust it for a single test, use `meow-cli -f ./config.yaml mitm export meow.crt` and pass `--cacert meow.crt` to curl. [Profile paths and trust stores](website/guide/meow-cli.md#mitm-certificates)
 
 For a JSON test endpoint, put this `reply.js` next to the profile. Replace `api.example.org` in the profile and commands with your test host.
 

@@ -43,6 +43,29 @@ fn request() -> Request<HttpBody> {
         .unwrap()
 }
 
+#[test]
+fn script_timeouts_accept_long_http_hooks_and_reject_invalid_limits() {
+    let mut policy = PolicyBuilder::default();
+    for (options, seconds) in [
+        ("", 5.0),
+        ("timeout=0.5", 0.5),
+        ("timeout=70", 70.0),
+        ("timeout=120", 120.0),
+    ] {
+        add(&mut policy, options, "$done()").unwrap();
+        assert_eq!(
+            policy.scripts.requests.last().unwrap().timeout,
+            Duration::from_secs_f64(seconds)
+        );
+    }
+    for value in ["0", "-1", "1e-12", "NaN", "inf", "120.001"] {
+        assert!(
+            add(&mut policy, &format!("timeout={value}"), "$done()").is_err(),
+            "{value}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn expired_host_messages_cannot_start_storage_or_http_work() {
     // Count decoding against the deadline, even when the call arrived in time.
@@ -64,7 +87,8 @@ async fn expired_host_messages_cannot_start_storage_or_http_work() {
             requests: 0,
             pending: None,
             output: None,
-            deadline: Instant::now() + Duration::from_millis(1),
+            deadline: Instant::now() + MAX_SCRIPT_TIMEOUT,
+            execution_deadline: Instant::now() + Duration::from_millis(1),
         };
         let result = session.call(&input, None);
         assert!(storage.0.lock().is_none());

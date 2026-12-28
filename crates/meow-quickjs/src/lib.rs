@@ -9,6 +9,7 @@
     any(target_os = "linux", target_os = "macos")
 ))]
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -65,6 +66,13 @@ pub enum Reply {
 pub trait EventHandler {
     type Error: From<Error>;
     fn call(&mut self, message: &str, body: Option<Vec<u8>>) -> Option<Reply>;
+    /// An optional tighter limit for active execution. Sampled at startup and
+    /// after each next_turn, including the final wait before reading the result.
+    /// The absolute runtime deadline always takes precedence if earlier.
+    fn execution_deadline(&self) -> Option<Instant> {
+        None
+    }
+
     fn next_turn(&mut self) -> Result<Option<&'static str>, Self::Error> {
         Ok(None)
     }
@@ -77,17 +85,23 @@ impl<F: FnMut(&str, Option<Vec<u8>>) -> Option<Reply>> EventHandler for F {
     }
 }
 
-impl Limits {
+// Stable storage shared by the interrupt handler and all synchronous checks.
+struct Deadline(Cell<Instant>);
+
+impl Deadline {
     fn check(&self) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.0.get() {
             return Err(Error::Deadline);
         }
         Ok(())
     }
+}
 
+impl Limits {
     /// Compile a global script without evaluating it or invoking host code.
     pub fn validate(&self, source: &str) -> Result<(), Error> {
-        let vm = Vm::new(self)?;
+        let deadline = Deadline(Cell::new(self.deadline));
+        let vm = Vm::new(self, &deadline)?;
         vm.eval(source, true)
     }
 
@@ -136,13 +150,19 @@ impl Limits {
         max_bytes: usize,
         events: H,
     ) -> Result<String, H::Error> {
-        self.check()?;
-        let events = std::cell::RefCell::new(events);
+        let effective_deadline = |handler: &H| {
+            handler
+                .execution_deadline()
+                .map_or(self.deadline, |end| end.min(self.deadline))
+        };
+        let deadline = Deadline(Cell::new(effective_deadline(&events)));
+        deadline.check()?;
+        let events = RefCell::new(events);
         let mut host = |message: &str, body| events.borrow_mut().call(message, body);
         let input = CString::new(input).map_err(|_| Error::Input)?;
         let mut state = Host {
             callback: &mut host,
-            limits: self,
+            deadline: &deadline,
             max_bytes,
         };
         let mut bridge = Bridge {
@@ -152,13 +172,13 @@ impl Limits {
             call,
             free_reply,
         };
-        let vm = Vm::new(self)?;
+        let vm = Vm::new(self, &deadline)?;
         // SAFETY: state and bridge outlive vm, including its destructor. The
         // context invokes the callback synchronously and cannot escape run.
         let installed =
             unsafe { meow_qjs_install(vm.context, ptr::from_mut(&mut bridge), input.as_ptr()) };
         drop(input);
-        self.check()?;
+        deadline.check()?;
         if !installed {
             return Err(Error::Input.into());
         }
@@ -167,6 +187,7 @@ impl Limits {
         loop {
             vm.drain_jobs()?;
             let next = events.borrow_mut().next_turn()?;
+            deadline.0.set(effective_deadline(&events.borrow()));
             let Some(dispatch) = next else { break };
             vm.eval(dispatch, false)?;
         }
@@ -178,7 +199,7 @@ type Callback<'a> = dyn FnMut(&str, Option<Vec<u8>>) -> Option<Reply> + 'a;
 
 struct Host<'a> {
     callback: &'a mut Callback<'a>,
-    limits: &'a Limits,
+    deadline: &'a Deadline,
     max_bytes: usize,
 }
 
@@ -216,7 +237,7 @@ unsafe extern "C" fn call(
     let message = unsafe { std::slice::from_raw_parts(bytes.cast(), len) };
     catch_unwind(AssertUnwindSafe(|| {
         let message = std::str::from_utf8(message).ok()?;
-        state.limits.check().ok()?;
+        state.deadline.check().ok()?;
         let body = if body.is_null() {
             None
         } else {
@@ -232,7 +253,7 @@ unsafe extern "C" fn call(
             Some(bytes.to_vec())
         };
         let reply = (state.callback)(message, body)?;
-        state.limits.check().ok()?;
+        state.deadline.check().ok()?;
         let (kind, bytes) = match reply {
             Reply::Json(json) => (0, CString::new(json).ok()?.into_bytes_with_nul()),
             Reply::Text(text) if text.len() <= state.max_bytes => (1, text.into_bytes()),
@@ -256,8 +277,8 @@ unsafe extern "C" fn free_reply(reply: Payload) {
 
 unsafe extern "C" fn interrupt(ctx: *mut Context, data: *mut c_void) -> c_int {
     // SAFETY: Vm borrows this deadline until after JS_FreeRuntime returns.
-    let deadline = unsafe { &*data.cast::<Instant>() };
-    if Instant::now() < *deadline {
+    let deadline = unsafe { &*data.cast::<Deadline>() };
+    if deadline.check().is_ok() {
         return 0;
     }
     // SAFETY: QuickJS invokes the handler synchronously on the live context.
@@ -266,14 +287,14 @@ unsafe extern "C" fn interrupt(ctx: *mut Context, data: *mut c_void) -> c_int {
 }
 
 struct Vm<'a> {
-    limits: &'a Limits,
+    deadline: &'a Deadline,
     runtime: *mut Runtime,
     context: *mut Context,
 }
 
 impl<'a> Vm<'a> {
-    fn new(limits: &'a Limits) -> Result<Self, Error> {
-        limits.check()?;
+    fn new(limits: &Limits, deadline: &'a Deadline) -> Result<Self, Error> {
+        deadline.check()?;
         // QuickJS interprets a zero limit as unlimited.
         if limits.memory_bytes == 0 {
             return Err(Error::Initialization);
@@ -288,15 +309,18 @@ impl<'a> Vm<'a> {
             JS_SetMemoryLimit(runtime, limits.memory_bytes);
             JS_SetMaxStackSize(runtime, 512 * 1024);
             JS_SetCanBlock(runtime, false);
-            let deadline = ptr::from_ref(&limits.deadline).cast_mut().cast();
-            JS_SetInterruptHandler(runtime, interrupt, deadline);
+            JS_SetInterruptHandler(
+                runtime,
+                interrupt,
+                ptr::from_ref(deadline).cast_mut().cast(),
+            );
             let context = JS_NewContext(runtime);
             if context.is_null() {
                 JS_FreeRuntime(runtime);
                 return Err(Error::Initialization);
             }
             Ok(Self {
-                limits,
+                deadline,
                 runtime,
                 context,
             })
@@ -304,7 +328,7 @@ impl<'a> Vm<'a> {
     }
 
     fn eval(&self, source: &str, check_only: bool) -> Result<(), Error> {
-        self.limits.check()?;
+        self.deadline.check()?;
         let error = if check_only {
             Error::Syntax
         } else {
@@ -322,7 +346,7 @@ impl<'a> Vm<'a> {
                 ptr::null_mut(),
             )
         };
-        self.limits.check()?;
+        self.deadline.check()?;
         if !ok {
             return Err(error);
         }
@@ -333,11 +357,11 @@ impl<'a> Vm<'a> {
         loop {
             // A self-queuing Promise can run forever without any single job
             // executing enough instructions to trigger the VM interrupt.
-            self.limits.check()?;
+            self.deadline.check()?;
             let mut context = ptr::null_mut();
             // SAFETY: QuickJS writes a borrowed context to the out parameter.
             let status = unsafe { JS_ExecutePendingJob(self.runtime, &mut context) };
-            self.limits.check()?;
+            self.deadline.check()?;
             match status {
                 0 => return Ok(()),
                 1 => continue,
@@ -347,7 +371,7 @@ impl<'a> Vm<'a> {
     }
 
     fn result(&self, expression: &str) -> Result<String, Error> {
-        self.limits.check()?;
+        self.deadline.check()?;
         let text = CString::new(expression).map_err(|_| Error::Output)?;
         let mut output = ptr::null();
         let mut len = 0;
@@ -355,13 +379,13 @@ impl<'a> Vm<'a> {
         // readable bytes. Release it after copying, including on invalid UTF-8.
         unsafe {
             if !meow_qjs_eval(self.context, text.as_ptr(), false, &mut output, &mut len) {
-                self.limits.check()?;
+                self.deadline.check()?;
                 return Err(Error::Output);
             }
             let bytes = std::slice::from_raw_parts(output.cast(), len);
             let value = std::str::from_utf8(bytes).map(str::to_owned);
             JS_FreeCString(self.context, output);
-            self.limits.check()?;
+            self.deadline.check()?;
             value.map_err(|_| Error::Output)
         }
     }

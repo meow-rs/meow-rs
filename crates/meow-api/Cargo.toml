@@ -64,15 +64,6 @@ tokio-boring = { workspace = true, optional = true }
 # linux's rlimit probe rides the same dep.
 libc = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-# `external-controller-pipe` installs a per-owner SDDL security descriptor
-# on every pipe instance (issue #974).
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-] }
-
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { workspace = true }
 

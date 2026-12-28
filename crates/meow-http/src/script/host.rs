@@ -86,8 +86,19 @@ impl std::fmt::Display for InvalidOutput {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct DeadlineExceeded;
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("script deadline exceeded")
+    }
+}
+
 pub(super) struct Session {
+    /// Fixed when the hook enters the queue. Bounds HTTP calls and event waits.
     pub deadline: Instant,
+    /// Paused while the VM yields its slot, always capped by the wall deadline.
+    pub execution_deadline: Instant,
     pub events: Events,
     pub storage: Arc<dyn Storage>,
     pub calls: usize,
@@ -102,15 +113,15 @@ impl Session {
             self.events.cancelled.has_changed().is_ok(),
             "script cancelled"
         );
-        self.deadline
+        self.execution_deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
-            .context("script deadline exceeded")
+            .context(DeadlineExceeded)
     }
 
     pub fn finish(&mut self, json: &str) -> Result<super::Output> {
         let mut result: super::Output =
-            super::decode_message(json, self.deadline).context(InvalidOutput)?;
+            super::decode_message(json, self.execution_deadline).context(InvalidOutput)?;
         match (self.output.take(), result.response.as_mut()) {
             (None, _) => {}
             (Some(OutputBody::Message(body)), None) => result.changes.body = Some(body),
@@ -150,7 +161,7 @@ impl Session {
         }
         self.calls += 1;
         ensure!(self.calls <= 256, "script host call limit");
-        let message = super::decode_message(input, self.deadline)?;
+        let message = super::decode_message(input, self.execution_deadline)?;
         self.remaining()?;
         let result = match message {
             Call::Read { key } => json!(self.storage.read(key.as_deref())),

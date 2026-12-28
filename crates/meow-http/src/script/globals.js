@@ -58,7 +58,12 @@
         if (message.body === null) throw Error("body transfer failed");
     }
     globalThis.$script = { ...script, startTime: Date.now() / 1000 };
-    globalThis.$environment = { system };
+    globalThis.$environment = {
+        system,
+        // Libraries select the Surge API by presence. Keep numeric version gates conservative.
+        "surge-version": "0.0.0",
+        "meow-version": input.meowVersion
+    };
     if (argument !== null) globalThis.$argument = argument;
     globalThis.console = {
         log(...args) {
@@ -141,7 +146,7 @@
         if (result !== undefined) return 0;
         if (typeof callback !== "function") throw TypeError("expected a function");
         const id = ++nextId;
-        delay = Math.trunc(Math.min(31000, Math.max(0, Number(delay) || 0)));
+        delay = Math.trunc(Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number(delay) || 0)));
         if (!call({ __proto__: null, op: "timer", id, delay })) return 0;
         callbacks[id] = () => callback(...args);
         timers[id] = true;

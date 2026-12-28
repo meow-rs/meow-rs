@@ -28,7 +28,7 @@ pub struct Target {
     #[arg(short = 'c', long, env = "MEOW_CONTROLLER", global = true)]
     pub controller: Option<String>,
 
-    /// meow config file to read external-controller and secret from
+    /// Local meow profile for controller discovery and MITM commands
     #[arg(short = 'f', long = "config", env = "MEOW_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
@@ -208,6 +208,7 @@ fn parse_config(text: &str) -> anyhow::Result<ConfigKeys> {
         serde_saphyr::from_str_with_options(
             doc,
             serde_saphyr::options! {
+                with_snippet: false,
                 strict_booleans: true,
                 reject_unsupported_tags: true,
                 ignore_binary_tag_for_string: true,
@@ -262,6 +263,13 @@ mod tests {
         for input in ["router.lan", "127.0.0.1", ":http", "https://127.0.0.1:9090"] {
             assert!(normalize_address(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn config_errors_omit_nearby_signing_credentials() {
+        let profile = "mitm:\n  ca-passphrase: private-value\n  hostname: [";
+        let error = parse_config(profile).err().unwrap();
+        assert!(!format!("{error:#} {error:?}").contains("private-value"));
     }
 
     #[test]

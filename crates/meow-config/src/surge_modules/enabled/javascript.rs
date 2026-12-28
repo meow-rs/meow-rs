@@ -1,10 +1,8 @@
 //! Resolve source names only while preparing a profile. A warm rebuild
 //! reuses the exact admitted bytes, even if files changed on disk.
-use super::{read_local, validate_url, Mitm, Source};
-use crate::surge_modules::{PendingCache, ScriptList};
-use crate::{
-    internal_http, is_offline_validate, private_file, raw::RawConfig, safe_path, sha256_bytes,
-};
+use super::{read_local, Mitm};
+use crate::surge_modules::{digest, validate_url, PendingCache, ScriptList};
+use crate::{internal_http, is_offline_validate, private_file, raw::RawConfig, safe_path};
 use anyhow::{anyhow, ensure, Context, Result};
 use meow_http::script::Storage;
 use meow_module::{Script, MAX_BYTES};
@@ -28,12 +26,6 @@ pub(crate) struct SourceFile {
     text: Arc<str>,
     interval: Duration,
     last_attempt: Mutex<SystemTime>,
-}
-
-fn digest(text: &str) -> String {
-    sha256_bytes(text.as_bytes())
-        .map(|b| format!("{b:02x}"))
-        .concat()
 }
 
 struct Store {
@@ -75,7 +67,7 @@ impl Storage for Store {
     }
 }
 
-fn resolve(script: &Script, module: Option<&Source>) -> Result<Option<String>> {
+fn resolve(script: &Script, module: Option<&str>) -> Result<Option<String>> {
     if !matches!(script.kind.as_str(), "http-request" | "http-response")
         || matches!(
             script.options.get("enabled").map(String::as_str),
@@ -85,7 +77,7 @@ fn resolve(script: &Script, module: Option<&Source>) -> Result<Option<String>> {
         return Ok(None);
     }
     let path = &script.script_path;
-    if let Some(Source::Http { url, .. }) = module {
+    if let Some(url) = module {
         // A downloaded module's relative reference may never become a
         // filesystem read, even if a local file has the same name.
         let target = url::Url::parse(url)?.join(path)?;
@@ -156,7 +148,7 @@ fn declarations(raw: &RawConfig) -> Result<BTreeMap<String, (usize, Duration)>> 
         entry
             .scripts()
             .iter()
-            .map(|s| (s, Some(&entry.config.source)))
+            .map(|s| (s, Some(entry.url.as_str())))
     });
     let standalone = raw
         .script
@@ -205,6 +197,10 @@ pub(super) async fn prepare(
     let Some(mitm) = raw.mitm.as_mut() else {
         return Ok(());
     };
+    if paths.is_empty() {
+        mitm.scripts = Sources::default();
+        return Ok(());
+    }
     let root = dir.context("scripts require a config directory")?;
     let mut files = BTreeMap::new();
     let mut total = 0;
@@ -258,7 +254,7 @@ pub(super) async fn prepare(
 pub(super) fn compile(
     raw: &RawConfig,
     scripts: &[Script],
-    module: Option<&Source>,
+    module: Option<&str>,
     dir: Option<&Path>,
     policy: &mut meow_http::PolicyBuilder,
 ) -> Result<()> {
@@ -389,7 +385,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/hook.js", listener.local_addr().unwrap());
         let yaml = format!(
-            "mitm: {{ca-p12-file: test.p12, ca-passphrase-file: test.pass}}\n\
+            "mitm: {{ca-p12: dGVzdA==, ca-passphrase: test}}\n\
              script: ['hook = type=http-request,pattern=^https://,script-path={url}']"
         );
         let server = tokio::spawn(async move {

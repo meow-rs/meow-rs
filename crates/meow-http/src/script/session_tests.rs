@@ -36,6 +36,33 @@ async fn respond(mut stream: TcpStream) {
 }
 
 #[tokio::test]
+async fn surge_host_detection_selects_storage_and_completion_apis() {
+    let result = run(
+        r#"
+        const env = globalThis.$environment;
+        if (env?.["surge-version"]) {
+            if (typeof env["surge-version"] !== "string") throw Error();
+            $persistentStore.write(env["meow-version"], "version");
+            $done({headers: {result: [env.system, env["surge-version"],
+                                     $persistentStore.read("version")].join("/")}});
+        }
+        "#,
+        "",
+    )
+    .await;
+    let system = match std::env::consts::OS {
+        "ios" => "iOS",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        result,
+        format!("{system}/0.0.0/{}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[tokio::test]
 async fn timers_deliver_arguments_in_order_and_drain_nested_jobs() {
     let result = run(
         r#"
@@ -164,6 +191,43 @@ async fn guest_cannot_replace_the_result_reader_after_a_wait() {
     )
     .await;
     assert_eq!(output, "");
+}
+
+#[tokio::test]
+async fn waiting_pauses_the_execution_budget_without_refilling_it() {
+    let permit = SLOTS.acquire().await.unwrap();
+    let (_alive, cancelled) = tokio::sync::watch::channel(());
+    tokio::task::spawn_blocking(move || {
+        let mut session = host::Session {
+            events: events::Events::new(permit, cancelled, Arc::default()),
+            storage: Arc::new(Memory::default()),
+            calls: 0,
+            requests: 0,
+            pending: None,
+            output: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+            execution_deadline: Instant::now() + Duration::from_millis(100),
+        };
+        for id in 1..=2 {
+            session.events.timer(id, 150).unwrap();
+            let before = session.remaining().unwrap();
+            assert!(session.next_turn().unwrap());
+            assert!(session.remaining().unwrap() <= before);
+            assert_eq!(session.events.take().unwrap()["id"], id);
+        }
+
+        // The callback must be interrupted by the shorter execution limit.
+        let deadline = session.deadline;
+        let result = engine::run(
+            "setTimeout(() => { for (;;) {} }, 1)",
+            r#"{"request":{"headers":{}},"script":{},"argument":null}"#,
+            session,
+        );
+        assert!(result.err().unwrap().is::<host::DeadlineExceeded>());
+        assert!(Instant::now() < deadline);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

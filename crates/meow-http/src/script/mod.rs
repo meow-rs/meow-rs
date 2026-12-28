@@ -39,6 +39,8 @@ const MAX_BODY: usize = if cfg!(target_os = "ios") {
 };
 const MAX_MESSAGE: usize = 2 * MAX_BODY + 128 * 1024;
 const MAX_HTTP_REQUESTS: usize = 16;
+const MAX_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_EXECUTION_TIME: Duration = Duration::from_secs(30);
 static SESSIONS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 4 } else { 8 });
 static SLOTS: Semaphore = Semaphore::const_new(if cfg!(target_os = "ios") { 2 } else { 4 });
 
@@ -106,8 +108,9 @@ impl PolicyBuilder {
             .transpose()?
             .unwrap_or(5.0);
         ensure!(
-            timeout > 0.0 && timeout <= 30.0,
-            "script timeout outside (0, 30]"
+            timeout > 0.0 && timeout <= MAX_SCRIPT_TIMEOUT.as_secs_f64(),
+            "script timeout outside (0, {}]",
+            MAX_SCRIPT_TIMEOUT.as_secs()
         );
         let timeout = Duration::try_from_secs_f64(timeout)?;
         ensure!(!timeout.is_zero(), "script timeout too short");
@@ -206,7 +209,7 @@ impl Fields {
 // completed worker before its expired timer.
 fn decode_message<T: serde::de::DeserializeOwned>(input: &str, deadline: Instant) -> Result<T> {
     let message = serde_json::from_str(input)?;
-    ensure!(Instant::now() < deadline, "script deadline exceeded");
+    ensure!(Instant::now() < deadline, host::DeadlineExceeded);
     Ok(message)
 }
 
@@ -446,6 +449,7 @@ impl Hook {
                 max_requests: usize,
                 argument: Option<&'a str>,
                 system: &'static str,
+                meow_version: &'static str,
                 script: Value,
             }
             let input = serde_json::to_string(&Input {
@@ -455,6 +459,7 @@ impl Hook {
                 max_body: MAX_BODY,
                 max_requests: MAX_HTTP_REQUESTS,
                 argument: hook.argument.as_deref(),
+                meow_version: env!("CARGO_PKG_VERSION"),
                 system: match std::env::consts::OS {
                     "ios" => "iOS",
                     "macos" => "macOS",
@@ -466,6 +471,7 @@ impl Hook {
             })?;
             let session = host::Session {
                 deadline,
+                execution_deadline: deadline.min(Instant::now() + MAX_EXECUTION_TIME),
                 events: events::Events::new(permit, cancelled, client),
                 storage: Arc::clone(&hook.storage),
                 calls: 0,
@@ -486,6 +492,7 @@ impl Hook {
                     Err(_) => "timeout",
                     Ok(Err(_)) => "worker-failed",
                     _ if Instant::now() >= deadline => "timeout",
+                    Ok(Ok(Err(error))) if error.is::<host::DeadlineExceeded>() => "timeout",
                     Ok(Ok(Err(error))) if error.is::<host::InvalidOutput>() => "invalid-result",
                     _ => "exception",
                 };

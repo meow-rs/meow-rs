@@ -2,6 +2,17 @@ use super::*;
 
 pub(super) fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
     match cmd {
+        #[cfg(feature = "surge-module-core")]
+        Command::MitmCa { generate } => {
+            anyhow::ensure!(
+                args.config_string.is_none(),
+                "mitm-ca requires a profile file"
+            );
+            let result =
+                meow_config::surge_modules::mitm_certificate(&args.config_path(), *generate)?;
+            println!("{result}");
+            Ok(())
+        }
         #[cfg(all(
             feature = "surge-module",
             not(target_env = "ohos"),

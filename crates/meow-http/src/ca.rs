@@ -69,6 +69,11 @@ impl Authority {
         })
     }
 
+    /// Public signing certificate for the local client trust store.
+    pub fn certificate(&self) -> &boring::x509::X509Ref {
+        &self.cert
+    }
+
     pub(crate) async fn acceptor(self: &Arc<Self>, host: &str) -> Result<SslAcceptor> {
         let host = super::dns_name(host).to_ascii_lowercase();
         let now = Asn1Time::days_from_now(0)?;
