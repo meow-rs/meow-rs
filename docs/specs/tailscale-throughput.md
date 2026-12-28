@@ -177,7 +177,7 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
      - **Stall Backoff & Idle Restart**: `250 ms` unacked stall halves `ssthresh` and resets `cwnd = initial_cwnd`; `1 s` idle period decays `cwnd` to `2 * initial_cwnd`.
 3. **Peak RSS Footprint Discipline (`<= 46 MiB` under Symmetric `32+32 MiB` Load)**:
    - Right-size `DIRECT_TCP_RX_BUF = 2 MiB` (RFC 7323 window scale `6`, `16 Gbps` at `1 ms` RTT) and `DIRECT_TCP_TX_BUF = INBOUND_TCP_TX_CAP = 1 MiB` (demand-paged `SparseSocketBuf`).
-   - Scale per-flow `read_rx` / `write_rx` channel capacities in `OutboundStack::dial_tcp` and `TailscaleInboundActor::register_tcp_flow` to `(buf_cap / 64 KiB).clamp(16, TCP_READ_QUEUE)` (keeping `4 MiB` `WgPump` flows at `64` untouched while sizing `1 MiB` TX / `2 MiB` RX Tailscale flows to `16` / `32`).
+   - Keep `read_rx` at `TCP_READ_QUEUE = 64` slots while scaling paced `write_rx` to `(tx_cap / 64 KiB).clamp(16, TCP_WRITE_QUEUE)` (`16` slots for `1 MiB` TX), and coalesce ring-wrapped and backpressured `< 64 KiB` socket reads into full `64 KiB` slabs (`0 B` idle allocation once flushed).
    - Cap `st.out` prefetch to `TCP_PACED_OUT_PREFETCH = 4` (`256 KiB`) whenever `tx_pacer` is active (eliminating `4 MiB` of duplicate `st.out` slab buffering ahead of `write_rx`, while preserving `WgPump`'s unpaced `TCP_WRITE_QUEUE = 64` drain contract).
 
 ### 3.6 Hot-Path Routing & `AllowedIPs`-Filtered Source-IP Fast Paths (`router.rs`, `magicsock.rs`)
@@ -233,6 +233,10 @@ Auditing the live data path across `meow-wgstack`, `meow-proxy/src/tailscale`, `
 
 5. **Strict Zero-Drop & Sub-RTO Progress-Gap Gates in `208 KiB` Bottleneck E2E (`tailscale_listener_e2e.rs`)**:
    - `two_full_meow_nodes_over_208_kib_udp_bottleneck_upload_and_download_without_stalls` asserts `drop_12 == 0` and `drop_21 == 0` on both directional `212,992 B` byte-policed pipes, and instruments continuous receiver-side inter-chunk payload progress gaps in both upload (sink server read loop + client ACK completion) and download (client read loop), asserting maximum inter-progress gap `< 750 ms` (`< 1,000 ms` `smoltcp` `RTTE_MIN_RTO`) so any packet drop or `1 s` stall deterministically fails the test.
+
+6. **`64 KiB` RX Slab Coalescing & Pre-`poll_stack` RX Drain Against `smoltcp` 0.13 Scaled-Window Truncation (`outbound.rs`, `node.rs`, `listener/tailscale.rs`)**:
+   - `smoltcp 0.13` computes `window_end = last_ack + (((rx_cap - rx_len) >> shift) << shift)`. When `read_tx` fills up with uncoalesced sub-`64 KiB` slices (`1,240 B .. 16 KiB`) and `rx_buffer` reaches 100% saturation on non-`64 B`-aligned `1,240 B` segments (`1240 % 64 = 24`), `window_end` shrinks by `1..63 B` below the previously advertised right edge, clipping the tail bytes + `FIN` of an already-in-flight final segment and triggering a `1,000 ms` `RTTE_MIN_RTO` retransmission even with zero wire loss.
+   - `recv_coalesced_tcp_chunk` coalesces ring-wrapped reads into a single slab, `pending_read_buf` coalesces backpressured `< 64 KiB` reads into full `64 KiB` `pending_read` slabs (`0 B` retained once flushed), and both `TailscaleNode` and `TailscaleInboundActor` drain socket RX (`drain_tcp_rx`) ahead of `poll_stack` and per `256`-packet flood sub-round with level-triggered `has_ready_tcp_rx()` wakeups.
 
 ---
 

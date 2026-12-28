@@ -2583,6 +2583,7 @@ async fn service_dataplane_pass(
     actions: &mut Vec<MagicsockAction>,
 ) {
     flush_udp_outboxes(state);
+    let mut service_bytes = state.stack.drain_tcp_rx();
 
     for round in 0..RX_FLOOD_ROUNDS {
         let rx_now = Instant::now();
@@ -2611,15 +2612,14 @@ async fn service_dataplane_pass(
             break;
         }
         if round + 1 < RX_FLOOD_ROUNDS && !state.device.rx_queue.is_empty() {
-            // Clock smoltcp cumulative ACKs per 256-packet sub-round rather than
-            // holding ACKs back across all 1,024 packets.
+            // Clock smoltcp cumulative ACKs and drain socket RX per 256-packet
+            // sub-round rather than accumulating 1,024 segments in `rx_buffer`.
             state
                 .stack
                 .poll_stack(&mut state.device, SmolInstant::now(), &mut |_| {});
+            service_bytes += state.stack.drain_tcp_rx();
         }
     }
-
-    let mut service_bytes = 0usize;
     let mut hb_tick = 0u32;
     state.rx_wire_scratch.clear();
     state.stack.scan_udp_offered(&state.device);
@@ -3075,7 +3075,11 @@ fn compute_dataplane_delay(
             .is_some_and(BridgedEndpoint::has_pending_rx)
         || !state.derp_rx.is_empty()
         || !state.chained_udp_rx.is_empty();
-    if has_wire_rx || !state.device.rx_queue.is_empty() || !state.device.rx_hold.is_empty() {
+    if has_wire_rx
+        || !state.device.rx_queue.is_empty()
+        || !state.device.rx_hold.is_empty()
+        || state.stack.has_ready_tcp_rx()
+    {
         return Duration::ZERO;
     }
     if can_drain_egress && (!state.device.tx_queue.is_empty() || !inbound_reply_rx.is_empty()) {

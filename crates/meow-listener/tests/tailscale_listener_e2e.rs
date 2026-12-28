@@ -1008,8 +1008,15 @@ fn compute_template_sha(template: &[u8], total_bytes: usize) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Serialize multi-node bulk UDP flood benchmarks within this test binary so
+/// concurrent 4-node runs do not overflow macOS XNU's shared `lo0` interface
+/// input ring (`net.local` / `ifq_maxlen`) and inject synthetic loopback drops.
+static BULK_LOOPBACK_BENCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() {
+    let _serial = BULK_LOOPBACK_BENCH_LOCK.lock().await;
     const UPLOAD_32_BYTES: usize = if cfg!(debug_assertions) {
         4 * 1024 * 1024
     } else {
@@ -1206,6 +1213,7 @@ async fn two_full_meow_nodes_upload_and_download_32_and_64_mib_without_stalls() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_full_meow_nodes_over_208_kib_udp_bottleneck_upload_and_download_without_stalls() {
+    let _serial = BULK_LOOPBACK_BENCH_LOCK.lock().await;
     const STOCK_LINUX_RMEM_MAX: usize = 212_992;
     const STREAM_BYTES: usize = if cfg!(debug_assertions) {
         4 * 1024 * 1024

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
 use smoltcp::iface::{Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -43,6 +43,13 @@ pub const UDP_SOCKET_BYTES: usize = 262144;
 /// channel must cover the largest socket buffer the stack serves, or a
 /// bulk receiver with a full channel loses window it already had.
 pub const TCP_READ_CHUNK: usize = 65536;
+
+/// Per-socket byte cap on coalesced `pending_read` + `pending_read_buf` slabs
+/// parked while `read_tx` is temporarily full (`1 MiB`, bounded by `rx_cap`).
+/// Draining `smoltcp`'s ring into full `64 KiB` slabs prevents sub-chunk slot
+/// starvation on `read_tx` and avoids `smoltcp` 0.13's RFC 7323 scaled-window
+/// right-edge truncation when `rx_buffer` hits 100% capacity.
+pub const TCP_PENDING_READ_MAX_BYTES: usize = 1024 * 1024;
 
 /// Dead-conn teardown grace: both conn channel halves closed starts the
 /// clock; past it the socket is aborted regardless of close state.
@@ -94,8 +101,16 @@ pub struct TcpState {
     /// (shutdown/close markers ride the same queue to stay ordered).
     pub out: VecDeque<TcpIo>,
     /// Socket→conn chunks the conn channel had no room for; flushed ahead
-    /// of new `recv` pulls so ordering survives.
+    /// of `pending_read_buf` and new `recv` pulls so ordering survives.
     pub pending_read: VecDeque<StreamEvent>,
+    /// Coalescing buffer for `< TCP_READ_CHUNK` socket reads accumulated while
+    /// `read_tx` is full; promoted to `pending_read` at [`TCP_READ_CHUNK`] and
+    /// reset to zero capacity once flushed.
+    pub pending_read_buf: BytesMut,
+    /// Total payload bytes currently queued in `pending_read`.
+    pub pending_read_queued_bytes: usize,
+    /// Maximum bytes buffered across `pending_read` + `pending_read_buf`.
+    pub pending_read_cap: usize,
     pub eof_sent: bool,
     /// A `Shutdown` was already consumed: the FIN is flowing, so a later
     /// conn-drop must not downgrade the close to `abort()` and RST the
@@ -113,6 +128,16 @@ pub struct TcpState {
     pub snap_txq: usize,
     pub snap_txq_at: StdInstant,
     pub tx_pacer: Option<TcpTxPacer>,
+}
+
+impl TcpState {
+    /// `true` when buffered RX data or events remain in `pending_read` or
+    /// `pending_read_buf` ahead of the `smoltcp` socket ring.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_read(&self) -> bool {
+        !self.pending_read.is_empty() || !self.pending_read_buf.is_empty()
+    }
 }
 
 pub struct UdpState {
@@ -299,6 +324,60 @@ impl OutboundStack {
         self.paced_tx_delay(StdInstant::now()) == Some(Duration::ZERO)
     }
 
+    /// `true` when at least one established TCP flow can immediately forward
+    /// buffered RX bytes/EOF into `read_tx` (or discard RX on a closed reader)
+    /// without waiting for wire packets or timers.
+    #[must_use]
+    pub fn has_ready_tcp_rx(&self) -> bool {
+        for (&handle, st) in &self.tcp {
+            if st.pending.is_some() {
+                continue;
+            }
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if st.read_tx.is_closed() {
+                if st.has_pending_read() || sock.can_recv() {
+                    return true;
+                }
+                continue;
+            }
+            if st.read_tx.capacity() > 0 {
+                if st.has_pending_read() || sock.can_recv() || (!st.eof_sent && !sock.may_recv()) {
+                    return true;
+                }
+            } else if st.pending_read_queued_bytes + st.pending_read_buf.len() < st.pending_read_cap
+                && sock.can_recv()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drain buffered RX data from established TCP sockets into `read_tx` /
+    /// `pending_read_buf` ahead of `poll_stack` so `smoltcp` processes newly
+    /// arrived wire segments against an up-to-date receive window.
+    pub fn drain_tcp_rx(&mut self) -> usize {
+        if self.tcp.is_empty() {
+            return 0;
+        }
+        let mut drained = 0usize;
+        let mut tcp_order = std::mem::take(&mut self.tcp_order);
+        tcp_order.clear();
+        tcp_order.extend(self.tcp.keys().copied());
+        for &handle in &tcp_order {
+            let Some(st) = self.tcp.get_mut(&handle) else {
+                continue;
+            };
+            if st.pending.is_some() {
+                continue;
+            }
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            Self::pump_tcp_rx(self.label, &self.name, handle, st, socket, &mut drained);
+        }
+        self.tcp_order = tcp_order;
+        drained
+    }
+
     /// The conn → actor work-available signal, shared by every stream
     /// and packet conn this stack hands out. `Notify` pulse-merges:
     /// nudges while the actor is mid-pass collapse to one stored permit.
@@ -417,13 +496,11 @@ impl OutboundStack {
             ))));
             return;
         }
-        let (read_q, write_q) = if self.tcp_tx_pacer_cfg.is_some() {
-            (
-                (rx_cap / TCP_READ_CHUNK).clamp(16, TCP_READ_QUEUE),
-                (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE),
-            )
+        let read_q = TCP_READ_QUEUE;
+        let write_q = if self.tcp_tx_pacer_cfg.is_some() {
+            (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE)
         } else {
-            (TCP_READ_QUEUE, TCP_WRITE_QUEUE)
+            TCP_WRITE_QUEUE
         };
         let (read_tx, read_rx) = mpsc::channel(read_q);
         let (write_tx, write_rx) = mpsc::channel(write_q);
@@ -453,6 +530,9 @@ impl OutboundStack {
                 write_rx,
                 out: VecDeque::new(),
                 pending_read: VecDeque::new(),
+                pending_read_buf: BytesMut::new(),
+                pending_read_queued_bytes: 0,
+                pending_read_cap: rx_cap.min(TCP_PENDING_READ_MAX_BYTES),
                 eof_sent: false,
                 graceful_close: false,
                 dead_since: None,
@@ -565,6 +645,8 @@ impl OutboundStack {
     /// reach `Closed` — a memmove-free drain since `recv` only consumes.
     pub fn discard_socket_rx(st: &mut TcpState, socket: &mut tcp::Socket<'_>) {
         st.pending_read.clear();
+        st.pending_read_buf = BytesMut::new();
+        st.pending_read_queued_bytes = 0;
         while socket.can_recv() {
             if socket.recv(|data| (data.len(), ())).is_err() {
                 break;
@@ -651,7 +733,7 @@ impl OutboundStack {
             let ready_to_reap = match state {
                 tcp::State::Closed => socket.local_endpoint().is_none(),
                 tcp::State::TimeWait => {
-                    st.pending_read.is_empty()
+                    !st.has_pending_read()
                         || st.read_tx.is_closed()
                         || st
                             .dead_since
@@ -879,56 +961,133 @@ impl OutboundStack {
         socket: &mut tcp::Socket<'_>,
         service_bytes: &mut usize,
     ) {
-        while let Some(ev) = st.pending_read.pop_front() {
-            match st.read_tx.try_send(ev) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(ev)) => {
-                    st.pending_read.push_front(ev);
-                    break;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    Self::discard_socket_rx(st, socket);
-                    break;
-                }
-            }
-        }
         if st.read_tx.is_closed() {
             Self::discard_socket_rx(st, socket);
-        }
-        while socket.can_recv() && st.pending_read.is_empty() {
-            let chunk = socket.recv(|data| {
-                let n = data.len().min(TCP_READ_CHUNK);
-                // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv` closure
-                // yields a borrowed slice into the socket ring buffer.
-                (n, StreamEvent::Data(Bytes::copy_from_slice(&data[..n])))
-            });
-            match chunk {
-                Ok(ev) => {
-                    if let StreamEvent::Data(b) = &ev {
-                        *service_bytes += b.len();
+        } else {
+            while let Some(ev) = st.pending_read.pop_front() {
+                let ev_len = stream_event_len(&ev);
+                match st.read_tx.try_send(ev) {
+                    Ok(()) => {
+                        st.pending_read_queued_bytes =
+                            st.pending_read_queued_bytes.saturating_sub(ev_len);
                     }
-                    match st.read_tx.try_send(ev) {
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_front(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Self::discard_socket_rx(st, socket);
+                        break;
+                    }
+                }
+            }
+
+            if st.pending_read.is_empty()
+                && !st.pending_read_buf.is_empty()
+                && !st.read_tx.is_closed()
+                && st.read_tx.capacity() > 0
+            {
+                while st.pending_read_buf.len() < TCP_READ_CHUNK && socket.can_recv() {
+                    let want = TCP_READ_CHUNK - st.pending_read_buf.len();
+                    let pulled = socket
+                        .recv(|data| {
+                            let n = data.len().min(want);
+                            st.pending_read_buf.extend_from_slice(&data[..n]);
+                            (n, n)
+                        })
+                        .unwrap_or(0);
+                    if pulled == 0 {
+                        break;
+                    }
+                    *service_bytes += pulled;
+                }
+                if st.read_tx.capacity() > 0 {
+                    let chunk = st.pending_read_buf.split().freeze();
+                    st.pending_read_buf = BytesMut::new();
+                    match st.read_tx.try_send(StreamEvent::Data(chunk)) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(ev)) => {
+                            st.pending_read_queued_bytes += stream_event_len(&ev);
                             st.pending_read.push_back(ev);
-                            break;
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             Self::discard_socket_rx(st, socket);
-                            break;
                         }
                     }
                 }
-                Err(_) => break,
+            }
+
+            while !st.has_pending_read()
+                && !st.read_tx.is_closed()
+                && st.read_tx.capacity() > 0
+                && socket.can_recv()
+            {
+                let Some(chunk) = recv_coalesced_tcp_chunk(socket) else {
+                    break;
+                };
+                *service_bytes += chunk.len();
+                match st.read_tx.try_send(StreamEvent::Data(chunk)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(StreamEvent::Data(b))) => {
+                        if b.len() >= TCP_READ_CHUNK {
+                            st.pending_read_queued_bytes += b.len();
+                            st.pending_read.push_back(StreamEvent::Data(b));
+                        } else {
+                            st.pending_read_buf.extend_from_slice(&b);
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_back(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Self::discard_socket_rx(st, socket);
+                        break;
+                    }
+                }
+            }
+
+            while !st.read_tx.is_closed()
+                && socket.can_recv()
+                && st.pending_read_queued_bytes + st.pending_read_buf.len() < st.pending_read_cap
+            {
+                let budget = st.pending_read_cap
+                    - (st.pending_read_queued_bytes + st.pending_read_buf.len());
+                let want = (TCP_READ_CHUNK - st.pending_read_buf.len()).min(budget);
+                if want == 0 {
+                    break;
+                }
+                if st.pending_read_buf.capacity() == 0 {
+                    st.pending_read_buf
+                        .reserve(TCP_READ_CHUNK.min(st.pending_read_cap));
+                }
+                let pulled = socket
+                    .recv(|data| {
+                        let n = data.len().min(want);
+                        st.pending_read_buf.extend_from_slice(&data[..n]);
+                        (n, n)
+                    })
+                    .unwrap_or(0);
+                if pulled == 0 {
+                    break;
+                }
+                *service_bytes += pulled;
+                if st.pending_read_buf.len() >= TCP_READ_CHUNK {
+                    let chunk = st.pending_read_buf.split_to(TCP_READ_CHUNK).freeze();
+                    st.pending_read_queued_bytes += chunk.len();
+                    st.pending_read.push_back(StreamEvent::Data(chunk));
+                }
             }
         }
 
-        // Only emit `StreamEvent::Closed` once `st.pending_read` is completely
-        // drained — otherwise a concurrent reader popping one slot on multi-
-        // thread Tokio would receive `Closed` ahead of buffered tail data.
+        // Only emit `StreamEvent::Closed` once both `pending_read` and
+        // `pending_read_buf` are completely drained — otherwise a concurrent
+        // reader popping one slot on multi-thread Tokio would receive `Closed`
+        // ahead of buffered tail data.
         if !st.eof_sent
             && st.pending.is_none()
-            && st.pending_read.is_empty()
+            && !st.has_pending_read()
             && !socket.can_recv()
             && !socket.may_recv()
         {
@@ -1536,6 +1695,64 @@ impl Drop for UdpPacketConn {
         // flush through `poll_stack()`. Only explicit `close()` sets
         // `self.closed` for immediate full-queue abort/reclaim.
         self.wake.notify_one();
+    }
+}
+
+/// Payload byte length of a [`StreamEvent`] (`0` for `Closed`).
+#[inline]
+#[must_use]
+pub fn stream_event_len(ev: &StreamEvent) -> usize {
+    match ev {
+        StreamEvent::Data(b) => b.len(),
+        StreamEvent::Closed => 0,
+    }
+}
+
+/// Pull up to [`TCP_READ_CHUNK`] contiguous in-order bytes from `socket`,
+/// coalescing across a `smoltcp` ring-buffer wrap in one allocation so a single
+/// `read_tx` slot carries the full available slab instead of splitting into a
+/// short tail slice plus wrapped head slice.
+pub fn recv_coalesced_tcp_chunk(socket: &mut tcp::Socket<'_>) -> Option<Bytes> {
+    let target = socket.recv_queue().min(TCP_READ_CHUNK);
+    if target == 0 {
+        return None;
+    }
+    let first = socket
+        .recv(|data| {
+            let n = data.len().min(target);
+            if n == target {
+                // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv` closure
+                // yields a borrowed slice into the socket ring buffer.
+                (n, Ok(Bytes::copy_from_slice(&data[..n])))
+            } else {
+                let mut buf = BytesMut::with_capacity(target);
+                buf.extend_from_slice(&data[..n]);
+                (n, Err(buf))
+            }
+        })
+        .ok()?;
+    match first {
+        Ok(bytes) => Some(bytes),
+        Err(mut buf) => {
+            while buf.len() < target && socket.can_recv() {
+                let rem = target - buf.len();
+                let pulled = socket
+                    .recv(|data| {
+                        let n = data.len().min(rem);
+                        buf.extend_from_slice(&data[..n]);
+                        (n, n)
+                    })
+                    .unwrap_or(0);
+                if pulled == 0 {
+                    break;
+                }
+            }
+            if buf.is_empty() {
+                None
+            } else {
+                Some(buf.freeze())
+            }
+        }
     }
 }
 
@@ -2222,6 +2439,155 @@ mod tests {
             .poll_delay(SmolInstant::from_micros(500))
             .expect("1 ms delayed-ACK timer active");
         assert_eq!(rem, Duration::from_micros(600));
+    }
+
+    #[tokio::test]
+    async fn pump_tcp_rx_coalesces_wrapped_ring_and_backpressured_chunks_before_eof() {
+        use tokio::io::AsyncReadExt;
+
+        let c_ip = IpAddress::v4(10, 0, 0, 2);
+        let s_ip = IpAddress::v4(10, 0, 0, 1);
+        let mut c_dev = ChannelDevice::new(1420);
+        let mut c_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut c_dev,
+            SmolInstant::ZERO,
+        );
+        c_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(c_ip, 24)).unwrap());
+        let mut stack = OutboundStack::new(
+            c_iface,
+            OutboundConfig {
+                label: "tailscale",
+                name: "rx-coalesce".into(),
+                tcp_socket_buf: 512 * 1024,
+                tcp_tx_socket_buf: Some(256 * 1024),
+                inner_mtu: 1356,
+                src_v4: Some(c_ip),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: true,
+            },
+        );
+
+        let mut s_dev = ChannelDevice::new(1420);
+        let mut s_iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut s_dev,
+            SmolInstant::ZERO,
+        );
+        s_iface.update_ip_addrs(|a| a.push(smoltcp::wire::IpCidr::new(s_ip, 24)).unwrap());
+        let mut s_sockets = SocketSet::new(vec![]);
+        let mut s_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+        );
+        s_sock.listen(80).unwrap();
+        let s_h = s_sockets.add(s_sock);
+
+        let (tx, rx) = oneshot::channel();
+        stack.dial_tcp("10.0.0.1:80".parse().unwrap(), "srv".into(), tx);
+        let mut sb = 0usize;
+        let mut t_us = 0i64;
+        for _ in 0..6 {
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            t_us += 100;
+        }
+        let mut conn = rx.await.unwrap().unwrap();
+        let (&c_h, _) = stack.tcp.iter().next().unwrap();
+
+        // Push 200 small 1,240 B writes one pass at a time without reading from
+        // `conn` so all 64 `read_tx` slots fill up, then feed another ~168 KiB
+        // across the ring wrap to exercise backpressure coalescing.
+        let mut expected = Vec::new();
+        for i in 0..200u32 {
+            let mut seg = vec![0u8; 1240];
+            for (j, b) in seg.iter_mut().enumerate() {
+                *b = ((i as usize * 31 + j * 17) & 0xff) as u8;
+            }
+            let sent = s_sockets
+                .get_mut::<tcp::Socket>(s_h)
+                .send_slice(&seg)
+                .unwrap();
+            assert_eq!(sent, seg.len());
+            expected.extend_from_slice(&seg);
+            t_us += 200;
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            let _ = stack.drain_tcp_rx();
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+        }
+
+        // Even with all 64 `read_tx` slots full, the backpressure coalescer
+        // kept `smoltcp`'s RX ring completely empty and coalesced the excess
+        // 1,240 B segments into full 64 KiB `pending_read` slabs.
+        assert_eq!(stack.tcp_socket(c_h).recv_queue(), 0);
+        let st = stack.tcp.get(&c_h).unwrap();
+        assert_eq!(st.read_tx.capacity(), 0);
+        assert!(st.has_pending_read());
+        for ev in &st.pending_read {
+            assert_eq!(stream_event_len(ev), TCP_READ_CHUNK);
+        }
+        assert!(!stack.has_ready_tcp_rx());
+
+        // Close server (`FIN`), then drain `conn` while pumping `stack`.
+        s_sockets.get_mut::<tcp::Socket>(s_h).close();
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            t_us += 200;
+            s_iface.poll(SmolInstant::from_micros(t_us), &mut s_dev, &mut s_sockets);
+            while let Some(pkt) = s_dev.tx_queue.pop_front() {
+                c_dev.push_rx(Bytes::from(pkt));
+            }
+            let _ = stack.drain_tcp_rx();
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            stack.service_sockets(&mut c_dev, Duration::from_secs(10), &mut sb, &mut |_| {});
+            stack.poll_stack(&mut c_dev, SmolInstant::from_micros(t_us), &mut |_| {});
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                s_dev.push_rx(Bytes::from(pkt));
+            }
+            s_dev.fill_rx_queue();
+
+            match tokio::time::timeout(Duration::from_millis(5), conn.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => panic!("unexpected read error: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        assert_eq!(
+            stack
+                .tcp
+                .get(&c_h)
+                .map_or(0, |s| s.pending_read_buf.capacity()),
+            0
+        );
     }
 
     /// silence unused-import warnings for helpers used across tests
