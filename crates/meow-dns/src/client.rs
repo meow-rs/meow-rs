@@ -5887,7 +5887,7 @@ mod tests {
         assert_eq!(authority_host("dns.google"), "dns.google");
         assert_eq!(authority_host("1.1.1.1"), "1.1.1.1");
     }
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn dual_lookup_keeps_a_positive_family_when_the_other_times_out() {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
