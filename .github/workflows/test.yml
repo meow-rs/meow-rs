@@ -1229,7 +1229,7 @@ jobs:
 
       - name: Cross-link QuickJS tests for ARM and RISC-V Linux
         run: |
-          for arch in "$TARGET" armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
+          for arch in "$TARGET" armv7-unknown-linux-gnueabihf.2.28 armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
             cargo zigbuild --release --locked --target "$arch" -p meow-quickjs --tests
           done
 
