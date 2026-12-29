@@ -125,14 +125,21 @@ fn current_exclusions() -> (u64, Vec<IpAddr>) {
     TUN_GUARD_EXCLUSIONS.read().clone()
 }
 
-pub(crate) async fn nameservers() -> ServerList {
-    let servers = current_servers().await;
-    // A later family or fallback tier of an old lookup must not switch
-    // networks mid-flight. Already dispatched exchanges own their snapshot.
-    if LOOKUP_GENERATION
+fn lookup_is_stale() -> bool {
+    LOOKUP_GENERATION
         .try_with(|g| *g != generation())
         .unwrap_or(false)
-    {
+}
+
+pub(crate) async fn nameservers() -> ServerList {
+    // A later family or fallback tier of an old lookup must not switch
+    // networks mid-flight. Check before platform discovery too so a stale
+    // lookup neither blocks on PLATFORM nor triggers an OS scan.
+    if lookup_is_stale() {
+        return Arc::from([]);
+    }
+    let servers = current_servers().await;
+    if lookup_is_stale() {
         return Arc::from([]);
     }
     servers
@@ -595,6 +602,52 @@ mod tests {
             ));
             assert!(direct.reverse_lookup(OLD.0.into()).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_publisher_retries_subscriber_on_new_generation() {
+        use crate::resolver::AddressLookupResult::Answer;
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        update_system_nameservers(Some(vec![a.local_addr().unwrap()]));
+        let resolver = Arc::new(Resolver::from_clients(
+            vec![Arc::new(DnsClient::system())],
+            false,
+        ));
+
+        let (publisher, _wire, _peer) = pending_query(&resolver, &a).await;
+        let subscriber = tokio::spawn({
+            let resolver = Arc::clone(&resolver);
+            async move { resolver.lookup_ipv4_result(HOSTNAME).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while resolver.inflight_v4_subscribers() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscriber must join the in-flight lookup");
+
+        update_system_nameservers(Some(vec![b.local_addr().unwrap()]));
+        resolver.clear_cache();
+        publisher.abort();
+        let _ = publisher.await;
+
+        let mut buf = [0; 512];
+        let (n, client) = tokio::time::timeout(Duration::from_secs(2), b.recv_from(&mut buf))
+            .await
+            .expect("retried subscriber must query the replacement server")
+            .unwrap();
+        b.send_to(&answer(&buf[..n], RData::A(NEW), false), client)
+            .await
+            .unwrap();
+        assert!(matches!(subscriber.await.unwrap(), Answer(ip, _) if ip == NEW.0));
+        assert_eq!(
+            resolver.resolve_ips_local(HOSTNAME),
+            Some(vec![NEW.0.into()])
+        );
     }
 
     #[test]

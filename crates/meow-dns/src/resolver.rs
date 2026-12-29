@@ -630,6 +630,14 @@ impl Resolver {
         self.main = clients;
     }
 
+    #[cfg(test)]
+    pub(crate) fn inflight_v4_subscribers(&self) -> usize {
+        self.inflight[inflight_slot(QueryFamilies::IPV4)]
+            .iter()
+            .map(|entry| entry.value().receiver_count())
+            .sum()
+    }
+
     pub fn main_nameservers(&self) -> &[Arc<DnsClient>] {
         &self.main
     }
@@ -2789,13 +2797,16 @@ impl Resolver {
         if want.is_empty() {
             return Ok(None);
         }
-        let generation = self.uses_system.then(crate::system::generation);
-        // A distinct key also keeps an old publisher's drop guard from
-        // removing a newer flight. Leave ordinary borrowed keys untouched.
-        let scoped = generation.map(|g| format!("{g}:{host}"));
-        let key = scoped.as_deref().unwrap_or(host);
         let inflight = &self.inflight[inflight_slot(want)];
         loop {
+            // Re-sample generation on every iteration so a subscriber whose
+            // publisher was cancelled across a network change retries on the
+            // current network instead of a doomed stale generation.
+            let generation = self.uses_system.then(crate::system::generation);
+            // A distinct key also keeps an old publisher's drop guard from
+            // removing a newer flight. Leave ordinary borrowed keys untouched.
+            let scoped = generation.map(|g| format!("{g}:{host}"));
+            let key = scoped.as_deref().unwrap_or(host);
             // Borrowed-key fast path: `Arc<str>: Borrow<str>` lets both the
             // subscriber check and the guard removal below run without ever
             // allocating — the host is only cloned into an `Arc<str>` once a
