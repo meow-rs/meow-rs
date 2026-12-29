@@ -468,11 +468,15 @@ impl Drop for StreamLease {
 /// to h2; cancellation or `ready()` failure must not mark the connection
 /// suspect even though no stream was ever created.
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
-struct PendingLease(Option<StreamLease>);
+pub(crate) struct PendingLease(Option<StreamLease>);
 
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
 impl PendingLease {
-    fn take(mut self) -> StreamLease {
+    pub(crate) fn new(lease: StreamLease) -> Self {
+        Self(Some(lease))
+    }
+
+    pub(crate) fn take(mut self) -> StreamLease {
         self.0.take().expect("lease taken once")
     }
 }
@@ -526,6 +530,18 @@ impl SharedH2 {
             room: Arc::clone(&self.room),
             received: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_suspect(&self) -> bool {
+        self.driver
+            .suspect
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Atomically reserve `n` h2 stream slots. `use_reserved` lets packet-up
@@ -758,7 +774,7 @@ impl SharedH2 {
         ),
         TransportError,
     > {
-        let lease = PendingLease(Some(lease));
+        let lease = PendingLease::new(lease);
         let ready = self.h2.clone().ready();
         let (timeout, timeout_msg) = if wait {
             (

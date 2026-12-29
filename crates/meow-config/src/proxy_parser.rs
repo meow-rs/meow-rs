@@ -3464,17 +3464,28 @@ fn parse_vless_xhttp_config(
         return Err("vless: xhttp extra is not implemented".to_string());
     }
     // Session-id shape options change the wire-visible identifier format;
-    // fail closed rather than silently using the default UUIDv4 shape.
-    for keys in [
-        ["session-id-table", "sessionIDTable"],
-        ["session-id-length", "sessionIDLength"],
-        ["session-table", "sessionTable"],
-        ["session-length", "sessionLength"],
-    ] {
-        if xhttp_opt(xhttp_opts, &keys).is_some() {
-            return Err(format!("vless: xhttp {} is not implemented", keys[0]));
-        }
-    }
+    // fail closed on any non-default value while accepting Go zero-value
+    // exports (`""` / `0`) emitted in share-link `extra` JSON.
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &["session-id-table", "sessionIDTable"],
+        "session-id-table",
+    )?;
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &["session-table", "sessionTable"],
+        "session-table",
+    )?;
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["session-id-length", "sessionIDLength"],
+        "session-id-length",
+    )?;
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["session-length", "sessionLength"],
+        "session-length",
+    )?;
     // Wire-affecting layout/obfuscation options this client does not
     // implement: silently ignoring them would send a different wire shape
     // than the server expects (Class A per ADR-0002).
@@ -3548,21 +3559,11 @@ fn parse_vless_xhttp_config(
         "uplink-data-key",
     )?;
     reject_nonempty_xhttp_string(xhttp_opts, &["h2-params", "h2Params"], "h2-params")?;
-    if let Some(value) = xhttp_opt(xhttp_opts, &["uplink-chunk-size", "uplinkChunkSize"]) {
-        if !value.as_str().is_some_and(|raw| raw.trim().is_empty()) {
-            let (min, max) = parse_xhttp_range(
-                Some(value),
-                "uplink-chunk-size",
-                (0, 0),
-                MAX_SC_MAX_EACH_POST_BYTES,
-                true,
-                true,
-            )?;
-            if min != 0 || max != 0 {
-                return Err("vless: xhttp uplink-chunk-size is not implemented".to_string());
-            }
-        }
-    }
+    reject_nonzero_xhttp_range(
+        xhttp_opts,
+        &["uplink-chunk-size", "uplinkChunkSize"],
+        "uplink-chunk-size",
+    )?;
     if let Some(value) = xhttp_opt(xhttp_opts, &["x-padding-obfs-mode", "xPaddingObfsMode"]) {
         let enabled = value
             .as_bool()
@@ -3889,6 +3890,27 @@ fn reject_nonempty_xhttp_string(
             .as_str()
             .ok_or_else(|| format!("vless: xhttp-opts.{key} must be a string"))?;
         if !raw.is_empty() {
+            return Err(format!("vless: xhttp {label} is not implemented"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vless")]
+fn reject_nonzero_xhttp_range(
+    opts: Option<&serde_json::Value>,
+    keys: &[&str],
+    label: &str,
+) -> std::result::Result<(), String> {
+    for key in keys {
+        let Some(value) = opts.and_then(|o| o.get(*key)) else {
+            continue;
+        };
+        if value.is_null() || value.as_str().is_some_and(|raw| raw.trim().is_empty()) {
+            continue;
+        }
+        let (min, max) = parse_xhttp_range(Some(value), label, (0, 0), usize::MAX, true, true)?;
+        if min != 0 || max != 0 {
             return Err(format!("vless: xhttp {label} is not implemented"));
         }
     }

@@ -2002,3 +2002,186 @@ async fn xhttp_stream_up_post_eof_rejection_surfaces_on_shutdown() {
         .expect("read must observe the rejection");
     assert!(read_result.is_err());
 }
+
+/// Split modes: `AsyncRead` after a clean downlink `Ok(0)` EOF must remain
+/// idempotent (`Ok(0)` on repeated `read` / `read_to_end`), while upload
+/// writes and `shutdown` still fail on the ended session.
+#[tokio::test]
+async fn xhttp_downlink_eof_read_is_idempotent() {
+    for mode in ["packet-up", "stream-up"] {
+        let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+            base_path: "/x".into(),
+            get_eof_immediately: true,
+            ..Default::default()
+        })
+        .await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: mode.into(),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+        let mut buf = [0u8; 8];
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("first read timeout")
+            .unwrap_or_else(|e| panic!("{mode}: first EOF read failed: {e}"));
+        assert_eq!(first, 0);
+
+        let second = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("second read timeout")
+            .unwrap_or_else(|e| panic!("{mode}: second EOF read must stay Ok(0), got: {e}"));
+        assert_eq!(second, 0);
+
+        let mut tail = Vec::new();
+        let drained = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut tail))
+            .await
+            .expect("read_to_end timeout")
+            .unwrap_or_else(|e| panic!("{mode}: read_to_end after EOF failed: {e}"));
+        assert_eq!(drained, 0);
+        assert!(
+            stream.write_all(b"late").await.is_err(),
+            "{mode}: upload write after unexpected downlink EOF must still fail"
+        );
+    }
+}
+
+/// Split modes: once the caller initiates upload half-close (`shutdown`), an
+/// expected downlink `Ok(0)` arriving before delayed POST `200 OK` headers
+/// must not poison `shutdown()` with `BrokenPipe("xhttp: downlink ended")`.
+#[tokio::test]
+async fn xhttp_split_modes_half_close_not_poisoned_by_downlink_eof() {
+    // 1. packet-up: server echoes payload and ends GET once it sees `"done"`,
+    // while the POST `200 OK` response is delayed by 150 ms.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut conn = h2::server::handshake(tcp).await.expect("h2 handshake");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+            let mut tx_opt = Some(tx);
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                if req.method() == http::Method::GET {
+                    let mut rx_taken =
+                        std::mem::replace(&mut rx, tokio::sync::mpsc::unbounded_channel().1);
+                    tokio::spawn(async move {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        while let Some(chunk) = rx_taken.recv().await {
+                            let _ = send.send_data(chunk, false);
+                        }
+                        let _ = send.send_data(bytes::Bytes::new(), true);
+                    });
+                } else {
+                    let tx = tx_opt.take();
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let mut data = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            data.extend_from_slice(&chunk);
+                        }
+                        if let Some(tx) = tx {
+                            let _ = tx.send(bytes::Bytes::from(data));
+                            drop(tx); // Close GET downlink immediately before POST 200 OK!
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                    });
+                }
+            }
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: "packet-up".into(),
+            sc_max_each_post_bytes: (1024, 1024),
+            sc_min_posts_interval_ms: (1, 1),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let stream = layer.connect(Box::new(tcp)).await.expect("connect");
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        wr.write_all(b"ping").await.expect("write");
+        let (shut_res, read_res) = tokio::join!(wr.shutdown(), async {
+            let mut out = Vec::new();
+            rd.read_to_end(&mut out).await.map(|_| out)
+        });
+        shut_res.expect("packet-up shutdown must succeed when GET ends before delayed POST 200");
+        assert_eq!(read_res.expect("packet-up read_to_end"), b"ping");
+        server.abort();
+    }
+
+    // 2. stream-up: server reads POST body to EOF, closes GET with END_STREAM
+    // immediately, and delays POST 200 OK headers by 150 ms.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut conn = h2::server::handshake(tcp).await.expect("h2 handshake");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+            let mut tx_opt = Some(tx);
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                if req.method() == http::Method::GET {
+                    let mut rx_taken =
+                        std::mem::replace(&mut rx, tokio::sync::mpsc::unbounded_channel().1);
+                    tokio::spawn(async move {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        while let Some(chunk) = rx_taken.recv().await {
+                            let _ = send.send_data(chunk, false);
+                        }
+                        let _ = send.send_data(bytes::Bytes::new(), true);
+                    });
+                } else {
+                    let tx = tx_opt.take();
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            if let Some(tx) = &tx {
+                                let _ = tx.send(chunk);
+                            }
+                        }
+                        drop(tx); // Close GET downlink before sending POST 200 OK headers!
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                    });
+                }
+            }
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: "stream-up".into(),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let stream = layer.connect(Box::new(tcp)).await.expect("connect");
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        wr.write_all(b"pong").await.expect("write");
+        let (shut_res, read_res) = tokio::join!(wr.shutdown(), async {
+            let mut out = Vec::new();
+            rd.read_to_end(&mut out).await.map(|_| out)
+        });
+        shut_res.expect("stream-up shutdown must succeed when GET ends before delayed POST 200");
+        assert_eq!(read_res.expect("stream-up read_to_end"), b"pong");
+        server.abort();
+    }
+}

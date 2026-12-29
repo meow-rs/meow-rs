@@ -13,7 +13,9 @@ mod split;
 use async_trait::async_trait;
 use rand::Rng as _;
 
-use crate::h2_common::{H2Stream, RecvState, SharedH2, SharedH2Slot, StatusPolicy, StreamLease};
+use crate::h2_common::{
+    H2Stream, PendingLease, RecvState, SharedH2, SharedH2Slot, StatusPolicy, StreamLease,
+};
 use crate::{Result, Stream, Transport, TransportError};
 
 use request::RequestFactory;
@@ -259,22 +261,22 @@ impl XhttpLayer {
         let mut leases = session
             .acquire_stream_leases(2, wait, TransportError::Xhttp)
             .await?;
-        let post_lease = leases.pop().expect("post stream lease");
+        let post_lease = PendingLease::new(leases.pop().expect("post stream lease"));
         let get_lease = leases.pop().expect("get stream lease");
-        let (get_response, get_send, get_lease) = match session
+        let (get_response, get_send, get_lease) = session
             .send_request_with_lease(get_request, wait, true, get_lease, TransportError::Xhttp)
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                post_lease.disarm();
-                return Err(error);
-            }
-        };
-        let down = downlink_h2_stream(get_response, get_send, get_lease);
-        let (post_response, post_send, post_lease) = session
-            .send_request_with_lease(post_request, wait, false, post_lease, TransportError::Xhttp)
             .await?;
+        let get_send = ResetOnDrop(Some(get_send));
+        let (post_response, post_send, post_lease) = session
+            .send_request_with_lease(
+                post_request,
+                wait,
+                false,
+                post_lease.take(),
+                TransportError::Xhttp,
+            )
+            .await?;
+        let down = downlink_h2_stream(get_response, get_send.take(), get_lease);
         Ok(Box::new(XhttpSplitStream::stream_up(
             down,
             post_send,
@@ -314,6 +316,22 @@ impl XhttpLayer {
     }
 }
 
+struct ResetOnDrop(Option<h2::SendStream<bytes::Bytes>>);
+
+impl ResetOnDrop {
+    fn take(mut self) -> h2::SendStream<bytes::Bytes> {
+        self.0.take().expect("send stream taken once")
+    }
+}
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.0.take() {
+            send.send_reset(h2::Reason::CANCEL);
+        }
+    }
+}
+
 fn downlink_h2_stream(
     response_future: h2::client::ResponseFuture,
     send_stream: h2::SendStream<bytes::Bytes>,
@@ -338,8 +356,6 @@ fn draw_range((min, max): (usize, usize)) -> usize {
     }
 }
 
-/// Random UUIDv4 session identifier (Xray's default shape), built from the
-/// existing `rand` dependency.
 /// Generate a random UUIDv4 session identifier (Xray's default shape).
 pub fn generate_session_id() -> String {
     let mut bytes = [0u8; 16];
@@ -821,5 +837,142 @@ mod tests {
         assert_eq!(id.as_bytes()[18], b'-');
         assert_eq!(id.as_bytes()[23], b'-');
         assert_ne!(id, generate_session_id());
+    }
+
+    #[tokio::test]
+    async fn open_stream_up_resets_orphan_get_on_post_failure_and_cancellation() {
+        use std::time::Duration;
+
+        let config = XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: "stream-up".into(),
+            x_padding_bytes: None,
+            ..Default::default()
+        };
+        let factory = RequestFactory::with_random_host(config.clone());
+
+        // Leg 1: if `open_stream_up` fails before `POST` (e.g. `GET` submission
+        // hits GOAWAY after `acquire_stream_leases(2)`), both `get_lease` and
+        // `post_lease` disarm cleanly without leaking slots or marking suspect.
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::Builder::new()
+                    .max_concurrent_streams(4)
+                    .handshake::<_, bytes::Bytes>(server_io)
+                    .await
+                    .expect("server handshake");
+                if let Some(res) = conn.accept().await {
+                    let (_req, mut resp) = res.expect("req");
+                    conn.abrupt_shutdown(h2::Reason::REFUSED_STREAM);
+                    resp.send_reset(h2::Reason::REFUSED_STREAM);
+                }
+                while conn.accept().await.is_some() {}
+            });
+
+            let (raw_h2, conn) = crate::h2_common::client_builder()
+                .handshake::<_, bytes::Bytes>(client_io)
+                .await
+                .expect("client handshake");
+            let probe_h2 = raw_h2.clone();
+            let session = SharedH2::spawn(raw_h2, conn);
+            session
+                .wait_ready(TransportError::Xhttp)
+                .await
+                .expect("wait_ready");
+            let (probe_resp, _probe_send) = probe_h2
+                .ready()
+                .await
+                .expect("probe ready")
+                .send_request(
+                    factory
+                        .build(http::Method::POST, None, None, true)
+                        .expect("probe req"),
+                    true,
+                )
+                .expect("probe send");
+            let _ = probe_resp.await;
+
+            let layer = XhttpLayer::new(config.clone());
+            assert!(layer.open_h2(&session, false).await.is_err());
+            assert_eq!(session.open_count(), 0);
+            assert!(
+                !session.is_suspect(),
+                "unsubmitted GET/POST leases must both disarm on send failure"
+            );
+            server.abort();
+        }
+
+        // Leg 2: unwinding after GET is sent (before POST completes) resets the
+        // orphaned GET immediately with `RST_STREAM(CANCEL)` instead of spawning
+        // a 1 s `DRIVER_DRAIN_TIMEOUT` drain task.
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (get_seen_tx, get_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (rst_tx, rst_rx) = tokio::sync::oneshot::channel::<h2::Reason>();
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::Builder::new()
+                    .max_concurrent_streams(4)
+                    .handshake::<_, bytes::Bytes>(server_io)
+                    .await
+                    .expect("server handshake");
+                let (get_req, mut get_resp) = conn.accept().await.expect("GET").expect("GET ok");
+                assert_eq!(get_req.method(), http::Method::GET);
+                let _ = get_seen_tx.send(());
+                tokio::spawn(async move {
+                    let reason = std::future::poll_fn(|cx| get_resp.poll_reset(cx))
+                        .await
+                        .expect("GET reset");
+                    let _ = rst_tx.send(reason);
+                });
+                while conn.accept().await.is_some() {}
+            });
+
+            let (raw_h2, conn) = crate::h2_common::client_builder()
+                .handshake::<_, bytes::Bytes>(client_io)
+                .await
+                .expect("client handshake");
+            let session = SharedH2::spawn(raw_h2, conn);
+            session
+                .wait_ready(TransportError::Xhttp)
+                .await
+                .expect("wait_ready");
+
+            let started = std::time::Instant::now();
+            {
+                let session_id = generate_session_id();
+                let get_request = factory
+                    .build(http::Method::GET, Some(&session_id), None, false)
+                    .expect("GET req");
+                let mut leases = session
+                    .acquire_stream_leases(2, true, TransportError::Xhttp)
+                    .await
+                    .expect("leases");
+                let _post_lease = PendingLease::new(leases.pop().expect("post lease"));
+                let get_lease = leases.pop().expect("get lease");
+                let (_get_response, get_send, _get_lease) = session
+                    .send_request_with_lease(
+                        get_request,
+                        true,
+                        true,
+                        get_lease,
+                        TransportError::Xhttp,
+                    )
+                    .await
+                    .expect("GET send");
+                let _get_send = ResetOnDrop(Some(get_send));
+                get_seen_rx.await.expect("server saw GET");
+            }
+            assert_eq!(session.open_count(), 0);
+            assert!(session.is_suspect());
+            let reason = tokio::time::timeout(Duration::from_millis(300), rst_rx)
+                .await
+                .expect("orphan GET must be reset immediately")
+                .expect("reset reason");
+            assert_eq!(reason, h2::Reason::CANCEL);
+            assert!(started.elapsed() < Duration::from_millis(300));
+            server.abort();
+        }
     }
 }

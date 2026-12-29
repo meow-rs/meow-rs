@@ -209,10 +209,16 @@ impl AsyncWrite for SendHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.eos_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2: send stream closed",
+            )));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let this = self.get_mut();
         if let Some(data) = &this.pending_write {
             if buf.len() < data.len() || &buf[..data.len()] != data.as_ref() {
                 this.send.reserve_capacity(0);
@@ -448,6 +454,8 @@ pub(super) struct XhttpSplitStream {
     down: XhttpReadHalf,
     upload: Upload,
     failure: Arc<FailureState>,
+    downlink_eof: bool,
+    upload_shutdown_started: bool,
 }
 
 impl XhttpSplitStream {
@@ -468,6 +476,8 @@ impl XhttpSplitStream {
             down: Box::new(down),
             upload,
             failure,
+            downlink_eof: false,
+            upload_shutdown_started: false,
         }
     }
 
@@ -480,6 +490,8 @@ impl XhttpSplitStream {
             down,
             upload: Upload::Packet(upload),
             failure,
+            downlink_eof: false,
+            upload_shutdown_started: false,
         }
     }
 }
@@ -500,7 +512,7 @@ impl AsyncRead for XhttpSplitStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 {
+        if buf.remaining() == 0 || this.downlink_eof {
             return Poll::Ready(Ok(()));
         }
         if let Some(error) = this.failure.error() {
@@ -519,12 +531,17 @@ impl AsyncRead for XhttpSplitStream {
             }
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() == filled_before {
-                    // The GET downlink carries the session; once it ends,
-                    // writes must fail instead of being POSTed into a dead
-                    // session (or a server-recreated one with no reader).
-                    let error = io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: downlink ended");
-                    this.upload.close_upload();
-                    this.failure.set(&error);
+                    this.downlink_eof = true;
+                    // Only fail the upload side when the GET session ended
+                    // while our upload side was still open; after caller
+                    // half-close (`poll_shutdown`), downlink EOF is expected
+                    // and must not abort in-flight POST status completion.
+                    if !this.upload_shutdown_started {
+                        let error =
+                            io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: downlink ended");
+                        this.upload.close_upload();
+                        this.failure.set(&error);
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -580,6 +597,7 @@ impl AsyncWrite for XhttpSplitStream {
         if let Some(error) = this.failure.error() {
             return Poll::Ready(Err(error));
         }
+        this.upload_shutdown_started = true;
         match this.upload.poll_shutdown(cx) {
             Poll::Pending => match this.failure.register_write(cx.waker()) {
                 Some(error) => Poll::Ready(Err(error)),
@@ -592,5 +610,53 @@ impl AsyncWrite for XhttpSplitStream {
             }
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    #[tokio::test]
+    async fn send_half_rejects_writes_after_close_without_stashing() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let Ok(mut conn) = h2::server::handshake(server_io).await else {
+                return;
+            };
+            while conn.accept().await.is_some() {}
+        });
+        let (client, conn) = h2::client::handshake(client_io)
+            .await
+            .expect("client handshake");
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut ready = client.ready().await.expect("client ready");
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/x")
+            .body(())
+            .expect("request");
+        let (_response, send) = ready.send_request(request, false).expect("send request");
+        let mut half = SendHalf::new(send);
+        half.shutdown().await.expect("shutdown");
+
+        let err = half
+            .write(b"after-close")
+            .await
+            .expect_err("write after shutdown must fail immediately");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(half.pending_write.is_none());
+
+        let empty_err = half
+            .write(b"")
+            .await
+            .expect_err("empty write after shutdown must also fail");
+        assert_eq!(empty_err.kind(), io::ErrorKind::BrokenPipe);
+
+        server.abort();
+        driver.abort();
     }
 }

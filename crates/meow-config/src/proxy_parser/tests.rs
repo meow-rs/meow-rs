@@ -4954,10 +4954,24 @@ fn xhttp_alias_and_session_shape_options() {
     assert_eq!(camel.extra_headers, [("X-A".into(), "b".into())]);
 
     for opts in [
+        "  session-id-table: \"\"\n  sessionIDLength: 0\n",
+        "  sessionIDTable: null\n  sessionIDLength: \"0-0\"\n",
+        "  session-table: \"\"\n  session-length: [0, 0]\n",
+        "  sessionIDLength: {from: 0, to: 0}\n",
+        "  sessionIDLength: \"\"\n",
+    ] {
+        let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n{opts}"));
+        parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true)
+            .unwrap_or_else(|e| panic!("zero-value session shape {opts:?} must load: {e}"));
+    }
+
+    for opts in [
         "  session-id-table: hex\n",
         "  sessionIDTable: HEX\n",
+        "  session-id-table: \" \"\n",
         "  session-id-length: 16\n",
         "  sessionIDLength: 16-32\n",
+        "  session-id-length: 999999999\n",
         "  session-table: hex\n",
         "  session-length: 16\n",
     ] {
@@ -4965,5 +4979,13 @@ fn xhttp_alias_and_session_shape_options() {
         let err =
             parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true).expect_err(opts);
         assert!(err.contains("not implemented"), "{opts:?}: {err}");
+    }
+
+    for opts in ["  session-id-table: 123\n", "  sessionIDLength: true\n"] {
+        let cfg = proxy_config(&format!("xhttp-opts:\n  path: /x\n{opts}"));
+        assert!(
+            parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true).is_err(),
+            "{opts:?} must be rejected"
+        );
     }
 }
