@@ -223,13 +223,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: release-${{ matrix.target }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: release-${{ matrix.target }}-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
+      # Zig 0.17.1+ recognizes rustc 1.101's `-mfix-cortex-a53-843419` linker
+      # flag on aarch64 Linux (Zig 0.13.0 rejects it as an unknown Clang
+      # option), keeping the Cortex-A53 erratum mitigation active while
+      # preserving the cargo-zigbuild 0.23.2 pin below.
       - name: Install cargo-zigbuild and zig
         if: runner.os == 'Linux' && matrix.toolchain == ''
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Pinned: from 0.23.3 on, every 32-bit ARM link also compiles an
       # `aeabi_unaligned.c` shim (unaligned-access helpers that only

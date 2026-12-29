@@ -1144,12 +1144,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: openwrt-e2e-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
@@ -1217,12 +1217,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: size-${{ env.TARGET }}-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
