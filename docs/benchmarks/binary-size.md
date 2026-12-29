@@ -426,3 +426,41 @@ profile — the aarch64-musl leg the ADR-0007 hard gate runs:
 `minimal`; `plugin: v2ray-plugin` still answers with the
 `--features ss-v2ray-plugin` dead-placeholder contract. `default`/`full`
 feature sets unchanged.
+
+## Host build-path stripping & `test.yml`/`build.yml` minimal-gate parity (2026-12-29)
+
+Measured 2026-12-29 on macOS/Apple Silicon (`rustc 1.100.1`, zig 0.17.1,
+`--no-default-features --features minimal,alloc-mimalloc`, same release
+profile) against `main` (`7e159012`), after Alpha (`build.yml`) tripped
+the 8.5 MiB hard cap (`8,913,440 B` vs `8,912,896 B`) while `test.yml`'s
+`size` job passed on the same commit (`8,909,408 B`).
+
+Root cause of the `+4,032`–`+4,096 B` drift: `build.yml` built minimal
+under `CARGO_TARGET_DIR: target/minimal` while `test.yml` used `target/`.
+`boring-sys` copies BoringSSL into `$OUT_DIR/boringssl/` and
+`OPENSSL_PUT_ERROR` embeds `__FILE__` (~150+ absolute paths in
+`.rodata`); the extra `/minimal` component lengthened `.rodata` by
+~1.2 KiB and pushed `.relro_padding` across a 4 KiB page boundary. In
+addition, Cargo's registry paths added ~55 KiB of absolute host prefixes
+in `.rodata`.
+
+Two mechanism-level fixes landed together:
+
+1. `.cargo/config.toml` `[env]` appends
+   `-Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__` to
+   `CFLAGS_<triple>`/`CXXFLAGS_<triple>` for `aarch64_unknown_linux_musl`
+   and `x86_64_unknown_linux_musl` (Clang 9+ / GCC 12+; packagers on
+   older GCC opt out via the same env vars). BoringSSL error sites keep
+   bare source basenames (`a_bitstr.cc`) independent of `CARGO_TARGET_DIR`
+   and `$OUT_DIR`.
+2. `build.yml` (non-Windows host legs) and `test.yml`'s `size` job export
+   matching `--remap-path-prefix` `RUSTFLAGS` before `rust-cache` (stripping
+   `$CARGO_HOME/registry/src[/index.crates.io-1949cf8c6b5b557f]` and `$PWD`),
+   and `test.yml`'s `size` job now mirrors `build.yml` / `alpha.yml` with
+   `CARGO_TARGET_DIR: target/minimal` and `MEOW_VERSION_SUFFIX="-alpha+${GITHUB_SHA::7}"`.
+
+| Build (`aarch64-unknown-linux-musl`, `rustc 1.100.1`, minimal) | Stripped | Δ vs baseline | Leaked host paths |
+|---|---:|---:|---:|
+| baseline (`7e159012`, `target-base`) | 8,914,240 B | — | 655 (73,146 B) |
+| local `.cargo/config.toml` C `__FILE_NAME__` only | 8,893,760 B | **−20,480 B** | rust registry only |
+| full CI recipe (`__FILE_NAME__` + `RUSTFLAGS` remap + `target/minimal` + `-alpha+7e15901`) | **8,856,768 B** | **−57,472 B** | **0** |

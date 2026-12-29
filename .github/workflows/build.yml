@@ -212,6 +212,20 @@ jobs:
           retry rustup toolchain install "$tc" --profile minimal --no-self-update
           retry rustup target add --toolchain "$tc" "${{ matrix.target }}"
 
+      # Strip runner workspace and Cargo registry prefixes from panic paths
+      # in shipped binaries (and align with test.yml's `size` gate). Set
+      # before rust-cache so cache keys hash the exact RUSTFLAGS. rustc
+      # evaluates `--remap-path-prefix` last-match-wins, so the broader
+      # `registry/src` fallback precedes crates.io's deterministic sparse-index
+      # directory hash.
+      - name: Configure reproducible path remapping
+        if: runner.os != 'Windows' && matrix.toolchain == ''
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          remap="--remap-path-prefix=${cargo_home}/registry/src= --remap-path-prefix=${cargo_home}/registry/src/index.crates.io-1949cf8c6b5b557f= --remap-path-prefix=${PWD}=."
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }${remap}" >> "$GITHUB_ENV"
+
       # The key carries the cargo-zigbuild pin below: boring-sys's CMake
       # cache records the zigbuild wrapper paths, which are versioned, so a
       # cache built by another zigbuild points CMAKE_ASM_COMPILER at a
