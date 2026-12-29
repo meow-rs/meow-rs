@@ -275,6 +275,14 @@ pub struct CryptoPool {
 }
 
 impl CryptoPool {
+    /// PATCH(24): minimum batch size before waking resident `wg-crypto` worker
+    /// threads across `std::sync::mpsc` (`futex` wake + join). BoringSSL
+    /// assembly `ChaCha20-Poly1305` processes small batches (e.g. TCP ACK
+    /// trains of 3–15 datagrams) inline in `< 2 µs` in hot L1 cache, whereas
+    /// thread wakeups + chunk Vec allocations cost `~15–40 µs`.
+    pub const MIN_PARALLEL_JOBS: usize = 16;
+    const MIN_JOBS_PER_WORKER: usize = 4;
+
     /// A pool with `workers` resident threads. `workers <= 1` spawns
     /// nothing — `run`/`run_tx` then always take the serial path,
     /// which is also what keeps a single-core or `new(1)` test from
@@ -344,8 +352,8 @@ impl CryptoPool {
     /// outbound pump and every inbound listener actor. `OnceLock` init
     /// spawns the workers on first use; callers go through
     /// [`run_shared`](Self::run_shared) /
-    /// [`run_tx_shared`](Self::run_tx_shared), whose `n <= 2` serial
-    /// shortcut keeps even that lazy — a process with no WireGuard
+    /// [`run_tx_shared`](Self::run_tx_shared), whose `< MIN_PARALLEL_JOBS`
+    /// serial shortcut keeps even that lazy — a process with no WireGuard
     /// traffic (or only small batches) never resolves `shared()` at
     /// all, so the workers spawn on the first genuinely parallel pass.
     pub fn shared() -> &'static CryptoPool {
@@ -363,12 +371,12 @@ impl CryptoPool {
     }
 
     /// `run` on the process-wide [`shared`](Self::shared) pool — the
-    /// entry point both receive actors use. The `n <= 2` serial
+    /// entry point both receive actors use. The `< MIN_PARALLEL_JOBS` serial
     /// shortcut runs *before* `shared()` is resolved, so small batches
     /// never spawn the resident threads; bigger batches delegate to
     /// `shared().run` with its full contract.
     pub fn run_shared(jobs: &mut Vec<CryptoJob>) {
-        if jobs.len() <= 2 {
+        if jobs.len() < Self::MIN_PARALLEL_JOBS {
             Self::run_serial(jobs);
             return;
         }
@@ -377,9 +385,9 @@ impl CryptoPool {
 
     /// [`run_shared`](Self::run_shared)'s TX twin — the entry point the
     /// pump's and the listener actor's egress drains use. Same lazy
-    /// `n <= 2` shortcut, same process-wide pool underneath.
+    /// `< MIN_PARALLEL_JOBS` shortcut, same process-wide pool underneath.
     pub fn run_tx_shared(jobs: &mut Vec<TxCryptoJob>) {
-        if jobs.len() <= 2 {
+        if jobs.len() < Self::MIN_PARALLEL_JOBS {
             Self::run_tx_serial(jobs);
             return;
         }
@@ -387,8 +395,9 @@ impl CryptoPool {
     }
 
     /// The serial fallback — every job's open inline on the calling
-    /// thread, in order.
-    fn run_serial(jobs: &mut [CryptoJob]) {
+    /// thread, in order. Also callable directly for tiny-payload batches
+    /// (such as TCP ACK trains).
+    pub fn run_serial(jobs: &mut [CryptoJob]) {
         for job in jobs.iter_mut() {
             job.decrypt();
         }
@@ -396,7 +405,7 @@ impl CryptoPool {
 
     /// [`run_serial`](Self::run_serial)'s TX twin — inline seals, in
     /// order.
-    fn run_tx_serial(jobs: &mut [TxCryptoJob]) {
+    pub fn run_tx_serial(jobs: &mut [TxCryptoJob]) {
         for job in jobs.iter_mut() {
             job.seal();
         }
@@ -450,8 +459,8 @@ impl CryptoPool {
         U: Fn(JobChunk) -> Option<Vec<T>>,
     {
         let n = jobs.len();
-        let workers = n.min(self.senders.len());
-        if workers <= 1 || n <= 2 {
+        let workers = (n / Self::MIN_JOBS_PER_WORKER).min(self.senders.len());
+        if workers <= 1 || n < Self::MIN_PARALLEL_JOBS {
             for job in jobs.iter_mut() {
                 job.process();
             }
@@ -691,9 +700,9 @@ mod tests {
 
     #[test]
     fn serial_fallback_small_batch() {
-        // n <= 2 always runs inline — even with workers available.
+        // n < MIN_PARALLEL_JOBS always runs inline — even with workers available.
         let pool = CryptoPool::new(4);
-        for n in [0usize, 1, 2] {
+        for n in [0usize, 1, 2, CryptoPool::MIN_PARALLEL_JOBS - 1] {
             let mut jobs = no_session_jobs(n);
             pool.run(&mut jobs);
             assert_eq!(jobs.len(), n);
@@ -756,7 +765,7 @@ mod tests {
         let handle = a.current_session_handle().expect("session is up");
 
         let pool = CryptoPool::new(4);
-        for n in [0usize, 1, 2] {
+        for n in [0usize, 1, 2, CryptoPool::MIN_PARALLEL_JOBS - 1] {
             let base = handle.reserve_tx_counters(n).expect("below limit");
             let mut jobs = tx_jobs(&handle, base, n);
             pool.run_tx(&mut jobs);
@@ -773,10 +782,11 @@ mod tests {
         // and the shortcut must run *before* `shared()` resolves the
         // process-wide `OnceLock`. The pin is on the transition (an
         // earlier test in this binary may legitimately have resolved
-        // the pool): a 2-job pass must not flip it.
+        // the pool): an inline-sized pass must not flip it.
         let resolved = CryptoPool::shared_resolved();
-        let base = handle.reserve_tx_counters(2).expect("below limit");
-        let mut jobs = tx_jobs(&handle, base, 2);
+        let small_n = CryptoPool::MIN_PARALLEL_JOBS - 1;
+        let base = handle.reserve_tx_counters(small_n).expect("below limit");
+        let mut jobs = tx_jobs(&handle, base, small_n);
         CryptoPool::run_tx_shared(&mut jobs);
         for job in &jobs {
             assert!(matches!(job.result, Some(Ok(_))));
@@ -784,7 +794,7 @@ mod tests {
         assert_eq!(
             CryptoPool::shared_resolved(),
             resolved,
-            "the n <= 2 shortcut must run before shared() init"
+            "the n < MIN_PARALLEL_JOBS shortcut must run before shared() init"
         );
 
         // new(1) spawns nothing; run_tx still resolves every job.

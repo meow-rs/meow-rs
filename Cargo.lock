@@ -2624,8 +2624,11 @@ dependencies = [
  "boring",
  "bytes",
  "futures",
+ "h2",
  "hex",
  "hmac",
+ "http",
+ "httparse",
  "ipnet",
  "libc",
  "meow-anytls",
@@ -2664,6 +2667,7 @@ dependencies = [
  "tun-rs",
  "windows-sys 0.60.2",
  "x25519-dalek",
+ "zstd",
 ]
 
 [[package]]

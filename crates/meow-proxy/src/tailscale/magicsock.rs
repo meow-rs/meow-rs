@@ -13,8 +13,9 @@ use ipnet::IpNet;
 use meow_common::{is_tailscale_virtual_ip, TailscalePeerStatus, TailscalePingResult};
 use meow_wireguard::noise::handshake::parse_handshake_anon;
 use meow_wireguard::noise::rate_limiter::RateLimiter;
-use meow_wireguard::noise::{Packet, Tunn, TunnResult};
+use meow_wireguard::noise::{Packet, Tunn, TunnResult, DATA_OVERHEAD_SZ, DATA_PAYLOAD_OFF};
 use meow_wireguard::x25519::{PublicKey, StaticSecret};
+use meow_wireguard::{CryptoJob, CryptoPool, TxCryptoJob};
 use smol_str::SmolStr;
 use tokio::sync::oneshot;
 
@@ -498,6 +499,20 @@ struct PendingPing {
     waiter: Option<SharedPingWaiter>,
 }
 
+const WIRE_SCRATCH_LEN: usize = 2048;
+const WIRE_POOL_CAP: usize = 128;
+/// Total batch byte threshold below which AEAD runs inline on the actor thread
+/// (e.g. pure TCP ACK trains of 84–96 B frames) to skip cross-thread `futex`
+/// wakeups and per-worker chunk allocations.
+const INLINE_CRYPTO_MAX_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, Copy)]
+struct RxBatchCtx {
+    slot: usize,
+    udp_src: Option<SocketAddr>,
+    derp_src: Option<(u16, [u8; 32])>,
+}
+
 struct PeerSlot {
     slot: usize,
     node_id: i64,
@@ -505,6 +520,8 @@ struct PeerSlot {
     dns_name: String,
     identity: SmolStr,
     ips: Vec<IpAddr>,
+    primary_v4: Option<Ipv4Addr>,
+    primary_v6: Option<Ipv6Addr>,
     allowed_src_nets: Vec<IpNet>,
     primary_routes: Vec<String>,
     exit_node_option: bool,
@@ -529,6 +546,8 @@ struct PeerSlot {
     last_call_me_maybe: Option<Instant>,
     last_disco_ping: Option<Instant>,
     last_data_activity: Option<Instant>,
+    last_tx_check_gen: u64,
+    last_tx_disco_gen: u64,
 
     tunn: Option<Box<Tunn>>,
     rx_bytes: u64,
@@ -558,8 +577,14 @@ impl PeerSlot {
         self.pending_derp_replay = None;
     }
 
+    #[inline]
     fn allows_src_ip(&self, src_ip: IpAddr) -> bool {
         let canonical = src_ip.to_canonical();
+        match canonical {
+            IpAddr::V4(v4) if self.primary_v4 == Some(v4) => return true,
+            IpAddr::V6(v6) if self.primary_v6 == Some(v6) => return true,
+            _ => {}
+        }
         self.allowed_src_nets
             .iter()
             .any(|net| net.contains(&canonical))
@@ -587,10 +612,17 @@ pub struct MagicsockEngine {
     by_node_id: HashMap<i64, usize>,
     by_node_pub: HashMap<[u8; 32], usize>,
     by_disco_pub: HashMap<[u8; 32], usize>,
+    last_tx_node_slot: Option<(i64, usize)>,
 
     pending_pings: HashMap<[u8; 12], PendingPing>,
     pending_stuns: HashMap<[u8; 12], (SocketAddr, Instant)>,
     crypto_scratch: Vec<u8>,
+    rx_buf_pool: Vec<Vec<u8>>,
+    wire_scratch_pool: Vec<Vec<u8>>,
+    rx_jobs: Vec<CryptoJob>,
+    rx_ctxs: Vec<RxBatchCtx>,
+    tx_jobs: Vec<TxCryptoJob>,
+    tx_batch_gen: u64,
 }
 
 impl MagicsockEngine {
@@ -621,9 +653,16 @@ impl MagicsockEngine {
             by_node_id: HashMap::new(),
             by_node_pub: HashMap::new(),
             by_disco_pub: HashMap::new(),
+            last_tx_node_slot: None,
             pending_pings: HashMap::new(),
             pending_stuns: HashMap::new(),
             crypto_scratch: vec![0u8; 65536 + 64],
+            rx_buf_pool: Vec::new(),
+            wire_scratch_pool: Vec::new(),
+            rx_jobs: Vec::new(),
+            rx_ctxs: Vec::new(),
+            tx_jobs: Vec::new(),
+            tx_batch_gen: 0,
         }
     }
 
@@ -641,6 +680,7 @@ impl MagicsockEngine {
     /// established WireGuard sessions, TSMP-advertised `DiscoKey`s, and direct
     /// DISCO paths for unchanged keys.
     pub fn sync_netmap(&mut self, netmap: &NetmapState) {
+        self.last_tx_node_slot = None;
         self.self_v4 = None;
         self.self_v6 = None;
         if let Some(me) = &netmap.self_node {
@@ -727,6 +767,8 @@ impl MagicsockEngine {
                     dns_name: String::new(),
                     identity: SmolStr::default(),
                     ips: Vec::new(),
+                    primary_v4: None,
+                    primary_v6: None,
                     allowed_src_nets: Vec::new(),
                     primary_routes: Vec::new(),
                     exit_node_option: false,
@@ -749,6 +791,8 @@ impl MagicsockEngine {
                     last_call_me_maybe: None,
                     last_disco_ping: None,
                     last_data_activity: None,
+                    last_tx_check_gen: 0,
+                    last_tx_disco_gen: 0,
                     tunn: None,
                     rx_bytes: 0,
                     tx_bytes: 0,
@@ -828,6 +872,195 @@ impl MagicsockEngine {
         build_stun_binding_request(tx_id)
     }
 
+    #[inline]
+    fn resolve_peer_slot(&mut self, node_id: i64) -> Option<usize> {
+        if let Some((cached_id, cached_slot)) = self.last_tx_node_slot {
+            if cached_id == node_id {
+                return Some(cached_slot);
+            }
+        }
+        let &slot = self.by_node_id.get(&node_id)?;
+        self.last_tx_node_slot = Some((node_id, slot));
+        Some(slot)
+    }
+
+    fn take_wire_scratch(&mut self, min_len: usize) -> Vec<u8> {
+        let target_len = min_len.max(WIRE_SCRATCH_LEN);
+        if target_len <= WIRE_SCRATCH_LEN {
+            if let Some(mut buf) = self.wire_scratch_pool.pop() {
+                buf.resize(WIRE_SCRATCH_LEN, 0);
+                return buf;
+            }
+        }
+        vec![0u8; target_len]
+    }
+
+    fn return_wire_scratch(&mut self, mut buf: Vec<u8>) {
+        if self.wire_scratch_pool.len() < WIRE_POOL_CAP
+            && (WIRE_SCRATCH_LEN..=4096).contains(&buf.capacity())
+        {
+            buf.clear();
+            self.wire_scratch_pool.push(buf);
+        }
+    }
+
+    fn take_rx_wire_buf(&mut self, pkt: Bytes) -> Vec<u8> {
+        let len = pkt.len();
+        if len >= 4 && pkt[1..4] == [0, 0, 0] {
+            match pkt.try_into_mut() {
+                Ok(bm) => return Vec::<u8>::from(bm),
+                Err(shared) => {
+                    let mut buf = self
+                        .rx_buf_pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(len.max(WIRE_SCRATCH_LEN)));
+                    buf.clear();
+                    buf.extend_from_slice(&shared);
+                    return buf;
+                }
+            }
+        }
+        let mut buf = self
+            .rx_buf_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(len.max(WIRE_SCRATCH_LEN)));
+        buf.clear();
+        buf.extend_from_slice(&pkt);
+        if buf.len() >= 4 {
+            buf[1..4].fill(0);
+        }
+        buf
+    }
+
+    fn return_rx_wire_buf(&mut self, mut buf: Vec<u8>) {
+        if self.rx_buf_pool.len() < WIRE_POOL_CAP && buf.capacity() <= 4096 {
+            buf.clear();
+            self.rx_buf_pool.push(buf);
+        }
+    }
+
+    /// Start a new vectorized TX batch generation so per-peer blackhole and
+    /// DISCO triggers run at most once per peer across the batch.
+    #[inline]
+    pub fn begin_tx_batch(&mut self) {
+        self.tx_batch_gen = self.tx_batch_gen.wrapping_add(1);
+        if self.tx_batch_gen == 0 {
+            self.tx_batch_gen = 1;
+        }
+    }
+
+    /// Stage an owned inner IP packet for parallel multi-core AEAD sealing
+    /// through [`CryptoPool`], falling back seamlessly to serial
+    /// [`Self::encapsulate_to_peer`] when the peer session is not yet up.
+    pub fn stage_tx_to_peer(
+        &mut self,
+        node_id: i64,
+        inner_pkt: Vec<u8>,
+        local_endpoints: &[SocketAddr],
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+        mut return_inner: impl FnMut(Vec<u8>),
+    ) {
+        let Some(slot) = self.resolve_peer_slot(node_id) else {
+            return_inner(inner_pkt);
+            return;
+        };
+        let batch_gen = self.tx_batch_gen;
+        if batch_gen == 0
+            || self.slots[slot]
+                .as_ref()
+                .is_some_and(|p| p.last_tx_check_gen != batch_gen)
+        {
+            if let Some(peer) = self.slots[slot].as_mut() {
+                peer.last_tx_check_gen = batch_gen;
+            }
+            self.check_active_direct_blackhole(slot, local_endpoints, now, actions);
+        }
+
+        if self.slots[slot].as_ref().is_some_and(|p| p.tunn.is_none()) {
+            self.ensure_tunn(slot);
+        }
+
+        let reserved = self.slots[slot]
+            .as_ref()
+            .and_then(|p| p.tunn.as_deref())
+            .and_then(Tunn::current_session_handle)
+            .and_then(|handle| {
+                handle
+                    .reserve_tx_counters(1)
+                    .map(|counter| (handle, counter))
+            });
+
+        if let Some((handle, counter)) = reserved {
+            let wire = self.take_wire_scratch(inner_pkt.len() + DATA_OVERHEAD_SZ);
+            self.tx_jobs
+                .push(TxCryptoJob::new(inner_pkt, wire, counter, handle, slot));
+            return;
+        }
+
+        // Cold session or counter limit: flush any already-staged jobs first
+        // so per-peer packet ordering stays strictly FIFO.
+        self.flush_tx_crypto_jobs(local_endpoints, now, actions, &mut return_inner);
+        self.encapsulate_to_peer(node_id, &inner_pkt, local_endpoints, now, actions);
+        return_inner(inner_pkt);
+    }
+
+    /// Seal all staged [`TxCryptoJob`]s in parallel via [`CryptoPool`] and emit
+    /// wire actions in exact arrival order.
+    pub fn flush_tx_crypto_jobs(
+        &mut self,
+        local_endpoints: &[SocketAddr],
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+        mut return_inner: impl FnMut(Vec<u8>),
+    ) {
+        if self.tx_jobs.is_empty() {
+            return;
+        }
+        let mut jobs = std::mem::take(&mut self.tx_jobs);
+        let total_bytes: usize = jobs.iter().map(|j| j.inner.len()).sum();
+        if jobs.len() < CryptoPool::MIN_PARALLEL_JOBS || total_bytes < INLINE_CRYPTO_MAX_BYTES {
+            CryptoPool::run_tx_serial(&mut jobs);
+        } else {
+            CryptoPool::run_tx_shared(&mut jobs);
+        }
+        let batch_gen = self.tx_batch_gen;
+
+        for mut job in jobs.drain(..) {
+            let slot = job.tag;
+            let inner_len = job.inner.len();
+            return_inner(std::mem::take(&mut job.inner));
+            let wire_buf = std::mem::take(&mut job.wire);
+
+            match job.result {
+                Some(Ok(wire_len)) => {
+                    let mut wire_buf = wire_buf;
+                    wire_buf.truncate(wire_len);
+                    let mut check_disco = batch_gen == 0;
+                    if let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                        peer.last_data_activity = Some(now);
+                        peer.tx_bytes = peer.tx_bytes.saturating_add(inner_len as u64);
+                        if let Some(tunn) = peer.tunn.as_mut() {
+                            tunn.handle_sent_data(inner_len);
+                        }
+                        if batch_gen != 0 && peer.last_tx_disco_gen != batch_gen {
+                            peer.last_tx_disco_gen = batch_gen;
+                            check_disco = true;
+                        }
+                    }
+                    self.emit_peer_wire(slot, Bytes::from(wire_buf), now, actions);
+                    if check_disco {
+                        self.maybe_trigger_disco(slot, local_endpoints, now, actions);
+                    }
+                }
+                _ => {
+                    self.return_wire_scratch(wire_buf);
+                }
+            }
+        }
+        self.tx_jobs = jobs;
+    }
+
     pub fn encapsulate_to_peer(
         &mut self,
         node_id: i64,
@@ -836,7 +1069,7 @@ impl MagicsockEngine {
         now: Instant,
         actions: &mut Vec<MagicsockAction>,
     ) {
-        let Some(&slot) = self.by_node_id.get(&node_id) else {
+        let Some(slot) = self.resolve_peer_slot(node_id) else {
             return;
         };
         self.check_active_direct_blackhole(slot, local_endpoints, now, actions);
@@ -867,6 +1100,260 @@ impl MagicsockEngine {
             self.emit_peer_wire(slot, pkt, now, actions);
         }
         self.maybe_trigger_disco(slot, local_endpoints, now, actions);
+    }
+
+    /// Owned-buffer counterpart of [`Self::handle_udp_datagram`]: handles STUN,
+    /// DISCO, and WireGuard control packets inline while staging WireGuard
+    /// `PacketData` frames for parallel in-place decryption via
+    /// [`Self::flush_rx_crypto_jobs`].
+    pub fn stage_udp_datagram_owned(
+        &mut self,
+        src: SocketAddr,
+        datagram: Bytes,
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        if is_stun_packet(&datagram) || is_disco_packet(&datagram) {
+            self.handle_udp_datagram(src, &datagram, now, actions);
+            return;
+        }
+        let canonical_src = meow_common::canonical_socket_addr(src);
+        self.stage_wireguard_packet_owned(Some(canonical_src), None, datagram, now, actions);
+    }
+
+    /// Owned-buffer counterpart of [`Self::handle_derp_packet`]: handles DISCO
+    /// inline and stages WireGuard `PacketData` frames for parallel decryption.
+    pub fn stage_derp_packet_owned(
+        &mut self,
+        region_id: u16,
+        src_node_key: [u8; 32],
+        payload: Bytes,
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        if is_disco_packet(&payload) {
+            self.handle_derp_packet(region_id, src_node_key, &payload, now, actions);
+            return;
+        }
+        self.stage_wireguard_packet_owned(
+            None,
+            Some((region_id, src_node_key)),
+            payload,
+            now,
+            actions,
+        );
+    }
+
+    fn stage_wireguard_packet_owned(
+        &mut self,
+        udp_src: Option<SocketAddr>,
+        derp_src: Option<(u16, [u8; 32])>,
+        raw_pkt: Bytes,
+        now: Instant,
+        actions: &mut Vec<MagicsockAction>,
+    ) {
+        let wire_len = raw_pkt.len();
+        if wire_len < 4 {
+            return;
+        }
+        // Fast-peek WireGuard message type (`u32::from_le_bytes` type 4 = Data).
+        // Non-data control packets flush any prior staged data jobs first and
+        // take the serial control arm to preserve strict wire causality.
+        if raw_pkt[0] != 4 || wire_len < DATA_OVERHEAD_SZ {
+            self.flush_rx_crypto_jobs(now, actions);
+            self.handle_wireguard_packet(udp_src, derp_src, &raw_pkt, now, actions);
+            return;
+        }
+
+        let buf = self.take_rx_wire_buf(raw_pkt);
+        let mut cookie = [0u8; 64];
+        let packet =
+            match self
+                .limiter
+                .verify_packet(udp_src.map(|s| s.ip()), &buf[..wire_len], &mut cookie)
+            {
+                Ok(p) => p,
+                Err(TunnResult::WriteToNetwork(reply)) => {
+                    self.flush_rx_crypto_jobs(now, actions);
+                    let bytes = Bytes::copy_from_slice(reply);
+                    if let Some(dst) = udp_src {
+                        actions.push(MagicsockAction::SendUdp { dst, data: bytes });
+                    } else if let Some((rid, key)) = derp_src {
+                        actions.push(MagicsockAction::SendDerp {
+                            region_id: rid,
+                            dst_key: key,
+                            data: bytes,
+                        });
+                    }
+                    self.return_rx_wire_buf(buf);
+                    return;
+                }
+                Err(_) => {
+                    self.return_rx_wire_buf(buf);
+                    return;
+                }
+            };
+
+        let Packet::PacketData(p) = packet else {
+            self.flush_rx_crypto_jobs(now, actions);
+            self.handle_wireguard_packet(udp_src, derp_src, &buf[..wire_len], now, actions);
+            self.return_rx_wire_buf(buf);
+            return;
+        };
+
+        let Some(slot) = self.slot_of(p.receiver_idx) else {
+            self.return_rx_wire_buf(buf);
+            return;
+        };
+        if let Some((_, src_key)) = derp_src {
+            if self.slots[slot]
+                .as_ref()
+                .is_some_and(|peer| peer.node_pub != src_key)
+            {
+                self.return_rx_wire_buf(buf);
+                return;
+            }
+        }
+        self.ensure_tunn(slot);
+
+        let receiver_idx = p.receiver_idx;
+        let counter = p.counter();
+        let crypto = self.slots[slot]
+            .as_ref()
+            .and_then(|peer| peer.tunn.as_deref())
+            .and_then(|tunn| tunn.session_handle_for(receiver_idx));
+
+        let tag = self.rx_ctxs.len();
+        self.rx_ctxs.push(RxBatchCtx {
+            slot,
+            udp_src,
+            derp_src,
+        });
+        self.rx_jobs.push(CryptoJob::new(
+            buf,
+            wire_len,
+            receiver_idx,
+            counter,
+            crypto,
+            tag,
+        ));
+    }
+
+    /// Decrypt all staged inbound [`CryptoJob`]s in parallel via [`CryptoPool`]
+    /// and deliver inner IP slices zero-copy in arrival order.
+    pub fn flush_rx_crypto_jobs(&mut self, now: Instant, actions: &mut Vec<MagicsockAction>) {
+        if self.rx_jobs.is_empty() {
+            return;
+        }
+        let mut jobs = std::mem::take(&mut self.rx_jobs);
+        let mut ctxs = std::mem::take(&mut self.rx_ctxs);
+        let total_bytes: usize = jobs.iter().map(|j| j.wire_len).sum();
+        if jobs.len() < CryptoPool::MIN_PARALLEL_JOBS || total_bytes < INLINE_CRYPTO_MAX_BYTES {
+            CryptoPool::run_serial(&mut jobs);
+        } else {
+            CryptoPool::run_shared(&mut jobs);
+        }
+
+        for mut job in jobs.drain(..) {
+            let ctx = ctxs[job.tag];
+            let slot = ctx.slot;
+            let mut delivered_meta: Option<(i64, SmolStr, IpAddr, usize)> = None;
+            let mut tsmp_disco_adv: Option<[u8; 32]> = None;
+
+            if let Some(peer) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                if let Some((rid, _)) = ctx.derp_src {
+                    if peer.derp_region == 0 {
+                        peer.derp_region = rid;
+                    }
+                }
+                if let Some(tunn) = peer.tunn.as_mut() {
+                    match tunn.finish_decrypted_job(&mut job) {
+                        TunnResult::WriteToTunnelV4(inner, src_v4) => {
+                            let src_ip = IpAddr::V4(src_v4);
+                            if peer.allows_src_ip(src_ip) {
+                                let inner_len = inner.len();
+                                peer.rx_bytes = peer.rx_bytes.saturating_add(inner_len as u64);
+                                peer.last_data_activity = Some(now);
+                                if let Some(addr) = ctx.udp_src {
+                                    if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
+                                        peer.best_addr = Some(addr);
+                                        peer.note_direct_rx_alive(now);
+                                    }
+                                }
+                                if is_tsmp_packet(inner) {
+                                    tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
+                                } else {
+                                    delivered_meta = Some((
+                                        peer.node_id,
+                                        peer.identity.clone(),
+                                        src_ip,
+                                        inner_len,
+                                    ));
+                                }
+                            }
+                        }
+                        TunnResult::WriteToTunnelV6(inner, src_v6) => {
+                            let src_ip = IpAddr::V6(src_v6);
+                            if peer.allows_src_ip(src_ip) {
+                                let inner_len = inner.len();
+                                peer.rx_bytes = peer.rx_bytes.saturating_add(inner_len as u64);
+                                peer.last_data_activity = Some(now);
+                                if let Some(addr) = ctx.udp_src {
+                                    if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
+                                        peer.best_addr = Some(addr);
+                                        peer.note_direct_rx_alive(now);
+                                    }
+                                }
+                                if is_tsmp_packet(inner) {
+                                    tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
+                                } else {
+                                    delivered_meta = Some((
+                                        peer.node_id,
+                                        peer.identity.clone(),
+                                        src_ip,
+                                        inner_len,
+                                    ));
+                                }
+                            }
+                        }
+                        TunnResult::Done => {
+                            // Authenticated empty WireGuard keepalive refreshes direct-path trust.
+                            if let Some(addr) = ctx.udp_src {
+                                if peer.best_addr == Some(addr) {
+                                    peer.note_direct_rx_alive(now);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(new_peer_disco) = tsmp_disco_adv {
+                if let Some(peer) = self.slots[slot].as_mut() {
+                    peer.tsmp_disco_pub = Some(new_peer_disco);
+                }
+                self.set_peer_active_disco_key(slot, Some(new_peer_disco), true);
+            }
+
+            let owned_buf = std::mem::take(&mut job.buf);
+            if let Some((node_id, peer_identity, src_ip, inner_len)) = delivered_meta {
+                let packet =
+                    Bytes::from(owned_buf).slice(DATA_PAYLOAD_OFF..DATA_PAYLOAD_OFF + inner_len);
+                actions.push(MagicsockAction::DeliverInner {
+                    node_id,
+                    peer_identity,
+                    src_ip,
+                    packet,
+                });
+            } else {
+                self.return_rx_wire_buf(owned_buf);
+            }
+        }
+
+        ctxs.clear();
+        self.rx_jobs = jobs;
+        self.rx_ctxs = ctxs;
     }
 
     /// 3-way O(1) incoming UDP datagram demultiplexer: STUN -> DISCO -> WireGuard.
@@ -1924,6 +2411,9 @@ impl MagicsockEngine {
     }
 
     fn remove_peer_by_id(&mut self, node_id: i64) {
+        if self.last_tx_node_slot.is_some_and(|(id, _)| id == node_id) {
+            self.last_tx_node_slot = None;
+        }
         let Some(slot) = self.by_node_id.remove(&node_id) else {
             return;
         };
@@ -1951,6 +2441,24 @@ fn update_peer_metadata(peer: &mut PeerSlot, wire: &NodeWire, allow_loopback: bo
         .map(|n| n.addr().to_canonical())
         .collect();
     peer.allowed_src_nets = wire.effective_allowed_ips();
+    peer.primary_v4 = peer
+        .ips
+        .iter()
+        .copied()
+        .filter(|ip| peer.allowed_src_nets.iter().any(|net| net.contains(ip)))
+        .find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
+    peer.primary_v6 = peer
+        .ips
+        .iter()
+        .copied()
+        .filter(|ip| peer.allowed_src_nets.iter().any(|net| net.contains(ip)))
+        .find_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(v6),
+            IpAddr::V4(_) => None,
+        });
     peer.primary_routes = wire
         .primary_routes
         .iter()
@@ -2775,5 +3283,426 @@ mod tests {
             "direct",
             "matching control-plane DiscoKey patch must not revoke recovered direct path"
         );
+    }
+
+    #[test]
+    fn three_phase_cryptopool_batch_rx_tx_preserves_multi_peer_order_and_control_causality() {
+        let sk1 = StaticSecret::from([0x11; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x12; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x21; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x22; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let sk3 = StaticSecret::from([0x31; 32]);
+        let pk3 = PublicKey::from(&sk3).to_bytes();
+        let dsk3 = StaticSecret::from([0x32; 32]);
+        let dpk3 = PublicKey::from(&dsk3).to_bytes();
+
+        let addr1: SocketAddr = "127.0.0.1:43001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:43002".parse().unwrap();
+        let addr3: SocketAddr = "127.0.0.1:43003".parse().unwrap();
+        let now = Instant::now();
+
+        let make_node =
+            |id: i64, name: &str, v4: &str, pk: [u8; 32], dpk: [u8; 32], ep: SocketAddr| NodeWire {
+                id,
+                name: format!("{name}.tailnet.example."),
+                key: format_prefixed_key(KEY_PREFIX_NODE, &pk),
+                disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk)),
+                addresses: vec![format!("{v4}/32").parse().unwrap()],
+                endpoints: vec![ep],
+                home_derp: Some(1),
+                online: Some(true),
+                ..NodeWire::default()
+            };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(make_node(1, "n1", "100.64.0.1", pk1, dpk1, addr1)),
+            ..NetmapState::default()
+        };
+        nm1.peers
+            .insert(2, make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2));
+        nm1.peers
+            .insert(3, make_node(3, "n3", "100.64.0.3", pk3, dpk3, addr3));
+
+        let mut nm2 = NetmapState {
+            self_node: Some(make_node(2, "n2", "100.64.0.2", pk2, dpk2, addr2)),
+            ..NetmapState::default()
+        };
+        nm2.peers
+            .insert(1, make_node(1, "n1", "100.64.0.1", pk1, dpk1, addr1));
+
+        let mut nm3 = NetmapState {
+            self_node: Some(make_node(3, "n3", "100.64.0.3", pk3, dpk3, addr3)),
+            ..NetmapState::default()
+        };
+        nm3.peers
+            .insert(1, make_node(1, "n1", "100.64.0.1", pk1, dpk1, addr1));
+
+        let mut eng1 = MagicsockEngine::new(sk1, dsk1, true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        let mut eng3 = MagicsockEngine::new(sk3, dsk3, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+        eng3.sync_netmap(&nm3);
+
+        let build_v4_pkt = |src_last: u8, dst_last: u8, seq: u16| -> Vec<u8> {
+            let total: u16 = 30;
+            let mut pkt = vec![0u8; usize::from(total)];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[100, 64, 0, src_last]);
+            pkt[16..20].copy_from_slice(&[100, 64, 0, dst_last]);
+            pkt[20..22].copy_from_slice(&1000u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&2000u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&10u16.to_be_bytes());
+            pkt[28..30].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+
+        for (peer_id, peer_pk, peer_eng) in [(2i64, pk2, &mut eng2), (3i64, pk3, &mut eng3)] {
+            let mut a1 = Vec::new();
+            eng1.encapsulate_to_peer(
+                peer_id,
+                &build_v4_pkt(1, peer_id as u8, 0),
+                &[addr1],
+                now,
+                &mut a1,
+            );
+            let mut a_peer = Vec::new();
+            for act in a1 {
+                if let MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } = act
+                {
+                    peer_eng.handle_derp_packet(region_id, pk1, &data, now, &mut a_peer);
+                }
+            }
+            let mut a1_resp = Vec::new();
+            for act in a_peer {
+                if let MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } = act
+                {
+                    eng1.handle_derp_packet(region_id, peer_pk, &data, now, &mut a1_resp);
+                }
+            }
+            let mut sink = Vec::new();
+            for act in a1_resp {
+                if let MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } = act
+                {
+                    peer_eng.handle_derp_packet(region_id, pk1, &data, now, &mut sink);
+                }
+            }
+        }
+
+        let mut returned_inners = 0usize;
+        let mut tx_acts = Vec::new();
+        eng1.begin_tx_batch();
+        for seq in 1..=16u16 {
+            let peer_id = if seq % 2 == 1 { 2 } else { 3 };
+            eng1.stage_tx_to_peer(
+                peer_id,
+                build_v4_pkt(1, peer_id as u8, seq),
+                &[addr1],
+                now,
+                &mut tx_acts,
+                |_| returned_inners += 1,
+            );
+        }
+        eng1.flush_tx_crypto_jobs(&[addr1], now, &mut tx_acts, |_| returned_inners += 1);
+        assert_eq!(
+            returned_inners, 16,
+            "every inner Vec<u8> must return to pool"
+        );
+
+        let mut rx_batch: Vec<(SocketAddr, Bytes)> = Vec::new();
+        for seq in 1..=8u16 {
+            let mut a2 = Vec::new();
+            eng2.begin_tx_batch();
+            eng2.stage_tx_to_peer(1, build_v4_pkt(2, 1, seq), &[addr2], now, &mut a2, |_| {});
+            eng2.flush_tx_crypto_jobs(&[addr2], now, &mut a2, |_| {});
+            for act in a2 {
+                if let MagicsockAction::SendDerp { data, .. }
+                | MagicsockAction::SendUdp { data, .. } = act
+                {
+                    if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 {
+                        rx_batch.push((addr2, data));
+                    }
+                }
+            }
+            let mut a3 = Vec::new();
+            eng3.begin_tx_batch();
+            eng3.stage_tx_to_peer(
+                1,
+                build_v4_pkt(3, 1, 100 + seq),
+                &[addr3],
+                now,
+                &mut a3,
+                |_| {},
+            );
+            eng3.flush_tx_crypto_jobs(&[addr3], now, &mut a3, |_| {});
+            for act in a3 {
+                if let MagicsockAction::SendDerp { data, .. }
+                | MagicsockAction::SendUdp { data, .. } = act
+                {
+                    if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 {
+                        let _shared_clone = data.clone();
+                        rx_batch.push((addr3, data));
+                        drop(_shared_clone);
+                    }
+                }
+            }
+        }
+        assert_eq!(rx_batch.len(), 16);
+
+        let mut rx_acts = Vec::new();
+        for (src, wire_pkt) in rx_batch {
+            eng1.stage_udp_datagram_owned(src, wire_pkt, now, &mut rx_acts);
+        }
+        eng1.flush_rx_crypto_jobs(now, &mut rx_acts);
+
+        let delivered_seqs: Vec<u16> = rx_acts
+            .into_iter()
+            .filter_map(|a| match a {
+                MagicsockAction::DeliverInner { packet, .. } => {
+                    Some(u16::from_be_bytes([packet[28], packet[29]]))
+                }
+                _ => None,
+            })
+            .collect();
+        let want_seqs: Vec<u16> = (1..=8u16).flat_map(|s| [s, 100 + s]).collect();
+        assert_eq!(delivered_seqs, want_seqs);
+    }
+
+    #[test]
+    fn explicit_allowed_ips_filters_primary_fast_path_across_empty_and_single_family_refreshes() {
+        let sk1 = StaticSecret::from([0x81; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x82; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x91; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x92; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let addr1: SocketAddr = "127.0.0.1:44001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:44002".parse().unwrap();
+        let now = Instant::now();
+
+        let peer1_wire = NodeWire {
+            id: 1,
+            name: String::from("n1.tailnet.example."),
+            key: format_prefixed_key(KEY_PREFIX_NODE, &pk1),
+            disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk1)),
+            addresses: vec![
+                "100.64.0.1/32".parse().unwrap(),
+                "fd7a:115c:a1e0::1/128".parse().unwrap(),
+            ],
+            endpoints: vec![addr1],
+            home_derp: Some(1),
+            online: Some(true),
+            ..NodeWire::default()
+        };
+        let make_peer2_wire = |allowed_ips: Option<Vec<IpNet>>| NodeWire {
+            id: 2,
+            name: String::from("n2.tailnet.example."),
+            key: format_prefixed_key(KEY_PREFIX_NODE, &pk2),
+            disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk2)),
+            addresses: vec![
+                "100.64.0.2/32".parse().unwrap(),
+                "fd7a:115c:a1e0::2/128".parse().unwrap(),
+            ],
+            allowed_ips,
+            endpoints: vec![addr2],
+            home_derp: Some(1),
+            online: Some(true),
+            ..NodeWire::default()
+        };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(peer1_wire.clone()),
+            ..NetmapState::default()
+        };
+        nm1.peers.insert(2, make_peer2_wire(None));
+
+        let mut nm2 = NetmapState {
+            self_node: Some(make_peer2_wire(None)),
+            ..NetmapState::default()
+        };
+        nm2.peers.insert(1, peer1_wire);
+
+        let mut eng1 = MagicsockEngine::new(sk1, dsk1, true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+
+        let build_v4_pkt = |seq: u16| -> Vec<u8> {
+            let total: u16 = 30;
+            let mut pkt = vec![0u8; usize::from(total)];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[100, 64, 0, 2]);
+            pkt[16..20].copy_from_slice(&[100, 64, 0, 1]);
+            pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&5678u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&10u16.to_be_bytes());
+            pkt[28..30].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+        let build_v6_pkt = |seq: u16| -> Vec<u8> {
+            let payload_len: u16 = 10;
+            let mut pkt = vec![0u8; 40 + usize::from(payload_len)];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            pkt[6] = 17;
+            pkt[7] = 64;
+            let src_v6: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+            let dst_v6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+            pkt[8..24].copy_from_slice(&src_v6.octets());
+            pkt[24..40].copy_from_slice(&dst_v6.octets());
+            pkt[40..42].copy_from_slice(&1234u16.to_be_bytes());
+            pkt[42..44].copy_from_slice(&5678u16.to_be_bytes());
+            pkt[44..46].copy_from_slice(&payload_len.to_be_bytes());
+            pkt[48..50].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+
+        // Complete WireGuard handshake from eng2 -> eng1.
+        let mut hs_acts = Vec::new();
+        eng2.encapsulate_to_peer(1, &build_v4_pkt(0), &[addr2], now, &mut hs_acts);
+        let mut hs_resp = Vec::new();
+        for act in hs_acts {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng1.handle_derp_packet(region_id, pk2, &data, now, &mut hs_resp);
+            }
+        }
+        let mut sink = Vec::new();
+        for act in hs_resp {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng2.handle_derp_packet(region_id, pk1, &data, now, &mut sink);
+            }
+        }
+
+        let seal_and_check = |eng2: &mut MagicsockEngine,
+                              eng1: &mut MagicsockEngine,
+                              inner: &[u8],
+                              via_batch: bool|
+         -> bool {
+            let mut out = Vec::new();
+            eng2.encapsulate_to_peer(1, inner, &[addr2], now, &mut out);
+            let wire = out
+                .into_iter()
+                .find_map(|a| match a {
+                    MagicsockAction::SendDerp { data, .. }
+                    | MagicsockAction::SendUdp { data, .. }
+                        if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 =>
+                    {
+                        Some(data)
+                    }
+                    _ => None,
+                })
+                .expect("encrypted WireGuard data packet");
+            let mut rx_acts = Vec::new();
+            if via_batch {
+                eng1.stage_udp_datagram_owned(addr2, wire, now, &mut rx_acts);
+                eng1.flush_rx_crypto_jobs(now, &mut rx_acts);
+            } else {
+                eng1.handle_udp_datagram(addr2, &wire, now, &mut rx_acts);
+            }
+            rx_acts
+                .iter()
+                .any(|a| matches!(a, MagicsockAction::DeliverInner { .. }))
+        };
+
+        // 1. Default `AllowedIPs: None` falls back to `Addresses`, admitting both v4 & v6.
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v4_pkt(1), true));
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v6_pkt(2), true));
+
+        // 2. Explicit empty `AllowedIPs: Some(vec![])` must clear cached primary_v4/v6
+        //    and drop both v4 & v6 across both batch and serial RX paths.
+        nm1.peers.insert(2, make_peer2_wire(Some(Vec::new())));
+        eng1.sync_netmap(&nm1);
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(3),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(4),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(5),
+            false
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(6),
+            false
+        ));
+
+        // 3. Refresh allowing IPv4 only on a dual-stack peer: IPv4 admitted, IPv6 dropped.
+        nm1.peers.insert(
+            2,
+            make_peer2_wire(Some(vec!["100.64.0.2/32".parse().unwrap()])),
+        );
+        eng1.sync_netmap(&nm1);
+        assert!(seal_and_check(&mut eng2, &mut eng1, &build_v4_pkt(7), true));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(8),
+            true
+        ));
+
+        // 4. Subsequent refresh removing IPv4 and allowing IPv6 only: IPv4 immediately
+        //    revoked from fast path, IPv6 admitted.
+        nm1.peers.insert(
+            2,
+            make_peer2_wire(Some(vec!["fd7a:115c:a1e0::2/128".parse().unwrap()])),
+        );
+        eng1.sync_netmap(&nm1);
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(9),
+            true
+        ));
+        assert!(!seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v4_pkt(10),
+            false
+        ));
+        assert!(seal_and_check(
+            &mut eng2,
+            &mut eng1,
+            &build_v6_pkt(11),
+            true
+        ));
     }
 }

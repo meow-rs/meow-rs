@@ -1374,7 +1374,7 @@ impl WgPump {
     /// Tests drive the drains on `current_thread` runtimes — this is
     /// what keeps them off the panic.
     fn offload_crypto<T>(jobs: &mut Vec<T>, run: fn(&mut Vec<T>)) {
-        let offload = jobs.len() > 2
+        let offload = jobs.len() >= CryptoPool::MIN_PARALLEL_JOBS
             && tokio::runtime::Handle::try_current()
                 .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
         if offload {
@@ -1683,7 +1683,7 @@ mod tests {
             Pin::new(&mut stream).poll_write(&mut cx, b"cc"),
             Poll::Pending
         ));
-        assert!(stream.write_reserve.is_some());
+        assert!(stream.write.write_reserve.is_some());
         // The pump drains both queued items — freed capacity is the wake
         // the reservation waits on; no separate notify exists.
         assert!(matches!(rx.try_recv(), Ok(TcpIo::Data(_))));
