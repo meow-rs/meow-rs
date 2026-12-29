@@ -331,7 +331,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 
 ### Proxied outbound (`SOCKS5 → VLESS → sing-box 1.14.11`)
 
-| Metric | mihomo (Go) v1.19.36 | meow-rs v0.33.3 | Delta |
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
 |--------|----------------------|-----------------|-------|
 | RSS idle | 32.9 MB | **11.0 MB** | **−66%** |
 | RSS under load (peak) | 46.8 MB | **21.9 MB** | **−53%** |
@@ -345,7 +345,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 
 ### Proxied outbound (`SOCKS5 → WireGuard → sing-box 1.14.11`)
 
-| Metric | mihomo (Go) v1.19.36 | meow-rs v0.33.3 | Delta |
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
 |--------|----------------------|-----------------|-------|
 | RSS idle | 36.6 MB | **12.2 MB** | **−67%** |
 | RSS under load (peak) | 204.2 MB | **40.3 MB** | **−80%** |
@@ -359,7 +359,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 
 ### Proxied outbound (`SOCKS5 → Tailscale → tailscaled 1.106.7`)
 
-| Metric | mihomo (Go) v1.19.36 | meow-rs v0.33.3 | Delta |
+| Metric | mihomo (Go) v1.19.36 | meow-rs v0.34.0 | Delta |
 |--------|----------------------|-----------------|-------|
 | RSS idle | 46.1 MB | **14.1 MB** | **−69%** |
 | RSS under load (peak) | 203.4 MB | **35.6 MB** | **−83%** |
@@ -390,7 +390,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 | Tailscale | Throughput (64 MB×1) | — | **2.70 Gbps** | — |
 | Tailscale | Latency p50 / p99 | — | **350 µs / 406 µs** | — |
 
-The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. All three proxied-outbound tables (three-run medians on the same host) and the WireGuard / Tailscale server-inbound rows (three rounds, 1,500 pooled latency iterations per row) compare `meow-rs v0.33.3` against `mihomo v1.19.36` (`with_gvisor`), using `sing-box 1.14.11` for VLESS and WireGuard (MTU 1420) and official `tailscaled 1.106.7` (`--tun=userspace-networking`, direct UDP) for Tailscale; upstream `mihomo` does not implement `wireguard` or `tailscale` server inbounds (`—`). Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
+The optional proxied-outbound leg requires `sing-box`; the standalone idle, steady-state, and config-reload legs write separate JSON artifacts under `target/bench/`. All three proxied-outbound tables (three-run medians on the same host) and the WireGuard / Tailscale server-inbound rows (three rounds, 1,500 pooled latency iterations per row) compare `meow-rs v0.34.0` against `mihomo v1.19.36` (`with_gvisor`), using `sing-box 1.14.11` for VLESS and WireGuard (MTU 1420) and official `tailscaled 1.106.7` (`--tun=userspace-networking`, direct UDP) for Tailscale; upstream `mihomo` does not implement `wireguard` or `tailscale` server inbounds (`—`). Numbers vary with host load, so treat these as a current snapshot rather than a release gate. Loopback bulk-transfer throughput measures per-proxy CPU overhead, not real-network throughput. For the full methodology, three-run-median protocol, and workload definitions (W1–W5), see [ADR-0006](docs/adr/0006-m2-benchmark-methodology.md) and [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
 The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes transport stalls in the benchmark endpoints and records repeated, interleaved comparisons of the two short-transfer workloads.
 

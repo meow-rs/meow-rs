@@ -1476,10 +1476,6 @@ impl WgPump {
             self.wire.service_bytes = 0;
             self.last_service_passes = 0;
         }
-        // ITEM C1 hooks bracket the poll/service pair: the scan sees
-        // what poll is offered, the tally sees what a full rx buffer
-        // dropped, and the snapshot reports the interval's state.
-        self.scan_udp_offered();
         // Mid-pass RX drain (D2): everything below is the pass's longest
         // RX-silent stretch — under duplex it would leave the bridge
         // channel unserviced for the full pass and let a peer burst
@@ -1488,13 +1484,18 @@ impl WgPump {
         // the FIFO channel and the crypto pool's in-order merge keep
         // the work identical to a second pass, only sooner.
         self.drain_wire_flood();
+        // ITEM C1 hooks bracket the poll/service pair: the scan sees
+        // what poll is offered (including packets just admitted by
+        // `drain_wire_flood`), the tally runs after `service_sockets`
+        // and the follow-up poll so dequeued UDP datagrams are counted
+        // and `rx_scan_pending` stays aligned with `device.rx_queue.len()`.
+        self.scan_udp_offered();
         let pre_now = SmolInstant::now();
         if !self.device.rx_queue.is_empty()
             || !self.device.rx_hold.is_empty()
             || self.stack.poll_delay(pre_now) == Some(Duration::ZERO)
         {
             self.poll_stack(pre_now);
-            self.account_udp_drops();
         }
         let before_service = self.last_service_bytes;
         self.service_sockets();
@@ -1504,6 +1505,7 @@ impl WgPump {
         {
             self.poll_stack(smol_now);
         }
+        self.account_udp_drops();
         self.drain_device_tx(run_crypto);
         self.log_socket_stats();
     }
@@ -1524,10 +1526,14 @@ impl WgPump {
         if self.wire.outbox_stalled && !made_progress {
             return (Duration::from_millis(1), false);
         }
-        // A quiet pass may still hold staged inner packets (`rx_hold`) or
-        // socket RX ready to forward into `read_tx` — sleeping would strand
-        // them on a timer.
-        if !made_progress && self.device.rx_hold.is_empty() && !self.stack.has_ready_tcp_rx() {
+        // A quiet pass may still hold staged inner packets (`rx_queue` /
+        // `rx_hold`) or socket RX ready to forward into `read_tx` —
+        // sleeping would strand them on a timer.
+        if !made_progress
+            && self.device.rx_queue.is_empty()
+            && self.device.rx_hold.is_empty()
+            && !self.stack.has_ready_tcp_rx()
+        {
             self.sleep_duration_with_mode(SmolInstant::now())
         } else {
             (Duration::ZERO, false)
@@ -4048,6 +4054,11 @@ mod tests {
         pump.last_service_bytes = 1;
         assert_eq!(pump.pass_delay(0), Duration::ZERO);
         // The snapshot consumed → the next quiet pass parks again.
+        assert_ne!(pump.pass_delay(1), Duration::ZERO);
+        // Staged packet remaining in `rx_queue` → must not park on a timer.
+        pump.device.rx_queue.push_back(Bytes::from_static(&[0x45]));
+        assert_eq!(pump.pass_delay(1), Duration::ZERO);
+        pump.device.rx_queue.clear();
         assert_ne!(pump.pass_delay(1), Duration::ZERO);
     }
 
