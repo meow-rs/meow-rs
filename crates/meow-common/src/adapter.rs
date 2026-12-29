@@ -494,6 +494,11 @@ pub trait Proxy: ProxyAdapter {
         0
     }
 
+    /// Whether real user traffic reached this group in the last interval.
+    fn used_within(&self, _interval: std::time::Duration) -> bool {
+        false
+    }
+
     /// For automatic groups: which members cannot carry a `dialer-proxy`
     /// chain to which server. Leaf adapters and manual groups return
     /// `None`. See [`crate::chain_health`].
