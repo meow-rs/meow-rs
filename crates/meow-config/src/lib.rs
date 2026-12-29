@@ -1860,6 +1860,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
+    anyhow::ensure!(
+        !raw.extra.contains_key("surge-modules"),
+        "unsupported key 'surge-modules': use 'module' with a list of HTTP(S) URLs"
+    );
     // Scope alias-conflict warnings to document admission, not later rebuild passes.
     validation::warn_store_fake_ip_alias(&raw);
     Ok(raw)

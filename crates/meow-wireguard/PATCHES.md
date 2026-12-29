@@ -596,6 +596,14 @@ PATCH(23) — WireGuard protocol hardening (replay/DH/timers/responder/pool)
   * crypto_pool.rs: degrade gracefully to serial if worker thread spawn
     fails; add unwind `DrainGuard` in `dispatch` so channels cannot
     desync on panic; preserve `jobs` Vec capacity via `drain(..)`.
+
+PATCH(24) — CryptoPool adaptive parallel threshold & public serial entry points
+  * crypto_pool.rs: raise parallel dispatch cutoff from `n > 2` to
+    `MIN_PARALLEL_JOBS = 16` (`MIN_JOBS_PER_WORKER = 4`) so small batches
+    (e.g. TCP ACK trains) execute inline in hot L1 cache without paying
+    `std::sync::mpsc` `futex` thread wakeups or chunk Vec allocations;
+    expose `CryptoPool::run_serial` / `CryptoPool::run_tx_serial` for
+    small-byte-volume batches.
 ```
 
 Notes on what did NOT need patching

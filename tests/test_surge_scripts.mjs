@@ -88,6 +88,32 @@ test("module request + standalone response through CONNECT and config reload", {
     });
     const port = await listen(origin);
     t.after(() => origin.close());
+    const fetched = [];
+    const modules = createHttpServer((req, res) => {
+        fetched.push(req.url);
+        switch (req.url) {
+        case "/hooks/probe.sgmodule":
+        case "/local/probe.sgmodule":
+            res.end(`#!name=Local
+#!system=${system}
+[MITM]
+hostname = fixture.test:${port}
+[Script]
+request = type=http-request,pattern=/probe$,requires-body=true,script-path=request.js
+`);
+            break;
+        case "/hooks/request.js":
+            res.end(read("request.js"));
+            break;
+        case "/local/request.js":
+            res.end('$done({response: {status: 202, body: "local"}});');
+            break;
+        default:
+            res.writeHead(404).end();
+        }
+    });
+    const source = "http://127.0.0.1:" + await listen(modules);
+    t.after(() => modules.close());
     // Let the daemon bind both sockets and discover its actual ports.
     write("config.yaml", `listeners:
   - {name: fixture, type: mixed, listen: 127.0.0.1, port: 0}
@@ -101,15 +127,7 @@ proxy-groups:
 rules: ['MATCH,DIRECT']
 mitm:
   upstream-ca-file: origin.pem
-module:
-  - name: Local
-    type: inline
-    content: |
-      #!system=${system}
-      [MITM]
-      hostname = fixture.test:${port}
-      [Script]
-      request = type=http-request,pattern=/probe$,requires-body=true,script-path=request.js
+module: ["${source}/hooks/probe.sgmodule"]
 script: |
   reply = type=http-response,pattern=/probe/changed$,requires-body=true,script-path=reply.js
 `);
@@ -161,6 +179,7 @@ script: |
         await delay(50);
     }
     assert.ok(existsSync(entry), "meow controller failed to start");
+    assert.deepEqual(fetched, ["/hooks/probe.sgmodule", "/hooks/request.js"]);
     const { controller, pid } = JSON.parse(readFileSync(entry, "utf8"));
     assert.equal(pid, child.pid);
     const base = "http://" + controller;
@@ -313,8 +332,11 @@ script: |
     }
 
     // A local script response has no upstream HTTP exchange.
-    write("request.js", '$done({response: {status: 202, body: "local"}});');
+    // Earlier reloads must have used the cache. Switch URLs to load a new script.
+    assert.equal(fetched.length, 2);
+    write("config.yaml", read("config.yaml").toString().replace("/hooks/probe.sgmodule", "/local/probe.sgmodule"));
     await reload(reply, 204);
+    assert.deepEqual(fetched.slice(2), ["/local/probe.sgmodule", "/local/request.js"]);
     await cli("start", "--limit", "1");
     const local = await run("curl", [...curl, "-w", " %{http_code}", "https://fixture.test:" + port + "/probe"]);
     assert.equal(local.stdout, "local 202");

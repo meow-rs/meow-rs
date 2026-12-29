@@ -2,9 +2,32 @@ use std::process::Command;
 
 /// Measure RSS of a process in bytes.
 ///
-/// - Unix: uses `ps -o rss=`
+/// - macOS: reads `proc_taskinfo.pti_resident_size` directly via `proc_pidinfo`
+///   (avoids spawning `/bin/ps` during latency/conn-rate sampling and works
+///   inside non-setuid sandboxes), falling back to `ps -o rss=`.
+/// - Other Unix: uses `ps -o rss=`
 /// - Windows: uses `tasklist` and parses the "Working Set Size" column
 pub fn measure_rss(pid: u32) -> anyhow::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `proc_taskinfo` is a plain-old-data C struct filled by the
+        // kernel when `proc_pidinfo` returns its exact byte size.
+        unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+            let ret = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast::<libc::c_void>(),
+                expected,
+            );
+            if ret == expected {
+                return Ok(info.pti_resident_size);
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         let output = Command::new("tasklist")
@@ -74,4 +97,16 @@ pub async fn measure_peak_rss(pid: u32, duration_secs: u64) -> anyhow::Result<u6
         "measure_peak_rss: every RSS sample failed for pid {pid}"
     );
     Ok(peak)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn current_process_rss_is_nonzero() {
+        let rss = super::measure_rss(std::process::id()).expect("measure current process RSS");
+        assert!(
+            rss > 512 * 1024,
+            "expected current process RSS > 512 KiB, got {rss} B"
+        );
+    }
 }

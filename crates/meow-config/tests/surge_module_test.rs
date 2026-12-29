@@ -34,28 +34,78 @@ fn mitm_accepts_legacy_key_and_saves_canonical_key() {
     assert!(parse_raw_yaml(&format!("{MITM}{legacy}")).is_err());
 }
 
+#[test]
+fn only_url_arrays_round_trip_as_a_single_line() {
+    let first = "https://example.org/a.sgmodule?args=a,b&key=private-token#config";
+    let second = "http://[::1]:8080/b.sgmodule";
+    let yaml = format!(r#"module: ["{first}", "{second}"]"#);
+    let raw = parse_raw_yaml(&yaml).unwrap();
+    let block = format!("module:\n  - '{first}'\n  - '{second}'");
+    assert_eq!(parse_raw_yaml(&block).unwrap(), raw);
+    assert!(!format!("{raw:?}").contains("private-token"));
+    assert_eq!(
+        serde_json::to_value(&raw).unwrap()["module"],
+        serde_json::json!([first, second])
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.yaml");
+    meow_config::save_raw_config(path.to_str().unwrap(), &raw).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert_eq!(saved.trim(), yaml);
+    assert_eq!(parse_raw_yaml(&saved).unwrap(), raw);
+    let empty = parse_raw_yaml("module: []").unwrap();
+    assert_eq!(
+        serde_saphyr::to_string(&empty).unwrap().trim(),
+        "module: []"
+    );
+}
+
+#[test]
+fn invalid_modules_report_the_field_without_exposing_the_url() {
+    for doc in [
+        "module: null",
+        "module: https://unit.test/a",
+        "module: |\n  [Module]\n  https://unit.test/a",
+        "module: {url: https://unit.test/a}",
+        "module: [{name: demo, type: file, path: demo.sgmodule}]",
+        "module: [{name: demo, type: inline, content: example}]",
+        "module: ['https://unit.test/a', {type: http, url: 'https://unit.test/b?key=private-token', enabled: false, interval: 10, arguments: {}}]",
+        "surge-modules: ['https://unit.test/a']",
+    ] {
+        let error = parse_raw_yaml(doc).unwrap_err().to_string();
+        assert!(error.contains("module") && !error.contains("private-token"), "{error}");
+    }
+    for invalid in [
+        "file:///secret",
+        "demo.sgmodule",
+        "ftp://example.org/a",
+        "https://",
+        "https:///a",
+        "https://unit.test/a https://unit.test/b",
+        "https://unit.test:bad/?key=private-token",
+    ] {
+        let doc = format!("module: ['https://unit.test/valid', '{invalid}']");
+        let error = parse_raw_yaml(&doc).unwrap_err().to_string();
+        assert!(
+            error.contains("module[1]") && !error.contains("private-token"),
+            "{error}"
+        );
+    }
+}
+
 #[cfg(not(feature = "surge-module-core"))]
 #[test]
 fn disabled_build_rejects_enabled_modules() {
     for input in [
-        "module: https://unit.test/a",
-        "module: |\n  [Module]\n  https://unit.test/a",
-    ] {
-        let error = parse_raw_yaml(input).unwrap_err();
-        assert!(
-            error.to_string().contains("surge-module Cargo feature"),
-            "{error}"
-        );
-    }
-    for input in [
         MITM,
-        "module: [{name: demo, type: file, path: demo.sgmodule}]",
+        "module: ['https://unit.test/demo.sgmodule']",
         "script: ['example = type=cron, script-path=example.js']",
     ] {
         let raw = parse_raw_yaml(input).unwrap();
         let error = rebuild_from_raw(&raw).err().unwrap();
         assert!(error.to_string().contains("surge-module Cargo feature"));
     }
+    rebuild_from_raw(&parse_raw_yaml("module: []").unwrap()).unwrap();
 }
 
 #[cfg(feature = "surge-module-core")]
@@ -65,35 +115,29 @@ mod enabled {
     use std::fs;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
-    #[tokio::test]
-    async fn url_list_preserves_scripts_across_cache_restarts() {
-        let root = tempfile::tempdir().unwrap();
+    async fn serve(responses: &[(&'static str, &str)]) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let yaml = format!("module:\n  - {base}/a.sgmodule\n  - {base}/b.sgmodule");
-        let pasted = format!("module: |\n  [Module]\n  {base}/a.sgmodule\n  {base}/b.sgmodule");
-        assert_eq!(
-            parse_raw_yaml(&yaml).unwrap(),
-            parse_raw_yaml(&pasted).unwrap()
-        );
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|&(path, body)| (path, body.to_owned()))
+            .collect();
         let server = tokio::spawn(async move {
-            for name in ["a", "b"] {
+            for (path, body) in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut lines = BufReader::new(&mut stream).lines();
-                assert!(lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .contains(&format!("/{name}.sgmodule")));
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("GET {path} HTTP/1.1")
+                );
                 while lines
                     .next_line()
                     .await
                     .unwrap()
                     .is_some_and(|line| !line.is_empty())
                 {}
-                let body = format!("[Script]\n{name} = type=http-request, pattern=^https://, script-path={name}.js\n[MITM]\nhostname = %APPEND% {name}.test");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -101,6 +145,17 @@ mod enabled {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn url_list_preserves_scripts_across_cache_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, server) = serve(&[
+            ("/a.sgmodule", "[Script]\na = type=http-request, pattern=^https://, script-path=a.js\n[MITM]\nhostname = %APPEND% a.test"),
+            ("/b.sgmodule", "[Script]\nb = type=http-request, pattern=^https://, script-path=b.js\n[MITM]\nhostname = %APPEND% b.test"),
+        ]).await;
+        let yaml = format!(r#"module: ["{base}/a.sgmodule", "{base}/b.sgmodule"]"#);
         let mut raw = parse_raw_yaml(&yaml).unwrap();
         surge_modules::prepare(&mut raw, Some(root.path()))
             .await
@@ -124,39 +179,20 @@ mod enabled {
     }
 
     #[test]
-    fn mixed_lists_round_trip_and_bad_urls_identify_the_entry() {
-        let yaml = r#"module:
-  - https://example.org/first.sgmodule
-  - name: Local
-    type: file
-    path: local.sgmodule
-  - https://example.org/last.sgmodule
-"#;
-        let raw = parse_raw_yaml(yaml).unwrap();
-        let saved = serde_saphyr::to_string(&raw).unwrap();
-        assert_eq!(parse_raw_yaml(&saved).unwrap(), raw);
-        assert_eq!(raw.module.as_ref().unwrap()[1].name(), "Local");
-        assert_eq!(
-            parse_raw_yaml(&yaml.replace("module:", "surge-modules:")).unwrap(),
-            raw
+    fn duplicate_urls_are_rejected_before_fetching() {
+        let url = "https://unit.test/m?key=private-token";
+        let yaml = format!("module: ['{url}', '{url}']");
+        let raw = parse_raw_yaml(&yaml).unwrap();
+        let error = rebuild_from_raw(&raw).err().unwrap().to_string();
+        assert!(
+            error.contains("duplicate module URL") && !error.contains("private-token"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn invalid_standalone_scripts_identify_the_line() {
         for (doc, location) in [
-            (
-                "module:\n  - https://example.org/a\n  - file:///secret",
-                "module[1]",
-            ),
-            (
-                "module: |\n  [Module]\n  # comment\n  https://example.org/a https://example.org/b",
-                "[Module] line 3",
-            ),
-            (
-                "module: |\n  [Script]\n  name = type=cron,script-path=a.js",
-                "[Module]",
-            ),
-            (
-                "module: [{name: feed, type: http, url: 'https://unit.test/m', interval: 18446744073709551615}]",
-                "module interval",
-            ),
             (
                 "script: |\n  [Script]\n  https://example.org/a.sgmodule",
                 "script line 2",
@@ -170,21 +206,19 @@ mod enabled {
 
     #[tokio::test]
     async fn module_and_expanded_script_preserve_duplicates_origins_and_save_boundaries() {
-        let yaml = r#"module:
-  - name: Demo
-    type: inline
-    content: |
-      #!name=示例模块
-      [Script]
-      同名 = type=http-request,pattern=^https://,script-path=module.js
+        let (base, server) = serve(&[("/demo", "#!name=示例模块\n[Script]\n同名 = type=http-request,pattern=^https://,script-path=module.js")]).await;
+        let yaml = format!(
+            r#"module: ["{base}/demo"]
 script: |
   [Script]
   同名 = type=http-response,pattern=^https:\/\/example\.org\/api\?,script-path=a.js,requires-body=true #!FROM-MODULE:小红书去广告
   同名 = type=http-response,pattern=^https://,script-path=b.js,argument="a # b // c"
-"#;
-        let config = build_config(parse_raw_yaml(yaml).unwrap(), None)
+"#
+        );
+        let config = build_config(parse_raw_yaml(&yaml).unwrap(), None)
             .await
             .unwrap();
+        server.await.unwrap();
         let scripts: Vec<_> = config.raw.scripts().collect();
         assert_eq!(scripts.len(), 3);
         assert!(scripts.iter().all(|s| s.name == "同名"));
@@ -198,7 +232,7 @@ script: |
         assert_eq!(scripts[2].from_module, None);
         assert_eq!(scripts[2].options["argument"], "a # b // c");
         let saved = serde_saphyr::to_string(&config.raw).unwrap();
-        assert_eq!(saved.matches("module.js").count(), 1);
+        assert!(!saved.contains("module.js"));
         assert_eq!(parse_raw_yaml(&saved).unwrap(), config.raw);
         let list = parse_raw_yaml("script:\n  - '同名 = type=cron,script-path=one.js'\n  - '同名 = type=cron,script-path=two.js'").unwrap();
         assert_eq!(
@@ -209,42 +243,26 @@ script: |
         );
     }
 
-    const PROFILE: &str = r#"
-module:
-  - name: First
-    type: inline
-    arguments:
-      policy: REJECT
-    content: |
-      #!arguments=policy:DIRECT
-      [Rule]
-      DOMAIN,first.test,{{{policy}}}
-      [MITM]
-      hostname = %APPEND% first.test
-  - name: Ignored
-    enabled: false
-    type: file
-    path: absent.sgmodule
-  - name: Second
-    type: inline
-    content: |
-      [Rule]
-      DOMAIN-SUFFIX,first.test,DIRECT
-      DEST-PORT,443,REJECT
-      PROTOCOL,UDP,DIRECT
-rules:
-  - MATCH,DIRECT
-"#;
+    async fn rule_profile() -> (String, JoinHandle<()>) {
+        let (base, server) = serve(&[
+            ("/first", "#!arguments=policy:REJECT\n[Rule]\nDOMAIN,first.test,{{{policy}}}\n[MITM]\nhostname = %APPEND% first.test"),
+            ("/second", "[Rule]\nDOMAIN-SUFFIX,first.test,DIRECT\nDEST-PORT,443,REJECT\nPROTOCOL,UDP,DIRECT"),
+        ]).await;
+        let yaml = format!("module: ['{base}/first', '{base}/second']\nrules:\n  - MATCH,DIRECT");
+        (yaml, server)
+    }
 
     #[tokio::test]
     async fn rule_edits_address_only_visible_base_rules_after_module_prefix() {
-        let yaml = PROFILE.replace(
+        let (profile, server) = rule_profile().await;
+        let yaml = profile.replace(
             "  - MATCH,DIRECT",
             "  - '# comment'\n  - DOMAIN,base.test,DIRECT\n  - ''\n  - MATCH,DIRECT",
         );
         let config = build_config(parse_raw_yaml(&yaml).unwrap(), None)
             .await
             .unwrap();
+        server.await.unwrap();
         let count = config.rules.len();
         assert_eq!(count, 6);
         let mut raw = config.raw;
@@ -262,8 +280,10 @@ rules:
 
     #[tokio::test]
     async fn rules_precede_base_in_order_without_polluting_raw_or_warm_rebuilds() {
-        let original = parse_raw_yaml(PROFILE).unwrap();
+        let (yaml, server) = rule_profile().await;
+        let original = parse_raw_yaml(&yaml).unwrap();
         let config = build_config(original.clone(), None).await.unwrap();
+        server.await.unwrap();
         assert!(raw_config_exact_eq(&original, &config.raw));
         let yaml = serde_saphyr::to_string(&config.raw).unwrap();
         assert_eq!(parse_raw_yaml(&yaml).unwrap(), original);
@@ -279,77 +299,39 @@ rules:
         }
     }
 
-    #[test]
-    fn policy_and_syntax_errors_are_strict_even_in_lenient_profiles() {
-        for (from, to, expected) in [
-            ("policy: REJECT", "policy: Absent", "unknown policy"),
-            ("DOMAIN,first.test", "DOMAIN,", "line 3"),
-            ("DEST-PORT,443", "DEST-PORT,70000", "line 3"),
-            ("name: Second", "name: First", "unique"),
-        ] {
-            let mut raw = parse_raw_yaml(&PROFILE.replace(from, to)).unwrap();
-            raw.strict = Some(false);
-            let error = rebuild_from_raw(&raw).err().unwrap();
-            assert!(error.to_string().contains(expected), "{error:#}");
-            assert!(meow_config::validate_rule_admission_candidate(&raw, None).is_err());
-        }
-    }
-
     #[tokio::test]
-    async fn file_reload_is_explicit_contained_and_snapshot_based() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("rules.sgmodule");
-        let yaml = "module: [{name: test, type: file, path: rules.sgmodule}]";
-        fs::write(&file, "[Rule]\nDOMAIN,a.test,REJECT").unwrap();
-        let mut raw = parse_raw_yaml(yaml).unwrap();
-        surge_modules::prepare(&mut raw, Some(root.path()))
-            .await
-            .unwrap();
-        fs::write(&file, "[Rule]\nDOMAIN,b.test,DIRECT").unwrap();
-        assert_eq!(rebuild_from_raw(&raw).unwrap().rules[0].payload(), "a.test");
-        surge_modules::prepare(&mut raw, Some(root.path()))
-            .await
-            .unwrap();
-        assert_eq!(rebuild_from_raw(&raw).unwrap().rules[0].payload(), "b.test");
-
-        let child = root.path().join("child");
-        fs::create_dir(&child).unwrap();
-        let mut escaped =
-            parse_raw_yaml(&yaml.replace("rules.sgmodule", "../rules.sgmodule")).unwrap();
-        assert!(surge_modules::prepare(&mut escaped, Some(&child))
-            .await
-            .is_err());
+    async fn policy_and_syntax_errors_are_strict_even_in_lenient_profiles() {
+        for (body, expected) in [
+            ("[Rule]\nDOMAIN,first.test,Absent", "unknown policy"),
+            ("[Rule]\nDOMAIN,,DIRECT", "line 2"),
+            ("[Rule]\nDEST-PORT,70000,REJECT", "line 2"),
+        ] {
+            let (base, server) = serve(&[("/bad", body)]).await;
+            let yaml = format!("strict: false\nmodule: ['{base}/bad']");
+            let mut raw = parse_raw_yaml(&yaml).unwrap();
+            let error = match surge_modules::prepare(&mut raw, None).await {
+                Ok(_) => {
+                    assert!(meow_config::validate_rule_admission_candidate(&raw, None).is_err());
+                    rebuild_from_raw(&raw).err().unwrap()
+                }
+                Err(error) => error,
+            };
+            server.await.unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[tokio::test]
     async fn http_cache_requires_commit_and_failed_update_keeps_last_good_snapshot() {
         let root = tempfile::tempdir().unwrap();
-        let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let yaml = format!(
-            "module:\n  - name: feed\n    type: http\n    url: http://{}/module\n    interval: 0",
-            address.local_addr().unwrap()
-        );
-        let server = tokio::spawn(async move {
-            for body in [
-                "[Rule]\nDOMAIN,valid.test,REJECT",
-                "[Rule]\nDOMAIN,valid.test,REJECT",
-                "[Rule]\nDOMAIN,b.test,Missing",
-            ] {
-                let (mut stream, _) = address.accept().await.unwrap();
-                let mut lines = BufReader::new(&mut stream).lines();
-                while lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .is_some_and(|line| !line.is_empty())
-                {}
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
+        let valid = "[Rule]\nDOMAIN,valid.test,REJECT";
+        let (base, server) = serve(&[
+            ("/module", valid),
+            ("/module", valid),
+            ("/module", "[Rule]\nDOMAIN,b.test,Missing"),
+        ])
+        .await;
+        let yaml = format!("module: ['{base}/module']");
         let mut raw = parse_raw_yaml(&yaml).unwrap();
         let dir = Some(root.path());
         let pending = surge_modules::prepare(&mut raw, dir).await.unwrap();
@@ -360,7 +342,7 @@ rules:
         );
         pending.commit().await;
         let original = &raw.module.as_ref().unwrap()[0];
-        assert_eq!(original.poll_refresh(), None);
+        assert!((86_340..=86_400).contains(&original.poll_refresh().unwrap().as_secs()));
         let cache = fs::read_dir(root.path().join("surge-modules"))
             .unwrap()
             .next()
@@ -373,7 +355,7 @@ rules:
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
-        let mut periodic = parse_raw_yaml(&yaml.replace("interval: 0", "interval: 86400")).unwrap();
+        let mut periodic = parse_raw_yaml(&yaml).unwrap();
         surge_modules::prepare(&mut periodic, dir).await.unwrap();
         let refresh = surge_modules::Refresh::poll(&periodic).1.pop().unwrap();
         assert!(refresh

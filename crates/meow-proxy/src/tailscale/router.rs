@@ -35,7 +35,11 @@ struct PrefixEntry {
 /// owning Tailnet peer `node_id`s.
 #[derive(Debug, Clone, Default)]
 pub struct AllowedIpsTable {
-    self_ips: HashSet<IpAddr>,
+    self_v4: Option<Ipv4Addr>,
+    self_v6: Option<Ipv6Addr>,
+    extra_self_ips: Vec<IpAddr>,
+    v4_hosts: HashMap<Ipv4Addr, i64>,
+    v6_hosts: HashMap<Ipv6Addr, i64>,
     v4_routes: Vec<PrefixEntry>,
     v6_routes: Vec<PrefixEntry>,
     bypass_lan_for_exit: bool,
@@ -53,16 +57,35 @@ impl AllowedIpsTable {
         exit_node_pref: &str,
         exit_node_allow_lan_access: bool,
     ) -> Self {
-        let mut self_ips = HashSet::new();
+        let mut self_v4 = None;
+        let mut self_v6 = None;
+        let mut extra_self_ips = Vec::new();
         if let Some(me) = &netmap.self_node {
             for prefix in &me.addresses {
-                self_ips.insert(prefix.addr().to_canonical());
+                match prefix.addr().to_canonical() {
+                    IpAddr::V4(v4) => {
+                        if self_v4.is_none() {
+                            self_v4 = Some(v4);
+                        } else if self_v4 != Some(v4) && !extra_self_ips.contains(&IpAddr::V4(v4)) {
+                            extra_self_ips.push(IpAddr::V4(v4));
+                        }
+                    }
+                    IpAddr::V6(v6) => {
+                        if self_v6.is_none() {
+                            self_v6 = Some(v6);
+                        } else if self_v6 != Some(v6) && !extra_self_ips.contains(&IpAddr::V6(v6)) {
+                            extra_self_ips.push(IpAddr::V6(v6));
+                        }
+                    }
+                }
             }
         }
 
         let trimmed_exit = exit_node_pref.trim();
         let resolved_exit = resolve_exit_node_peer(netmap, trimmed_exit);
 
+        let mut v4_hosts = HashMap::with_capacity(netmap.peers.len());
+        let mut v6_hosts = HashMap::with_capacity(netmap.peers.len());
         let mut v4_routes = Vec::new();
         let mut v6_routes = Vec::new();
         let mut all_nets = Vec::new();
@@ -73,14 +96,16 @@ impl AllowedIpsTable {
                 continue;
             }
             for addr_net in &peer.addresses {
-                let host_net = host_ipnet(addr_net.addr().to_canonical());
-                push_route(
-                    &mut v4_routes,
-                    &mut v6_routes,
-                    &mut all_nets,
-                    host_net,
-                    node_id,
-                );
+                let canon = addr_net.addr().to_canonical();
+                all_nets.push(host_ipnet(canon));
+                match canon {
+                    IpAddr::V4(v4) => {
+                        v4_hosts.entry(v4).or_insert(node_id);
+                    }
+                    IpAddr::V6(v6) => {
+                        v6_hosts.entry(v6).or_insert(node_id);
+                    }
+                }
             }
             if accept_routes {
                 for route in &peer.primary_routes {
@@ -93,13 +118,23 @@ impl AllowedIpsTable {
                     {
                         continue;
                     }
-                    push_route(
-                        &mut v4_routes,
-                        &mut v6_routes,
-                        &mut all_nets,
-                        *route,
-                        node_id,
-                    );
+                    match *route {
+                        IpNet::V4(n4) if n4.prefix_len() == 32 => {
+                            all_nets.push(*route);
+                            v4_hosts.entry(n4.addr()).or_insert(node_id);
+                        }
+                        IpNet::V6(n6) if n6.prefix_len() == 128 => {
+                            all_nets.push(*route);
+                            v6_hosts.entry(n6.addr()).or_insert(node_id);
+                        }
+                        _ => push_route(
+                            &mut v4_routes,
+                            &mut v6_routes,
+                            &mut all_nets,
+                            *route,
+                            node_id,
+                        ),
+                    }
                 }
             }
         }
@@ -132,7 +167,11 @@ impl AllowedIpsTable {
         v6_routes.sort_by_key(|r| std::cmp::Reverse(r.net.prefix_len()));
 
         Self {
-            self_ips,
+            self_v4,
+            self_v6,
+            extra_self_ips,
+            v4_hosts,
+            v6_hosts,
             v4_routes,
             v6_routes,
             bypass_lan_for_exit: resolved_exit.is_some() && exit_node_allow_lan_access,
@@ -143,27 +182,56 @@ impl AllowedIpsTable {
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn lookup(&self, dst: IpAddr) -> RouteDecision {
         let canonical = dst.to_canonical();
-        if self.self_ips.contains(&canonical) {
-            return RouteDecision::LocalSelf;
-        }
-        let table = match canonical {
-            IpAddr::V4(_) => &self.v4_routes,
-            IpAddr::V6(_) => &self.v6_routes,
-        };
-        for entry in table {
-            if entry.net.prefix_len() == 0
-                && self.bypass_lan_for_exit
-                && is_rfc1918_or_local_lan(canonical)
-            {
-                return RouteDecision::Unreachable;
+        match canonical {
+            IpAddr::V4(v4) => {
+                if self.self_v4 == Some(v4)
+                    || (!self.extra_self_ips.is_empty() && self.extra_self_ips.contains(&canonical))
+                {
+                    return RouteDecision::LocalSelf;
+                }
+                if let Some(&node_id) = self.v4_hosts.get(&v4) {
+                    return RouteDecision::Peer { node_id };
+                }
+                for entry in &self.v4_routes {
+                    if entry.net.prefix_len() == 0
+                        && self.bypass_lan_for_exit
+                        && is_rfc1918_or_local_lan(canonical)
+                    {
+                        return RouteDecision::Unreachable;
+                    }
+                    if entry.net.contains(&canonical) {
+                        return RouteDecision::Peer {
+                            node_id: entry.node_id,
+                        };
+                    }
+                }
             }
-            if entry.net.contains(&canonical) {
-                return RouteDecision::Peer {
-                    node_id: entry.node_id,
-                };
+            IpAddr::V6(v6) => {
+                if self.self_v6 == Some(v6)
+                    || (!self.extra_self_ips.is_empty() && self.extra_self_ips.contains(&canonical))
+                {
+                    return RouteDecision::LocalSelf;
+                }
+                if let Some(&node_id) = self.v6_hosts.get(&v6) {
+                    return RouteDecision::Peer { node_id };
+                }
+                for entry in &self.v6_routes {
+                    if entry.net.prefix_len() == 0
+                        && self.bypass_lan_for_exit
+                        && is_rfc1918_or_local_lan(canonical)
+                    {
+                        return RouteDecision::Unreachable;
+                    }
+                    if entry.net.contains(&canonical) {
+                        return RouteDecision::Peer {
+                            node_id: entry.node_id,
+                        };
+                    }
+                }
             }
         }
         RouteDecision::Unreachable

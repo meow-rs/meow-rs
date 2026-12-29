@@ -57,7 +57,7 @@ impl ScriptList {
 }
 
 impl RawConfig {
-    /// Enabled modules in profile order followed by standalone declarations.
+    /// Modules in profile order followed by standalone declarations.
     /// A module contributes its scripts after preparation.
     pub fn scripts(&self) -> impl Iterator<Item = &Script> {
         self.module

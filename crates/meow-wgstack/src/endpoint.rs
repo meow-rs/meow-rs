@@ -45,6 +45,148 @@ use tokio::sync::{mpsc, Notify};
 /// receive) inside the call.
 use crate::WIRE_DRAIN_BUDGET;
 
+/// Maximum segment count coalesced into a single Linux `UDP_SEGMENT` (GSO)
+/// `sendmsg` super-datagram (~42 KiB at 1340 B WireGuard wire MTU, safely
+/// below stock unprivileged Linux `net.core.rmem_max = 212992` / `208 KiB`).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const GSO_MAX_SEGMENTS: usize = 32;
+/// Maximum total UDP payload bytes in a single GSO super-datagram.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const GSO_MAX_BYTES: usize = 65_507;
+/// Minimum segment size eligible for `UDP_SEGMENT` coalescing (tiny handshake
+/// or keepalive packets stay on `sendmmsg`).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const GSO_MIN_SEGMENT_SIZE: usize = 64;
+
+/// Per-slot buffer size and batch count when Linux `UDP_GRO` is active on a
+/// [`BridgedEndpoint`] RX thread.
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
+const GRO_SLOT_BYTES: usize = 65_536;
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+))]
+const GRO_BATCH_SLOTS: usize = 16;
+
+#[cfg(target_os = "linux")]
+const LINUX_SOL_UDP: libc::c_int = 17;
+#[cfg(target_os = "linux")]
+const LINUX_UDP_SEGMENT: libc::c_int = 103;
+#[cfg(target_os = "linux")]
+const LINUX_UDP_GRO: libc::c_int = 104;
+
+/// Identify a leading run of `>= 2` packets eligible for a single scatter-gather
+/// `UDP_SEGMENT` (GSO) super-datagram: identical peer destination (when
+/// `!connected`), uniform segment size `gso_size >= 64` across `0..count-1`,
+/// optional trailing runt `1 <= last <= gso_size`, `count <= 32`, and total
+/// bytes `<= 65_507`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn coalesce_gso_run<T>(
+    pkts: &[T],
+    connected: bool,
+    get: &impl Fn(&T) -> (SocketAddr, &[u8]),
+) -> Option<(SocketAddr, u16, usize)> {
+    if pkts.len() < 2 {
+        return None;
+    }
+    let (first_addr, first_buf) = get(&pkts[0]);
+    let gso_len = first_buf.len();
+    if !(GSO_MIN_SEGMENT_SIZE..=GSO_MAX_BYTES).contains(&gso_len) {
+        return None;
+    }
+    let Ok(gso_size) = u16::try_from(gso_len) else {
+        return None;
+    };
+    let max_run = pkts.len().min(GSO_MAX_SEGMENTS);
+    let mut total_bytes = gso_len;
+    let mut count = 1usize;
+    for item in &pkts[1..max_run] {
+        let (addr, buf) = get(item);
+        if !connected && addr != first_addr {
+            break;
+        }
+        let len = buf.len();
+        if len == 0 || len > gso_len || total_bytes + len > GSO_MAX_BYTES {
+            break;
+        }
+        total_bytes += len;
+        count += 1;
+        if len < gso_len {
+            // Linux `udp_send_skb` permits a smaller segment only as the final
+            // trailing segment of a GSO super-datagram.
+            break;
+        }
+    }
+    (count >= 2).then_some((first_addr, gso_size, count))
+}
+
+/// Split a raw UDP buffer (optionally coalesced by Linux `UDP_GRO` at
+/// `gro_stride` byte boundaries) into uniquely owned datagram [`Bytes`]
+/// handles (`refcount == 1`).
+///
+/// Copying each stride directly from the reusable kernel `recvmmsg` buffer
+/// touches the exact same total byte volume (`raw.len()`) as copying a shared
+/// slab, while guaranteeing `Bytes::try_into_mut()` succeeds 100% zero-copy
+/// during in-place `CryptoPool` decryption (avoiding a second `memcpy` on
+/// every GRO segment and preventing one retained packet from pinning 64 KiB).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn split_gro_datagram(
+    raw: &[u8],
+    gro_stride: u16,
+    mut emit: impl FnMut(Bytes) -> bool,
+) -> (usize, bool) {
+    let stride = usize::from(gro_stride);
+    if stride == 0 || raw.len() <= stride {
+        let ok = emit(Bytes::copy_from_slice(raw));
+        return (usize::from(ok), ok);
+    }
+    let mut off = 0usize;
+    let mut emitted = 0usize;
+    while off < raw.len() {
+        let end = (off + stride).min(raw.len());
+        if !emit(Bytes::copy_from_slice(&raw[off..end])) {
+            return (emitted, false);
+        }
+        emitted += 1;
+        off = end;
+    }
+    (emitted, true)
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct AlignedCmsg32([u8; 32]);
+
+#[cfg(target_os = "linux")]
+fn enable_linux_udp_gro(fd: std::os::fd::RawFd, slot_size: usize) -> bool {
+    if slot_size > GRO_SLOT_BYTES {
+        return false;
+    }
+    let val: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            LINUX_SOL_UDP,
+            LINUX_UDP_GRO,
+            (&raw const val).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(target_os = "linux")]
+enum GsoSendOutcome {
+    Sent(usize),
+    WouldBlock,
+    UnsupportedFallback,
+    PacketError,
+}
+
 /// A `tokio::net::UdpSocket` plus batch-syscall wrappers. `connected`
 /// records whether the socket has a bound peer: on one, sends carry
 /// no per-datagram destination (kernel `send()` semantics); on an
@@ -52,6 +194,8 @@ use crate::WIRE_DRAIN_BUDGET;
 pub struct BatchEndpoint {
     inner: tokio::net::UdpSocket,
     connected: bool,
+    #[cfg(target_os = "linux")]
+    gso_disabled: AtomicBool,
 }
 
 impl BatchEndpoint {
@@ -74,6 +218,8 @@ impl BatchEndpoint {
         Self {
             inner,
             connected: true,
+            #[cfg(target_os = "linux")]
+            gso_disabled: AtomicBool::new(false),
         }
     }
 
@@ -83,6 +229,8 @@ impl BatchEndpoint {
         Self {
             inner,
             connected: false,
+            #[cfg(target_os = "linux")]
+            gso_disabled: AtomicBool::new(false),
         }
     }
 
@@ -414,32 +562,268 @@ impl BatchEndpoint {
         all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
     )))]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
-        let mut sent = 0;
-        for t in pkts {
-            let (addr, buf) = get(t);
-            let r = if self.connected {
-                self.inner.try_send(buf)
-            } else {
-                self.inner.try_send_to(buf, addr)
-            };
-            match r {
-                Ok(_) => sent += 1,
-                Err(_) => break,
+        self.send_batch_inner_chunked(pkts, WIRE_DRAIN_BUDGET, get)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    )))]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
+        let chunk_cap = chunk_cap.clamp(1, WIRE_DRAIN_BUDGET);
+        let mut sent = 0usize;
+        while sent < pkts.len() {
+            let n = (pkts.len() - sent).min(chunk_cap);
+            let mut round_sent = 0usize;
+            for t in &pkts[sent..sent + n] {
+                let (addr, buf) = get(t);
+                let r = if self.connected {
+                    self.inner.try_send(buf)
+                } else {
+                    self.inner.try_send_to(buf, addr)
+                };
+                match r {
+                    Ok(_) => round_sent += 1,
+                    Err(_) => break,
+                }
+            }
+            sent += round_sent;
+            if round_sent < n {
+                break;
             }
         }
         sent
     }
 
-    /// One or more `sendmmsg` calls over ≤[`WIRE_DRAIN_BUDGET`]-sized
-    /// stack arrays, looping until the batch is gone or a datagram
-    /// errors — the kernel reports a partial batch as the sent count,
-    /// so the failing datagram always sits at the returned index.
+    /// Zero-copy scatter-gather `UDP_SEGMENT` (GSO) `sendmsg` for a uniform
+    /// same-peer run, falling back atomically to `sendmmsg` if the kernel,
+    /// NIC, or container rejects `UDP_SEGMENT`.
+    #[cfg(target_os = "linux")]
+    fn try_send_gso_run<T>(
+        &self,
+        run: &[T],
+        addr: SocketAddr,
+        gso_size: u16,
+        get: &impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> GsoSendOutcome {
+        use std::os::fd::AsRawFd;
+
+        debug_assert!(run.len() >= 2 && run.len() <= GSO_MAX_SEGMENTS);
+        let mut iov: [libc::iovec; GSO_MAX_SEGMENTS] = unsafe { std::mem::zeroed() };
+        for (j, item) in run.iter().enumerate() {
+            let (_a, buf) = get(item);
+            iov[j] = libc::iovec {
+                iov_base: buf.as_ptr().cast_mut().cast(),
+                iov_len: buf.len(),
+            };
+        }
+        let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut cmsg_buf = AlignedCmsg32([0u8; 32]);
+        let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<u16>() as libc::c_uint) } as usize;
+        debug_assert!(cmsg_space <= cmsg_buf.0.len());
+
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = iov.as_mut_ptr();
+        hdr.msg_iovlen = run.len() as _;
+        hdr.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        hdr.msg_controllen = cmsg_space as _;
+        if !self.connected {
+            hdr.msg_namelen = write_sockaddr(&mut sa, &addr);
+            hdr.msg_name = (&raw mut sa).cast();
+        }
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const hdr);
+            if cmsg.is_null() {
+                return GsoSendOutcome::UnsupportedFallback;
+            }
+            (*cmsg).cmsg_level = LINUX_SOL_UDP;
+            (*cmsg).cmsg_type = LINUX_UDP_SEGMENT;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as libc::c_uint) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), gso_size);
+        }
+
+        loop {
+            let ret = unsafe {
+                libc::sendmsg(
+                    self.inner.as_raw_fd(),
+                    &raw const hdr,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if ret >= 0 {
+                return GsoSendOutcome::Sent(run.len());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return GsoSendOutcome::WouldBlock;
+            }
+            match err.raw_os_error() {
+                Some(
+                    libc::EIO
+                    | libc::EINVAL
+                    | libc::ENOPROTOOPT
+                    | libc::EOPNOTSUPP
+                    | libc::EMSGSIZE
+                    | libc::ENOSYS,
+                ) => {
+                    self.gso_disabled.store(true, Ordering::Relaxed);
+                    tracing::debug!(
+                        "wireguard endpoint UDP_SEGMENT unsupported ({err}); falling back to sendmmsg"
+                    );
+                    return GsoSendOutcome::UnsupportedFallback;
+                }
+                _ => return GsoSendOutcome::PacketError,
+            }
+        }
+    }
+
+    /// Receive up to `bufs.len().min(GRO_BATCH_SLOTS)` messages with Linux
+    /// `UDP_GRO` stride metadata (`0` when uncoalesced).
+    #[cfg(target_os = "linux")]
+    fn recv_batch_mmsg_gro(
+        &self,
+        bufs: &mut [Vec<u8>],
+        addrs: &mut [SocketAddr],
+        strides: &mut [u16],
+        connected_peer: Option<SocketAddr>,
+    ) -> usize {
+        use std::os::fd::AsRawFd;
+        let n = bufs.len().min(GRO_BATCH_SLOTS);
+        if n == 0 {
+            return 0;
+        }
+        let mut iov: [libc::iovec; GRO_BATCH_SLOTS] = unsafe { std::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; GRO_BATCH_SLOTS] = unsafe { std::mem::zeroed() };
+        let mut sas: [libc::sockaddr_storage; GRO_BATCH_SLOTS] = unsafe { std::mem::zeroed() };
+        let mut ctrl = [AlignedCmsg32([0u8; 32]); GRO_BATCH_SLOTS];
+        let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<u16>() as libc::c_uint) } as usize;
+
+        for (j, buf) in bufs[..n].iter_mut().enumerate() {
+            iov[j] = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.capacity(),
+            };
+            msgs[j].msg_hdr.msg_iov = &raw mut iov[j];
+            msgs[j].msg_hdr.msg_iovlen = 1;
+            msgs[j].msg_hdr.msg_control = ctrl[j].0.as_mut_ptr().cast();
+            msgs[j].msg_hdr.msg_controllen = cmsg_space as _;
+            if connected_peer.is_none() {
+                msgs[j].msg_hdr.msg_name = (&raw mut sas[j]).cast();
+                msgs[j].msg_hdr.msg_namelen =
+                    size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            }
+        }
+
+        let ret = unsafe {
+            libc::recvmmsg(
+                self.inner.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                n as libc::c_uint,
+                libc::MSG_DONTWAIT as _,
+                std::ptr::null_mut(),
+            )
+        };
+        if ret <= 0 {
+            if ret < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    tracing::debug!("wireguard endpoint recvmmsg(GRO) error: {e}");
+                }
+            }
+            return 0;
+        }
+        let got = ret as usize;
+        for j in 0..got {
+            let cap = bufs[j].capacity();
+            let len = (msgs[j].msg_len as usize).min(cap);
+            unsafe { bufs[j].set_len(len) };
+            addrs[j] = connected_peer.unwrap_or_else(|| read_sockaddr(&sas[j]));
+            let mut gro_stride = 0u16;
+            if (msgs[j].msg_hdr.msg_flags & libc::MSG_CTRUNC) == 0 {
+                unsafe {
+                    let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msgs[j].msg_hdr);
+                    while !cmsg.is_null() {
+                        if (*cmsg).cmsg_level == LINUX_SOL_UDP && (*cmsg).cmsg_type == LINUX_UDP_GRO
+                        {
+                            gro_stride =
+                                std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>());
+                            break;
+                        }
+                        cmsg = libc::CMSG_NXTHDR(&raw const msgs[j].msg_hdr, cmsg);
+                    }
+                }
+            }
+            strides[j] = gro_stride;
+        }
+        got
+    }
+
+    /// Linux batched send: attempts zero-copy scatter-gather `UDP_SEGMENT`
+    /// (GSO) on uniform same-peer runs first, then coalesces singleton or
+    /// mixed-destination packets into `sendmmsg`.
     #[cfg(target_os = "linux")]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+        self.send_batch_inner_chunked(pkts, WIRE_DRAIN_BUDGET, get)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
         use std::os::fd::AsRawFd;
+        let chunk_cap = chunk_cap.clamp(1, WIRE_DRAIN_BUDGET);
         let mut sent = 0usize;
         while sent < pkts.len() {
-            let n = (pkts.len() - sent).min(WIRE_DRAIN_BUDGET);
+            if !self.gso_disabled.load(Ordering::Relaxed) {
+                if let Some((addr, gso_size, count)) =
+                    coalesce_gso_run(&pkts[sent..], self.connected, &get)
+                {
+                    match self.try_send_gso_run(&pkts[sent..sent + count], addr, gso_size, &get) {
+                        GsoSendOutcome::Sent(k) => {
+                            sent += k;
+                            continue;
+                        }
+                        GsoSendOutcome::WouldBlock | GsoSendOutcome::PacketError => {
+                            break;
+                        }
+                        GsoSendOutcome::UnsupportedFallback => {
+                            // `gso_disabled` is now latched; fall straight
+                            // through to `sendmmsg` at the exact same `sent`
+                            // index so zero packets are lost.
+                        }
+                    }
+                }
+            }
+
+            // When GSO is active, only emit up to the start of the next
+            // GSO-eligible run via `sendmmsg` so mixed control + bulk batches
+            // still coalesce the bulk tail.
+            let max_mmsg = (pkts.len() - sent).min(chunk_cap);
+            let n = if self.gso_disabled.load(Ordering::Relaxed) {
+                max_mmsg
+            } else {
+                let mut span = 1usize;
+                while span < max_mmsg {
+                    if coalesce_gso_run(&pkts[sent + span..], self.connected, &get).is_some() {
+                        break;
+                    }
+                    span += 1;
+                }
+                span
+            };
+
             // SAFETY: `iovec`, `mmsghdr` and `sockaddr_storage` are C
             // PODs — the all-zero bit pattern is valid for every field
             // (null pointer, zero length, family AF_UNSPEC).
@@ -565,10 +949,21 @@ impl BatchEndpoint {
     /// per chunk, per-datagram addressing preserved.
     #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
     fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+        self.send_batch_inner_chunked(pkts, Self::MSGX_CHUNK, get)
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
+    fn send_batch_inner_chunked<T>(
+        &self,
+        pkts: &[T],
+        chunk_cap: usize,
+        get: impl Fn(&T) -> (SocketAddr, &[u8]),
+    ) -> usize {
         use std::os::fd::AsRawFd;
+        let chunk_cap = chunk_cap.clamp(1, Self::MSGX_CHUNK);
         let mut sent = 0usize;
         while sent < pkts.len() {
-            let n = (pkts.len() - sent).min(Self::MSGX_CHUNK);
+            let n = (pkts.len() - sent).min(chunk_cap);
             // SAFETY: `iovec`, `msghdr_x` and `sockaddr_storage` are C
             // PODs — the all-zero bit pattern is valid for every field
             // (null pointer, zero length, family AF_UNSPEC) and zeroed
@@ -698,28 +1093,13 @@ impl BatchEndpoint {
 /// staged (wg-perf, paired with the `WIRE_DRAIN_BUDGET` raise).
 const PROXY_ENDPOINT_QUEUE: usize = 4 * WIRE_DRAIN_BUDGET;
 
-/// The coalescing bound on the RX thread's side: after a short
-/// `recv_batch` the socket is nearly dry, so re-poll briefly for more
-/// arrivals instead of spending a fresh `poll`+`recvmsg_x` round on
-/// every straggler.
-#[cfg(any(
-    target_os = "linux",
-    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
-))]
-const RX_COALESCE_USEC: libc::useconds_t = 200;
-
-/// Accumulation sleep after a short drain: parks the bridge thread for
-/// `RX_COALESCE_USEC` so the next `recv_batch` sees a deeper socket
-/// queue. Readiness is not re-checked — under a continuous stream the
-/// window itself is the coalescer, and a dry follow-up batch exits the
-/// drain loop back onto the parked `poll`.
-#[cfg(any(
-    target_os = "linux",
-    all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
-))]
-fn rx_coalesce() {
-    unsafe { libc::usleep(RX_COALESCE_USEC) };
-}
+// Note: the historical 200 µs `rx_coalesce()` (`usleep(200)`) after partial
+// RX drains was deliberately removed (`docs/specs/tailscale-throughput.md`
+// §2 RC-2): when `recvmmsg`/`recvmsg_x` returns `< batch_slots`, the kernel
+// socket queue is already empty; sleeping 200–350 µs blinded `SO_RCVBUF`
+// (208 KiB on stock Linux) during incoming bursts and added ~0.25 ms latency
+// to every small TCP ACK train. Returning straight to `poll(2)` wakes in
+// < 3 µs on the next arrival.
 
 /// Staging buffer of the [`ProxyEndpoint`] RX bridge — one full UDP
 /// payload. WG wire datagrams stay far below this (outer MTU +
@@ -1339,10 +1719,11 @@ pub struct BridgedEndpoint {
     /// the endpoint (each is self-terminating on channel close or the
     /// shutdown edge). RX is an OS thread where `libc::poll` reaches
     /// the fd (Linux/Android/macOS — the `libc` dependency platforms)
-    /// and a tokio task everywhere else; TX is a runtime task. `Drop`
-    /// `take`s the RX handle to join it — the socket must actually be
-    /// released when teardown returns, not ~50 ms later.
-    _bridge: (Option<RxJoin>, tokio::task::JoinHandle<()>),
+    /// and a tokio task everywhere else; TX is an optional runtime task
+    /// (`None` on `unconnected_direct_tx` callers that flush batches directly
+    /// onto the raw fd). `Drop` `take`s the RX handle to join it — the socket
+    /// must actually be released when teardown returns, not ~50 ms later.
+    _bridge: (Option<RxJoin>, Option<tokio::task::JoinHandle<()>>),
 }
 
 /// The RX leg's join handle: [`Os`](Self::Os) is the dedicated `poll`-parked
@@ -1398,6 +1779,14 @@ impl BridgedEndpoint {
         )
     }
 
+    /// Bridge an unconnected socket whose RX leg runs on the dedicated
+    /// `wg-rx-bridge` thread while TX batches flush directly and
+    /// non-blockingly from the caller's outbox via [`Self::send_outbox_direct`]
+    /// (eliminating the TX channel hop, `tx_task`, and GSO batch splitting).
+    pub fn unconnected_direct_tx(socket: tokio::net::UdpSocket) -> Self {
+        Self::spawn_with_tx_queue(BatchEndpoint::unconnected(socket), None, BRIDGE_SLOT, None)
+    }
+
     /// Bridge an unconnected socket with an explicit outbound TX channel
     /// capacity (floored at 1) so tests can exercise `WouldBlock` outbox
     /// backpressure without exceeding stock unprivileged Linux `rmem_max`.
@@ -1406,7 +1795,7 @@ impl BridgedEndpoint {
             BatchEndpoint::unconnected(socket),
             None,
             BRIDGE_SLOT,
-            tx_queue_cap.max(1),
+            Some(tx_queue_cap.max(1)),
         )
     }
 
@@ -1454,97 +1843,103 @@ impl BridgedEndpoint {
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
     fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> Self {
-        Self::spawn_with_tx_queue(ep, peer, slot_size, PROXY_ENDPOINT_QUEUE)
+        Self::spawn_with_tx_queue(ep, peer, slot_size, Some(PROXY_ENDPOINT_QUEUE))
     }
 
     fn spawn_with_tx_queue(
         ep: BatchEndpoint,
         peer: Option<SocketAddr>,
         slot_size: usize,
-        tx_queue_cap: usize,
+        tx_queue_cap: Option<usize>,
     ) -> Self {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
-        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.max(1));
+        let (pump_tx, pump_rx) = mpsc::channel(tx_queue_cap.unwrap_or(1).max(1));
         let shutdown_tx = Arc::new(Notify::new());
 
         let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size);
 
-        let tx_task = tokio::spawn({
-            let ep = Arc::clone(&ep);
-            let shutdown = Arc::clone(&shutdown_tx);
-            let rx_pulse = RxStopOnDrop(shutdown_rx.clone());
-            async move {
-                // Flags the RX leg after the loop on *every* exit —
-                // see `RxStopOnDrop`.
-                let _rx_pulse = rx_pulse;
-                let mut pump_rx = pump_rx;
-                let mut sendq: Vec<(SocketAddr, Bytes)> = Vec::new();
-                'outer: loop {
-                    // Wait for the first packet, then take up to one
-                    // wire drain of ready packets without adding a timer.
-                    let count = tokio::select! {
-                        biased;
-                        _ = shutdown.notified() => break,
-                        n = pump_rx.recv_many(&mut sendq, WIRE_DRAIN_BUDGET) => n,
-                    };
-                    if count == 0 {
-                        break;
-                    }
-                    let mut sent = 0;
-                    while sent < count {
-                        sent += ep
-                            .send_batch_inner(&sendq[sent..], |(addr, pkt)| (*addr, pkt.as_ref()));
-                        let Some((addr, pkt)) = sendq.get(sent) else {
+        let tx_task = if tx_queue_cap.is_some() {
+            Some(tokio::spawn({
+                let ep = Arc::clone(&ep);
+                let shutdown = Arc::clone(&shutdown_tx);
+                let rx_pulse = RxStopOnDrop(shutdown_rx.clone());
+                async move {
+                    // Flags the RX leg after the loop on *every* exit —
+                    // see `RxStopOnDrop`.
+                    let _rx_pulse = rx_pulse;
+                    let mut pump_rx = pump_rx;
+                    let mut sendq: Vec<(SocketAddr, Bytes)> = Vec::new();
+                    'outer: loop {
+                        // Wait for the first packet, then take up to one
+                        // wire drain of ready packets without adding a timer.
+                        let count = tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => break,
+                            n = pump_rx.recv_many(&mut sendq, WIRE_DRAIN_BUDGET) => n,
+                        };
+                        if count == 0 {
                             break;
-                        };
-                        // The short-count boundary datagram gets the
-                        // per-packet retry — `WouldBlock` parks on
-                        // `writable()` and preserves queue order; any
-                        // real errno drops just this datagram (the
-                        // EMSGSIZE-class rejection `flush_outbox` once
-                        // handled — now reported where it happens).
-                        let boundary = if ep.is_connected() {
-                            ep.try_send(pkt)
-                        } else {
-                            ep.try_send_to(pkt, *addr)
-                        };
-                        match boundary {
-                            Ok(_) => {
-                                sent += 1;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                let w = tokio::select! {
-                                    biased;
-                                    _ = shutdown.notified() => break 'outer,
-                                    r = ep.writable() => r,
-                                };
-                                if w.is_err() {
+                        }
+                        let mut sent = 0;
+                        while sent < count {
+                            sent += ep.send_batch_inner(&sendq[sent..], |(addr, pkt)| {
+                                (*addr, pkt.as_ref())
+                            });
+                            let Some((addr, pkt)) = sendq.get(sent) else {
+                                break;
+                            };
+                            // The short-count boundary datagram gets the
+                            // per-packet retry — `WouldBlock` parks on
+                            // `writable()` and preserves queue order; any
+                            // real errno drops just this datagram (the
+                            // EMSGSIZE-class rejection `flush_outbox` once
+                            // handled — now reported where it happens).
+                            let boundary = if ep.is_connected() {
+                                ep.try_send(pkt)
+                            } else {
+                                ep.try_send_to(pkt, *addr)
+                            };
+                            match boundary {
+                                Ok(_) => {
+                                    sent += 1;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    let w = tokio::select! {
+                                        biased;
+                                        _ = shutdown.notified() => break 'outer,
+                                        r = ep.writable() => r,
+                                    };
+                                    if w.is_err() {
+                                        break 'outer;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                                Err(e)
+                                    if ep.is_connected()
+                                        && Self::is_terminal_connected_udp_send_error(&e) =>
+                                {
+                                    tracing::debug!(
+                                        "wireguard connected endpoint send failed ({e}); closing bridge"
+                                    );
                                     break 'outer;
                                 }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e)
-                                if ep.is_connected()
-                                    && Self::is_terminal_connected_udp_send_error(&e) =>
-                            {
-                                tracing::debug!(
-                                    "wireguard connected endpoint send failed ({e}); closing bridge"
-                                );
-                                break 'outer;
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "wireguard endpoint send error (datagram dropped): {e}"
-                                );
-                                sent += 1;
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "wireguard endpoint send error (datagram dropped): {e}"
+                                    );
+                                    sent += 1;
+                                }
                             }
                         }
+                        sendq.clear();
                     }
-                    sendq.clear();
                 }
-            }
-        });
+            }))
+        } else {
+            drop(pump_rx);
+            None
+        };
 
         Self {
             rx: wire_rx,
@@ -1592,14 +1987,20 @@ impl BridgedEndpoint {
                 let ep = Arc::clone(ep);
                 let wire_tx = wire_tx.clone();
                 move || {
-                    let mut staged: Vec<Vec<u8>> = (0..WIRE_DRAIN_BUDGET)
-                        .map(|_| Vec::with_capacity(slot_size))
-                        .collect();
-                    let mut staged_addrs: Vec<SocketAddr> =
-                        vec![
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                            WIRE_DRAIN_BUDGET
-                        ];
+                    #[cfg(target_os = "linux")]
+                    let gro_enabled = enable_linux_udp_gro(ep.raw_fd(), slot_size);
+                    #[cfg(not(target_os = "linux"))]
+                    let gro_enabled = false;
+
+                    let (batch_slots, buf_cap) = if gro_enabled {
+                        (GRO_BATCH_SLOTS, GRO_SLOT_BYTES)
+                    } else {
+                        (WIRE_DRAIN_BUDGET, slot_size)
+                    };
+                    let mut staged: Vec<Vec<u8>> = Vec::new();
+                    let mut staged_addrs: Vec<SocketAddr> = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let mut staged_strides: [u16; GRO_BATCH_SLOTS] = [0u16; GRO_BATCH_SLOTS];
                     let mut consecutive_pollerr = 0u8;
                     'outer: loop {
                         let mut pfds = [
@@ -1644,10 +2045,49 @@ impl BridgedEndpoint {
                             consecutive_pollerr = 0;
                             continue;
                         }
+                        if staged.is_empty() {
+                            staged = (0..batch_slots)
+                                .map(|_| Vec::with_capacity(buf_cap))
+                                .collect();
+                            staged_addrs =
+                                vec![
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                                    batch_slots
+                                ];
+                        }
                         let mut spent = 0usize;
                         while spent < RX_WAKE_CAP {
                             if shutdown.flag.load(Ordering::Relaxed) {
                                 break 'outer;
+                            }
+                            #[cfg(target_os = "linux")]
+                            if gro_enabled {
+                                let n = ep.recv_batch_mmsg_gro(
+                                    &mut staged,
+                                    &mut staged_addrs,
+                                    &mut staged_strides,
+                                    peer,
+                                );
+                                if n == 0 {
+                                    break;
+                                }
+                                for ((buf, &src), &stride) in staged[..n]
+                                    .iter()
+                                    .zip(&staged_addrs[..n])
+                                    .zip(&staged_strides[..n])
+                                {
+                                    let (segs, ok) = split_gro_datagram(buf, stride, |pkt| {
+                                        wire_tx.blocking_send((src, pkt)).is_ok()
+                                    });
+                                    spent += segs;
+                                    if !ok {
+                                        break 'outer;
+                                    }
+                                }
+                                if n < batch_slots {
+                                    break;
+                                }
+                                continue;
                             }
                             if let Some(peer) = peer {
                                 let n = ep.recv_batch(&mut staged, WIRE_DRAIN_BUDGET);
@@ -1660,11 +2100,8 @@ impl BridgedEndpoint {
                                         break 'outer;
                                     }
                                 }
-                                if n == 0 {
+                                if n < staged.len() {
                                     break;
-                                }
-                                if n >= 4 && n < staged.len() {
-                                    rx_coalesce();
                                 }
                             } else {
                                 let n = ep.recv_batch_from(
@@ -1679,11 +2116,8 @@ impl BridgedEndpoint {
                                         break 'outer;
                                     }
                                 }
-                                if n == 0 {
+                                if n < staged.len() {
                                     break;
-                                }
-                                if n >= 4 && n < staged.len() {
-                                    rx_coalesce();
                                 }
                             }
                         }
@@ -1917,6 +2351,40 @@ impl BridgedEndpoint {
         }
     }
 
+    /// `true` when at least one received datagram is already queued in the RX
+    /// bridge channel.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_rx(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
+    /// Drain up to `limit` queued `(src, datagram)` pairs from the RX bridge
+    /// without per-packet wrapper overhead.
+    pub fn try_recv_many(
+        &mut self,
+        out: &mut Vec<(SocketAddr, Bytes)>,
+        limit: usize,
+    ) -> io::Result<usize> {
+        let mut count = 0usize;
+        while count < limit {
+            match self.rx.try_recv() {
+                Ok(item) => {
+                    out.push(item);
+                    count += 1;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if count == 0 {
+                        return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     /// See [`BatchEndpoint::recv`]: the async form awaits the RX
     /// channel instead of the kernel socket — a closed channel (RX
     /// bridge exit) reports `ConnectionReset`.
@@ -2052,6 +2520,62 @@ impl BridgedEndpoint {
         sent
     }
 
+    /// Clone the underlying [`BatchEndpoint`] handle when a caller needs to
+    /// await [`BatchEndpoint::writable`] concurrently with mutable RX calls
+    /// inside a `tokio::select!`.
+    #[must_use]
+    pub fn batch_endpoint(&self) -> Arc<BatchEndpoint> {
+        Arc::clone(&self.endpoint)
+    }
+
+    /// Flush queued `(dst, datagram)` frames directly onto the underlying
+    /// nonblocking socket via `BatchEndpoint::send_batch_inner` (preserving
+    /// full 32-segment Linux `UDP_SEGMENT` GSO super-packets without an
+    /// intermediate `mpsc` channel or worker task).
+    ///
+    /// Returns `true` when the kernel socket reported `WouldBlock` with unsent
+    /// packets remaining at the front of `outbox`.
+    pub fn send_outbox_direct(
+        &self,
+        outbox: &mut std::collections::VecDeque<(SocketAddr, Bytes)>,
+        dropped: &mut u64,
+    ) -> bool {
+        while !outbox.is_empty() {
+            let (head, tail) = outbox.as_slices();
+            let slice = if head.is_empty() { tail } else { head };
+            let sent = self
+                .endpoint
+                .send_batch_inner(slice, |(addr, pkt)| (*addr, pkt.as_ref()));
+            if sent > 0 {
+                drop(outbox.drain(..sent));
+                continue;
+            }
+            let Some((addr, pkt)) = outbox.front() else {
+                break;
+            };
+            let boundary = if self.endpoint.is_connected() {
+                self.endpoint.try_send(pkt)
+            } else {
+                self.endpoint.try_send_to(pkt, *addr)
+            };
+            match boundary {
+                Ok(_) => {
+                    outbox.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    tracing::debug!("wireguard endpoint direct send error (datagram dropped): {e}");
+                    *dropped = dropped.saturating_add(1);
+                    outbox.pop_front();
+                }
+            }
+        }
+        false
+    }
+
     /// See [`BatchEndpoint::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
@@ -2063,7 +2587,9 @@ impl Drop for BridgedEndpoint {
         self.rx.close();
         self.shutdown_rx.stop();
         self.shutdown_tx.notify_one();
-        self._bridge.1.abort();
+        if let Some(tx_task) = &self._bridge.1 {
+            tx_task.abort();
+        }
         match self._bridge.0.take() {
             #[cfg(any(
                 target_os = "linux",
@@ -2326,10 +2852,11 @@ mod tests {
 
     fn ep(s: std::net::UdpSocket, connected: bool) -> BatchEndpoint {
         let t = tokio::net::UdpSocket::from_std(s).expect("tokio socket");
-        // Production endpoints enlarge `SO_RCVBUF`; a test socket on
-        // the stock ~208 KiB makes every flood assertion a kernel-
-        // capacity coin flip instead of a batch-semantics check.
+        // Production endpoints enlarge both `SO_RCVBUF` and `SO_SNDBUF`; a test
+        // socket left on stock ~208 KiB `wmem_default` hits `EAGAIN` mid-batch
+        // on 514-packet multi-chunk checks due to kernel `sk_buff` truesize.
         enlarge_recv_buffer(&t);
+        crate::enlarge_send_buffer(&t);
         if connected {
             BatchEndpoint::connected(t)
         } else {
@@ -2486,18 +3013,40 @@ mod tests {
         let a = ep(a_sock, true);
         let b = ep(b_sock, false);
 
-        // > 2 × the per-call chunk ⇒ ≥3 kernel rounds on either backend
-        // (mmsg chunks at `WIRE_DRAIN_BUDGET`, msgx at `MSGX_CHUNK`).
-        // Payloads stay ≤39 B so the queued batch fits a stock kernel
-        // receive buffer whole.
-        const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
-        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
+        // Phase 1: exercise the public `WIRE_DRAIN_BUDGET` (256) stack-array
+        // boundary while staying safely within stock unprivileged Linux
+        // `net.core.rmem_max = 212992` (`sk_rcvbuf = 425,984 B`, ~416 small
+        // `sk_buff`s at ~896–1,024 B truesize each — `514` silently tail-drops
+        // in `b`'s receive queue because Linux loopback `sendmmsg` immediately
+        // orphans sender `sk_buff`s without returning `EAGAIN`).
+        const N_BOUND: usize = WIRE_DRAIN_BUDGET + 32;
+        let payloads: Vec<Vec<u8>> = (0..N_BOUND).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
         a.writable().await.expect("sender writable");
-        assert_eq!(a.send_batch(&refs, b_addr), N, "all chunks sent");
+        assert_eq!(a.send_batch(&refs, b_addr), N_BOUND);
+        let got = drain_all(&b, N_BOUND).await;
+        assert_eq!(
+            got, payloads,
+            "every datagram across WIRE_DRAIN_BUDGET bound in order"
+        );
 
-        let got = drain_all(&b, N).await;
-        assert_eq!(got, payloads, "every datagram exactly once, in order");
+        // Phase 2: exercise >= 4 chunk iterations (`80 + 80 + 80 + 5 = 245`)
+        // to pin multi-round `pkts[sent..sent + n]` slice advancement even
+        // under a 208 KiB socket buffer ceiling.
+        const CHUNK: usize = 80;
+        const N_MULTI: usize = 3 * CHUNK + 5;
+        let multi_payloads: Vec<Vec<u8>> = (0..N_MULTI)
+            .map(|i| vec![(i ^ 0x5A) as u8; 12 + i % 24])
+            .collect();
+        let multi_refs: Vec<&[u8]> = multi_payloads.iter().map(Vec::as_slice).collect();
+        a.writable().await.expect("sender writable");
+        let sent_multi = a.send_batch_inner_chunked(&multi_refs, CHUNK, |buf| (b_addr, *buf));
+        assert_eq!(sent_multi, N_MULTI);
+        let got_multi = drain_all(&b, N_MULTI).await;
+        assert_eq!(
+            got_multi, multi_payloads,
+            "every datagram across 4 chunks in order"
+        );
     }
 
     /// The unconnected half of the same pin: `send_batch_to` carries
@@ -2509,15 +3058,36 @@ mod tests {
         let b_addr = b_sock.local_addr().expect("addr");
         let b = ep(b_sock, false);
 
-        const N: usize = 2 * WIRE_DRAIN_BUDGET + 2;
-        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 8 + i % 32]).collect();
+        const N_BOUND: usize = WIRE_DRAIN_BUDGET + 32;
+        let payloads: Vec<Vec<u8>> = (0..N_BOUND).map(|i| vec![i as u8; 8 + i % 32]).collect();
         let refs: Vec<(SocketAddr, &[u8])> =
             payloads.iter().map(|p| (b_addr, p.as_slice())).collect();
         a.writable().await.expect("sender writable");
-        assert_eq!(a.send_batch_to(&refs), N, "all chunks sent");
+        assert_eq!(a.send_batch_to(&refs), N_BOUND);
+        let got = drain_all(&b, N_BOUND).await;
+        assert_eq!(
+            got, payloads,
+            "every datagram across WIRE_DRAIN_BUDGET bound in order"
+        );
 
-        let got = drain_all(&b, N).await;
-        assert_eq!(got, payloads, "every datagram exactly once, in order");
+        const CHUNK: usize = 80;
+        const N_MULTI: usize = 3 * CHUNK + 5;
+        let multi_payloads: Vec<Vec<u8>> = (0..N_MULTI)
+            .map(|i| vec![(i ^ 0xA5) as u8; 12 + i % 24])
+            .collect();
+        let multi_refs: Vec<(SocketAddr, &[u8])> = multi_payloads
+            .iter()
+            .map(|p| (b_addr, p.as_slice()))
+            .collect();
+        a.writable().await.expect("sender writable");
+        let sent_multi =
+            a.send_batch_inner_chunked(&multi_refs, CHUNK, |(addr, buf)| (*addr, *buf));
+        assert_eq!(sent_multi, N_MULTI);
+        let got_multi = drain_all(&b, N_MULTI).await;
+        assert_eq!(
+            got_multi, multi_payloads,
+            "every datagram across 4 chunks in order"
+        );
     }
 
     /// The third `recv_batch` clamp: a slot set wider than
@@ -3573,5 +4143,123 @@ mod tests {
             .expect("jumbo recv ok");
         assert_eq!(n, payload.len());
         assert_eq!(&buf[..n], &payload[..]);
+    }
+
+    #[test]
+    fn coalesce_gso_run_handles_uniform_runt_destination_and_segment_cap() {
+        let a1: SocketAddr = "198.51.100.1:41641".parse().unwrap();
+        let a2: SocketAddr = "198.51.100.2:41641".parse().unwrap();
+        let full = vec![0xAAu8; 1340];
+        let runt = vec![0xBBu8; 512];
+        let bigger = vec![0xCCu8; 1400];
+        let tiny = vec![0xDDu8; 32];
+
+        // Single packet or tiny (<64 B) control packet is ineligible.
+        let single = [(a1, full.as_slice())];
+        assert!(coalesce_gso_run(&single, false, &|(a, b)| (*a, *b)).is_none());
+        let tinies = [(a1, tiny.as_slice()), (a1, tiny.as_slice())];
+        assert!(coalesce_gso_run(&tinies, false, &|(a, b)| (*a, *b)).is_none());
+
+        // Uniform run + trailing runt stops cleanly after the runt.
+        let with_runt = [
+            (a1, full.as_slice()),
+            (a1, full.as_slice()),
+            (a1, runt.as_slice()),
+            (a1, full.as_slice()),
+        ];
+        assert_eq!(
+            coalesce_gso_run(&with_runt, false, &|(a, b)| (*a, *b)),
+            Some((a1, 1340, 3))
+        );
+
+        // Larger follow-on packet terminates the run before it.
+        let grows = [
+            (a1, full.as_slice()),
+            (a1, full.as_slice()),
+            (a1, bigger.as_slice()),
+        ];
+        assert_eq!(
+            coalesce_gso_run(&grows, false, &|(a, b)| (*a, *b)),
+            Some((a1, 1340, 2))
+        );
+
+        // Unconnected endpoint splits on destination change; connected ignores advisory addr.
+        let mixed_dst = [
+            (a1, full.as_slice()),
+            (a1, full.as_slice()),
+            (a2, full.as_slice()),
+        ];
+        assert_eq!(
+            coalesce_gso_run(&mixed_dst, false, &|(a, b)| (*a, *b)),
+            Some((a1, 1340, 2))
+        );
+        assert_eq!(
+            coalesce_gso_run(&mixed_dst, true, &|(a, b)| (*a, *b)),
+            Some((a1, 1340, 3))
+        );
+
+        // Enforces the 32-segment rmem_max-safe GSO cap.
+        let forty: Vec<(SocketAddr, &[u8])> = (0..40).map(|_| (a1, full.as_slice())).collect();
+        assert_eq!(
+            coalesce_gso_run(&forty, false, &|(a, b)| (*a, *b)),
+            Some((a1, 1340, GSO_MAX_SEGMENTS))
+        );
+    }
+
+    #[test]
+    fn split_gro_datagram_emits_uniquely_owned_segments_with_runt_tail() {
+        let mut super_frame = Vec::new();
+        super_frame.extend_from_slice(&[1u8; 1340]);
+        super_frame.extend_from_slice(&[2u8; 1340]);
+        super_frame.extend_from_slice(&[3u8; 400]);
+
+        let mut out = Vec::new();
+        let (count, ok) = split_gro_datagram(&super_frame, 1340, |pkt| {
+            out.push(pkt);
+            true
+        });
+        assert!(ok);
+        assert_eq!(count, 3);
+        assert_eq!(out[0].len(), 1340);
+        assert_eq!(out[1].len(), 1340);
+        assert_eq!(out[2].len(), 400);
+        assert!(out[0].iter().all(|&b| b == 1));
+        assert!(out[1].iter().all(|&b| b == 2));
+        assert!(out[2].iter().all(|&b| b == 3));
+        // Every segment must hold refcount == 1 so downstream `try_into_mut()`
+        // succeeds zero-copy for in-place `CryptoPool` AEAD decryption.
+        for seg in out {
+            assert!(
+                seg.try_into_mut().is_ok(),
+                "GRO segment must be uniquely owned (refcount == 1)"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridged_try_recv_many_drains_burst_in_fifo_order() {
+        let (mut ep, sender) = bridged_pair();
+        let dst = ep.local_addr().unwrap();
+        for i in 0..8u8 {
+            sender.send_to(&[i; 96], dst).unwrap();
+        }
+        // Wait for the first packet to arrive, then batch-drain remaining.
+        let mut collected = Vec::new();
+        let (first, src) = tokio::time::timeout(Duration::from_secs(2), ep.recv_from_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        collected.push((src, first));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while collected.len() < 8 && tokio::time::Instant::now() < deadline {
+            let _ = ep.try_recv_many(&mut collected, 16).unwrap();
+            if collected.len() < 8 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        assert_eq!(collected.len(), 8);
+        for (i, (_s, pkt)) in collected.iter().enumerate() {
+            assert_eq!(pkt[0], i as u8);
+        }
     }
 }
