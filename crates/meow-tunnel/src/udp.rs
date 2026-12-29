@@ -659,6 +659,14 @@ pub async fn handle_udp(
         return;
     };
 
+    if flush.is_flushed() {
+        debug!(
+            "UDP {} -> {}: sessions flushed during routing; dropping datagram",
+            src, dst_addr
+        );
+        return;
+    }
+
     info!(
         "UDP {} --> {} match {} using {}",
         src,
@@ -889,6 +897,57 @@ mod tests {
         ));
         assert!(listener.is_flushed());
         assert_eq!(counts, (0, 2));
+    }
+
+    #[tokio::test]
+    async fn handle_udp_skips_dial_when_flushed_during_routing() {
+        struct FlushOnMatchRule {
+            tunnel: Tunnel,
+        }
+        impl meow_common::Rule for FlushOnMatchRule {
+            fn rule_type(&self) -> meow_common::RuleType {
+                meow_common::RuleType::And
+            }
+            fn match_metadata(
+                &self,
+                _metadata: &Metadata,
+                _helper: &meow_common::RuleMatchHelper,
+            ) -> bool {
+                self.tunnel.set_mode_and_retire_flows(TunnelMode::Direct);
+                true
+            }
+            fn adapter(&self) -> &str {
+                "STALE"
+            }
+            fn payload(&self) -> &str {
+                ""
+            }
+        }
+
+        let tunnel = mk_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        let stale = Arc::new(SlowDialProxy::new());
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            SmolStr::new_static("STALE"),
+            Arc::clone(&stale) as Arc<dyn Proxy>,
+        );
+        tunnel.update_proxies(proxies, Default::default());
+        tunnel.update_rules(vec![Box::new(FlushOnMatchRule {
+            tunnel: Tunnel::from_inner(Arc::clone(tunnel.inner())),
+        })]);
+
+        let src = SocketAddr::from(([127, 0, 0, 1], 12346));
+        let dst = SocketAddr::from(([198, 51, 100, 11], 443));
+        handle_udp(tunnel.inner(), b"ping", src, mk_metadata(src, dst)).await;
+
+        assert_eq!(tunnel.mode(), TunnelMode::Direct);
+        assert_eq!(
+            stale.dials.load(Ordering::SeqCst),
+            0,
+            "a route invalidated during resolution must not dial the stale proxy"
+        );
+        assert!(tunnel.inner().nat_table.is_empty());
     }
 
     #[tokio::test]
