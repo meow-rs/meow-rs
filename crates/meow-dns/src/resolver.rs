@@ -472,6 +472,9 @@ pub struct Resolver {
     /// Singleflight registries, one per queried family set — see
     /// [`InflightMap`].
     inflight: [InflightMap; 3],
+    // A policy or fallback can select system DNS after admission. Scope
+    // the whole flight whenever any tier can reach it.
+    uses_system: bool,
     policy: Option<NameserverPolicy>,
     response_rules: Vec<ResponseRule>,
     fallback_filter: Option<FallbackFilter>,
@@ -623,6 +626,7 @@ impl Resolver {
     /// upstream clients (the field itself stays private to this module).
     #[cfg(test)]
     pub(crate) fn replace_main_for_test(&mut self, clients: Vec<Arc<DnsClient>>) {
+        self.uses_system |= clients.iter().any(|client| client.uses_system());
         self.main = clients;
     }
 
@@ -1225,6 +1229,7 @@ impl Resolver {
             Some(Self::build_clients(&fallback_servers))
         };
         Self {
+            uses_system: false,
             main,
             fallback,
             cache: DnsCache::new(4096),
@@ -1252,6 +1257,7 @@ impl Resolver {
         let mut hosts = DomainTrie::new();
         hosts.seal();
         Self {
+            uses_system: main.iter().any(|client| client.uses_system()),
             main,
             fallback: None,
             cache: DnsCache::new(4096),
@@ -1286,6 +1292,7 @@ impl Resolver {
         ipv6: bool,
     ) -> Self {
         Self {
+            uses_system: true,
             main: vec![Arc::new(DnsClient::system())],
             fallback: None,
             cache: DnsCache::new(4096),
@@ -1576,7 +1583,7 @@ impl Resolver {
             .zip(main_proxies)
             .map(|(url, proxy)| Self::build_single_resolver_with_proxy(url, &resolved_map, proxy))
             .collect();
-        let fallback = if fallback_urls.is_empty() {
+        let fallback: Option<Vec<_>> = if fallback_urls.is_empty() {
             None
         } else {
             Some(
@@ -1591,6 +1598,11 @@ impl Resolver {
         };
 
         Ok(Self {
+            uses_system: main
+                .iter()
+                .chain(fallback.as_deref().unwrap_or_default())
+                .chain(policy.as_ref().map_or(&[][..], NameserverPolicy::clients))
+                .any(|client| client.uses_system()),
             main,
             fallback,
             cache: DnsCache::new(4096),
@@ -2777,13 +2789,18 @@ impl Resolver {
         if want.is_empty() {
             return Ok(None);
         }
+        let generation = self.uses_system.then(crate::system::generation);
+        // A distinct key also keeps an old publisher's drop guard from
+        // removing a newer flight. Leave ordinary borrowed keys untouched.
+        let scoped = generation.map(|g| format!("{g}:{host}"));
+        let key = scoped.as_deref().unwrap_or(host);
         let inflight = &self.inflight[inflight_slot(want)];
         loop {
             // Borrowed-key fast path: `Arc<str>: Borrow<str>` lets both the
             // subscriber check and the guard removal below run without ever
             // allocating — the host is only cloned into an `Arc<str>` once a
             // new flight is actually inserted (review issue M1).
-            if let Some(entry) = inflight.get(host) {
+            if let Some(entry) = inflight.get(key) {
                 let mut rx = entry.subscribe();
                 drop(entry);
                 conn_note!(Dns, "Waiting for a lookup of {host} already in flight");
@@ -2802,7 +2819,7 @@ impl Resolver {
             // it can remove the inflight slot on drop — the map stores a
             // second reference to the same allocation, so this is one
             // allocation total, only on the insert path.
-            let guard_key: Arc<str> = Arc::from(host);
+            let guard_key: Arc<str> = Arc::from(key);
             let tx = match inflight.entry(Arc::clone(&guard_key)) {
                 Entry::Occupied(existing) => {
                     let mut rx = existing.get().subscribe();
@@ -2825,12 +2842,20 @@ impl Resolver {
                 key: guard_key,
                 _armed: (),
             };
-            let (set, err) = self.pipeline_inner(host, want, UpstreamRouting::All).await;
+            let lookup = self.pipeline_inner(host, want, UpstreamRouting::All);
+            let (set, err) = match generation {
+                Some(g) => crate::system::LOOKUP_GENERATION.scope(g, lookup).await,
+                None => lookup.await,
+            };
             // Only the publisher writes to the cache — including a partial
             // set observed alongside a failure, which a subscriber's cache
             // re-read can still pick up.
             if let Some(set) = &set {
-                self.merge_set_into_cache(host, set);
+                let publish = || self.merge_set_into_cache(host, set);
+                match generation {
+                    Some(g) => crate::system::publish_if_current(g, publish),
+                    None => publish(),
+                }
             }
             let result = collapse_outcome(set, err, want).map_err(Arc::new);
             let _ = tx.send(result.clone());

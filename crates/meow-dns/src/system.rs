@@ -40,7 +40,32 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 #[cfg(unix)]
 const TUN_GUARD_BACKUP: &str = "/etc/resolv.conf.meow-backup";
 
-static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
+struct Host {
+    generation: u64,
+    servers: Option<ServerList>,
+}
+
+static HOST: RwLock<Host> = RwLock::new(Host {
+    generation: 0,
+    servers: None,
+});
+
+tokio::task_local! {
+    pub(crate) static LOOKUP_GENERATION: u64;
+}
+
+pub(crate) fn generation() -> u64 {
+    HOST.read().generation
+}
+
+pub(crate) fn publish_if_current(generation: u64, publish: impl FnOnce()) {
+    // Keep the read guard through both family merges, including reverse entries.
+    let host = HOST.read();
+    if generation == host.generation {
+        publish();
+    }
+}
+
 static TUN_GUARD_EXCLUSIONS: RwLock<(u64, Vec<IpAddr>)> = RwLock::new((0, Vec::new()));
 static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
     tokio::sync::Mutex::const_new(None);
@@ -61,16 +86,27 @@ impl Drop for RestoreHostServers {
 /// Replace the recursive servers used by configured `system` clients.
 ///
 /// `None` (the default) uses platform discovery. An explicit empty list
-/// disables discovery and makes `system` unavailable. Existing exchanges
-/// retain their server-list snapshot. Embedders that retain a resolver can
-/// clear its answer cache at the same network-change boundary, or publish a
-/// fresh resolver so exchanges from the old network cannot refill the cache.
+/// disables discovery and makes `system` unavailable. Each call starts a
+/// new network generation, even with identical addresses. Call again on
+/// a network change, then clear retained resolvers' answer caches with
+/// [`crate::Resolver::clear_cache`]. Existing exchanges may finish but new
+/// queries cannot join them and their answers cannot refill the cache.
 pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
-    *HOST.write() = servers.map(Arc::from);
+    let mut host = HOST.write();
+    host.generation = host
+        .generation
+        .checked_add(1)
+        .expect("DNS generation exhausted");
+    host.servers = servers.map(Arc::from);
+    if host.servers.is_none() {
+        // Also invalidate a cached or in-progress platform scan.
+        let mut exclusions = TUN_GUARD_EXCLUSIONS.write();
+        exclusions.0 = exclusions.0.wrapping_add(1);
+    }
 }
 
 pub(crate) fn has_explicit_system_nameservers() -> bool {
-    HOST.read().is_some()
+    HOST.read().servers.is_some()
 }
 
 /// Publish the DNS IP addresses currently injected by meow's TUN DNS guard
@@ -90,7 +126,20 @@ fn current_exclusions() -> (u64, Vec<IpAddr>) {
 }
 
 pub(crate) async fn nameservers() -> ServerList {
-    if let Some(servers) = HOST.read().clone() {
+    let servers = current_servers().await;
+    // A later family or fallback tier of an old lookup must not switch
+    // networks mid-flight. Already dispatched exchanges own their snapshot.
+    if LOOKUP_GENERATION
+        .try_with(|g| *g != generation())
+        .unwrap_or(false)
+    {
+        return Arc::from([]);
+    }
+    servers
+}
+
+async fn current_servers() -> ServerList {
+    if let Some(servers) = HOST.read().servers.clone() {
         return servers;
     }
     let mut platform = PLATFORM.lock().await;
@@ -100,6 +149,7 @@ pub(crate) async fn nameservers() -> ServerList {
         if entry.exclusions_epoch == epoch && now < entry.expires_at {
             return HOST
                 .read()
+                .servers
                 .clone()
                 .unwrap_or_else(|| Arc::clone(&entry.servers));
         }
@@ -114,7 +164,7 @@ pub(crate) async fn nameservers() -> ServerList {
         *platform = None;
         scan.servers.into()
     };
-    HOST.read().clone().unwrap_or(servers)
+    HOST.read().servers.clone().unwrap_or(servers)
 }
 
 fn cache_platform_scan(
@@ -407,6 +457,144 @@ mod tests {
             }
         });
         address
+    }
+
+    const HOSTNAME: &str = "switch.example";
+    const OLD: A = A(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    const NEW: A = A(std::net::Ipv4Addr::new(192, 0, 2, 2));
+
+    async fn pending_query(
+        resolver: &Arc<Resolver>,
+        udp: &UdpSocket,
+    ) -> (
+        tokio::task::JoinHandle<crate::resolver::AddressLookupResult>,
+        Vec<u8>,
+        SocketAddr,
+    ) {
+        let resolver = Arc::clone(resolver);
+        let query = tokio::spawn(async move { resolver.lookup_ipv4_result(HOSTNAME).await });
+        let mut buf = [0; 512];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+            .await
+            .expect("query must reach the current server")
+            .unwrap();
+        (query, buf[..n].to_vec(), peer)
+    }
+
+    #[tokio::test]
+    async fn network_generation_separates_flights_and_cache() {
+        use crate::resolver::AddressLookupResult::Answer;
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        for same in [false, true] {
+            let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let current = if same { &a } else { &b };
+            update_system_nameservers(Some(vec![a.local_addr().unwrap()]));
+            let resolver = Arc::new(Resolver::from_clients(
+                vec![Arc::new(DnsClient::system())],
+                false,
+            ));
+            let (old, wire, peer) = pending_query(&resolver, &a).await;
+            update_system_nameservers(Some(vec![current.local_addr().unwrap()]));
+            resolver.clear_cache();
+            // Withhold A until B has answered the very same question.
+            let (new, request, client) = pending_query(&resolver, current).await;
+            current
+                .send_to(&answer(&request, RData::A(NEW), false), client)
+                .await
+                .unwrap();
+            assert!(matches!(new.await.unwrap(), Answer(ip, _) if ip == NEW.0));
+            a.send_to(&answer(&wire, RData::A(OLD), false), peer)
+                .await
+                .unwrap();
+            assert!(matches!(old.await.unwrap(), Answer(ip, _) if ip == OLD.0));
+            assert_eq!(
+                resolver.resolve_ips_local(HOSTNAME),
+                Some(vec![NEW.0.into()])
+            );
+            assert_eq!(resolver.lookup_ipv4(HOSTNAME).await, Some(NEW.0.into()));
+            assert!(resolver.reverse_lookup(OLD.0.into()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn network_generation_discards_late_direct_policy_refresh() {
+        use crate::resolver::AddressLookupResult::{Answer, NoData, NxDomain};
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        for code in [
+            None,
+            Some(ResponseCode::NXDomain),
+            Some(ResponseCode::NoError),
+        ] {
+            let (tcp, udp, address) = bind_dual_loopback().await;
+            update_system_nameservers(Some(vec![address]));
+            let mut policy = crate::NameserverPolicy::new().with_exclusive(true);
+            let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            policy.insert_exact(
+                HOSTNAME.into(),
+                crate::PolicyEntry {
+                    nameservers: vec![
+                        Arc::new(DnsClient::udp(silent.local_addr().unwrap())),
+                        Arc::new(DnsClient::system()),
+                    ],
+                },
+            );
+            let direct = Arc::new(
+                Resolver::new_with_bootstrap(
+                    vec![],
+                    vec![],
+                    vec![],
+                    meow_common::DnsMode::Normal,
+                    meow_trie::DomainTrie::new(),
+                    false,
+                    false,
+                    Some(policy),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            let mut parent = Resolver::from_clients(vec![], false);
+            parent.set_direct_resolver(Arc::clone(&direct));
+            direct.preload_cache(HOSTNAME, &[OLD.0.into()], Duration::ZERO);
+            let (old, wire, peer) = pending_query(&direct, &udp).await;
+            udp.send_to(&answer(&wire, RData::A(OLD), true), peer)
+                .await
+                .unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), tcp.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request = vec![0; stream.read_u16().await.unwrap() as usize];
+            stream.read_exact(&mut request).await.unwrap();
+            update_system_nameservers(Some(vec![]));
+            parent.clear_cache();
+            let reply = if let Some(rcode) = code {
+                let mut reply = Message::from_vec(&request).unwrap();
+                reply.metadata.message_type = MessageType::Response;
+                reply.metadata.response_code = rcode;
+                reply.to_bytes().unwrap()
+            } else {
+                answer(&request, RData::A(OLD), false)
+            };
+            stream
+                .write_u16(u16::try_from(reply.len()).unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&reply).await.unwrap();
+            match code {
+                None => assert!(matches!(old.await.unwrap(), Answer(ip, _) if ip == OLD.0)),
+                Some(ResponseCode::NXDomain) => assert!(matches!(old.await.unwrap(), NxDomain)),
+                _ => assert!(matches!(old.await.unwrap(), NoData)),
+            }
+            assert!(matches!(
+                direct.lookup_ipv4_local(HOSTNAME),
+                crate::resolver::LocalLookup::Upstream(_)
+            ));
+            assert!(direct.reverse_lookup(OLD.0.into()).is_none());
+        }
     }
 
     #[test]

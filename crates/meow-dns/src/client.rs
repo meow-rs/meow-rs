@@ -866,6 +866,10 @@ impl Transport {
 }
 
 impl DnsClient {
+    pub(crate) fn uses_system(&self) -> bool {
+        matches!(self.transport, Transport::System)
+    }
+
     /// DNS over the recursive servers supplied by the platform or host.
     pub(crate) fn system() -> Self {
         // System exchanges share the UDP wire path, with no persistent
