@@ -40,6 +40,7 @@ pub const FRAME_RESTARTING: u8 = 0x15;
 
 pub const HOME_SWITCH_HYSTERESIS: Duration = Duration::from_millis(15);
 pub const SECONDARY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DERP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Exact JSON casing expected by upstream Go `derp.clientInfo`.
 const CLIENT_INFO_JSON: &[u8] = br#"{"version":2,"CanAckPings":true,"IsProber":false}"#;
@@ -139,46 +140,58 @@ impl DerpClient {
         skip_cert_verify: bool,
         use_plain_http_for_tests: bool,
     ) -> io::Result<Self> {
-        let port = node.effective_derp_port();
-        let dial_target = if !node.ipv4.trim().is_empty() && node.ipv4.trim() != "none" {
-            node.ipv4.trim()
-        } else {
-            node.host_name.trim()
-        };
-        if dial_target.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DERP node has empty HostName",
-            ));
-        }
-
-        let tcp = dialer.dial(dial_target, port, true).await?;
-        let plain = (use_plain_http_for_tests && node.insecure_for_tests)
-            || (node.insecure_for_tests && node.cert_name == "plain");
-        let stream: Box<dyn Stream> = if plain {
-            tcp
-        } else {
-            let sni = if node.cert_name.trim().is_empty() {
-                node.host_name.trim().to_owned()
+        tokio::time::timeout(DERP_CONNECT_TIMEOUT, async {
+            let port = node.effective_derp_port();
+            let dial_target = if !node.ipv4.trim().is_empty() && node.ipv4.trim() != "none" {
+                node.ipv4.trim()
             } else {
-                node.cert_name.trim().to_owned()
+                node.host_name.trim()
             };
-            let mut tls_cfg = TlsConfig::new(sni);
-            tls_cfg.skip_cert_verify = skip_cert_verify || node.insecure_for_tests;
-            let layer = TlsLayer::with_system_roots(&tls_cfg)
-                .map_err(|e| io::Error::other(format!("DERP TLS init: {e}")))?;
-            layer.connect(tcp).await.map_err(|e| match e {
-                meow_transport::TransportError::Io(ioe) => ioe,
-                other => io::Error::other(format!("DERP TLS handshake: {other}")),
-            })?
-        };
+            if dial_target.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DERP node has empty HostName",
+                ));
+            }
 
-        let host_hdr = if port == 443 || port == 80 {
-            node.host_name.clone()
-        } else {
-            format!("{}:{port}", node.host_name)
-        };
-        Self::connect_over_stream(region_id, &host_hdr, stream, node_secret, is_preferred).await
+            let tcp = dialer.dial(dial_target, port, true).await?;
+            let plain = (use_plain_http_for_tests && node.insecure_for_tests)
+                || (node.insecure_for_tests && node.cert_name == "plain");
+            let stream: Box<dyn Stream> = if plain {
+                tcp
+            } else {
+                let sni = if node.cert_name.trim().is_empty() {
+                    node.host_name.trim().to_owned()
+                } else {
+                    node.cert_name.trim().to_owned()
+                };
+                let mut tls_cfg = TlsConfig::new(sni);
+                tls_cfg.skip_cert_verify = skip_cert_verify || node.insecure_for_tests;
+                let layer = TlsLayer::with_system_roots(&tls_cfg)
+                    .map_err(|e| io::Error::other(format!("DERP TLS init: {e}")))?;
+                layer.connect(tcp).await.map_err(|e| match e {
+                    meow_transport::TransportError::Io(ioe) => ioe,
+                    other => io::Error::other(format!("DERP TLS handshake: {other}")),
+                })?
+            };
+
+            let host_hdr = if port == 443 || port == 80 {
+                node.host_name.clone()
+            } else {
+                format!("{}:{port}", node.host_name)
+            };
+            Self::connect_over_stream(region_id, &host_hdr, stream, node_secret, is_preferred).await
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "DERP region {region_id} node '{}' handshake timed out",
+                    node.host_name
+                ),
+            )
+        })?
     }
 
     /// Perform the DERP HTTP/1.1 `Upgrade: DERP` (`Derp-Fast-Start: 1`),

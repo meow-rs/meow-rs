@@ -580,6 +580,95 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Upper bound of residual loopback `TIME_WAIT` sockets tolerated on macOS
+/// before starting a connection-heavy stage (~1.5% of the 16,384-port
+/// `49152..=65535` range).
+#[cfg(target_os = "macos")]
+const MACOS_TIME_WAIT_CLEAN_THRESHOLD: usize = 256;
+/// Maximum drain wait on macOS (`2 * MSL = 30 s` plus a 5 s safety margin).
+#[cfg(target_os = "macos")]
+const MACOS_TIME_WAIT_MAX_WAIT: Duration = Duration::from_secs(35);
+#[cfg(target_os = "macos")]
+const MACOS_TIME_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Count `127.0.0.1` / `::1` TCP sockets in `TIME_WAIT` from macOS `netstat -an -p tcp`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_loopback_time_wait(netstat_stdout: &str) -> usize {
+    netstat_stdout
+        .lines()
+        .filter(|line| {
+            let mut cols = line.split_whitespace();
+            let (Some(_proto), Some(_rq), Some(_sq), Some(local), Some(foreign), Some(state)) = (
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+            ) else {
+                return false;
+            };
+            let is_loopback = |ep: &str| ep.starts_with("127.0.0.1.") || ep.starts_with("::1.");
+            state == "TIME_WAIT" && (is_loopback(local) || is_loopback(foreign))
+        })
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn count_macos_loopback_time_wait() -> Option<usize> {
+    let out = Command::new("netstat")
+        .args(["-an", "-p", "tcp"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_macos_loopback_time_wait(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
+}
+
+/// Drain residual macOS loopback `TIME_WAIT` sockets (`16,384` ports,
+/// `2 * MSL = 30 s`) so back-to-back `--only proxied` runs, inter-target
+/// transitions, and `W2 -> W3` handoffs never start against a depleted
+/// ephemeral port pool.
+#[cfg(target_os = "macos")]
+pub(crate) async fn drain_macos_loopback_time_wait(stage: &str, fallback_sleep: bool) {
+    let Some(initial) = count_macos_loopback_time_wait() else {
+        if fallback_sleep {
+            eprintln!("[*] waiting 35s for macOS ephemeral ports to recycle before {stage}...");
+            tokio::time::sleep(MACOS_TIME_WAIT_MAX_WAIT).await;
+        }
+        return;
+    };
+    if initial <= MACOS_TIME_WAIT_CLEAN_THRESHOLD {
+        return;
+    }
+    eprintln!(
+        "[*] waiting for {initial} macOS loopback TIME_WAIT sockets to recycle before {stage}..."
+    );
+    let started = tokio::time::Instant::now();
+    let deadline = started + MACOS_TIME_WAIT_MAX_WAIT;
+    loop {
+        tokio::time::sleep(MACOS_TIME_WAIT_POLL_INTERVAL).await;
+        let remaining = count_macos_loopback_time_wait().unwrap_or(0);
+        if remaining <= MACOS_TIME_WAIT_CLEAN_THRESHOLD {
+            eprintln!(
+                "[*] macOS loopback TIME_WAIT drained to {remaining} in {:.1}s before {stage}",
+                started.elapsed().as_secs_f64()
+            );
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!(
+                "[warn] {remaining} macOS loopback TIME_WAIT sockets remain after {:.1}s before {stage}",
+                started.elapsed().as_secs_f64()
+            );
+            break;
+        }
+    }
+}
+
 async fn benchmark_target(
     binary: &Path,
     config: &Path,
@@ -587,7 +676,13 @@ async fn benchmark_target(
     args: &Args,
     only: Option<&str>,
     dns_config: Option<&Path>,
+    after_prior_target: bool,
 ) -> anyhow::Result<BenchmarkResults> {
+    #[cfg(target_os = "macos")]
+    drain_macos_loopback_time_wait(target_name, after_prior_target).await;
+    #[cfg(not(target_os = "macos"))]
+    let _ = after_prior_target;
+
     let proxy_addr: SocketAddr = format!("127.0.0.1:{PROXY_PORT}").parse()?;
 
     // Start a fresh echo server for this target (avoids TIME_WAIT port exhaustion)
@@ -680,8 +775,10 @@ async fn benchmark_target(
     };
 
     // W3 — Connection rate (also measures peak RSS concurrently)
-    eprintln!("[{target_name}] benchmarking connection rate...");
     let (conn_rate, rss_load) = if run_all || only == "connrate" {
+        #[cfg(target_os = "macos")]
+        drain_macos_loopback_time_wait(&format!("{target_name} conn-rate"), run_all).await;
+        eprintln!("[{target_name}] benchmarking connection rate...");
         let rss_handle = tokio::spawn({
             let duration = args.duration;
             async move { bench_memory::measure_peak_rss(pid, duration).await }
@@ -905,17 +1002,20 @@ async fn main() -> anyhow::Result<()> {
     let rust_results = if only == Some("proxied") {
         None
     } else {
-        Some(benchmark_target(&args.rust_binary, &args.config, "rust", &args, only, dns).await?)
+        Some(
+            benchmark_target(
+                &args.rust_binary,
+                &args.config,
+                "rust",
+                &args,
+                only,
+                dns,
+                false,
+            )
+            .await?,
+        )
     };
 
-    // On macOS, the direct leg's conn-rate workload can fill most of the
-    // 16,383-port loopback ephemeral range (2*MSL = 30 s) before proxied
-    // begins; drain TIME_WAIT symmetrically before both Rust and Go proxied.
-    #[cfg(target_os = "macos")]
-    if want_proxied && only != Some("proxied") {
-        eprintln!("[*] waiting 35s for macOS ephemeral ports to recycle before proxied...");
-        tokio::time::sleep(Duration::from_secs(35)).await;
-    }
     let rust_proxied = if want_proxied {
         Some(
             benchmark_target(
@@ -925,6 +1025,7 @@ async fn main() -> anyhow::Result<()> {
                 &args,
                 proxied_only,
                 None,
+                rust_results.is_some(),
             )
             .await?,
         )
@@ -935,20 +1036,20 @@ async fn main() -> anyhow::Result<()> {
     eprintln!();
 
     // Benchmark Go (if binary provided)
+    let ran_rust = rust_results.is_some() || rust_proxied.is_some();
     let (go_results, go_proxied) = if let Some(go_binary) = &args.go_binary {
-        // Wait for TIME_WAIT sockets to clear (macOS default is 15-30s)
-        eprintln!("[*] waiting 60s for ephemeral ports to recycle...");
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        #[cfg(not(target_os = "macos"))]
+        if ran_rust {
+            // Wait for TIME_WAIT sockets to clear on non-macOS platforms;
+            // macOS drains loopback TIME_WAIT directly inside benchmark_target.
+            eprintln!("[*] waiting 60s for ephemeral ports to recycle...");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
         let direct = if only == Some("proxied") {
             None
         } else {
-            Some(benchmark_target(go_binary, &args.config, "go", &args, only, dns).await?)
+            Some(benchmark_target(go_binary, &args.config, "go", &args, only, dns, ran_rust).await?)
         };
-        #[cfg(target_os = "macos")]
-        if want_proxied && only != Some("proxied") {
-            eprintln!("[*] waiting 35s for macOS ephemeral ports to recycle before go-proxied...");
-            tokio::time::sleep(Duration::from_secs(35)).await;
-        }
         let proxied = if want_proxied {
             Some(
                 benchmark_target(
@@ -958,6 +1059,7 @@ async fn main() -> anyhow::Result<()> {
                     &args,
                     proxied_only,
                     None,
+                    ran_rust || direct.is_some(),
                 )
                 .await?,
             )
@@ -1183,6 +1285,8 @@ async fn run_memleak_test(args: &Args) -> anyhow::Result<()> {
 /// M-steady samples bytes-per-conn over the middle third of a sustained
 /// conn-rate window.
 async fn run_footprint_test(args: &Args) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    drain_macos_loopback_time_wait(args.only.as_deref().unwrap_or("footprint"), false).await;
     let proxy_addr: SocketAddr = format!("127.0.0.1:{PROXY_PORT}").parse()?;
     let (echo_addr, echo_handle) = echo_server::start_echo_server().await?;
 
@@ -1264,6 +1368,8 @@ fn reload_hard_failure(result: &bench_reload::ReloadResult) -> bool {
 /// bound to `--api-port`, `mixed-port` 17890, and the
 /// `DST-PORT,17895,bench-direct` probe rule.
 async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    drain_macos_loopback_time_wait("reload", false).await;
     let proxy_addr: SocketAddr = format!("127.0.0.1:{PROXY_PORT}").parse()?;
     let api_addr: SocketAddr = format!("127.0.0.1:{}", args.api_port).parse()?;
     let probe_addr: SocketAddr = format!("127.0.0.1:{RELOAD_PROBE_PORT}").parse()?;
@@ -1628,5 +1734,22 @@ mod tests {
         let value = serde_json::to_value(clean_reload_result()).expect("reload result serializes");
 
         assert_eq!(value.get("pre_reload_errors"), Some(&serde_json::json!(0)));
+    }
+
+    #[test]
+    fn parses_macos_loopback_time_wait_counts_accurately() {
+        let sample = "\
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  127.0.0.1.63408        127.0.0.1.17890        TIME_WAIT   
+tcp4       0      0  127.0.0.1.17893        127.0.0.1.63409        TIME_WAIT
+tcp6       0      0  ::1.55123              ::1.17890              TIME_WAIT
+tcp4       0      0  127.0.0.1.17890        *.*                    LISTEN     
+tcp4       0      0  127.0.0.1.63410        127.0.0.1.17890        ESTABLISHED
+tcp4       0      0  192.168.1.10.52341     93.184.216.34.443      TIME_WAIT
+tcp4       0      0  127.0.0.100.52341      127.0.0.100.8080       TIME_WAIT
+";
+        assert_eq!(super::parse_macos_loopback_time_wait(sample), 3);
+        assert_eq!(super::parse_macos_loopback_time_wait(""), 0);
     }
 }
