@@ -2948,7 +2948,7 @@ fn parse_dialered_leaf(
     }
 }
 
-/// Inserts `proxies:` keyed by YAML `name:` (not `proxy.name()`, which is hardcoded to `"DIRECT"` on `DirectAdapter`).
+/// Inserts `proxies:` keyed by their configured YAML `name:`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn insert_parsed_leaves(

@@ -5019,8 +5019,7 @@ async fn add_subscription_merges_with_local_config() {
     // The issue's hand-written config: a local helper proxy plus a rule
     // table referencing it.
     let mut raw = test_raw_config();
-    // `http` keeps its configured name — a `direct` node's `name()` is
-    // hardcoded "DIRECT" and would collide with the builtin.
+    // Use an HTTP outbound to mirror the hand-written config.
     let mut selfhop = std::collections::HashMap::new();
     selfhop.insert(
         "name".to_string(),
@@ -5429,6 +5428,72 @@ async fn put_proxy_selector_switch() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn named_direct_proxies_can_be_selected_via_api() {
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+proxies:
+  - {name: uplink-a, type: direct}
+  - {name: uplink-b, type: direct}
+proxy-groups:
+  - {name: Uplink, type: select, proxies: [uplink-a, uplink-b]}
+rules: ["MATCH,Uplink"]
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let expected_members = serde_json::json!(["uplink-a", "uplink-b"]);
+    let (status, json) = get_json(&state, "/proxies").await;
+    assert_eq!(status, StatusCode::OK);
+    let proxies = &json["proxies"];
+    for (name, kind) in [
+        ("DIRECT", "Direct"),
+        ("COMPATIBLE", "Compatible"),
+        ("uplink-a", "Direct"),
+        ("uplink-b", "Direct"),
+    ] {
+        assert_eq!(proxies[name]["name"], name);
+        assert_eq!(proxies[name]["type"], kind);
+    }
+    assert_eq!(proxies["Uplink"]["all"], expected_members);
+    assert_eq!(proxies["Uplink"]["now"], "uplink-a");
+
+    let (status, group) = get_json(&state, "/proxies/Uplink").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(group["all"], expected_members);
+    assert_eq!(group["now"], "uplink-a");
+
+    for name in ["uplink-b", "uplink-a", "DIRECT"] {
+        let response = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::put("/proxies/Uplink")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({"name": name}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let selected = if name == "DIRECT" {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = body_json(response).await;
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("proxy not exist"));
+            "uplink-a"
+        } else {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            name
+        };
+        let (status, group) = get_json(&state, "/proxies/Uplink").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(group["all"], expected_members);
+        assert_eq!(group["now"], selected);
+    }
 }
 
 /// mihomo ignores the body's Content-Type; dashboards send selections as
