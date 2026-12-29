@@ -8,6 +8,12 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+This release ships the complete prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.34.0` features (native Tailscale/Headscale, TUIC v5, Surge modules/scripts/MITM/HTTP Capture, Linux TPROXY, and WireGuard/Tailscale throughput improvements), whose `v0.34.0` GitHub Release artifact assembly was skipped due to the 32-bit ARM build error fixed below.
+
+### Fixed
+
+- **Fix 32-bit Linux/Android compilation in `meow-wgstack` `HighResTimer`:** Replaced `libc::c_long::from(dur.subsec_nanos())` (which failed with `i32: From<u32>` on 32-bit targets such as `armv7-unknown-linux-gnueabihf`, `armv7-unknown-linux-musleabihf`, and 32-bit Android) and deprecated `libc::time_t` on musl `time64` with portable `try_into()` / `i32` narrowing conversions for `libc::timespec`.
+
 ## [0.34.0] - 2026-12-29
 
 ### Breaking Changes

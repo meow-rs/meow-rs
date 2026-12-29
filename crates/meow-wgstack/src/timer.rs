@@ -153,15 +153,18 @@ mod imp {
 
         pub(super) async fn sleep(&mut self, dur: Duration) -> io::Result<()> {
             let raw_fd = self.fd.get_ref().as_raw_fd();
-            let secs = libc::time_t::try_from(dur.as_secs()).unwrap_or(0);
-            let nsecs = {
-                let sub = libc::c_long::from(dur.subsec_nanos());
-                if secs == 0 && sub == 0 {
-                    1
-                } else {
-                    sub
-                }
-            };
+            // Avoid deprecated `libc::time_t` on 32-bit musl (`time64`); let
+            // `try_into()` target `timespec.tv_sec` directly (`i32` or `i64`).
+            let secs = dur.as_secs().try_into().unwrap_or(0);
+            // `Duration::subsec_nanos()` is strictly `< 1_000_000_000 < i32::MAX`,
+            // so narrowing through `i32` then widening via `.into()` compiles on
+            // both 32-bit (`tv_nsec: i32`) and 64-bit (`tv_nsec: i64`) targets.
+            let sub = i32::try_from(dur.subsec_nanos()).unwrap_or(999_999_999);
+            let nsecs = if secs == 0 && sub == 0 { 1 } else { sub };
+            #[allow(
+                clippy::useless_conversion,
+                reason = "tv_nsec is i32 on 32-bit targets and i64 on 64-bit targets"
+            )]
             let spec = libc::itimerspec {
                 it_interval: libc::timespec {
                     tv_sec: 0,
@@ -169,7 +172,7 @@ mod imp {
                 },
                 it_value: libc::timespec {
                     tv_sec: secs,
-                    tv_nsec: nsecs,
+                    tv_nsec: nsecs.into(),
                 },
             };
             // `timerfd_settime` atomically resets any unread expiration count in
