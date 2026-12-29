@@ -1042,6 +1042,256 @@ async fn wireguard_listener_client_acl_blocks_outer_handshake_and_roam() {
     assert_eq!(&ebuf[..n2], b"still-v4");
 }
 
+/// Regression gate for `WireGuardAdapter` TX pacing over peers with bounded
+/// UDP receive queues (such as `sing-box` userspace `wireguard-go` or stock
+/// unprivileged Linux `net.core.rmem_max = 212_992`). Inserts a `208 KiB`
+/// byte-policed UDP forwarder between `WireGuardAdapter` and
+/// `WireGuardListener` and asserts a `4 MiB` upload completes with zero wire
+/// drops, exact byte integrity, and no `smoltcp` `1,000 ms` RTO progress gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wireguard_adapter_over_208_kib_udp_bottleneck_uploads_without_drops_or_rto_stalls() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    const STOCK_LINUX_RMEM_MAX: usize = 212_992;
+    const STREAM_BYTES: usize = 4 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    let (srv_priv, srv_pub) = server_keypair();
+    let (client_priv, client_pub) = keypair(0xC3);
+
+    // TCP sink server behind WireGuardListener that validates every uploaded
+    // byte and records the maximum inter-chunk progress gap.
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_task = tokio::spawn(async move {
+        let (mut sock, _) = sink_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut total = 0usize;
+        let mut last = Instant::now();
+        let mut max_gap = Duration::ZERO;
+        while total < STREAM_BYTES {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF at {total}/{STREAM_BYTES}");
+            let now = Instant::now();
+            max_gap = max_gap.max(now.saturating_duration_since(last));
+            last = now;
+            for (i, &b) in buf[..n].iter().enumerate() {
+                let idx = total + i;
+                let expected = ((idx.wrapping_mul(131)).wrapping_add(17) & 0xff) as u8;
+                assert_eq!(b, expected, "payload corruption at byte offset {idx}");
+            }
+            total += n;
+        }
+        sock.write_all(b"OK").await.unwrap();
+        max_gap
+    });
+
+    let (guard, srv_wg_addr) = spawn_listener(
+        direct_tunnel(),
+        srv_priv,
+        vec![peer_spec(client_pub, &["10.0.0.0/8"])],
+        64,
+        None,
+    );
+
+    // Byte-policed UDP forwarder between client and server (`212,992 B` cap
+    // in the client->server upload direction, mirroring stock unprivileged
+    // Linux `net.core.rmem_max` and bounded userspace `wireguard-go` queues).
+    let cli_facing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let srv_facing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_facing
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    srv_facing
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let proxy_addr = cli_facing.local_addr().unwrap();
+    let client_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let fwd_c2s = Arc::new(AtomicU64::new(0));
+    let drop_c2s = Arc::new(AtomicU64::new(0));
+    let peak_c2s = Arc::new(AtomicUsize::new(0));
+
+    struct Queue {
+        pkts: VecDeque<Vec<u8>>,
+        bytes: usize,
+        closed: bool,
+    }
+    let qp = Arc::new((
+        Mutex::new(Queue {
+            pkts: VecDeque::with_capacity(256),
+            bytes: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let t_c2s_rx = {
+        let rx = cli_facing.try_clone().unwrap();
+        let peer_slot = Arc::clone(&client_peer);
+        let stop = Arc::clone(&stop);
+        let fwd = Arc::clone(&fwd_c2s);
+        let dropped = Arc::clone(&drop_c2s);
+        let peak = Arc::clone(&peak_c2s);
+        let qp = Arc::clone(&qp);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                let (n, src) = match rx.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                *peer_slot.lock().unwrap() = Some(src);
+                fwd.fetch_add(1, Ordering::Relaxed);
+                let (lock, cvar) = &*qp;
+                let mut g = lock.lock().unwrap();
+                if g.bytes + n > STOCK_LINUX_RMEM_MAX {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    g.bytes += n;
+                    peak.fetch_max(g.bytes, Ordering::Relaxed);
+                    g.pkts.push_back(buf[..n].to_vec());
+                    cvar.notify_one();
+                }
+            }
+            let (lock, cvar) = &*qp;
+            lock.lock().unwrap().closed = true;
+            cvar.notify_all();
+        })
+    };
+
+    let t_c2s_tx = {
+        let tx = srv_facing.try_clone().unwrap();
+        let qp = Arc::clone(&qp);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*qp;
+            let mut batch = VecDeque::with_capacity(256);
+            loop {
+                {
+                    let mut g = lock.lock().unwrap();
+                    while g.pkts.is_empty() && !g.closed {
+                        g = cvar.wait(g).unwrap();
+                    }
+                    if g.pkts.is_empty() {
+                        break;
+                    }
+                    std::mem::swap(&mut batch, &mut g.pkts);
+                    g.bytes = 0;
+                }
+                while let Some(pkt) = batch.pop_front() {
+                    let _ = tx.send_to(&pkt, srv_wg_addr);
+                }
+            }
+        })
+    };
+
+    let t_s2c = {
+        let rx = srv_facing.try_clone().unwrap();
+        let tx = cli_facing.try_clone().unwrap();
+        let peer_slot = Arc::clone(&client_peer);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                let (n, _) = match rx.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(dst) = *peer_slot.lock().unwrap() {
+                    let _ = tx.send_to(&buf[..n], dst);
+                }
+            }
+        })
+    };
+
+    let client = client_adapter(
+        "wg-208k-cli",
+        client_priv,
+        srv_pub,
+        proxy_addr,
+        Some(CLIENT_V4),
+        None,
+    );
+    let mut stream = timeout(OP_TIMEOUT, client.dial_tcp(&tcp_meta(sink_addr)))
+        .await
+        .unwrap()
+        .expect("dial over 208 KiB policed UDP pipe");
+
+    let mut chunk = vec![0u8; CHUNK_SIZE];
+    let mut sent = 0usize;
+    while sent < STREAM_BYTES {
+        let take = (STREAM_BYTES - sent).min(CHUNK_SIZE);
+        for (i, b) in chunk[..take].iter_mut().enumerate() {
+            let idx = sent + i;
+            *b = ((idx.wrapping_mul(131)).wrapping_add(17) & 0xff) as u8;
+        }
+        timeout(OP_TIMEOUT, stream.write_all(&chunk[..take]))
+            .await
+            .unwrap()
+            .unwrap();
+        sent += take;
+    }
+    let mut ack = [0u8; 2];
+    timeout(OP_TIMEOUT, stream.read_exact(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ack, b"OK");
+
+    let max_gap = timeout(OP_TIMEOUT, sink_task).await.unwrap().unwrap();
+    let got_drops = drop_c2s.load(Ordering::Relaxed);
+    let got_peak = peak_c2s.load(Ordering::Relaxed);
+    let got_fwd = fwd_c2s.load(Ordering::Relaxed);
+
+    assert!(got_fwd > 1000, "expected >1000 WireGuard packets forwarded");
+    assert_eq!(
+        got_drops, 0,
+        "WireGuardAdapter overflowed 208 KiB UDP bottleneck ({got_drops} drops, peak={got_peak} B)"
+    );
+    assert!(
+        max_gap < Duration::from_millis(750),
+        "upload hit RTO-like progress stall gap {max_gap:?} >= 750ms"
+    );
+
+    drop(stream);
+    client.reset_sessions();
+    stop.store(true, Ordering::Relaxed);
+    if let Ok(waker) = std::net::UdpSocket::bind("127.0.0.1:0") {
+        let _ = waker.send_to(&[0], proxy_addr);
+        let _ = waker.send_to(&[0], srv_facing.local_addr().unwrap());
+    }
+    let _ = t_c2s_rx.join();
+    let _ = t_c2s_tx.join();
+    let _ = t_s2c.join();
+    guard.shutdown();
+    let _ = timeout(OP_TIMEOUT, guard.wait()).await;
+}
+
 /// Keep `IpAddr`/`TunnResult` referenced on rust-analyzer-only paths —
 /// the types above use them through the fully qualified form already.
 #[allow(dead_code)]

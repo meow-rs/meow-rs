@@ -84,13 +84,13 @@ pub fn is_clean_underlay_ip(ip: IpAddr, allow_loopback: bool, extra_excluded: &[
     if canonical.is_unspecified() || canonical.is_multicast() {
         return false;
     }
+    if extra_excluded.iter().any(|net| net.contains(&canonical)) {
+        return false;
+    }
     if canonical.is_loopback() {
         return allow_loopback;
     }
     if is_tailscale_virtual_ip(canonical) {
-        return false;
-    }
-    if extra_excluded.iter().any(|net| net.contains(&canonical)) {
         return false;
     }
     match canonical {
@@ -115,6 +115,30 @@ pub fn collect_clean_local_endpoints(
 ) -> Vec<(SocketAddr, i32)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    // When same-host loopback endpoints are enabled, advertise `lo0` first so
+    // peers prefer true kernel loopback over host-local NIC/bridge aliases
+    // (on macOS XNU, sending to a local `en0`/`bridge` IP routes back through
+    // interface policy hooks at ~4x lower throughput than `127.0.0.1`).
+    if allow_loopback {
+        if let Some(p4) = port_v4.filter(|&p| p > 0) {
+            let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            if is_clean_underlay_ip(ip, true, extra_excluded) {
+                let sa = SocketAddr::new(ip, p4);
+                if seen.insert(sa) {
+                    out.push((sa, ENDPOINT_TYPE_LOCAL));
+                }
+            }
+        }
+        if let Some(p6) = port_v6.filter(|&p| p > 0) {
+            let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+            if is_clean_underlay_ip(ip, true, extra_excluded) {
+                let sa = SocketAddr::new(ip, p6);
+                if seen.insert(sa) {
+                    out.push((sa, ENDPOINT_TYPE_LOCAL));
+                }
+            }
+        }
+    }
     for ip in meow_common::local_interface_addrs().into_iter().flatten() {
         let canonical = ip.to_canonical();
         if !is_clean_underlay_ip(canonical, allow_loopback, extra_excluded) {
@@ -126,14 +150,6 @@ pub fn collect_clean_local_endpoints(
         };
         if let Some(p) = port.filter(|&p| p > 0) {
             let sa = SocketAddr::new(canonical, p);
-            if seen.insert(sa) {
-                out.push((sa, ENDPOINT_TYPE_LOCAL));
-            }
-        }
-    }
-    if allow_loopback {
-        if let Some(p4) = port_v4.filter(|&p| p > 0) {
-            let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p4);
             if seen.insert(sa) {
                 out.push((sa, ENDPOINT_TYPE_LOCAL));
             }
@@ -567,6 +583,21 @@ impl PeerSlot {
         self.blackhole_probe_sent_at = None;
         self.last_unacked_wire = None;
         self.pending_derp_replay = None;
+    }
+
+    fn note_direct_udp_rx(&mut self, addr: SocketAddr, allow_loopback: bool, now: Instant) {
+        let adopt = match self.best_addr {
+            None => true,
+            Some(cur) if cur == addr => true,
+            Some(cur) => allow_loopback && !cur.ip().is_loopback() && addr.ip().is_loopback(),
+        };
+        if adopt {
+            if self.best_addr != Some(addr) {
+                self.best_addr = Some(addr);
+                self.last_rtt = None;
+            }
+            self.note_direct_rx_alive(now);
+        }
     }
 
     fn clear_direct_trust(&mut self) {
@@ -1275,10 +1306,11 @@ impl MagicsockEngine {
                                 peer.rx_bytes = peer.rx_bytes.saturating_add(inner_len as u64);
                                 peer.last_data_activity = Some(now);
                                 if let Some(addr) = ctx.udp_src {
-                                    if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
-                                        peer.best_addr = Some(addr);
-                                        peer.note_direct_rx_alive(now);
-                                    }
+                                    peer.note_direct_udp_rx(
+                                        addr,
+                                        self.allow_loopback_endpoints,
+                                        now,
+                                    );
                                 }
                                 if is_tsmp_packet(inner) {
                                     tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
@@ -1299,10 +1331,11 @@ impl MagicsockEngine {
                                 peer.rx_bytes = peer.rx_bytes.saturating_add(inner_len as u64);
                                 peer.last_data_activity = Some(now);
                                 if let Some(addr) = ctx.udp_src {
-                                    if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
-                                        peer.best_addr = Some(addr);
-                                        peer.note_direct_rx_alive(now);
-                                    }
+                                    peer.note_direct_udp_rx(
+                                        addr,
+                                        self.allow_loopback_endpoints,
+                                        now,
+                                    );
                                 }
                                 if is_tsmp_packet(inner) {
                                     tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
@@ -1422,6 +1455,26 @@ impl MagicsockEngine {
                                 let promote = match (peer.best_addr, peer.last_rtt) {
                                     (None, _) => true,
                                     (Some(cur), _) if cur == canonical_src => true,
+                                    // When loopback endpoints are explicitly
+                                    // enabled for same-host peers, prefer a
+                                    // verified loopback path over host-local
+                                    // NIC/bridge aliases (which incur ~4x XNU
+                                    // loopback overhead on macOS) and keep it
+                                    // until trust expires.
+                                    (Some(cur), _)
+                                        if self.allow_loopback_endpoints
+                                            && !cur.ip().is_loopback()
+                                            && canonical_src.ip().is_loopback() =>
+                                    {
+                                        true
+                                    }
+                                    (Some(cur), _)
+                                        if self.allow_loopback_endpoints
+                                            && cur.ip().is_loopback()
+                                            && !canonical_src.ip().is_loopback() =>
+                                    {
+                                        peer.has_trusted_direct_path(now).is_none()
+                                    }
                                     (_, Some(prev_rtt)) => {
                                         peer.has_trusted_direct_path(now).is_none()
                                             || rtt < prev_rtt
@@ -2114,10 +2167,7 @@ impl MagicsockEngine {
                         peer.rx_bytes = peer.rx_bytes.saturating_add(inner.len() as u64);
                         peer.last_data_activity = Some(now);
                         if let Some(addr) = udp_src {
-                            if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
-                                peer.best_addr = Some(addr);
-                                peer.note_direct_rx_alive(now);
-                            }
+                            peer.note_direct_udp_rx(addr, self.allow_loopback_endpoints, now);
                         }
                         if is_tsmp_packet(inner) {
                             tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
@@ -2137,10 +2187,7 @@ impl MagicsockEngine {
                         peer.rx_bytes = peer.rx_bytes.saturating_add(inner.len() as u64);
                         peer.last_data_activity = Some(now);
                         if let Some(addr) = udp_src {
-                            if peer.best_addr == Some(addr) || peer.best_addr.is_none() {
-                                peer.best_addr = Some(addr);
-                                peer.note_direct_rx_alive(now);
-                            }
+                            peer.note_direct_udp_rx(addr, self.allow_loopback_endpoints, now);
                         }
                         if is_tsmp_packet(inner) {
                             tsmp_disco_adv = parse_tsmp_disco_advertisement(inner);
@@ -3704,5 +3751,306 @@ mod tests {
             &build_v6_pkt(11),
             true
         ));
+    }
+
+    #[test]
+    fn loopback_endpoints_are_prioritized_over_lan_aliases_when_allowed() {
+        // 1. `collect_clean_local_endpoints` advertises `127.0.0.1` and `[::1]`
+        //    first when loopback endpoints are enabled, and omits them otherwise.
+        let with_lo = collect_clean_local_endpoints(Some(41641), Some(41642), true, &[]);
+        assert_eq!(
+            with_lo[0].0,
+            "127.0.0.1:41641".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(with_lo[1].0, "[::1]:41642".parse::<SocketAddr>().unwrap());
+        let without_lo = collect_clean_local_endpoints(Some(41641), Some(41642), false, &[]);
+        assert!(without_lo.iter().all(|(sa, _)| !sa.ip().is_loopback()));
+        let excluded_lo = collect_clean_local_endpoints(
+            Some(41641),
+            Some(41642),
+            true,
+            &["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+        );
+        assert!(excluded_lo.iter().all(|(sa, _)| !sa.ip().is_loopback()));
+
+        let sk1 = StaticSecret::from([0x41; 32]);
+        let pk1 = PublicKey::from(&sk1).to_bytes();
+        let dsk1 = StaticSecret::from([0x42; 32]);
+        let dpk1 = PublicKey::from(&dsk1).to_bytes();
+
+        let sk2 = StaticSecret::from([0x51; 32]);
+        let pk2 = PublicKey::from(&sk2).to_bytes();
+        let dsk2 = StaticSecret::from([0x52; 32]);
+        let dpk2 = PublicKey::from(&dsk2).to_bytes();
+
+        let lan1: SocketAddr = "192.168.31.95:45001".parse().unwrap();
+        let lo1: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        let lan2: SocketAddr = "192.168.31.95:45002".parse().unwrap();
+        let lo2: SocketAddr = "127.0.0.1:45002".parse().unwrap();
+
+        let make_node =
+            |id: i64, name: &str, v4: &str, pk: [u8; 32], dpk: [u8; 32], eps: Vec<SocketAddr>| {
+                NodeWire {
+                    id,
+                    name: format!("{name}.tailnet.example."),
+                    key: format_prefixed_key(KEY_PREFIX_NODE, &pk),
+                    disco_key: Some(format_prefixed_key(KEY_PREFIX_DISCO, &dpk)),
+                    addresses: vec![format!("{v4}/32").parse().unwrap()],
+                    endpoints: eps,
+                    home_derp: Some(1),
+                    online: Some(true),
+                    ..NodeWire::default()
+                }
+            };
+
+        let mut nm1 = NetmapState {
+            self_node: Some(make_node(1, "n1", "100.64.0.1", pk1, dpk1, vec![lo1, lan1])),
+            ..NetmapState::default()
+        };
+        nm1.peers.insert(
+            2,
+            make_node(2, "n2", "100.64.0.2", pk2, dpk2, vec![lan2, lo2]),
+        );
+
+        let mut nm2 = NetmapState {
+            self_node: Some(make_node(2, "n2", "100.64.0.2", pk2, dpk2, vec![lo2, lan2])),
+            ..NetmapState::default()
+        };
+        nm2.peers.insert(
+            1,
+            make_node(1, "n1", "100.64.0.1", pk1, dpk1, vec![lan1, lo1]),
+        );
+
+        let mut eng1 = MagicsockEngine::new(sk1.clone(), dsk1.clone(), true);
+        let mut eng2 = MagicsockEngine::new(sk2, dsk2, true);
+        eng1.sync_netmap(&nm1);
+        eng2.sync_netmap(&nm2);
+
+        let t0 = Instant::now();
+        let mut ping_acts = Vec::new();
+        let _ = eng1.initiate_diagnostic_ping("n2", &[lo1, lan1], t0, &mut ping_acts);
+
+        let ping_to = |acts: &[MagicsockAction], target: SocketAddr| -> Bytes {
+            acts.iter()
+                .find_map(|a| match a {
+                    MagicsockAction::SendUdp { dst, data } if *dst == target => Some(data.clone()),
+                    _ => None,
+                })
+                .expect("DISCO ping to target")
+        };
+
+        let mut pong_lan_acts = Vec::new();
+        eng2.handle_udp_datagram(lan1, &ping_to(&ping_acts, lan2), t0, &mut pong_lan_acts);
+        let pong_lan = pong_lan_acts
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendUdp { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("LAN Pong");
+
+        let mut pong_lo_acts = Vec::new();
+        eng2.handle_udp_datagram(lo1, &ping_to(&ping_acts, lo2), t0, &mut pong_lo_acts);
+        let pong_lo = pong_lo_acts
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendUdp { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("loopback Pong");
+
+        // 2. LAN Pong arrives first at +200µs, loopback Pong arrives later at +800µs:
+        //    loopback still overrides LAN when allow_loopback_endpoints is true.
+        let mut sink = Vec::new();
+        eng1.handle_udp_datagram(lan2, &pong_lan, t0 + Duration::from_micros(200), &mut sink);
+        assert_eq!(
+            eng1.peer_statuses(None, t0 + Duration::from_micros(200))[0]
+                .endpoint
+                .as_deref(),
+            Some("192.168.31.95:45002")
+        );
+        eng1.handle_udp_datagram(lo2, &pong_lo, t0 + Duration::from_micros(800), &mut sink);
+        assert_eq!(
+            eng1.peer_statuses(None, t0 + Duration::from_micros(800))[0]
+                .endpoint
+                .as_deref(),
+            Some("127.0.0.1:45002"),
+            "loopback Pong must promote best_addr over LAN alias even with higher RTT"
+        );
+
+        // 3. A subsequent faster LAN Pong while loopback is trusted must NOT demote it.
+        let t1 = t0 + Duration::from_millis(50);
+        let mut ping_acts2 = Vec::new();
+        let _ = eng1.initiate_diagnostic_ping("n2", &[lo1, lan1], t1, &mut ping_acts2);
+        let mut pong_lan2 = Vec::new();
+        eng2.handle_udp_datagram(lan1, &ping_to(&ping_acts2, lan2), t1, &mut pong_lan2);
+        let pong_lan2 = pong_lan2
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendUdp { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("second LAN Pong");
+        eng1.handle_udp_datagram(lan2, &pong_lan2, t1 + Duration::from_micros(50), &mut sink);
+        assert_eq!(
+            eng1.peer_statuses(None, t1 + Duration::from_micros(50))[0]
+                .endpoint
+                .as_deref(),
+            Some("127.0.0.1:45002"),
+            "trusted loopback path must not be demoted by a faster LAN Pong"
+        );
+
+        // 4. Once loopback trust expires, a LAN Pong fails over cleanly.
+        let t_exp = t1 + DIRECT_PATH_TRUST_DURATION + Duration::from_secs(1);
+        let mut ping_acts3 = Vec::new();
+        let _ = eng1.initiate_diagnostic_ping("n2", &[lo1, lan1], t_exp, &mut ping_acts3);
+        let mut pong_lan3 = Vec::new();
+        eng2.handle_udp_datagram(lan1, &ping_to(&ping_acts3, lan2), t_exp, &mut pong_lan3);
+        let pong_lan3 = pong_lan3
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendUdp { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("failover LAN Pong");
+        eng1.handle_udp_datagram(
+            lan2,
+            &pong_lan3,
+            t_exp + Duration::from_micros(100),
+            &mut sink,
+        );
+        assert_eq!(
+            eng1.peer_statuses(None, t_exp + Duration::from_micros(100))[0]
+                .endpoint
+                .as_deref(),
+            Some("192.168.31.95:45002"),
+            "LAN Pong must take over after loopback trust expires"
+        );
+
+        // 5. Authenticated WireGuard RX from loopback upgrades a LAN best_addr immediately
+        //    (avoiding asymmetric lo0/en0 routing) on both batch and serial RX paths.
+        let build_v4_pkt = |src_last: u8, dst_last: u8, seq: u16| -> Vec<u8> {
+            let total: u16 = 30;
+            let mut pkt = vec![0u8; usize::from(total)];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&[100, 64, 0, src_last]);
+            pkt[16..20].copy_from_slice(&[100, 64, 0, dst_last]);
+            pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&5678u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&10u16.to_be_bytes());
+            pkt[28..30].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+        let t_wg = t_exp + Duration::from_millis(10);
+        let mut hs = Vec::new();
+        eng2.encapsulate_to_peer(1, &build_v4_pkt(2, 1, 0), &[lo2], t_wg, &mut hs);
+        let mut hs_resp = Vec::new();
+        for act in hs {
+            if let MagicsockAction::SendDerp {
+                region_id, data, ..
+            } = act
+            {
+                eng1.handle_derp_packet(region_id, pk2, &data, t_wg, &mut hs_resp);
+            }
+        }
+        for act in hs_resp {
+            match act {
+                MagicsockAction::SendDerp {
+                    region_id, data, ..
+                } => {
+                    eng2.handle_derp_packet(region_id, pk1, &data, t_wg, &mut sink);
+                }
+                MagicsockAction::SendUdp { data, .. } => {
+                    eng2.handle_udp_datagram(lan1, &data, t_wg, &mut sink);
+                }
+                _ => {}
+            }
+        }
+        let mut data_out = Vec::new();
+        eng2.encapsulate_to_peer(1, &build_v4_pkt(2, 1, 1), &[lo2], t_wg, &mut data_out);
+        let wire = data_out
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendDerp { data, .. } | MagicsockAction::SendUdp { data, .. }
+                    if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 =>
+                {
+                    Some(data)
+                }
+                _ => None,
+            })
+            .expect("WG data frame");
+        let mut rx_acts = Vec::new();
+        eng1.stage_udp_datagram_owned(lo2, wire, t_wg, &mut rx_acts);
+        eng1.flush_rx_crypto_jobs(t_wg, &mut rx_acts);
+        assert_eq!(
+            eng1.peer_statuses(None, t_wg)[0].endpoint.as_deref(),
+            Some("127.0.0.1:45002"),
+            "authenticated WG RX from loopback must promote LAN best_addr on batch path"
+        );
+
+        // Verify the serial `handle_udp_datagram` WG RX path also promotes loopback
+        // over a LAN `best_addr` after trust expires and fails over to LAN.
+        let t_ser = t_wg + DIRECT_PATH_TRUST_DURATION + Duration::from_secs(1);
+        let mut ping_ser = Vec::new();
+        let _ = eng1.initiate_diagnostic_ping("n2", &[lo1, lan1], t_ser, &mut ping_ser);
+        let mut pong_ser_acts = Vec::new();
+        eng2.handle_udp_datagram(lan1, &ping_to(&ping_ser, lan2), t_ser, &mut pong_ser_acts);
+        let pong_ser = pong_ser_acts
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendUdp { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("serial-check LAN Pong");
+        eng1.handle_udp_datagram(
+            lan2,
+            &pong_ser,
+            t_ser + Duration::from_micros(100),
+            &mut sink,
+        );
+        assert_eq!(
+            eng1.peer_statuses(None, t_ser + Duration::from_micros(100))[0]
+                .endpoint
+                .as_deref(),
+            Some("192.168.31.95:45002")
+        );
+        let mut data_out2 = Vec::new();
+        eng2.encapsulate_to_peer(1, &build_v4_pkt(2, 1, 2), &[lo2], t_ser, &mut data_out2);
+        let wire2 = data_out2
+            .into_iter()
+            .find_map(|a| match a {
+                MagicsockAction::SendDerp { data, .. } | MagicsockAction::SendUdp { data, .. }
+                    if data.len() >= DATA_OVERHEAD_SZ && data[0] == 4 =>
+                {
+                    Some(data)
+                }
+                _ => None,
+            })
+            .expect("second WG data frame");
+        let mut rx_ser = Vec::new();
+        eng1.handle_udp_datagram(lo2, &wire2, t_ser + Duration::from_millis(1), &mut rx_ser);
+        assert_eq!(
+            eng1.peer_statuses(None, t_ser + Duration::from_millis(1))[0]
+                .endpoint
+                .as_deref(),
+            Some("127.0.0.1:45002"),
+            "authenticated WG RX from loopback must promote LAN best_addr on serial path"
+        );
+
+        // 6. When allow_loopback_endpoints is false, loopback endpoints are filtered
+        //    and never promoted over a LAN path.
+        let mut eng_prod = MagicsockEngine::new(sk1, dsk1, false);
+        eng_prod.sync_netmap(&nm1);
+        let mut prod_pings = Vec::new();
+        let _ = eng_prod.initiate_diagnostic_ping("n2", &[lan1], t0, &mut prod_pings);
+        assert!(
+            prod_pings.iter().all(
+                |a| !matches!(a, MagicsockAction::SendUdp { dst, .. } if dst.ip().is_loopback())
+            ),
+            "production mode must never probe loopback endpoints"
+        );
     }
 }

@@ -1235,6 +1235,17 @@ impl TcpTxPacerConfig {
     /// (`1 MiB`) as cumulative ACKs arrive.
     #[must_use]
     pub const fn tailscale_direct(tx_cap: usize) -> Self {
+        Self::direct_udp(tx_cap)
+    }
+
+    /// Direct-UDP pacing parameters shared by WireGuard and Tailscale
+    /// outbounds: `128 KiB` initial window, `96 KiB` unpaced microburst
+    /// ceiling (~`102 KiB` WireGuard wire bytes, fitting inside stock
+    /// `212,992 B` Linux `rmem_max` and userspace `wireguard-go` receive
+    /// queues without multi-packet tail drops), and `64 KiB` per-pass
+    /// sub-burst, scaling up to `tx_cap` as cumulative ACKs arrive.
+    #[must_use]
+    pub const fn direct_udp(tx_cap: usize) -> Self {
         let init = if tx_cap < 128 * 1024 {
             tx_cap
         } else {
