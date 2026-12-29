@@ -649,6 +649,278 @@ mod vless_tests {
         conn.read_exact(&mut buf).await.expect("read echo failed");
         assert_eq!(&buf, payload, "round-trip data must match");
     }
+
+    #[cfg(feature = "mux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vless_over_xhttp_concurrent_32_1mib_single_task_uploads() {
+        use bytes::Bytes;
+        use meow_common::ProxyConn;
+        use meow_transport::xhttp::{XhttpConfig, XhttpLayer};
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::ReadBuf;
+
+        const CONCURRENCY: usize = 32;
+        const UPLOAD_BYTES: usize = 1024 * 1024;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut total = 0usize;
+                    let mut buf = [0u8; 8192];
+                    while total < UPLOAD_BYTES {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => total += n,
+                        }
+                    }
+                    let _ = stream.write_all(&(total as u64).to_be_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vless_h2_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut connection) =
+                        h2::server::Builder::new().handshake::<_, Bytes>(tcp).await
+                    else {
+                        return;
+                    };
+
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        let response = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send_body = respond.send_response(response, false).unwrap();
+                        let mut recv_body = request.into_body();
+
+                        let (client_r, mut client_w) = tokio::io::duplex(8 * 1024);
+                        let (mut server_r, server_w) = tokio::io::duplex(8 * 1024);
+
+                        tokio::spawn(async move {
+                            let mut server_w = server_w;
+                            while let Some(Ok(chunk)) = recv_body.data().await {
+                                if server_w.write_all(&chunk).await.is_err() {
+                                    break;
+                                }
+                                let mut rem = chunk.len();
+                                while rem > 0 {
+                                    let step = rem.min(1024);
+                                    let _ = recv_body.flow_control().release_capacity(step);
+                                    rem -= step;
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                        });
+
+                        tokio::spawn(async move {
+                            let mut client_r = client_r;
+                            let mut buf = vec![0u8; 8192];
+                            loop {
+                                match client_r.read(&mut buf).await {
+                                    Ok(0) | Err(_) => {
+                                        let _ = send_body.send_data(Bytes::new(), true);
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        send_body.reserve_capacity(n);
+                                        if send_body
+                                            .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        tokio::spawn(async move {
+                            let Ok((uuid, cmd, dst)) = read_vless_header(&mut server_r).await
+                            else {
+                                return;
+                            };
+                            if uuid != TEST_UUID || cmd != 0x01 {
+                                return;
+                            }
+                            let Ok(mut target) = TcpStream::connect(dst).await else {
+                                return;
+                            };
+                            let (mut tr, mut tw) = target.split();
+                            let up = tokio::io::copy(&mut server_r, &mut tw);
+                            let down = async {
+                                let mut first = [0u8; 64];
+                                let n = tr.read(&mut first).await?;
+                                // Match Xray lazy VLESS response header: emitted with first target reply.
+                                client_w.write_all(&[0x00, 0x00]).await?;
+                                if n > 0 {
+                                    client_w.write_all(&first[..n]).await?;
+                                    tokio::io::copy(&mut tr, &mut client_w).await?;
+                                }
+                                client_w.shutdown().await
+                            };
+                            let _ = tokio::join!(up, down);
+                        });
+                    }
+                });
+            }
+        });
+
+        let mut chain = TransportChain::empty();
+        chain.push(Box::new(XhttpLayer::new(XhttpConfig {
+            path: "/xhttp-vless".into(),
+            hosts: vec!["xhttp.example.com".into()],
+            ..Default::default()
+        })));
+
+        let adapter = Arc::new(VlessAdapter::new(
+            "test-vless-xhttp-32",
+            "127.0.0.1",
+            vless_h2_addr.port(),
+            TEST_UUID,
+            None,
+            false,
+            chain,
+            Arc::new(DirectDialer),
+        ));
+
+        async fn relay_single_task_upload(
+            mut conn: Box<dyn ProxyConn>,
+            payload: &[u8],
+        ) -> std::io::Result<[u8; 8]> {
+            let mut sent = 0usize;
+            let mut up_buf = [0u8; 4096];
+            let mut up_pos = 0usize;
+            let mut up_cap = 0usize;
+            let mut up_done = false;
+            let mut reply = [0u8; 8];
+            let mut reply_pos = 0usize;
+
+            std::future::poll_fn(|cx| {
+                let mut a_parked = false;
+                let mut b_parked = false;
+                loop {
+                    let mut progressed = false;
+                    if !up_done && !a_parked {
+                        if up_pos == up_cap && sent < payload.len() {
+                            let take = (payload.len() - sent).min(up_buf.len());
+                            up_buf[..take].copy_from_slice(&payload[sent..sent + take]);
+                            sent += take;
+                            up_pos = 0;
+                            up_cap = take;
+                        }
+                        while up_pos < up_cap {
+                            match Pin::new(&mut *conn).poll_write(cx, &up_buf[up_pos..up_cap]) {
+                                Poll::Ready(Ok(0)) => {
+                                    return Poll::Ready(Err(std::io::Error::from(
+                                        std::io::ErrorKind::WriteZero,
+                                    )));
+                                }
+                                Poll::Ready(Ok(n)) => {
+                                    up_pos += n;
+                                    progressed = true;
+                                }
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => {
+                                    a_parked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !a_parked && sent == payload.len() && up_pos == up_cap {
+                            match Pin::new(&mut *conn).poll_shutdown(cx) {
+                                Poll::Ready(Ok(())) => up_done = true,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => a_parked = true,
+                            }
+                        }
+                    }
+
+                    if reply_pos < reply.len() && !b_parked {
+                        let mut rb = ReadBuf::new(&mut reply[reply_pos..]);
+                        match Pin::new(&mut *conn).poll_read(cx, &mut rb) {
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(std::io::Error::from(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                    )));
+                                }
+                                reply_pos += n;
+                                progressed = true;
+                            }
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => b_parked = true,
+                        }
+                    }
+
+                    if up_done && reply_pos == reply.len() {
+                        return Poll::Ready(Ok(reply));
+                    }
+                    if !progressed {
+                        return Poll::Pending;
+                    }
+                }
+            })
+            .await
+        }
+
+        let payload = Arc::new(vec![0x42u8; UPLOAD_BYTES]);
+        // Warm the shared H2 client session first so all 32 uploads multiplex
+        // onto a single H2 connection with its 65,535-byte initial send window.
+        let metadata = Metadata {
+            network: Network::Tcp,
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            dst_port: target_addr.port(),
+            ..Default::default()
+        };
+        let warm_conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
+            .await
+            .expect("warm dial timed out")
+            .expect("warm dial failed");
+        let warm_ack = timeout(TIMEOUT, relay_single_task_upload(warm_conn, &payload))
+            .await
+            .expect("warm upload timed out")
+            .expect("warm upload failed");
+        assert_eq!(u64::from_be_bytes(warm_ack), UPLOAD_BYTES as u64);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENCY));
+        let mut tasks = Vec::with_capacity(CONCURRENCY);
+        for idx in 0..CONCURRENCY {
+            let adapter = Arc::clone(&adapter);
+            let payload = Arc::clone(&payload);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let metadata = Metadata {
+                    network: Network::Tcp,
+                    dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    dst_port: target_addr.port(),
+                    ..Default::default()
+                };
+                barrier.wait().await;
+                let conn = timeout(Duration::from_secs(15), adapter.dial_tcp(&metadata))
+                    .await
+                    .unwrap_or_else(|_| panic!("stream {idx}: dial_tcp timed out"))
+                    .unwrap_or_else(|e| panic!("stream {idx}: dial_tcp failed: {e}"));
+                let ack = timeout(
+                    Duration::from_secs(15),
+                    relay_single_task_upload(conn, &payload),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("stream {idx}: 1 MiB upload deadlocked"))
+                .unwrap_or_else(|e| panic!("stream {idx}: upload failed: {e}"));
+                assert_eq!(u64::from_be_bytes(ack), UPLOAD_BYTES as u64);
+            }));
+        }
+
+        for task in tasks {
+            task.await.expect("concurrent upload task panicked");
+        }
+    }
 }
 
 // ─── Issue #570: relay-chain final hop (connect_over) ───────────────────────
