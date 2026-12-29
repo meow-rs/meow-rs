@@ -104,7 +104,6 @@ enum RecvInner {
 /// read so servers that wait for request DATA cannot deadlock setup.
 pub struct RecvState {
     inner: RecvInner,
-    timeout: Option<Pin<Box<tokio::time::Sleep>>>,
     status: StatusPolicy,
     label: &'static str,
     /// True once response headers arrived (even if the status was rejected),
@@ -124,22 +123,6 @@ impl RecvState {
     ) -> Self {
         Self {
             inner: RecvInner::Pending(response),
-            timeout: None,
-            status,
-            label,
-            response_seen: false,
-        }
-    }
-
-    pub fn with_timeout(
-        response: h2::client::ResponseFuture,
-        timeout: Duration,
-        status: StatusPolicy,
-        label: &'static str,
-    ) -> Self {
-        Self {
-            inner: RecvInner::Pending(response),
-            timeout: Some(Box::pin(tokio::time::sleep(timeout))),
             status,
             label,
             response_seen: false,
@@ -177,7 +160,6 @@ impl RecvState {
                         ))));
                     }
                     self.inner = RecvInner::Ready(response.into_body());
-                    self.timeout = None;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Err(error)) => {
@@ -187,18 +169,10 @@ impl RecvState {
             },
         }
 
-        if let Some(timeout) = &mut self.timeout {
-            if timeout.as_mut().poll(cx).is_ready() {
-                self.inner = RecvInner::Failed;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{}: response timeout", self.label),
-                )));
-            }
-        }
         Poll::Pending
     }
 
+    #[cfg(feature = "xhttp")]
     pub(crate) fn response_seen(&self) -> bool {
         self.response_seen
     }
@@ -414,14 +388,21 @@ pub(crate) struct SharedH2 {
 #[cfg(feature = "xhttp")]
 pub(crate) struct UploadReservation {
     reserved: Arc<std::sync::atomic::AtomicUsize>,
+    admission: Arc<std::sync::Mutex<()>>,
     room: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(feature = "xhttp")]
 impl Drop for UploadReservation {
     fn drop(&mut self) {
-        self.reserved
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        {
+            let _admission = self
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.reserved
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.room.notify_waiters();
     }
 }
@@ -432,6 +413,7 @@ impl Drop for UploadReservation {
 pub(crate) struct StreamLease {
     driver: Arc<ConnDriver>,
     open: Arc<std::sync::atomic::AtomicUsize>,
+    admission: Arc<std::sync::Mutex<()>>,
     room: Arc<tokio::sync::Notify>,
     /// This stream saw response headers or body. A lease dropped without
     /// it marks the connection [`ConnDriver::suspect`] — an early stream
@@ -461,7 +443,13 @@ impl StreamLease {
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
 impl Drop for StreamLease {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let _admission = self
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !self.received.load(std::sync::atomic::Ordering::Relaxed) {
             // Early stream failure: the stream ended before any response
             // byte arrived, which is exactly how a corpse connection
@@ -534,6 +522,7 @@ impl SharedH2 {
         StreamLease {
             driver: Arc::clone(&self.driver),
             open: Arc::clone(&self.open),
+            admission: Arc::clone(&self.admission),
             room: Arc::clone(&self.room),
             received: std::sync::atomic::AtomicBool::new(false),
         }
@@ -562,14 +551,15 @@ impl SharedH2 {
         Some((0..n).map(|_| self.new_lease()).collect())
     }
 
-    /// Reserve `n` stream slots. `wait` bounds how long to wait on a saturated
-    /// connection; without it a full connection fails immediately so callers
-    /// can dial fresh.
+    /// Reserve `n` stream slots. `wait` controls whether a saturated connection
+    /// waits for room; `timeout` optionally bounds that wait (without it, only
+    /// the caller's cancellation ends the wait).
     async fn acquire_slots(
         &self,
         n: usize,
         wait: bool,
         use_reserved: bool,
+        timeout: Option<Duration>,
         tag: fn(String) -> TransportError,
     ) -> Result<Vec<StreamLease>, TransportError> {
         if let Some(leases) = self.try_lease_many(n, use_reserved) {
@@ -597,15 +587,19 @@ impl SharedH2 {
                 let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
             }
         };
-        tokio::time::timeout(OPEN_TIMEOUT, wait_for_room)
-            .await
-            .map_err(|_| tag("timed out waiting for a stream slot".into()))
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, wait_for_room)
+                .await
+                .map_err(|_| tag("timed out waiting for a stream slot".into())),
+            None => Ok(wait_for_room.await),
+        }
     }
 
     /// Wait for one PING/PONG round-trip so the peer's initial SETTINGS frame
     /// has been processed (frames on the connection are ordered) and
     /// `current_max_send_streams()` reflects the server's real limit before
     /// the first XHTTP split-mode reservation is checked.
+    #[cfg(feature = "xhttp")]
     pub(crate) async fn wait_ready(
         &self,
         tag: fn(String) -> TransportError,
@@ -625,13 +619,15 @@ impl SharedH2 {
     }
 
     /// Reserve normal stream slots (respecting packet-up upload headroom).
+    #[cfg(feature = "xhttp")]
     pub(crate) async fn acquire_stream_leases(
         &self,
         n: usize,
         wait: bool,
         tag: fn(String) -> TransportError,
     ) -> Result<Vec<StreamLease>, TransportError> {
-        self.acquire_slots(n, wait, false, tag).await
+        self.acquire_slots(n, wait, false, Some(OPEN_TIMEOUT), tag)
+            .await
     }
 
     /// Reserve one GET slot plus one upload headroom slot for a packet-up
@@ -660,6 +656,7 @@ impl SharedH2 {
                 self.new_lease(),
                 UploadReservation {
                     reserved: Arc::clone(&self.reserved),
+                    admission: Arc::clone(&self.admission),
                     room: Arc::clone(&self.room),
                 },
             ))
@@ -712,7 +709,9 @@ impl SharedH2 {
         ),
         TransportError,
     > {
-        let mut leases = self.acquire_slots(1, wait, false, tag).await?;
+        let mut leases = self
+            .acquire_slots(1, wait, false, Some(OPEN_TIMEOUT), tag)
+            .await?;
         let lease = leases.pop().expect("one stream lease");
         self.send_request_with_lease(request, wait, end_stream, lease, tag)
             .await
@@ -735,7 +734,7 @@ impl SharedH2 {
         ),
         TransportError,
     > {
-        let mut leases = self.acquire_slots(1, wait, true, tag).await?;
+        let mut leases = self.acquire_slots(1, wait, true, None, tag).await?;
         let lease = leases.pop().expect("one stream lease");
         self.send_request_with_lease(request, wait, end_stream, lease, tag)
             .await

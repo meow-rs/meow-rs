@@ -295,14 +295,14 @@ async fn watch_upload_status(
         return;
     }
     lease.note_recv();
-    // Servers may stream padding on the upload response; draining releases
-    // stream-level flow-control capacity for the stream's lifetime. Signal
-    // completion only after drain so a response-stream reset surfaces from
-    // `shutdown()` instead of being hidden behind an early done.
+    // The upload response body stays open for the session lifetime on real
+    // Xray/mihomo servers (padding is streamed on it), so shutdown completes
+    // once the status headers are accepted. Draining continues detached to
+    // return flow-control capacity; later resets surface via `failure`.
+    let _ = done.send(());
     if let Err(error) = recv.drain().await {
         failure.set(&error);
     }
-    let _ = done.send(());
 }
 
 pub(super) struct StreamUpUpload {
@@ -345,8 +345,9 @@ impl StreamUpUpload {
         }
     }
 
-    /// Half-close the POST and wait (bounded) for the status response, so a
-    /// rejection sent only after body EOF is surfaceable by `shutdown()`.
+    /// Half-close the POST and wait (bounded) for the response status headers,
+    /// so a rejection sent only after body EOF is surfaceable by `shutdown()`
+    /// without gating half-close on the session-lifetime response body.
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match Pin::new(&mut self.send).poll_shutdown(cx) {
             Poll::Pending => return Poll::Pending,
@@ -505,6 +506,7 @@ impl AsyncRead for XhttpSplitStream {
         if let Some(error) = this.failure.error() {
             return Poll::Ready(Err(error));
         }
+        let filled_before = buf.filled().len();
         match Pin::new(&mut *this.down).poll_read(cx, buf) {
             Poll::Pending => match this.failure.register_read(cx.waker()) {
                 Some(error) => Poll::Ready(Err(error)),
@@ -515,7 +517,17 @@ impl AsyncRead for XhttpSplitStream {
                 this.failure.set(&error);
                 Poll::Ready(Err(error))
             }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() == filled_before {
+                    // The GET downlink carries the session; once it ends,
+                    // writes must fail instead of being POSTed into a dead
+                    // session (or a server-recreated one with no reader).
+                    let error = io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: downlink ended");
+                    this.upload.close_upload();
+                    this.failure.set(&error);
+                }
+                Poll::Ready(Ok(()))
+            }
         }
     }
 }

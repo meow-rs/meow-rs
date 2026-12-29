@@ -2255,3 +2255,31 @@ async fn parse_vless_xhttp_rejects_malformed_alpn_and_invalid_xhttp_config() {
         );
     }
 }
+
+#[tokio::test]
+async fn parse_vless_non_xhttp_malformed_alpn_remains_lenient() {
+    for alpn in ["alpn: h3", "alpn: [h2, 42]"] {
+        let yaml = format!(
+            "proxies:
+  - name: vless-ws-alpn
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: ws
+    tls: true
+    {alpn}
+"
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .unwrap_or_else(|e| panic!("{alpn}: {e}"));
+        assert!(
+            config
+                .proxies
+                .get("vless-ws-alpn")
+                .is_some_and(|p| p.alive()),
+            "{alpn}: non-XHTTP VLESS keeps the previous lenient ALPN parsing"
+        );
+    }
+}

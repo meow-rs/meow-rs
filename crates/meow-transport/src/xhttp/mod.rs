@@ -10,8 +10,6 @@ mod packet;
 mod request;
 mod split;
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use rand::Rng as _;
 
@@ -55,9 +53,6 @@ pub const DEFAULT_SC_MIN_POSTS_INTERVAL_MS: usize = 30;
 /// (issue #648). Defined at the crate root because `httpupgrade` shares the
 /// bound and the two features compile independently.
 pub use crate::MAX_EXTRA_HEADERS;
-
-/// How long a downlink GET may wait for response headers.
-const DOWNLINK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -326,9 +321,8 @@ fn downlink_h2_stream(
 ) -> H2Stream {
     H2Stream::new(
         send_stream,
-        RecvState::with_timeout(
+        RecvState::with_status(
             response_future,
-            DOWNLINK_RESPONSE_TIMEOUT,
             StatusPolicy::Exact(http::StatusCode::OK),
             "xhttp",
         ),

@@ -2635,15 +2635,23 @@ fn parse_vless(
         .and_then(|v| v.as_str())
         .unwrap_or(server)
         .to_string();
-    let alpn: Vec<String> = parse_optional_alpn(config, "vless")?;
     let network = config
         .get("network")
         .and_then(|v| v.as_str())
         .unwrap_or("tcp");
-    let alpn = if network == "xhttp" {
-        normalize_xhttp_alpn(alpn)?
+    let alpn: Vec<String> = if network == "xhttp" {
+        normalize_xhttp_alpn(parse_optional_alpn(config, "vless")?)?
     } else {
-        alpn
+        config
+            .get("alpn")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
 
     let reality = parse_vless_reality_opts(name, config)?;
@@ -3411,10 +3419,10 @@ fn parse_vless_xhttp_config(
             .ok_or_else(|| "vless: xhttp-opts.path must be a string".to_string())?,
     }
     .to_string();
-    let fallback_host = if tls && !servername.is_empty() {
-        servername
-    } else {
+    let fallback_host = if servername.is_empty() {
         server
+    } else {
+        servername
     };
     let hosts: Vec<String> = match xhttp_opt(xhttp_opts, &["host"]) {
         None => vec![fallback_host.to_string()],
@@ -3522,13 +3530,24 @@ fn parse_vless_xhttp_config(
         &["queryInHeader"],
         "x-padding-placement",
     )?;
-    reject_nonempty_xhttp_string(xhttp_opts, &["session-key", "sessionKey"], "session-key")?;
+    reject_nonempty_xhttp_string(
+        xhttp_opts,
+        &[
+            "session-key",
+            "sessionKey",
+            "session-id-key",
+            "sessionIDKey",
+            "sessionIdKey",
+        ],
+        "session-key",
+    )?;
     reject_nonempty_xhttp_string(xhttp_opts, &["seq-key", "seqKey"], "seq-key")?;
     reject_nonempty_xhttp_string(
         xhttp_opts,
         &["uplink-data-key", "uplinkDataKey"],
         "uplink-data-key",
     )?;
+    reject_nonempty_xhttp_string(xhttp_opts, &["h2-params", "h2Params"], "h2-params")?;
     if let Some(value) = xhttp_opt(xhttp_opts, &["uplink-chunk-size", "uplinkChunkSize"]) {
         if !value.as_str().is_some_and(|raw| raw.trim().is_empty()) {
             let (min, max) = parse_xhttp_range(
@@ -3609,9 +3628,9 @@ fn parse_vless_xhttp_config(
         true,
         true,
     )?;
-    // Xray/mihomo normalize any range ending at 0 (0, "0-0", [0,0],
-    // {from:0,to:0}) back to the default 100-1000 padding instead of
-    // disabling the Referer padding on the wire.
+    // Xray normalizes any range ending at 0 (0, "0-0", [0,0], {from:0,to:0})
+    // back to the default 100-1000 padding; follow Xray so common exported
+    // configs keep a valid Referer padding on the wire.
     let x_padding_bytes = Some(if x_padding_bytes.1 == 0 {
         (100, 1000)
     } else {
@@ -3690,10 +3709,17 @@ fn reject_conflicting_xhttp_aliases(
         &["x-padding-bytes", "xPaddingBytes"],
         &["sc-max-each-post-bytes", "scMaxEachPostBytes"],
         &["sc-min-posts-interval-ms", "scMinPostsIntervalMs"],
-        &["session-key", "sessionKey"],
+        &[
+            "session-key",
+            "sessionKey",
+            "session-id-key",
+            "sessionIDKey",
+            "sessionIdKey",
+        ],
         &["seq-key", "seqKey"],
         &["uplink-data-key", "uplinkDataKey"],
         &["uplink-chunk-size", "uplinkChunkSize"],
+        &["h2-params", "h2Params"],
     ];
     for keys in ALIAS_GROUPS {
         let present: Vec<(&str, &serde_json::Value)> = keys
@@ -3770,12 +3796,17 @@ const KNOWN_XHTTP_OPTS: &[&str] = &[
     "uplinkHTTPMethod",
     "session-key",
     "sessionKey",
+    "session-id-key",
+    "sessionIDKey",
+    "sessionIdKey",
     "seq-key",
     "seqKey",
     "uplink-data-key",
     "uplinkDataKey",
     "uplink-chunk-size",
     "uplinkChunkSize",
+    "h2-params",
+    "h2Params",
     "extra",
 ];
 
@@ -3916,6 +3947,9 @@ fn parse_xhttp_range(
     }
     let (min, max) = if let Some(raw) = value.as_str() {
         let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(default);
+        }
         if let Some((min_str, max_str)) = raw.split_once('-') {
             let min = min_str
                 .trim()

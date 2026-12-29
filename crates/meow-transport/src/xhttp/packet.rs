@@ -19,10 +19,6 @@ use super::{draw_range, XhttpConfig};
 use crate::h2_common::{RecvState, SharedH2, StatusPolicy, UploadReservation};
 use crate::{Stream, TransportError};
 
-pub(super) const POST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bound on writing one packet-up POST body (a server that accepts the
-/// request then stops reading must not wedge the upload worker forever).
-const POST_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on concurrently in-flight POST response monitors. Xray/mihomo servers
@@ -59,13 +55,21 @@ impl XhttpPacketSender for H2PacketSender {
         request: http::Request<()>,
         body: &[u8],
     ) -> io::Result<XhttpPacketResponse> {
-        // `wait = true`: when the shared h2 connection is briefly out of
-        // concurrent-stream slots, wait for one instead of killing the tunnel.
-        let (response, send, lease) = self
-            .session
-            .send_packet_request(request, true, false, TransportError::Xhttp)
-            .await
-            .map_err(|error| io::Error::other(format!("xhttp packet send: {error}")))?;
+        if let Some(error) = self.failure.error() {
+            return Err(error);
+        }
+        // `wait = true`: wait for a concurrent-stream slot for as long as the
+        // tunnel lives; the previous response freeing its lease, a failure, or
+        // the stream being dropped ends the wait.
+        let send_future =
+            self.session
+                .send_packet_request(request, true, false, TransportError::Xhttp);
+        tokio::pin!(send_future);
+        let (response, send, lease) = tokio::select! {
+            result = &mut send_future => result
+                .map_err(|error| io::Error::other(format!("xhttp packet send: {error}")))?,
+            error = self.failure.wait_failed() => return Err(error),
+        };
         let mut upload = SendHalf::new_packet(send);
         let mut recv =
             RecvState::with_status(response, StatusPolicy::Exact(http::StatusCode::OK), "xhttp");
@@ -731,6 +735,10 @@ async fn packet_loop(
         if body.is_empty() {
             continue;
         }
+        if let Some(error) = failure.error() {
+            responses.abort_all();
+            return Err(error);
+        }
         last_post = Some(Instant::now());
         let seq_str = seq.to_string();
         let result = send_packet(
@@ -772,25 +780,10 @@ async fn send_packet(
             .headers_mut()
             .insert(http::header::CONTENT_LENGTH, value);
     }
-    let response =
-        match tokio::time::timeout(POST_SEND_TIMEOUT, transport.send_packet(request, body)).await {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "xhttp packet: send timeout",
-                ));
-            }
-        };
+    let response = transport.send_packet(request, body).await?;
     let failure = Arc::clone(failure);
     responses.spawn(async move {
-        let result = match tokio::time::timeout(POST_RESPONSE_TIMEOUT, response).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "xhttp packet: response timeout",
-            )),
-        };
+        let result = response.await;
         if let Err(error) = &result {
             failure.set(error);
         }

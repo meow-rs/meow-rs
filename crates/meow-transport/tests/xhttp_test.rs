@@ -1764,9 +1764,9 @@ async fn xhttp_packet_up_early_200_then_reset_fails_post() {
 }
 
 /// stream-up: a reset of the upload response stream after 200 headers must
-/// surface from `shutdown()` rather than being hidden by an early done signal.
+/// surface without keeping `shutdown()` blocked on the session-lifetime body.
 #[tokio::test]
-async fn xhttp_stream_up_response_reset_surfaces_on_shutdown() {
+async fn xhttp_stream_up_response_reset_surfaces() {
     let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
         base_path: "/x".into(),
         stream_up_reset_response: true,
@@ -1782,15 +1782,145 @@ async fn xhttp_stream_up_response_reset_surfaces_on_shutdown() {
         ..Default::default()
     });
     let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
-    let (_rd, mut wr) = tokio::io::split(stream);
+    let (mut rd, mut wr) = tokio::io::split(stream);
     wr.write_all(b"hello").await.expect("write body");
-    let result = tokio::time::timeout(Duration::from_secs(3), wr.shutdown())
+    let shutdown = tokio::time::timeout(Duration::from_secs(3), wr.shutdown())
         .await
         .expect("shutdown timeout");
+    if shutdown.is_ok() {
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), rd.read(&mut buf))
+            .await
+            .expect("read must wake on response reset");
+        assert!(
+            read.is_err(),
+            "response reset must fail a subsequent read, got {read:?}"
+        );
+    }
+}
+
+/// stream-up: `shutdown()` completes once the upload half-closes; it must not
+/// wait for the server's upload response body, which stays open for the whole
+/// session on real Xray/mihomo servers.
+#[tokio::test]
+async fn xhttp_stream_up_shutdown_does_not_wait_for_upload_response_end() {
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        hold_stream_up_upload_response: true,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "stream-up".into(),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(b"hello").await.expect("write body");
+    let mut echoed = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), rd.read_exact(&mut echoed))
+        .await
+        .expect("downlink active")
+        .expect("echo read");
+    assert_eq!(&echoed, b"hello");
+    let started = std::time::Instant::now();
+    let shutdown = tokio::time::timeout(Duration::from_millis(800), wr.shutdown())
+        .await
+        .expect("shutdown must not wait for the session-lifetime upload response");
     assert!(
-        result.is_err(),
-        "response stream reset must fail stream-up shutdown, got {result:?}"
+        shutdown.is_ok(),
+        "half-close should succeed while the upload response stays open: {shutdown:?}"
     );
+    assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+/// Split modes: a clean downlink EOF ends the session; the upload side must
+/// fail instead of accepting writes (packet-up would otherwise POST into a
+/// dead server session and see misleading 200 OKs).
+#[tokio::test]
+async fn xhttp_downlink_eof_fails_upload() {
+    for mode in ["packet-up", "stream-up"] {
+        let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+            base_path: "/x".into(),
+            get_eof_immediately: true,
+            ..Default::default()
+        })
+        .await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: mode.into(),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: downlink read timed out"))
+            .unwrap_or_else(|e| panic!("{mode}: downlink EOF read failed: {e}"));
+        assert_eq!(n, 0, "{mode}: downlink must report a clean EOF");
+        let write = tokio::time::timeout(Duration::from_secs(2), stream.write_all(b"after-eof"))
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: write hung after downlink EOF"));
+        assert!(
+            write.is_err(),
+            "{mode}: write after downlink EOF must fail, got {write:?}"
+        );
+        let shutdown = tokio::time::timeout(Duration::from_secs(2), stream.shutdown())
+            .await
+            .unwrap_or_else(|_| panic!("{mode}: shutdown hung after downlink EOF"));
+        assert!(
+            shutdown.is_err(),
+            "{mode}: shutdown after downlink EOF must fail, got {shutdown:?}"
+        );
+    }
+}
+
+/// packet-up: a POST waiting for a stream slot must not abort at the 5s
+/// dial/admission budget while a slow prior POST response (still within its
+/// own lifetime) holds the slot.
+#[tokio::test]
+async fn xhttp_packet_up_small_stream_limit_waits_for_slow_response() {
+    const MAX_POST: usize = 4;
+    let (addr, _rx, _accepted, _server) = spawn_xhttp_server(XhttpServerConfig {
+        base_path: "/x".into(),
+        max_concurrent_streams: Some(2),
+        post_delay_ms: 5_500,
+        ..Default::default()
+    })
+    .await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (MAX_POST, MAX_POST),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let mut stream = layer.connect(Box::new(tcp)).await.expect("xhttp connect");
+    stream.write_all(b"AB").await.expect("first post data");
+    let mut first = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut first))
+        .await
+        .expect("first echo in time")
+        .expect("first echo read");
+    assert_eq!(&first, b"AB");
+    stream.write_all(b"CD").await.expect("second post data");
+    let mut second = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(8), stream.read_exact(&mut second))
+        .await
+        .expect("second POST must wait for the slow first response, not time out at 5s")
+        .expect("second echo read");
+    assert_eq!(&second, b"CD");
+    drop(stream);
 }
 
 /// packet-up: an early non-200 response for a large POST body must abort the

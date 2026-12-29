@@ -908,12 +908,12 @@ fn xhttp_config_resolves_fields_and_fallbacks() {
     assert_eq!(parsed.scheme, "http");
     assert_eq!(parsed.mode, "packet-up");
 
-    // Plaintext Xray ignores tlsConfig.ServerName for the default Host;
-    // only TLS uses the SNI as the fallback authority.
+    // Mihomo (and previous meow) use an explicit servername as the fallback
+    // Host regardless of TLS.
     let plain = proxy_config("servername: cdn.example.com\nnetwork: xhttp\n");
     let parsed = parse_vless_xhttp_config(&plain, "203.0.113.7", "cdn.example.com", false)
         .expect("plaintext servername fallback");
-    assert_eq!(parsed.hosts, ["203.0.113.7"]);
+    assert_eq!(parsed.hosts, ["cdn.example.com"]);
     let tls_hosts = parse_vless_xhttp_config(&plain, "203.0.113.7", "cdn.example.com", true)
         .expect("tls servername fallback");
     assert_eq!(tls_hosts.hosts, ["cdn.example.com"]);
@@ -4824,6 +4824,8 @@ fn xhttp_rejects_invalid_types_and_unsupported_wire_options() {
         ),
         ("  session-key: sid\n", "session-key is not implemented"),
         ("  session-key: \" \"\n", "session-key is not implemented"),
+        ("  sessionIDKey: sid\n", "session-key is not implemented"),
+        ("  h2Params: \"AAAA\"\n", "h2-params is not implemented"),
         ("  seqKey: seq\n", "seq-key is not implemented"),
         (
             "  uplink-data-key: data\n",
@@ -4880,7 +4882,8 @@ fn xhttp_rejects_invalid_types_and_unsupported_wire_options() {
         "  x-padding-key: x_padding\n",
         "  x-padding-header: referer\n",
         "  x-padding-placement: queryInHeader\n",
-        "  session-key: \"\"\n  seq-key: \"\"\n  uplink-data-key: \"\"\n",
+        "  session-key: \"\"\n  seq-key: \"\"\n  uplink-data-key: \"\"\n  sessionIDKey: \"\"\n",
+        "  h2Params: \"\"\n",
         "  uplink-chunk-size: 0\n",
         "  uplinkChunkSize: \"0-0\"\n",
         "  xmux: {}\n",
@@ -4916,6 +4919,20 @@ fn xhttp_post_ranges_accept_exact_caps() {
         let result = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true);
         assert_eq!(result.is_ok(), ok, "{opts:?}: {result:?}");
     }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn xhttp_empty_string_ranges_use_defaults() {
+    let cfg = proxy_config(
+        "xhttp-opts:\n  path: /x\n  x-padding-bytes: \"\"\n  \
+         sc-max-each-post-bytes: \" \"\n  sc-min-posts-interval-ms: \"\"\n",
+    );
+    let parsed = parse_vless_xhttp_config(&cfg, "203.0.113.7", "cdn.example.com", true)
+        .expect("empty string ranges fall back to mihomo/Xray defaults");
+    assert_eq!(parsed.x_padding_bytes, Some((100, 1000)));
+    assert_eq!(parsed.sc_max_each_post_bytes, (1_000_000, 1_000_000));
+    assert_eq!(parsed.sc_min_posts_interval_ms, (30, 30));
 }
 
 #[cfg(feature = "vless")]

@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// Captured metadata for one request received by the test server.
@@ -75,6 +75,11 @@ pub struct XhttpServerConfig {
     /// stream-up: after sending 200 response headers and receiving the POST
     /// EOF, reset the response stream instead of ending it cleanly.
     pub stream_up_reset_response: bool,
+    /// GET: answer 200 with END_STREAM immediately (session ends up front).
+    pub get_eof_immediately: bool,
+    /// stream-up: keep the POST response (and GET session) open after the
+    /// upload body reaches EOF, like a live Xray/mihomo session.
+    pub hold_stream_up_upload_response: bool,
 }
 
 impl Default for XhttpServerConfig {
@@ -92,6 +97,8 @@ impl Default for XhttpServerConfig {
             early_ok_then_reset_packet: false,
             reset_packet_without_response: false,
             stream_up_reset_response: false,
+            get_eof_immediately: false,
+            hold_stream_up_upload_response: false,
         }
     }
 }
@@ -102,17 +109,26 @@ struct Session {
     rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     expected_seq: u64,
     pending: BTreeMap<u64, Vec<u8>>,
+    /// Stream-up upload EOF: lets the GET side end the downlink.
+    upload_done: watch::Sender<bool>,
+    /// GET side finished: lets the stream-up POST response end (Xray closes
+    /// the upload response with the session, not with the request body).
+    download_ended: watch::Sender<bool>,
 }
 
 impl Session {
     fn new() -> (Self, mpsc::UnboundedSender<Vec<u8>>) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (upload_done, _) = watch::channel(false);
+        let (download_ended, _) = watch::channel(false);
         (
             Self {
                 tx: tx.clone(),
                 rx: Some(rx),
                 expected_seq: 0,
                 pending: BTreeMap::new(),
+                upload_done,
+                download_ended,
             },
             tx,
         )
@@ -301,12 +317,33 @@ async fn handle_request(
             let _ = respond.send_response(response, true);
             return;
         };
-        let rx = {
+        if config.get_eof_immediately {
+            let _ = info_tx.send(XhttpRequestInfo {
+                method,
+                path_and_query,
+                headers,
+                body_len: 0,
+                at,
+                status,
+            });
+            let response = http::Response::builder()
+                .status(200)
+                .body(())
+                .expect("response build");
+            let _ = respond.send_response(response, true);
+            lock_sessions(sessions).remove(session_id);
+            return;
+        }
+        let (rx, mut upload_rx, download_tx) = {
             let mut map = lock_sessions(sessions);
             let entry = map
                 .entry(session_id.clone())
                 .or_insert_with(|| Session::new().0);
-            entry.rx.take()
+            (
+                entry.rx.take(),
+                entry.upload_done.subscribe(),
+                entry.download_ended.clone(),
+            )
         };
         let Some(mut rx) = rx else {
             let _ = info_tx.send(XhttpRequestInfo {
@@ -340,9 +377,26 @@ async fn handle_request(
             .expect("response build");
         match respond.send_response(response, false) {
             Ok(mut send) => {
-                while let Some(chunk) = rx.recv().await {
-                    if config.echo && send.send_data(Bytes::from(chunk), false).is_err() {
-                        break;
+                let upload_ended = async {
+                    let _ = upload_rx.wait_for(|done| *done).await;
+                };
+                tokio::pin!(upload_ended);
+                loop {
+                    tokio::select! {
+                        chunk = rx.recv() => {
+                            let Some(chunk) = chunk else { break };
+                            if config.echo && send.send_data(Bytes::from(chunk), false).is_err() {
+                                break;
+                            }
+                        }
+                        () = &mut upload_ended => {
+                            while let Ok(chunk) = rx.try_recv() {
+                                if config.echo && send.send_data(Bytes::from(chunk), false).is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
                 let _ = send.send_data(Bytes::new(), true);
@@ -351,6 +405,7 @@ async fn handle_request(
                 // Client cancelled the GET while parked; nothing to do.
             }
         }
+        let _ = download_tx.send(true);
         // Downlink ended: retire the session so its POST-side clones drop.
         lock_sessions(sessions).remove(session_id);
         return;
@@ -469,12 +524,16 @@ async fn handle_request(
                 lock_sessions(sessions).remove(session_id);
                 return;
             }
-            let tx = {
+            let (tx, upload_done_tx, mut download_rx) = {
                 let mut map = lock_sessions(sessions);
-                map.entry(session_id.clone())
-                    .or_insert_with(|| Session::new().0)
-                    .tx
-                    .clone()
+                let entry = map
+                    .entry(session_id.clone())
+                    .or_insert_with(|| Session::new().0);
+                (
+                    entry.tx.clone(),
+                    entry.upload_done.clone(),
+                    entry.download_ended.subscribe(),
+                )
             };
             let response = http::Response::builder()
                 .status(200)
@@ -493,11 +552,26 @@ async fn handle_request(
                     Err(_) => break,
                 }
             }
+            if config.hold_stream_up_upload_response {
+                // Keep the request body/session and upload response open, like
+                // a live server whose downlink is still streaming.
+                let _keep_tx = tx.clone();
+                std::future::pending::<()>().await;
+            }
             if config.stream_up_reset_response {
                 send.send_reset(h2::Reason::INTERNAL_ERROR);
-            } else {
-                let _ = send.send_data(Bytes::new(), true);
+                // Keep the downlink open so the reset is what the client
+                // observes, not a racing clean GET end.
+                let _keep = (tx, upload_done_tx, download_rx, send);
+                std::future::pending::<()>().await;
+                return;
             }
+            drop(tx);
+            let _ = upload_done_tx.send(true);
+            // Match Xray/mihomo: the upload response ends with the session
+            // (GET side), not when the request body reaches EOF.
+            let _ = download_rx.wait_for(|ended| *ended).await;
+            let _ = send.send_data(Bytes::new(), true);
             lock_sessions(sessions).remove(session_id);
         }
     } else {
