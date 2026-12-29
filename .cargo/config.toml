@@ -1,5 +1,6 @@
-# Suppress DWARF unwind tables in C dependencies of the musl builds
-# (ADR-0007 addendum 2026-11-21; see docs/benchmarks/binary-size.md).
+# Suppress DWARF unwind tables and absolute __FILE__ build paths in C
+# dependencies of the musl builds (ADR-0007 addenda 2026-11-21 & 2026-12-29;
+# see docs/benchmarks/binary-size.md).
 #
 # panic=abort already stops rustc from emitting unwind tables for
 # workspace crates, but C deps (boring-sys, zstd-sys, libmimalloc-sys,
@@ -9,6 +10,16 @@
 # CFLAGS_<target>/CXXFLAGS_<target> and cmake-rs merges them into
 # -DCMAKE_C_FLAGS/-DCMAKE_CXX_FLAGS — so setting them here reaches every
 # C object without wrapper scripts or patches.
+#
+# `-Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__` replaces full
+# `$OUT_DIR` paths in C/C++ macros (notably BoringSSL's `OPENSSL_PUT_ERROR`,
+# which copies its sources into `$OUT_DIR/boringssl/` and embeds ~150+
+# absolute paths in `.rodata`) with bare source basenames (e.g.
+# `a_bitstr.cc`). That reclaims ~20 KiB on aarch64-musl, stops release
+# binaries from leaking host build paths, and makes C `.rodata` size
+# invariant to `CARGO_TARGET_DIR` (`target/` vs `target/minimal/`).
+# Supported by Clang 9+ (including zig cc) and GCC 12+; packagers building
+# natively on an older GCC can override via the same env vars below.
 #
 # The target-qualified names scope the effect to compilations *for*
 # those triples — which includes native builds when the host triple
@@ -29,10 +40,10 @@
 # needs -Zbuild-std (nightly) or upstream zig changes; post-link section
 # removal cannot reclaim bytes inside PT_LOAD segments.
 [env]
-CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
-CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
-CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
-CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
+CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__"
+CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions -Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__"
+CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__"
+CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions -Wno-builtin-macro-redefined -D__FILE__=__FILE_NAME__"
 # libmimalloc-sys defaults DEP_ATOMIC to "atomic" on 32-bit linux/arm (for armv6),
 # but armv7 lowers atomics in hardware and Zig's glibc sysroot ships no libatomic.so.
 DEP_ATOMIC = "c"
