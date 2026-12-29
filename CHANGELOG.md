@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-29
+
 This release ships the complete prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.34.0` features (native Tailscale/Headscale, TUIC v5, Surge modules/scripts/MITM/HTTP Capture, Linux TPROXY, and WireGuard/Tailscale throughput improvements), whose `v0.34.0` GitHub Release artifact assembly was skipped due to the 32-bit ARM build error fixed below.
 
 ### Fixed
