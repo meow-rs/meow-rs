@@ -9400,7 +9400,7 @@ mod client_backpressure_tests {
             let close_waker = Waker::from(Arc::clone(&$close_probe));
             let mut close_cx = Context::from_waker(&close_waker);
             assert!(close_waiter.as_mut().poll(&mut close_cx).is_pending());
-            let mut synack_waiter = Box::pin($synack);
+            let mut synack_waiter = std::pin::pin!($synack);
             let synack_waker = Waker::from(Arc::clone(&$synack_probe));
             let mut synack_cx = Context::from_waker(&synack_waker);
             assert!(synack_waiter.as_mut().poll(&mut synack_cx).is_pending());
