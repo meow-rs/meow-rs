@@ -281,7 +281,7 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
-/// A TCP setup's cold-reload generation, captured before reading routing state.
+/// A TCP setup's admission generation, captured before reading routing state.
 /// This is a value, not a held lock, so DNS enrichment may safely await.
 #[must_use]
 pub struct TcpAdmission<'a> {
@@ -291,7 +291,7 @@ pub struct TcpAdmission<'a> {
 
 impl TunnelInner {
     /// Start TCP routing setup. Call before resolving the proxy, then register
-    /// through the returned token so cold reload cannot miss the connection.
+    /// through the returned token so flow retirement cannot miss the connection.
     pub fn tcp_admission(&self) -> TcpAdmission<'_> {
         TcpAdmission {
             inner: self,
@@ -305,7 +305,7 @@ impl<'a> TcpAdmission<'a> {
     /// API-only metadata or the group chain when the application has no
     /// external controller.
     /// The read lock covers generation validation and registry insertion,
-    /// so a cold reload cannot drain between them and miss this connection.
+    /// so retirement cannot drain between them and miss this connection.
     pub fn track_named(
         self,
         metadata: &Metadata,
@@ -315,7 +315,7 @@ impl<'a> TcpAdmission<'a> {
     ) -> Option<ConnectionGuard<'a>> {
         let generation = self.inner.tcp_generation.read();
         if *generation != self.generation {
-            debug!("TCP routing setup invalidated by cold reload");
+            debug!("TCP routing setup invalidated by flow retirement");
             return None;
         }
         let guard =
@@ -324,7 +324,7 @@ impl<'a> TcpAdmission<'a> {
         Some(guard)
     }
 
-    /// Register only if no cold reload has crossed this routing decision.
+    /// Register only if no retirement has crossed this routing decision.
     /// The read lock covers both validation and insertion: a reload cannot
     /// close the table between these operations and leave an old flow alive.
     /// Headless tracking discards the metadata, rule and chain arguments.
@@ -337,7 +337,7 @@ impl<'a> TcpAdmission<'a> {
     ) -> Option<ConnectionGuard<'a>> {
         let generation = self.inner.tcp_generation.read();
         if *generation != self.generation {
-            debug!("TCP routing setup invalidated by cold reload");
+            debug!("TCP routing setup invalidated by flow retirement");
             return None;
         }
         let guard = ConnectionGuard::track(&self.inner.stats, metadata, rule, rule_payload, chains);
@@ -1232,6 +1232,80 @@ proxy-groups:
         }
         fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
             Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_retires_both_orders() {
+        use meow_common::TunnelMode::{Direct, Rule};
+        for headless in [false, true] {
+            let tunnel = test_tunnel();
+            if headless {
+                tunnel.statistics().set_headless();
+            }
+            let inner = tunnel.inner();
+            tunnel.set_mode(Direct);
+            fn register(ticket: TcpAdmission<'_>) -> Option<ConnectionGuard<'_>> {
+                ticket.track(metadata(), "MATCH".into(), "".into(), smallvec![])
+            }
+            let original = inner.tcp_admission();
+            for mode in [Rule, Direct, Direct] {
+                let early = register(inner.tcp_admission()).unwrap();
+                let late = inner.tcp_admission();
+                assert_eq!(tunnel.set_mode_and_retire_flows(mode), (1, 0));
+                assert_eq!(tunnel.mode(), mode);
+                assert!(early.run_until_closed(async {}).await.is_none());
+                assert!(register(late).is_none(), "headless={headless}, mode={mode}");
+            }
+            assert!(register(original).is_none());
+            assert!(register(inner.tcp_admission()).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_flush_retires_both_orders_and_spares_dns() {
+        use crate::tunnel::TrackedTcp;
+        for headless in [false, true] {
+            let tunnel = test_tunnel();
+            if headless {
+                tunnel.statistics().set_headless();
+            }
+            let dns = Arc::new(TypedLeaf {
+                name: "dns-out",
+                ty: meow_common::AdapterType::Dns,
+            });
+            tunnel.update_proxies(
+                [(dns.name().into(), Arc::clone(&dns) as Arc<dyn Proxy>)].into(),
+                Default::default(),
+            );
+            let inner = tunnel.inner();
+            let pipe = inner
+                .tcp_admission()
+                .track_named(&metadata(), "MATCH".into(), "".into(), dns.as_ref())
+                .unwrap();
+            let early = inner
+                .tcp_admission()
+                .track(metadata(), "MATCH".into(), "".into(), smallvec![])
+                .unwrap();
+            let late = inner.tcp_admission();
+            let flush = tunnel.flush_for_outbound_interface_change(TrackedTcp::Cancel, []);
+            assert_eq!(flush.tcp, 1);
+            assert!(early.run_until_closed(async {}).await.is_none());
+            assert!(pipe.run_until_closed(async {}).await.is_some());
+            assert!(late
+                .track_named(
+                    &metadata(),
+                    "MATCH".into(),
+                    "".into(),
+                    inner.direct.as_ref()
+                )
+                .is_none());
+
+            let fresh = inner.tcp_admission();
+            tunnel.flush_for_outbound_interface_change(TrackedTcp::AlreadyCancelled, []);
+            assert!(fresh
+                .track(metadata(), "MATCH".into(), "".into(), smallvec![])
+                .is_some());
         }
     }
 

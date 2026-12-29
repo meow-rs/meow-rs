@@ -603,6 +603,9 @@ pub async fn handle_udp(
         }
     }
 
+    // Watch before routing: a flush during resolution must also invalidate
+    // the decision, even if the dial only starts after the flush.
+    let flush = tunnel.udp_flush_watch();
     // Pre-resolve metadata (host -> real IP if rules need it). UDP keeps
     // the eager pre_resolve + resolve_proxy_flow pair (no lazy
     // enrichment): the NAT session key below requires a resolved dst_ip
@@ -664,9 +667,6 @@ pub async fn handle_udp(
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
 
-    // Taken before the dial: a session dialled across a flush may sit on a
-    // socket that predates the new outbound binding (issue #695).
-    let flush = tunnel.udp_flush_watch();
     // Bounded like mihomo's `C.DefaultUDPTimeout`. An unbounded dial here is
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
@@ -864,6 +864,31 @@ mod tests {
             dst_port: dst.port(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn mode_retires_udp_associations() {
+        let tunnel = mk_tunnel();
+        tunnel.statistics().set_headless();
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "REJECT",
+        ))]);
+        let src = "127.0.0.1:12345".parse().unwrap();
+        let dst = "192.0.2.1:443".parse().unwrap();
+        let inner = tunnel.inner();
+        handle_udp(inner, b"first", src, mk_metadata(src, dst)).await;
+        let old = Arc::clone(inner.nat_table.get(&(src, dst)).unwrap().value());
+        let listener = inner.udp_flush_watch();
+        let counts = tunnel.set_mode_and_retire_flows(TunnelMode::Rule);
+        handle_udp(inner, b"next", src, mk_metadata(src, dst)).await;
+        assert!(!Arc::ptr_eq(
+            &old,
+            inner.nat_table.get(&(src, dst)).unwrap().value()
+        ));
+        assert!(listener.is_flushed());
+        assert_eq!(counts, (0, 2));
     }
 
     #[tokio::test]
