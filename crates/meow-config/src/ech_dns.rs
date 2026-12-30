@@ -1,15 +1,16 @@
 //! DNS-sourced ECH config lookup and pre-resolution pass.
 //!
 //! Resolves the wire-format `ECHConfigList` from an HTTPS (RR type 65) record
-//! using the system nameservers (`/etc/resolv.conf` on Unix, a small built-in
-//! fallback list on Windows).  Queries go through the internal `meow-dns`
+//! before the proxy graph is ready. Queries go through the internal `meow-dns`
 //! client so socket creation can be intercepted by host integrations
 //! (e.g. Android `protect()`).
 //!
 //! # Why not the in-process resolver?
 //!
 //! `meow-dns::Resolver` is built *from* the parsed config, so at parse time
-//! it does not yet exist. We bootstrap with the system nameservers instead.
+//! it does not yet exist. Static nodes can bootstrap from the profile's
+//! direct, IP-literal proxy-server DoH resolvers. Other callers
+//! use the built-in DoH resolvers followed by the system nameservers.
 //!
 //! # Why a separate pre-resolution pass?
 //!
@@ -309,9 +310,80 @@ fn inspect_ss_plugin_ech(proxy: &HashMap<String, Value>) -> EchLookupPlan {
     }
 }
 
+/// The main resolver and proxy graph do not exist at this point. Never dial
+/// a tagged resolver as DIRECT or bootstrap a DoH hostname in plaintext.
+#[cfg(feature = "dns-encrypted")]
+fn configured_doh(dns: &crate::raw::RawDns) -> Vec<Arc<DnsClient>> {
+    use meow_dns::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
+    if dns.enable != Some(true) {
+        return Vec::new();
+    }
+    dns.proxy_server_nameserver
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|url| {
+            if url.contains('#') {
+                return None;
+            }
+            let url = crate::dns_parser::prefer_h3_url(url, dns.prefer_h3.unwrap_or(false));
+            let NameServerEntry {
+                url:
+                    NameServerUrl::Https {
+                        addr: HostOrIp::Ip(ip),
+                        port,
+                        path,
+                        sni,
+                        h3: H3Policy::Off,
+                    },
+                proxy: None,
+            } = NameServerEntry::parse(&url).ok()?
+            else {
+                return None;
+            };
+            Some(Arc::new(
+                DnsClient::doh(SocketAddr::new(ip, port), &sni, &path).with_timeout(DOH_TIMEOUT),
+            ))
+        })
+        .collect()
+}
+
+/// A slow resolver must not block startup if a second one is reachable.
+/// Only query the configured DoH endpoints. Never fall back to UDP on failure.
+async fn fetch_configured_ech(name: &str, clients: &[Arc<DnsClient>]) -> Result<Vec<u8>, String> {
+    for pair in clients.chunks(2) {
+        let mut queries = tokio::task::JoinSet::new();
+        for client in pair {
+            let client = Arc::clone(client);
+            let name = name.to_owned();
+            queries.spawn(async move {
+                let msg = client.query(&name, RecordType::HTTPS).await.ok()?;
+                extract_ech_config_list(&msg, &name)
+            });
+        }
+        while let Some(result) = queries.join_next().await {
+            if let Ok(Some(list)) = result {
+                return Ok(list);
+            }
+        }
+    }
+    Err("ech-dns: configured proxy-server DoH resolvers returned no ECH configuration".into())
+}
+
 pub async fn preresolve_ech(
     proxies: &mut [HashMap<String, Value>],
     strict: bool,
+) -> Result<(), String> {
+    preresolve_ech_with_dns(proxies, strict, None).await
+}
+
+/// Resolve static proxy ECH records at startup or on a full config reload.
+/// With an eligible proxy-server DoH pool, queries stay in that pool even
+/// when every server fails. Other callers can keep using [`preresolve_ech`].
+pub async fn preresolve_ech_with_dns(
+    proxies: &mut [HashMap<String, Value>],
+    strict: bool,
+    dns: Option<&crate::raw::RawDns>,
 ) -> Result<(), String> {
     check_ech_defects(proxies, strict)?;
     if crate::is_offline_validate() {
@@ -329,13 +401,26 @@ pub async fn preresolve_ech(
         return Ok(());
     }
 
+    #[cfg(feature = "dns-encrypted")]
+    let clients = dns.map(configured_doh).unwrap_or_default();
+    #[cfg(not(feature = "dns-encrypted"))]
+    let clients = {
+        let _ = dns;
+        Vec::new()
+    };
+    let clients = Arc::new(clients);
     let sem = Arc::new(tokio::sync::Semaphore::new(PRERESOLVE_CONCURRENCY));
     let mut handles = Vec::with_capacity(unique_names.len());
     for q in unique_names {
         let sem = Arc::clone(&sem);
+        let clients = Arc::clone(&clients);
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let res = fetch_ech_from_dns(&q).await;
+            let res = if clients.is_empty() {
+                fetch_ech_from_dns(&q).await
+            } else {
+                fetch_configured_ech(&q, &clients).await
+            };
             (q, res)
         }));
     }
@@ -452,6 +537,62 @@ mod tests {
     use super::*;
     use meow_dns::parse_system_nameserver_token as parse_nameserver_token;
 
+    #[cfg(feature = "dns-encrypted")]
+    #[test]
+    fn ech_bootstrap_only_uses_unambiguous_direct_doh() {
+        let mut dns: crate::raw::RawDns = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "proxy-server-nameserver": [
+                "https://192.0.2.1/dns-query",
+                "https://[2001:db8::1]:8443/dns-query",
+                "192.0.2.2",
+                "https://resolver.invalid/dns-query",
+                "https://192.0.2.3/dns-query#group",
+                "https://192.0.2.4/dns-query?proxy=group",
+                "https://192.0.2.5/dns-query?h3=true",
+                "https://192.0.2.6/dns-query?h3=false"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(configured_doh(&dns).len(), 3);
+        dns.prefer_h3 = Some(true);
+        assert_eq!(configured_doh(&dns).len(), 1);
+        dns.enable = Some(false);
+        assert!(configured_doh(&dns).is_empty());
+    }
+
+    #[cfg(feature = "dns-encrypted")]
+    #[tokio::test]
+    async fn configured_ech_failure_does_not_use_system_resolvers() {
+        let _serial = crate::test_support::ech_dns_serial().lock().await;
+        ECH_LOOKUPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/dns-query", server.local_addr().unwrap());
+        let dns = serde_json::from_value(serde_json::json!({
+            "enable": true, "proxy-server-nameserver": [url],
+        }))
+        .unwrap();
+        let mut nodes: Vec<HashMap<String, Value>> = serde_json::from_value(serde_json::json!([{
+            "name": "test", "type": "vless", "server": "node.invalid",
+            "ech-opts": {"enable": true}
+        }]))
+        .unwrap();
+        // Refuse TLS after accepting the connection. An empty pool would take
+        // the legacy lookup path and increment the counter instead.
+        let reject = tokio::spawn(async move {
+            drop(server.accept().await.unwrap());
+        });
+        preresolve_ech_with_dns(&mut nodes, false, Some(&dns))
+            .await
+            .unwrap();
+        assert_eq!(ECH_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(nodes[0]["ech-opts"].get("config").is_none());
+        tokio::time::timeout(Duration::from_secs(2), reject)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// Issue #974 review: a `type: dns` node owns no transport — every
     /// option key on it is ignored — so `ech-opts` there is neither a
     /// defect nor worth an HTTPS lookup, even with a `server:` to query.
@@ -558,6 +699,11 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_ech_from_clients_falls_back_past_empty_noerror() {
+        check_empty_and_valid_response(false).await;
+        check_empty_and_valid_response(true).await;
+    }
+
+    async fn check_empty_and_valid_response(concurrent: bool) {
         use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
         use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
         use hickory_proto::rr::rdata::HTTPS;
@@ -615,9 +761,12 @@ mod tests {
             Arc::new(DnsClient::udp(empty_addr).with_timeout(Duration::from_secs(2))),
             Arc::new(DnsClient::udp(ech_addr).with_timeout(Duration::from_secs(2))),
         ];
-        let got = fetch_ech_from_clients("example.com", &clients)
-            .await
-            .expect("must fall back past empty NOERROR to second resolver");
+        let got = if concurrent {
+            fetch_configured_ech("example.com", &clients).await
+        } else {
+            fetch_ech_from_clients("example.com", &clients).await
+        }
+        .expect("must fall back past empty NOERROR to second resolver");
         assert_eq!(got, expected);
         t1.abort();
         t2.abort();
