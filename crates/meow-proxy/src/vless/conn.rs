@@ -914,19 +914,37 @@ impl VlessConn {
         Poll::Ready(Ok(flushed))
     }
 
-    // Called only from the Vision wrapper (vless-vision feature).
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    // Vision uses the immediate record layer. Never recurse into an
+    // encrypted stream's underlying XHTTP, TLS or REALITY transport.
+    #[cfg(all(feature = "vless-vision", feature = "vless-encryption"))]
+    fn encrypted_stream(&mut self) -> Option<&mut super::encryption::EncryptedStream> {
+        (*self.inner).as_any_mut().downcast_mut()
+    }
+
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn supports_raw_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.supports_vision_direct();
+        }
         meow_transport::supports_raw_passthrough(&mut *self.inner)
     }
 
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.enable_vision_direct_read();
+        }
         meow_transport::enable_raw_read_passthrough(&mut *self.inner)
     }
 
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.enable_vision_direct_write();
+        }
         meow_transport::enable_raw_write_passthrough(&mut *self.inner)
     }
     /// True once both VLESS framing headers are completely done and the
