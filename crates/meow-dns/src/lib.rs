@@ -26,7 +26,8 @@ pub use client::{
     reset_pooled_connections, set_socket_factory, ClientError, DnsClient, SocketFactory,
 };
 pub use fakeip::{
-    DomainMatcher, FileStore, MemoryStore, Pool, PoolError, Skipper, SkipperMode, Store,
+    DomainMatcher, FileStore, MemoryStore, Pool, PoolError, Skipper, SkipperAction, SkipperMode,
+    SkipperRule, Store,
 };
 pub use host_resolver_hook::ResolverHostHook;
 pub use resolver::{

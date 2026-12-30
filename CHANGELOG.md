@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Support `dns.fake-ip-filter-mode: rule` (#1284):** Added Mihomo-compatible ordered rule evaluation for `dns.fake-ip-filter` when `fake-ip-filter-mode: rule` is configured (case-insensitive across `blacklist`, `whitelist`, and `rule`; unknown modes now fail config load instead of silently falling back to `blacklist`). Rules evaluate top-to-bottom with `fake-ip` and `real-ip` actions across `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX` (comma-protected), `DOMAIN-WILDCARD`, `GEOSITE` (with `@attr` support), `RULE-SET` (live `domain` / `classical` providers), and `MATCH`, covering both A and AAAA fake-IP synthesis as well as provider/geosite dependency discovery and `PUT /configs` reloads.
+
 ### Fixed
 
 - **Keep the configured name of a `type: direct` proxy:** A user-declared direct proxy reported itself as `DIRECT`, so two direct proxies that differ by `interface-name` showed up as `DIRECT`, `DIRECT` in a `select` group and in `GET /proxies`, and selecting one by its configured name failed with `proxy not exist`. They now keep their configured names, as in mihomo. The built-in `DIRECT` and `COMPATIBLE` adapters are unchanged.
