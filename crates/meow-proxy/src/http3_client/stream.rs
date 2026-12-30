@@ -20,10 +20,10 @@ use tokio::{
 };
 use tokio_util::sync::{PollSemaphore, PollSender};
 
-pub(super) const WRITE_BUFFER_BYTES: u32 = 64 * 1024;
+pub(crate) const WRITE_BUFFER_BYTES: u32 = 64 * 1024;
 const WRITE_CHUNK_BYTES: usize = 16 * 1024;
 
-pub struct H3Stream {
+pub(crate) struct H3Stream {
     id: u64,
     read_rx: mpsc::Receiver<ReadItem>,
     read_notify: Arc<Notify>,
@@ -37,7 +37,7 @@ pub struct H3Stream {
 }
 
 impl H3Stream {
-    pub(super) fn new(
+    pub(crate) fn new(
         id: u64,
         read_rx: mpsc::Receiver<ReadItem>,
         read_notify: Arc<Notify>,
@@ -102,13 +102,13 @@ impl AsyncRead for H3Stream {
             }
             Poll::Ready(Some(ReadItem::Err(kind))) => {
                 this.read_done = true;
-                Poll::Ready(Err(io::Error::new(kind, "TrustTunnel H3 stream failed")))
+                Poll::Ready(Err(io::Error::new(kind, "HTTP/3 stream failed")))
             }
             Poll::Ready(None) => {
                 this.read_done = true;
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
-                    "TrustTunnel H3 connection closed",
+                    "HTTP/3 connection closed",
                 )))
             }
             Poll::Pending => Poll::Pending,

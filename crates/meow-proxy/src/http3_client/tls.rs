@@ -6,10 +6,12 @@
 //! library, and the same Mozilla root bundle the `TlsLayer` uses.
 
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::{io, net::IpAddr, time::Duration};
 
 /// The only protocol this transport may negotiate (PROTOCOL.md §3.2).
-pub(super) const ALPN_H3: &[u8] = b"h3";
+pub(crate) const ALPN_H3: &[u8] = b"h3";
 /// Per-stream and whole-connection receive windows. A proxied flow is a
 /// stream, so the stream window is what bounds a single download's in-flight
 /// bytes; the connection window is deliberately larger but not a multiple of
@@ -17,16 +19,16 @@ pub(super) const ALPN_H3: &[u8] = b"h3";
 /// starving its siblings.
 const STREAM_RECEIVE_WINDOW: u64 = 4 * 1024 * 1024;
 const CONN_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
-/// Streams the *endpoint* may open towards us. TrustTunnel never has the
-/// server initiate a request, so this only needs to be non-zero; the uni
+/// Streams the *endpoint* may open towards us. Neither proxy transport has
+/// the server initiate a request, so this only needs to be non-zero; the uni
 /// allowance has to cover HTTP/3's own control and QPACK streams.
 const PEER_STREAMS: u64 = 16;
 /// quic-go's ceiling (1500 − IPv6 40 − UDP 8); PMTUD finds the path's.
 /// Same constant the hysteria2 client applies — a `dialer-proxy` front's
 /// `mtu_hint` clamps it further per connection.
-pub(super) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
+pub(crate) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
 
-/// Build the client QUIC config for one TrustTunnel endpoint.
+/// Build the client QUIC config for one HTTP/3 endpoint.
 ///
 /// `ip` is set when the endpoint is named by an IP literal: the connector
 /// then gives quiche no server name, and the certificate is checked against
@@ -35,14 +37,94 @@ pub(super) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
 /// `additional_roots` are on the HTTP/2 path. `idle` is the QUIC idle
 /// timeout; see [`super::QuicConnector`] for how the spec's
 /// `2 × (connection_timeout + health_check_timeout)` is derived.
-pub(super) fn build(
+pub(crate) fn build(
     insecure: bool,
     ip: Option<IpAddr>,
     extra_roots: &[Vec<u8>],
     idle: Duration,
 ) -> io::Result<quiche::Config> {
+    build_custom(insecure, ip, extra_roots, idle, |_| {})
+}
+
+/// One state per handshake. Never share an ECH-configured context between
+/// dials, even when the endpoint, credentials and ECHConfigList are identical.
+pub(crate) struct EchCheck(Arc<AtomicU8>);
+
+impl EchCheck {
+    const CONFIGURED: u8 = 1;
+    const ACCEPTED: u8 = 2;
+
+    pub(crate) fn before_send(&self) -> io::Result<()> {
+        match self.0.load(Ordering::Acquire) {
+            Self::CONFIGURED | Self::ACCEPTED => Ok(()),
+            _ => Err(io::Error::other(
+                "HTTP/3 ECH setup failed, refusing to send ClientHello",
+            )),
+        }
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        if self.0.load(Ordering::Acquire) != Self::ACCEPTED {
+            return Err(io::Error::other("HTTP/3 ECH required but not accepted"));
+        }
+        tracing::debug!("xhttp h3: ECH accepted");
+        Ok(())
+    }
+
+    #[cfg(feature = "xhttp-h3")]
+    pub(crate) fn build(
+        insecure: bool,
+        extra_roots: &[Vec<u8>],
+        idle: Duration,
+        list: Arc<[u8]>,
+    ) -> io::Result<(quiche::Config, Self)> {
+        use boring::ssl::SslInfoCallbackMode;
+        use foreign_types::ForeignTypeRef;
+
+        let check = Self(Arc::new(AtomicU8::new(0)));
+        let state = Arc::clone(&check.0);
+        let config = build_custom(insecure, None, extra_roots, idle, |ctx| {
+            // quiche constructs the SSL object privately. BoringSSL invokes
+            // HANDSHAKE_START before selecting ECH and building ClientHello.
+            ctx.set_info_callback(move |ssl, mode, _| {
+                if mode == SslInfoCallbackMode::HANDSHAKE_START {
+                    // SAFETY: the handshake driver exclusively owns this live
+                    // SSL. The synchronous C setter copies the list and retains
+                    // no Rust pointers. Do not manufacture a mutable SslRef.
+                    let ok = unsafe {
+                        boring_sys::SSL_set1_ech_config_list(
+                            ssl.as_ptr(),
+                            list.as_ptr(),
+                            list.len(),
+                        )
+                    };
+                    state.store(
+                        if ok == 1 { Self::CONFIGURED } else { 0 },
+                        Ordering::Release,
+                    );
+                } else if mode == SslInfoCallbackMode::HANDSHAKE_DONE && ssl.ech_accepted() {
+                    let _ = state.compare_exchange(
+                        Self::CONFIGURED,
+                        Self::ACCEPTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            });
+        })?;
+        Ok((config, check))
+    }
+}
+
+fn build_custom(
+    insecure: bool,
+    ip: Option<IpAddr>,
+    extra_roots: &[Vec<u8>],
+    idle: Duration,
+    configure: impl FnOnce(&mut SslContextBuilder),
+) -> io::Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
-        .map_err(|e| io::Error::other(format!("TrustTunnel BoringSSL context: {e}")))?;
+        .map_err(|e| io::Error::other(format!("HTTP/3 BoringSSL context: {e}")))?;
     if insecure {
         ssl.set_verify(SslVerifyMode::NONE);
     } else {
@@ -52,18 +134,18 @@ pub(super) fn build(
         // certificates each time cost CPU per connect and kept a private copy
         // alive with every connection.
         let mut store = boring::x509::store::X509StoreBuilder::new()
-            .map_err(|e| io::Error::other(format!("TrustTunnel X509StoreBuilder: {e}")))?;
+            .map_err(|e| io::Error::other(format!("HTTP/3 X509StoreBuilder: {e}")))?;
         for x509 in meow_transport::tls::mozilla_roots() {
             store
                 .add_cert(x509.clone())
-                .map_err(|e| io::Error::other(format!("TrustTunnel root store: {e}")))?;
+                .map_err(|e| io::Error::other(format!("HTTP/3 root store: {e}")))?;
         }
         for cert in extra_roots {
             let parsed = boring::x509::X509::from_der(cert)
-                .map_err(|e| io::Error::other(format!("TrustTunnel root cert: {e}")))?;
+                .map_err(|e| io::Error::other(format!("HTTP/3 root cert: {e}")))?;
             store
                 .add_cert(parsed)
-                .map_err(|e| io::Error::other(format!("TrustTunnel root store: {e}")))?;
+                .map_err(|e| io::Error::other(format!("HTTP/3 root store: {e}")))?;
         }
         // For a DNS name, quiche installs the server name as the verify-param
         // hostname per connection, so `PEER` covers the chain *and* the name.
@@ -76,7 +158,7 @@ pub(super) fn build(
             store
                 .verify_param_mut()
                 .set_ip(ip)
-                .map_err(|e| io::Error::other(format!("TrustTunnel verify address: {e}")))?;
+                .map_err(|e| io::Error::other(format!("HTTP/3 verify address: {e}")))?;
         }
         ssl.set_cert_store_builder(store);
         ssl.set_verify_callback(
@@ -85,11 +167,12 @@ pub(super) fn build(
         );
     }
 
+    configure(&mut ssl);
     let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl)
-        .map_err(|e| io::Error::other(format!("TrustTunnel quiche config: {e}")))?;
+        .map_err(|e| io::Error::other(format!("HTTP/3 quiche config: {e}")))?;
     config
         .set_application_protos(&[ALPN_H3])
-        .map_err(|e| io::Error::other(format!("TrustTunnel quiche ALPN: {e}")))?;
+        .map_err(|e| io::Error::other(format!("HTTP/3 quiche ALPN: {e}")))?;
     config.set_max_idle_timeout(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
     config.set_initial_max_data(CONN_RECEIVE_WINDOW);
     config.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);

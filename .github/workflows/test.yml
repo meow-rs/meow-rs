@@ -453,6 +453,16 @@ jobs:
             --test xhttp_test \
             --test httpupgrade_test --retries 2 --no-fail-fast
 
+      - name: XHTTP over HTTP/3
+        run: |
+          cargo clippy -p meow-proxy --no-default-features --features xhttp-h3 --lib -- -D warnings
+          cargo check -p meow-config --no-default-features --features xhttp-h3 --lib
+          cargo nextest run -p meow-proxy --no-default-features --features xhttp-h3 \
+            --lib --test xhttp_h3_test -E 'kind(test) | test(xhttp_h3) | test(http3_client) | test(packet_conn_socket)' \
+            --retries 2 --no-fail-fast
+          cargo test -p meow-config --features xhttp-h3 --lib --test vless_config_test xhttp
+          cargo test -p meow-config --no-default-features --features vless --test vless_config_test parse_vless_xhttp_h3_requires_feature
+
   test-protocols:
     runs-on: ubuntu-latest
     steps:
@@ -571,7 +581,7 @@ jobs:
           cargo nextest run -p meow-config --no-default-features --test tuic_config_test --retries 2 --no-fail-fast
           tqmdeps="$(cargo tree -p meow-app --no-default-features --features minimal --edges normal)"
           if grep -wE 'quiche' <<<"$tqmdeps"; then
-            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE)"
+            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE/XHTTP H3)"
             exit 1
           fi
 

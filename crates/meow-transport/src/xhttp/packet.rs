@@ -28,12 +28,12 @@ const PACKET_RESPONSE_CAP: usize = 64;
 
 /// One in-flight packet-up request's response future. Resolves `Ok(())` once
 /// the server answered `200 OK`, or the transport/status error.
-type XhttpPacketResponse = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+pub type XhttpPacketResponse = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// Transport that can emit one packet-up POST, implemented for shared HTTP/2
 /// inside this module.
 #[async_trait::async_trait]
-trait XhttpPacketSender: Send + Sync {
+pub trait XhttpPacketSender: Send + Sync {
     /// Issue one `POST` carrying `body`; return the future that settles when
     /// its response is accepted (the body is written before this resolves).
     async fn send_packet(
@@ -421,7 +421,7 @@ pub(super) struct PacketUpload {
     failure: Arc<FailureState>,
     /// Upload headroom reserved on the shared h2 connection for this tunnel;
     /// released when the tunnel's upload half is dropped.
-    _reservation: UploadReservation,
+    _reservation: Option<UploadReservation>,
 }
 
 impl PacketUpload {
@@ -526,9 +526,32 @@ pub(super) fn open_h2_packet_stream(
         session_id,
         interval,
         Arc::clone(&failure),
-        reservation,
+        Some(reservation),
     );
     super::split::packet_stream(down, upload, failure)
+}
+
+/// Run the same bounded packet-up scheduler over a client-supplied transport.
+/// Its stream credit is managed by that transport, outside the H2 pool.
+pub fn packet_stream_external(
+    down: impl super::XhttpDownlink,
+    config: &XhttpConfig,
+    factory: RequestFactory,
+    sender: Arc<dyn XhttpPacketSender>,
+    session_id: String,
+    failure: Arc<FailureState>,
+) -> crate::Result<Box<dyn Stream>> {
+    super::validate_config(config)?;
+    let upload = start_packet_upload(
+        draw_range(config.sc_max_each_post_bytes),
+        sender,
+        factory,
+        session_id,
+        config.sc_min_posts_interval_ms,
+        Arc::clone(&failure),
+        None,
+    );
+    Ok(super::split::packet_stream(down, upload, failure))
 }
 
 fn start_packet_upload(
@@ -538,7 +561,7 @@ fn start_packet_upload(
     session_id: String,
     interval: (usize, usize),
     failure: Arc<FailureState>,
-    reservation: UploadReservation,
+    reservation: Option<UploadReservation>,
 ) -> PacketUpload {
     let (writer, reader) = packet_pipe(capacity);
     let (done_tx, done_rx) = oneshot::channel();

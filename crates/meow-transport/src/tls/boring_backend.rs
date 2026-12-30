@@ -1063,7 +1063,7 @@ fn verify_leaf_under_pinned_cert(
 }
 
 /// Reject `ECHConfigList`s BoringSSL would parse and silently ignore (falling back to cleartext SNI), until `boring-sys` exposes `SSL_set_reject_unusable_ech_config`.
-fn ensure_ech_config_list_usable(bytes: &[u8]) -> Result<()> {
+pub fn ensure_ech_config_list_usable(bytes: &[u8]) -> Result<()> {
     match ech_config_list_support(bytes) {
         EchListSupport::Usable => Ok(()),
         EchListSupport::Malformed => Err(TransportError::Config(
