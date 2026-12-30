@@ -233,7 +233,7 @@ impl DialFailureTracker {
         // `record_delay(0)` marks it dead (or the delay API does). Groups
         // with probing disabled (`interval: 0`) have no such bound, the
         // same shape mihomo's ErrNotSupport exemption already carries.
-        if err.is_capability_error() || err.is_local_resource_error() {
+        if err.is_capability_error() || err.is_local_resource_error() || err.is_local_self_dial() {
             return false;
         }
         // mihomo escalates immediately on "connection refused" and leaves the
@@ -291,7 +291,7 @@ pub(super) fn record_dial_failure(
     ) {
         return;
     }
-    if err.is_capability_error() || err.is_local_resource_error() {
+    if err.is_capability_error() || err.is_local_resource_error() || err.is_local_self_dial() {
         return;
     }
     if tracker.on_failure(err) {
@@ -1179,7 +1179,10 @@ fn record_front_hop_dial_failure(
     member: &Arc<dyn Proxy>,
     err: &MeowError,
 ) {
-    if member.chain_health().is_some() || err.is_capability_error() || err.is_local_resource_error()
+    if member.chain_health().is_some()
+        || err.is_capability_error()
+        || err.is_local_resource_error()
+        || err.is_local_self_dial()
     {
         return;
     }

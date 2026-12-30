@@ -19,6 +19,32 @@ pub mod sniffer;
 ))]
 mod tcp_posture;
 
+/// Register an active inbound TCP listener with its tunnel's direct policy so
+/// `DIRECT` outbounds refuse to dial back into this listener. Inspects
+/// `IPV6_V6ONLY` on `[::]` binds so a v6-only wildcard does not falsely block
+/// IPv4 targets on the same port.
+#[cfg(any(
+    feature = "listener-mixed",
+    feature = "listener-tproxy",
+    feature = "listener-shadowsocks",
+    feature = "listener-anytls",
+    feature = "listener-vless"
+))]
+pub(crate) fn register_tcp_listener(
+    tunnel: &meow_tunnel::Tunnel,
+    listener: &tokio::net::TcpListener,
+    bound: std::net::SocketAddr,
+) -> meow_common::LocalTcpListenerGuard {
+    let is_v6_wildcard = matches!(bound.ip(), std::net::IpAddr::V6(ip) if ip.is_unspecified());
+    let v6_wildcard_accepts_v4 = is_v6_wildcard
+        && socket2::SockRef::from(listener)
+            .only_v6()
+            .map_or(true, |only_v6| !only_v6);
+    tunnel
+        .direct_policy_cell()
+        .register_local_tcp_listener(bound, v6_wildcard_accepts_v4)
+}
+
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Process-wide monotonic timestamp in milliseconds. Used by UDP flow tables
