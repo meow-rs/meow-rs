@@ -179,7 +179,20 @@ Each `nameserver` / `fallback` entry is a server URL:
 | `rcode://REFUSED` | Synthetic error (testing) | — |
 
 An encrypted entry takes `?proxy=NAME` to tunnel the exchange through a proxy, and
-`?h3=` on `https://` entries. `#` is the SNI override, as everywhere in meow-rs.
+`?h3=` on `https://` entries. By default, `#` overrides the TLS server name (SNI).
+
+For mihomo profiles that use fragments to select a proxy, pass
+`--mihomo-dns-proxy-tags` to both `meow -t` and the running daemon. For example,
+`https://dns.example/dns-query#edge` routes through the `edge` group when it
+exists, keeping `dns.example` as the TLS identity. The match is exact and
+case-sensitive. Unmatched fragments retain their SNI meaning. If a server
+name also names a proxy, leave this option off and use explicit `?proxy=` tags.
+
+This applies to DoH, DoT and DoQ in `nameserver`, `fallback`, `direct-nameserver`
+and `nameserver-policy`. The bootstrap pools `default-nameserver` and
+`proxy-server-nameserver` retain their usual syntax. Combining a matching
+fragment with an explicit proxy parameter is an error. Use `?proxy=` with
+percent encoding for names containing query delimiters.
 
 DoH speaks HTTP/2 through the `dns-doh-h2` feature (in the `full` bundle, out of `minimal`
 for binary size). Without it DoH offers only `http/1.1`, so a server that answers only over

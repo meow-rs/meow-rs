@@ -2,6 +2,62 @@
 
 const OFFLINE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[cfg(feature = "dns-encrypted")]
+#[tokio::test]
+async fn mihomo_dns_proxy_tags_are_opt_in_and_skip_bootstrap_pools() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let verify = |enabled: bool| {
+        let mut cmd = offline_command();
+        cmd.arg("-d").arg(dir.path()).arg("-f").arg(&path);
+        if enabled {
+            cmd.arg("--mihomo-dns-proxy-tags");
+        }
+        async move {
+            tokio::time::timeout(OFFLINE_CMD_TIMEOUT, cmd.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // A dotted name is also a valid SNI alongside an explicit proxy.
+    let base = "proxy-groups:\n  - { name: edge.test, type: select, proxies: [DIRECT] }\ndns:\n  enable: true\n";
+    let url = "https://192.0.2.1/dns-query?proxy=DIRECT#edge.test";
+    for pool in [
+        "nameserver",
+        "fallback",
+        "direct-nameserver",
+        "nameserver-policy",
+    ] {
+        let entry = if pool == "nameserver-policy" {
+            format!("{{'example.test': '{url}'}}")
+        } else {
+            format!("['{url}']")
+        };
+        let main = if pool == "nameserver" {
+            ""
+        } else {
+            "  nameserver: [192.0.2.53]\n"
+        };
+        let yaml = format!("{base}{main}  {pool}: {entry}\n");
+        std::fs::write(&path, &yaml).unwrap();
+        let normal = verify(false).await;
+        assert!(normal.status.success(), "{pool}: {normal:?}");
+        let tagged = verify(true).await;
+        assert!(!tagged.status.success(), "{pool}");
+        assert!(
+            String::from_utf8_lossy(&tagged.stderr).contains("duplicate DNS proxy tag"),
+            "{tagged:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+    }
+    std::fs::write(&path, format!(
+        "{base}  nameserver: ['https://192.0.2.2/dns-query#edge.test']\n  proxy-server-nameserver: ['{url}']\n"
+    )).unwrap();
+    let valid = verify(true).await;
+    assert!(valid.status.success(), "{valid:?}");
+}
+
 #[tokio::test]
 async fn config_test_does_not_contact_remote_providers() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

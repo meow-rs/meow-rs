@@ -163,6 +163,10 @@ struct Args {
     #[arg(short = 'm', long = "geodata-mode")]
     geodata_mode: bool,
 
+    /// Treat encrypted DNS fragments matching a proxy or group as mihomo routing tags
+    #[arg(long)]
+    mihomo_dns_proxy_tags: bool,
+
     /// Specify base64-encoded configuration string
     #[arg(long = "config-string")]
     config_string: Option<String>,
@@ -367,6 +371,9 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
+    if args.mihomo_dns_proxy_tags {
+        meow_config::dns_parser::enable_mihomo_proxy_tags();
+    }
 
     if args.post_up.is_some() {
         anyhow::bail!("--post-up is not yet supported");
