@@ -853,6 +853,26 @@ impl ProxyAdapter for DirectAdapter {
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let local_guard = self.local_target_guard(metadata);
         let mut dests = self.resolve_targets(metadata).await?;
+        if let Some(policy) = &self.direct_policy {
+            let mut blocked_self_dial = None;
+            dests.retain(|addr| {
+                if policy.is_local_tcp_listener(*addr) {
+                    blocked_self_dial.get_or_insert(*addr);
+                    false
+                } else {
+                    true
+                }
+            });
+            if dests.is_empty() {
+                if let Some(addr) = blocked_self_dial {
+                    return Err(MeowError::Io(meow_common::local_self_dial_error(format!(
+                        "direct dial to local listener {} ({}) refused to prevent self-dial loop",
+                        metadata.remote_address(),
+                        addr
+                    ))));
+                }
+            }
+        }
         if let Some(reason) = local_guard.filter_candidates(&mut dests) {
             return Err(reason.tcp_error(metadata));
         }
@@ -3189,5 +3209,121 @@ mod tests {
             blackhole.try_recv_from(&mut buf).is_err(),
             "disabled ResolverSlot must never query its internal main or direct upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_refuses_registered_local_listeners_including_dns_resolved_hostnames() {
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert("router.lan", vec!["192.168.1.1".parse().unwrap()].into());
+        hosts.insert("self.test", vec!["127.0.0.1".parse().unwrap()].into());
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let policy =
+            DirectPolicyCell::with_fixed_host_addrs(false, false, ["192.168.1.1".parse().unwrap()]);
+        let adapter = DirectAdapter::new()
+            .with_resolver(resolver)
+            .with_direct_policy(policy.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let guard = policy.register_local_tcp_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            false,
+        );
+
+        // Literal IP, localhost, and DNS/hosts-resolved LAN hostname all fail
+        // with `is_local_self_dial()` before any TCP connect occurs.
+        for meta in [
+            Metadata {
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                host: "self.test".into(),
+                dst_port: port,
+                ..Default::default()
+            },
+            Metadata {
+                host: "router.lan".into(),
+                dst_port: port,
+                ..Default::default()
+            },
+        ] {
+            let err = adapter
+                .dial_tcp(&meta)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected self-dial refusal for {meta:?}"));
+            assert!(
+                err.is_local_self_dial(),
+                "expected LocalSelfDial, got {err}"
+            );
+        }
+
+        // Unregistering via Drop restores direct dial reachability on that port.
+        drop(guard);
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let _conn = adapter
+            .dial_tcp(&Metadata {
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                ..Default::default()
+            })
+            .await
+            .expect("after guard drop, the port is dialable again");
+        accept.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_filters_only_self_candidates_and_keeps_other_resolved_addresses() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert(
+            "dual.test",
+            vec![
+                "192.168.1.1".parse().unwrap(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ]
+            .into(),
+        );
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let policy =
+            DirectPolicyCell::with_fixed_host_addrs(false, false, ["192.168.1.1".parse().unwrap()]);
+        // Only the LAN IP `192.168.1.1:port` is registered as our listener;
+        // `127.0.0.1:port` is an unrelated local service and must stay dialed.
+        let _guard = policy.register_local_tcp_listener(
+            SocketAddr::new("192.168.1.1".parse().unwrap(), port),
+            false,
+        );
+        let adapter = DirectAdapter::new()
+            .with_resolver(resolver)
+            .with_direct_policy(policy);
+
+        let accept = tokio::spawn(async move { backend.accept().await });
+        let _conn = adapter
+            .dial_tcp(&Metadata {
+                host: "dual.test".into(),
+                dst_port: port,
+                ..Default::default()
+            })
+            .await
+            .expect("non-self candidate 127.0.0.1 must still connect");
+        accept.await.unwrap().unwrap();
     }
 }

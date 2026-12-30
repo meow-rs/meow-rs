@@ -155,6 +155,7 @@ impl MixedListener {
         listener: TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound_addr = listener.local_addr().unwrap_or(self.listen_addr);
+        let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound_addr);
         if self.max_connections == 0 {
             info!(
                 "Mixed listener '{}' on {} (max_connections=unlimited)",

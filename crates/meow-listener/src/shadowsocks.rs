@@ -299,6 +299,7 @@ impl ShadowsocksListener {
         udp_sock: Option<shadowsocks::ProxySocket<AclUdpSocket>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound = listener.local_addr().unwrap_or(self.listen_addr);
+        let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound);
         info!(
             "Shadowsocks listener '{}' on {} (cipher={}, udp={}, obfs={:?})",
             self.name,

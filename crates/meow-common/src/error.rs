@@ -36,6 +36,28 @@ fn is_payload_budget(e: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PerPacketPayloadBudget>)
 }
 
+/// Refusal of a direct dial targeting one of this tunnel's own active TCP
+/// listeners. Keeping a private marker lets listeners return `400 Bad Request`
+/// and prevents automatic groups from dead-marking `DIRECT` without enlarging
+/// `MeowError` or matching error strings.
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct LocalSelfDial(String);
+
+/// A local self-dial refusal produced when a direct outbound resolves to an
+/// active inbound listener belonging to the same tunnel.
+pub fn local_self_dial_error(reason: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        LocalSelfDial(reason.into()),
+    )
+}
+
+fn is_local_self_dial(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<LocalSelfDial>)
+}
+
 /// Rebuild an `io::Error` across a storage/clone boundary without erasing
 /// the classification producers attached to it. `std::io::Error` is not
 /// cloneable, and `Error::new(kind, message)` would strip the private typed
@@ -58,6 +80,12 @@ pub fn rebuild_io_error_preserving_type(e: &io::Error) -> io::Error {
         .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<PerPacketPayloadBudget>)
     {
         return io::Error::new(e.kind(), PerPacketPayloadBudget(inner.0));
+    }
+    if let Some(inner) = e
+        .get_ref()
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<LocalSelfDial>)
+    {
+        return io::Error::new(e.kind(), LocalSelfDial(inner.0.clone()));
     }
     io::Error::new(e.kind(), e.to_string())
 }
@@ -167,6 +195,18 @@ impl MeowError {
         }
     }
 
+    /// True when the error is a direct self-dial refusal targeting one of this
+    /// tunnel's own active listeners, at any [`RelayHopFailed`] depth.
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_local_self_dial(&self) -> bool {
+        match self {
+            Self::Io(e) => is_local_self_dial(e),
+            Self::RelayHopFailed { source, .. } => source.is_local_self_dial(),
+            _ => false,
+        }
+    }
+
     /// Whether an `io::Error` carries a raw errno or an errno-less
     /// `OutOfMemory` allocation failure — a concrete socket failure that
     /// classification must not lose to a later context-only error.
@@ -257,6 +297,7 @@ impl MeowError {
         if Self::io_errno_backed(&e)
             || is_local_limit(&e)
             || is_payload_budget(&e)
+            || is_local_self_dial(&e)
             || e.kind() == io::ErrorKind::Unsupported
         {
             Self::Io(e)
@@ -341,6 +382,30 @@ mod tests {
         ));
         assert!(!generic.is_per_packet_payload_budget());
         assert!(generic.is_io_kind(io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn local_self_dial_marker_survives_wrappers_and_stays_narrow() {
+        let error = MeowError::Io(local_self_dial_error("self-dial 127.0.0.1:7890"));
+        assert!(error.is_local_self_dial());
+        assert!(!error.is_capability_error());
+        assert!(!error.is_local_resource_error());
+
+        let nested = MeowError::RelayHopFailed {
+            hop: 1,
+            source: Box::new(error),
+        };
+        assert!(nested.is_local_self_dial());
+
+        let io = nested.into_io_error("dialer");
+        let rebuilt = rebuild_io_error_preserving_type(&io);
+        assert!(MeowError::io_with("adapter", rebuilt).is_local_self_dial());
+
+        let generic = MeowError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ordinary permission denied",
+        ));
+        assert!(!generic.is_local_self_dial());
     }
 
     #[test]
