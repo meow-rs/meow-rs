@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Support `dns.fake-ip-filter-mode: rule` (#1284):** Added Mihomo-compatible ordered rule evaluation for `dns.fake-ip-filter` when `fake-ip-filter-mode: rule` is configured (case-insensitive across `blacklist`, `whitelist`, and `rule`; unknown modes now fail config load instead of silently falling back to `blacklist`). Rules evaluate top-to-bottom with `fake-ip` and `real-ip` actions across `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX` (comma-protected), `DOMAIN-WILDCARD`, `GEOSITE` (with `@attr` support), `RULE-SET` (live `domain` / `classical` providers), and `MATCH`, covering both A and AAAA fake-IP synthesis as well as provider/geosite dependency discovery and `PUT /configs` reloads.
+
 ### Fixed
 
 - **Preserve YAML declaration order in auto-created `GLOBAL.all` (#1277):** Automatically generated `GLOBAL` selectors previously sorted member names alphabetically and relocated the `MATCH` target to index 0, causing Clash dashboards (MetaCubeXD, Yacd-meta) that order proxy groups by `GLOBAL.all` to display groups out of YAML order. `GLOBAL.all` now preserves YAML declaration order (`DIRECT`, `REJECT`, `proxies:` in declaration order, `proxy-groups:` in declaration order, matching mihomo's `proxyList`), while keeping the `MATCH` target (or first dialable outbound) as the default selection via `SelectorGroup::with_default_selected`. Persisted choices, exclusions, and explicitly configured `GLOBAL` groups are unchanged.

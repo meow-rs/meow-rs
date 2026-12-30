@@ -777,7 +777,7 @@ dns:
     - "+.local"
     - "+.lan"
     - "example.corp"                  # plain entry = exact match only
-  fake-ip-filter-mode: blacklist      # default; whitelist also accepted
+  fake-ip-filter-mode: blacklist      # default; whitelist and rule also accepted
   store-fake-ip: true                 # optional: persist mappings across restart
 ```
 
@@ -791,7 +791,10 @@ dns:
   exactly one label, `.` for any-depth subdomains excluding the apex.
   `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
   e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
-  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
+  `classical`). `fake-ip-filter-mode: rule` evaluates ordered domain rules
+  (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
+  `DOMAIN-WILDCARD`, `GEOSITE`, `RULE-SET`, and `MATCH`) top-to-bottom with
+  `fake-ip` / `real-ip` actions, defaulting to `fake-ip` when no rule matches.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in

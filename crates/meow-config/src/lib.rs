@@ -5117,6 +5117,9 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     dns_parser::dns_policy_keys(raw)
         .flat_map(dns_parser::expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
+        || dns_parser::active_fake_ip_filter_rule_geosite_payloads(raw)
+            .next()
+            .is_some()
 }
 
 fn collect_dns_policy_geosite_categories(
@@ -5131,6 +5134,12 @@ fn collect_dns_policy_geosite_categories(
         let category = rest.split('@').next().unwrap_or("").trim();
         if !category.is_empty() {
             out.insert(category.to_string());
+        }
+    }
+    for payload in dns_parser::active_fake_ip_filter_rule_geosite_payloads(raw) {
+        let category = payload.split('@').next().unwrap_or("").trim();
+        if !category.is_empty() {
+            out.insert(category.to_ascii_lowercase());
         }
     }
     out
