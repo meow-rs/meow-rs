@@ -834,6 +834,23 @@ fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
     }
 }
 
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
+#[test]
+fn ws_upgrade_only_offers_http11_even_with_an_explicit_alpn() {
+    for offered in [
+        vec!["h2", "http/1.1"],
+        vec!["http/1.1", "h2"],
+        vec!["http/1.1"],
+        vec!["h2"],
+        vec!["h3"],
+        vec![],
+    ] {
+        let alpn: Vec<String> = offered.into_iter().map(str::to_owned).collect();
+        assert_eq!(default_transport_alpn("ws", alpn.clone()), ["http/1.1"]);
+        assert_eq!(default_transport_alpn("tcp", alpn.clone()), alpn);
+    }
+}
+
 #[cfg(any(feature = "vless", feature = "vmess"))]
 #[test]
 fn default_alpn_follows_transport() {

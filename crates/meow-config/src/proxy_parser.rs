@@ -4078,14 +4078,20 @@ fn decode_mldsa65_public_key(s: &str) -> Option<Vec<u8>> {
     })
 }
 
-// Default ALPN per transport (xray REALITY rejects gRPC/h2 without h2; ws CDNs expect http/1.1).
+// WsLayer writes an HTTP/1.1 Upgrade request. If a CDN selects h2 from
+// a mixed list it expects a connection preface and never sees a valid GET.
 #[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
+    if network == "ws" {
+        if !alpn.is_empty() && alpn != ["http/1.1"] {
+            tracing::warn!("WebSocket Upgrade requires HTTP/1.1, overriding the configured ALPN");
+        }
+        return vec!["http/1.1".to_string()];
+    }
     if !alpn.is_empty() {
         return alpn;
     }
     match network {
-        "ws" => vec!["http/1.1".to_string()],
         "grpc" | "h2" | "xhttp" => vec!["h2".to_string()],
         _ => alpn,
     }

@@ -163,6 +163,13 @@ Field reference:
 
 ## Wire format
 
+The WebSocket layer uses HTTP/1.1 Upgrade. VLESS and VMess advertise only
+`http/1.1` for `network: ws`, matching mihomo. The shared Trojan WS path
+also enforces this constraint. Mihomo can honor an explicit ALPN list on
+that path. Meow warns and overrides it (ADR-0002 Class B) because the WS
+layer does not implement extended CONNECT over HTTP/2. Other transports
+keep their own ALPN rules.
+
 VLESS is substantially simpler than VMess. There are no derived keys,
 no AEAD over the header, and no body framing beyond the raw byte
 stream.
