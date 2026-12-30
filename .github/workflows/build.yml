@@ -234,9 +234,14 @@ jobs:
       # sets reach the dep C objects cached under target/ but appear in no
       # dep build fingerprint, so a flags-only edit would otherwise restore
       # a warm cache of objects compiled with the old flags.
+      # Keep cache-on-failure: false: alpha.yml uses cancel-in-progress: true,
+      # and Swatinem/rust-cache's post-if (`success() || env.CACHE_ON_FAILURE ==
+      # 'true'`) also runs on cancelled jobs. Saving a mid-build target/ freezes
+      # partial or torn artifacts under the immutable exact cache key and breaks
+      # subsequent release/alpha builds with E0786 until cache eviction.
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
+          cache-on-failure: false
           key: release-${{ matrix.target }}-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       # Zig 0.17.1+ recognizes rustc 1.101's `-mfix-cortex-a53-843419` linker
@@ -272,10 +277,11 @@ jobs:
         env:
           TOOLCHAIN_IMAGE: ${{ matrix.toolchain }}
           BUILD_SCRIPT: ${{ matrix.toolchain_script }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           if [ -z "$BUILD_SCRIPT" ]; then
-            echo "::error::matrix leg ${{ matrix.target }} sets toolchain: but no toolchain_script:"
+            echo "::error::matrix leg ${TARGET} sets toolchain: but no toolchain_script:"
             exit 1
           fi
           pulled=0
@@ -293,11 +299,43 @@ jobs:
             echo "::error::could not pull toolchain image $TOOLCHAIN_IMAGE"
             exit 1
           fi
+          # Name the container and run it in the background with `wait` so
+          # SIGINT/SIGTERM from job cancellation triggers the trap immediately
+          # instead of leaving an orphaned container writing into `$PWD/target`
+          # during post-job steps. `--init` puts tini at PID 1 inside the
+          # container so signals and child reaping work reliably.
+          container_name="meow-toolchain-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${TARGET}"
+          docker_pid=""
+          cleanup_container() {
+            trap '' INT TERM
+            trap - EXIT
+            docker rm -f "$container_name" >/dev/null 2>&1 || true
+            if [ -n "$docker_pid" ]; then
+              kill -TERM "$docker_pid" >/dev/null 2>&1 || true
+              for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$docker_pid" 2>/dev/null || break
+                sleep 0.1
+              done
+              kill -KILL "$docker_pid" >/dev/null 2>&1 || true
+              wait "$docker_pid" >/dev/null 2>&1 || true
+              docker rm -f "$container_name" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_container EXIT
+          trap 'cleanup_container; exit 130' INT
+          trap 'cleanup_container; exit 143' TERM
+
           # -e forwards the job env: without it MEOW_VERSION_SUFFIX is empty
           # inside the container and alpha builds would report a bare
           # version (CI stays green, nobody notices).
-          docker run --rm --pull=never -e MEOW_VERSION_SUFFIX -v "$PWD:/src" -w /src \
-            "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT"
+          docker run --rm --init --name "$container_name" --pull=never \
+            -e MEOW_VERSION_SUFFIX -v "$PWD:/src" -w /src \
+            "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT" &
+          docker_pid=$!
+          rc=0
+          wait "$docker_pid" || rc=$?
+          docker_pid=""
+          exit "$rc"
 
       - name: Build release binary
         if: matrix.toolchain == ''
