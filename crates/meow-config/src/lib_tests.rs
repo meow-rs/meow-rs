@@ -5006,10 +5006,9 @@ rules:
     }
 
     /// A `type: rematch` leaf must not become the synthesized GLOBAL's
-    /// primary: the first member is global mode's default pick, and a
-    /// control outbound cannot carry traffic. It still lists as a member
-    /// (upstream `proxyList` semantics) so an explicit selection fails
-    /// closed at dial (issue #974).
+    /// default pick: a control outbound cannot carry traffic. It still lists
+    /// as a member in YAML declaration order (upstream `proxyList` semantics)
+    /// so an explicit selection fails closed at dial (issue #974, #1277).
     #[test]
     fn auto_global_never_primes_a_rematch_leaf() {
         let yaml = r#"
@@ -5025,18 +5024,23 @@ rules:
             .member_proxies()
             .expect("a select group exposes members");
         let names: Vec<&str> = members.iter().map(|p| p.name()).collect();
-        assert!(
-            names.contains(&"inspect"),
-            "the rematch leaf stays a GLOBAL member: {names:?}"
+        assert_eq!(
+            names,
+            vec!["DIRECT", "REJECT", "inspect", "node"],
+            "the rematch leaf stays a GLOBAL member in YAML declaration order"
         );
-        assert_eq!(names[0], "node", "the primary is a dialable outbound");
+        assert_eq!(
+            proxies["GLOBAL"].current().as_deref(),
+            Some("node"),
+            "the default pick is a dialable outbound"
+        );
     }
 
-    /// The same verdict for a `type: dns` leaf (issue #974 review): it
+    /// The same verdict for a `type: dns` leaf (issue #974 review, #1277): it
     /// is a resolver endpoint, not a dialable outbound — a `MATCH,dns-out`
-    /// rule must not prime it, and the member-order fallback must skip it
-    /// too. It still lists as a member so an explicit selection fails
-    /// closed at dial.
+    /// rule must not prime it, and the fallback must skip it too. It still
+    /// lists as a member in YAML declaration order so an explicit selection
+    /// fails closed at dial.
     #[test]
     fn auto_global_never_primes_a_dns_leaf() {
         let yaml = r#"
@@ -5052,13 +5056,15 @@ rules:
             .member_proxies()
             .expect("a select group exposes members");
         let names: Vec<&str> = members.iter().map(|p| p.name()).collect();
-        assert!(
-            names.contains(&"dns-out"),
-            "the dns leaf stays a GLOBAL member: {names:?}"
+        assert_eq!(
+            names,
+            vec!["DIRECT", "REJECT", "dns-out", "node"],
+            "the dns leaf stays a GLOBAL member in YAML declaration order"
         );
         assert_eq!(
-            names[0], "node",
-            "the primary is a dialable outbound even when MATCH names the dns leaf"
+            proxies["GLOBAL"].current().as_deref(),
+            Some("node"),
+            "the default pick is a dialable outbound even when MATCH names the dns leaf"
         );
     }
 
