@@ -175,6 +175,15 @@ set, a missing or unusable ECHConfigList prevents the dial. The handshake
 must confirm ECH before the client sends HTTP requests. No retry switches
 to plain SNI or to HTTP/2.
 
+When a server rejects stale ECH keys and authenticates its public name,
+the client can use its replacement list for one fresh QUIC connection
+to the same address within the original deadline
+([RFC 9849 §6.1.6](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6)).
+Only a successful ECH handshake with a verified inner name updates the
+in-memory list for that node and address. Resetting sessions discards
+the update. Disabling certificate checks or using a relay that hides
+the peer address disables this retry.
+
 Direct user streams can share a QUIC connection. Split modes need room
 for both a GET and a POST. Probes and `dialer-proxy` connections use a
 dedicated association. A TCP relay stream cannot carry the UDP dial,

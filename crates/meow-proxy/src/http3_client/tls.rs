@@ -46,6 +46,82 @@ pub(crate) fn build(
     build_custom(insecure, ip, extra_roots, idle, |_| {})
 }
 
+/// One offer per fresh dial. Capture a replacement only on an authenticated
+/// local ECH rejection, never based on a remote QUIC close code.
+#[cfg(feature = "xhttp-h3")]
+pub(crate) struct EchOffer {
+    pub(crate) list: Arc<[u8]>,
+    pub(crate) retry: std::sync::OnceLock<Arc<[u8]>>,
+}
+
+#[cfg(feature = "xhttp-h3")]
+impl EchOffer {
+    pub(crate) fn new(list: Arc<[u8]>) -> Arc<Self> {
+        Arc::new(Self {
+            list,
+            retry: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+#[cfg(feature = "xhttp-h3")]
+struct EchInfo {
+    state: Arc<AtomicU8>,
+    offer: Arc<EchOffer>,
+    authenticated: bool,
+}
+
+#[cfg(feature = "xhttp-h3")]
+type EchIndex = boring::ex_data::Index<boring::ssl::SslContext, EchInfo>;
+
+#[cfg(feature = "xhttp-h3")]
+static ECH_INFO: std::sync::LazyLock<Result<EchIndex, boring::error::ErrorStack>> =
+    std::sync::LazyLock::new(boring::ssl::SslContext::new_ex_index);
+
+/// The Rust info callback does not expose the numeric ECH_REQUIRED alert.
+/// Check the exact outbound alert before asking BoringSSL for retry_configs:
+/// accessing them on an arbitrary handshake error violates its API contract.
+#[cfg(feature = "xhttp-h3")]
+unsafe extern "C" fn ech_info(ssl: *const boring_sys::SSL, mode: i32, value: i32) {
+    use foreign_types::ForeignTypeRef;
+    // SAFETY: BoringSSL supplies the live SSL for the duration of this call.
+    // No Rust reference or slice borrowed from it escapes the callback.
+    let session = unsafe { boring::ssl::SslRef::from_ptr(ssl.cast_mut()) };
+    let Ok(index) = &*ECH_INFO else { return };
+    let Some(info) = session.ssl_context().ex_data(*index) else {
+        return;
+    };
+    if mode == boring_sys::SSL_CB_HANDSHAKE_START {
+        let list = &info.offer.list;
+        // SAFETY: before ClientHello the driver exclusively owns this SSL.
+        // The synchronous setter copies the list and retains no Rust pointers.
+        let ok = unsafe {
+            boring_sys::SSL_set1_ech_config_list(ssl.cast_mut(), list.as_ptr(), list.len())
+        };
+        info.state.store(
+            if ok == 1 { EchCheck::CONFIGURED } else { 0 },
+            Ordering::Release,
+        );
+    } else if mode == boring_sys::SSL_CB_HANDSHAKE_DONE && session.ech_accepted() {
+        let _ = info.state.compare_exchange(
+            EchCheck::CONFIGURED,
+            EchCheck::ACCEPTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    } else if mode == boring_sys::SSL_CB_WRITE_ALERT
+        && value & 0xff == boring_sys::SSL_AD_ECH_REQUIRED
+        && info.authenticated
+        && info.state.load(Ordering::Acquire) == EchCheck::CONFIGURED
+    {
+        // BoringSSL verifies the outer certificate against the public name
+        // before emitting this alert. A rejected handshake never carries HTTP.
+        if let Some(bytes) = session.get_ech_retry_configs().filter(|b| !b.is_empty()) {
+            let _ = info.offer.retry.set(Arc::from(bytes));
+        }
+    }
+}
+
 /// One state per handshake. Never share an ECH-configured context between
 /// dials, even when the endpoint, credentials and ECHConfigList are identical.
 pub(crate) struct EchCheck(Arc<AtomicU8>);
@@ -76,41 +152,22 @@ impl EchCheck {
         insecure: bool,
         extra_roots: &[Vec<u8>],
         idle: Duration,
-        list: Arc<[u8]>,
+        offer: Arc<EchOffer>,
     ) -> io::Result<(quiche::Config, Self)> {
-        use boring::ssl::SslInfoCallbackMode;
-        use foreign_types::ForeignTypeRef;
-
+        let index = *ECH_INFO
+            .as_ref()
+            .map_err(|e| io::Error::other(format!("ECH context index: {e}")))?;
         let check = Self(Arc::new(AtomicU8::new(0)));
-        let state = Arc::clone(&check.0);
+        let info = EchInfo {
+            state: Arc::clone(&check.0),
+            offer,
+            authenticated: !insecure,
+        };
         let config = build_custom(insecure, None, extra_roots, idle, |ctx| {
-            // quiche constructs the SSL object privately. BoringSSL invokes
-            // HANDSHAKE_START before selecting ECH and building ClientHello.
-            ctx.set_info_callback(move |ssl, mode, _| {
-                if mode == SslInfoCallbackMode::HANDSHAKE_START {
-                    // SAFETY: the handshake driver exclusively owns this live
-                    // SSL. The synchronous C setter copies the list and retains
-                    // no Rust pointers. Do not manufacture a mutable SslRef.
-                    let ok = unsafe {
-                        boring_sys::SSL_set1_ech_config_list(
-                            ssl.as_ptr(),
-                            list.as_ptr(),
-                            list.len(),
-                        )
-                    };
-                    state.store(
-                        if ok == 1 { Self::CONFIGURED } else { 0 },
-                        Ordering::Release,
-                    );
-                } else if mode == SslInfoCallbackMode::HANDSHAKE_DONE && ssl.ech_accepted() {
-                    let _ = state.compare_exchange(
-                        Self::CONFIGURED,
-                        Self::ACCEPTED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            });
+            ctx.set_ex_data(index, info);
+            // SAFETY: the context owns its typed callback state. The callback
+            // has no borrowed data and only runs on the TLS driver thread.
+            unsafe { boring_sys::SSL_CTX_set_info_callback(ctx.as_ptr(), Some(ech_info)) };
         })?;
         Ok((config, check))
     }

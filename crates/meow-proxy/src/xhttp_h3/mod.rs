@@ -55,6 +55,9 @@ pub struct XhttpH3Config {
 
 struct H3SlotState {
     connection: Option<(Arc<H3Connection>, u64)>,
+    // Keep one authenticated replacement per layer, scoped to the same
+    // peer and network generation. Never persist it across session resets.
+    ech: Option<(SocketAddr, Arc<[u8]>)>,
     generation: u64,
 }
 
@@ -68,6 +71,7 @@ impl Default for H3Slot {
         Self {
             state: std::sync::Mutex::new(H3SlotState {
                 connection: None,
+                ech: None,
                 generation: 0,
             }),
             dial: tokio::sync::Mutex::new(()),
@@ -147,6 +151,7 @@ impl H3Slot {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation = state.generation.wrapping_add(1);
         state.connection = None;
+        state.ech = None;
     }
 
     fn forget(&self, stale: &Arc<H3Connection>) {
@@ -161,6 +166,34 @@ impl H3Slot {
         {
             state.connection = None;
         }
+    }
+
+    fn ech_list(&self, peer: Option<SocketAddr>, initial: &Arc<[u8]>) -> (u64, Arc<[u8]>) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = match &state.ech {
+            Some((addr, list)) if Some(*addr) == peer => list,
+            _ => initial,
+        };
+        (state.generation, Arc::clone(list))
+    }
+
+    fn update_ech(&self, generation: u64, peer: SocketAddr, old: &Arc<[u8]>, new: &Arc<[u8]>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != generation
+            || state
+                .ech
+                .as_ref()
+                .is_some_and(|(addr, list)| *addr == peer && !Arc::ptr_eq(list, old))
+        {
+            return;
+        }
+        state.ech = Some((peer, Arc::clone(new)));
     }
 }
 
@@ -243,7 +276,7 @@ impl XhttpH3Layer {
     async fn bind_association(
         &self,
         internal: bool,
-    ) -> io::Result<(Arc<dyn ProxyPacketConn>, SocketAddr)> {
+    ) -> io::Result<(Arc<dyn ProxyPacketConn>, UdpTarget, SocketAddr)> {
         let dialer = self
             .config
             .dialer
@@ -260,7 +293,7 @@ impl XhttpH3Layer {
         )
         .await
         {
-            Ok((conn, _, peer)) => Ok((conn, peer)),
+            Ok(association) => Ok(association),
             Err(
                 crate::dialer::UdpNameFallbackError::Resolve(error)
                 | crate::dialer::UdpNameFallbackError::Dial { error, .. },
@@ -276,6 +309,7 @@ impl XhttpH3Layer {
         &self,
         peer: SocketAddr,
         socket_io: Option<Box<dyn SocketIo>>,
+        offer: Option<&Arc<tls::EchOffer>>,
     ) -> io::Result<Arc<H3Connection>> {
         let peer = meow_common::canonical_socket_addr(peer);
         let (socket, local, mtu_hint) = match socket_io {
@@ -322,12 +356,13 @@ impl XhttpH3Layer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (connect(&mut config)?, None)
             }
-            QuicTls::RequiredEch(Some(list)) => {
+            QuicTls::RequiredEch(Some(_)) => {
+                let offer = offer.ok_or_else(|| io::Error::other("xhttp h3: missing ECH offer"))?;
                 let (mut config, check) = tls::EchCheck::build(
                     self.config.skip_cert_verify,
                     &self.config.additional_roots,
                     H3_IDLE_TIMEOUT,
-                    Arc::clone(list),
+                    Arc::clone(offer),
                 )?;
                 (connect(&mut config)?, Some(check))
             }
@@ -361,15 +396,69 @@ impl XhttpH3Layer {
         }
     }
 
+    async fn dial_endpoint(
+        &self,
+        peer: SocketAddr,
+        bound: Option<(Arc<dyn ProxyPacketConn>, UdpTarget)>,
+        internal: bool,
+        retried: &mut bool,
+    ) -> io::Result<Arc<H3Connection>> {
+        let socket = |conn| Box::new(PacketConnSocket::new(conn, peer)) as Box<dyn SocketIo>;
+        let pinned = !matches!(&bound, Some((_, UdpTarget::Name { .. })));
+        let io = bound.map(|(conn, _)| socket(conn));
+        let initial = match &self.quic_tls {
+            QuicTls::Plain(_) => return self.dial_peer(peer, io, None).await,
+            QuicTls::RequiredEch(None) => {
+                return Err(io::Error::other("xhttp h3: missing required ECHConfigList"))
+            }
+            QuicTls::RequiredEch(Some(list)) => list,
+        };
+        // A front that resolves the hostname remotely supplies only a
+        // cosmetic peer address. It cannot pin a retry to the same endpoint.
+        let (generation, list) = self.slot.ech_list(pinned.then_some(peer), initial);
+        let first = tls::EchOffer::new(list);
+        let error = match self.dial_peer(peer, io, Some(&first)).await {
+            Ok(conn) => return Ok(conn),
+            Err(error) => error,
+        };
+        let Some(next) = first.retry.get() else {
+            return Err(error);
+        };
+        if !pinned
+            || next == &first.list
+            || meow_transport::tls::ensure_ech_config_list_usable(next).is_err()
+        {
+            return Err(error);
+        }
+        // RFC 9849 section 6.1.6: one new connection to the same address
+        // under the existing dial deadline, before any HTTP data was sent.
+        *retried = true;
+        tracing::debug!("xhttp h3: retrying with authenticated ECH replacement");
+        let io = match &self.config.dialer {
+            Some(dialer) => Some(socket(
+                dialer
+                    .dial_udp_conn(UdpTarget::Addr(peer), internal)
+                    .await?,
+            )),
+            None => None,
+        };
+        let retry = tls::EchOffer::new(Arc::clone(next));
+        let conn = self.dial_peer(peer, io, Some(&retry)).await?;
+        // Publish only after ECH and the inner certificate both succeeded.
+        self.slot.update_ech(generation, peer, &first.list, next);
+        Ok(conn)
+    }
+
     async fn dial_fresh(&self, internal: bool) -> io::Result<Arc<H3Connection>> {
         if matches!(self.quic_tls, QuicTls::RequiredEch(None)) {
             return Err(io::Error::other("xhttp h3: missing required ECHConfigList"));
         }
+        let mut retried = false;
         if self.config.dialer.is_some() {
             let attempt = async {
-                let (conn, peer) = self.bind_association(internal).await?;
-                let socket = PacketConnSocket::new(conn, peer);
-                self.dial_peer(peer, Some(Box::new(socket))).await
+                let (conn, target, peer) = self.bind_association(internal).await?;
+                self.dial_endpoint(peer, Some((conn, target)), internal, &mut retried)
+                    .await
             };
             return match tokio::time::timeout(H3_CONNECT_TIMEOUT, attempt).await {
                 Ok(result) => result,
@@ -394,9 +483,17 @@ impl XhttpH3Layer {
             }
             let left = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
             let per_peer = remaining / left;
-            match tokio::time::timeout(per_peer, self.dial_peer(peer, None)).await {
+            match tokio::time::timeout(
+                per_peer,
+                self.dial_endpoint(peer, None, internal, &mut retried),
+            )
+            .await
+            {
                 Ok(Ok(connection)) => return Ok(connection),
                 Ok(Err(error)) => {
+                    if retried {
+                        return Err(error);
+                    }
                     last = meow_common::MeowError::prefer_errno_io(last, error);
                 }
                 Err(_) => {
@@ -404,6 +501,9 @@ impl XhttpH3Layer {
                         io::ErrorKind::TimedOut,
                         format!("xhttp h3 QUIC handshake timed out for {peer}"),
                     ));
+                    if retried {
+                        break;
+                    }
                 }
             }
         }

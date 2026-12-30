@@ -479,6 +479,12 @@ fn verified_config(server: &XhttpH3Server) -> XhttpH3Config {
 }
 
 fn ech_fixture() -> (boring::ssl::SslEchKeys, meow_transport::tls::EchOpts) {
+    ech_fixture_for(c"public.example")
+}
+
+fn ech_fixture_for(
+    public_name: &std::ffi::CStr,
+) -> (boring::ssl::SslEchKeys, meow_transport::tls::EchOpts) {
     use foreign_types::ForeignType;
     let key = boring::hpke::HpkeKey::dhkem_p256_sha256(&rand::random::<[u8; 32]>()).unwrap();
     let mut ptr = std::ptr::null_mut();
@@ -492,7 +498,7 @@ fn ech_fixture() -> (boring::ssl::SslEchKeys, meow_transport::tls::EchOpts) {
                 &mut len,
                 1,
                 key.as_ptr(),
-                c"public.example".as_ptr(),
+                public_name.as_ptr(),
                 32,
             ),
             1
@@ -506,6 +512,61 @@ fn ech_fixture() -> (boring::ssl::SslEchKeys, meow_transport::tls::EchOpts) {
     let mut list = u16::try_from(len).unwrap().to_be_bytes().to_vec();
     list.extend(config);
     (keys.build(), meow_transport::tls::EchOpts::Config(list))
+}
+
+#[tokio::test]
+async fn xhttp_h3_retries_a_verified_ech_rotation_before_sending_any_request() {
+    let (_, stale) = ech_fixture_for(c"public.test");
+    let (keys, _) = ech_fixture_for(c"public.test");
+    let server =
+        XhttpH3Server::start_with_keys(XhttpH3ServerConfig::stream_one(), Some(keys)).await;
+    let layer = XhttpH3Layer::new_with_ech(verified_config(&server), Some(stale)).unwrap();
+    for payload in [b"first", b"again"] {
+        let stream = connect(&layer).await;
+        assert_eq!(echo_stream(stream, payload).await, payload);
+    }
+    // Only the first dial needs a second handshake. No HTTP request is replayed.
+    assert_eq!(server.connections(), 3);
+    assert_eq!(server.requests().len(), 2);
+    layer.reset();
+    let stream = connect(&layer).await;
+    assert_eq!(echo_stream(stream, b"reset").await, b"reset");
+    assert_eq!(server.connections(), 5);
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn xhttp_h3_never_caches_a_retry_before_verifying_the_inner_name() {
+    let (_, stale) = ech_fixture_for(c"public.test");
+    let (keys, _) = ech_fixture_for(c"public.test");
+    let server =
+        XhttpH3Server::start_with_keys(XhttpH3ServerConfig::stream_one(), Some(keys)).await;
+    let mut config = verified_config(&server);
+    config.server_name = "wrong.test".into();
+    let layer = XhttpH3Layer::new_with_ech(config, Some(stale)).unwrap();
+    for expected in [2, 4] {
+        assert!(layer.connect(false).await.is_err());
+        // Both dials need the original handshake and a retry. Caching the
+        // unverified replacement would skip the second original handshake.
+        assert_eq!(server.connections(), expected);
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn xhttp_h3_never_trusts_an_unauthenticated_ech_replacement() {
+    for skip in [false, true] {
+        let (_, stale) = ech_fixture(); // Outer name not covered by the test certificate.
+        let (keys, _) = ech_fixture();
+        let server =
+            XhttpH3Server::start_with_keys(XhttpH3ServerConfig::stream_one(), Some(keys)).await;
+        let mut config = verified_config(&server);
+        config.skip_cert_verify = skip;
+        let layer = XhttpH3Layer::new_with_ech(config, Some(stale)).unwrap();
+        assert!(layer.connect(false).await.is_err());
+        assert_eq!(server.connections(), 1);
+        assert!(server.requests().is_empty());
+    }
 }
 
 #[tokio::test]

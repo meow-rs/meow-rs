@@ -114,7 +114,8 @@ impl XhttpH3Server {
             .expect("bind H3 server");
         let addr = socket.local_addr().expect("local addr");
         let key =
-            rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed cert");
+            rcgen::generate_simple_self_signed(vec!["localhost".into(), "public.test".into()])
+                .expect("self-signed cert");
         let cert = key.cert.der().to_vec();
         let identity = (cert.clone(), key.key_pair.serialize_der(), keys);
         let captures = Arc::new(Mutex::new(Vec::new()));
