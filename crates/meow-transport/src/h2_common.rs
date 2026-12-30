@@ -1039,11 +1039,13 @@ impl H2ReadState {
 
         let recv_stream = recv.stream().expect("poll_ready resolved Ok");
         let mut released = 0usize;
+        let mut reached_eof = false;
         let mut finish = None;
         while buf.remaining() > 0 {
             match recv_stream.poll_data(cx) {
                 Poll::Pending => break,
                 Poll::Ready(None) => {
+                    reached_eof = true;
                     finish = Some(Ok(()));
                     break;
                 }
@@ -1053,6 +1055,7 @@ impl H2ReadState {
                         && error.is_remote()
                         && error.reason() == Some(h2::Reason::NO_ERROR)
                     {
+                        reached_eof = true;
                         finish = Some(Ok(()));
                     } else if buf.filled().len() > filled_before {
                         self.pending_read_err = Some(h2_to_io(error));
@@ -1084,6 +1087,9 @@ impl H2ReadState {
                 lease.note_recv();
             }
         }
+        if reached_eof {
+            self.recv = None;
+        }
         if let Some(res) = finish {
             return Poll::Ready(res);
         }
@@ -1095,15 +1101,15 @@ impl H2ReadState {
     }
 }
 
-struct H2WriteState {
+pub(crate) struct H2WriteState {
     send: h2::SendStream<Bytes>,
-    pending_write: Option<Bytes>,
+    pub(crate) pending_write: Option<Bytes>,
     wb_reserved: usize,
     eos_sent: bool,
 }
 
 impl H2WriteState {
-    fn new(send: h2::SendStream<Bytes>) -> Self {
+    pub(crate) fn new(send: h2::SendStream<Bytes>) -> Self {
         Self {
             send,
             pending_write: None,
@@ -1112,16 +1118,37 @@ impl H2WriteState {
         }
     }
 
-    fn best_effort_eos(&mut self) {
-        if !self.eos_sent {
-            self.eos_sent = true;
-            if self.wb_reserved > 0 {
-                self.wb_reserved = 0;
-                self.send.reserve_capacity(0);
-            }
-            let data = self.pending_write.take().unwrap_or_default();
-            let _ = self.send.send_data(data, true);
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn eos_sent(&self) -> bool {
+        self.eos_sent
+    }
+
+    pub(crate) fn close_result(&mut self) -> io::Result<()> {
+        if self.eos_sent {
+            return Ok(());
         }
+        self.eos_sent = true;
+        if self.wb_reserved > 0 {
+            self.wb_reserved = 0;
+            self.send.reserve_capacity(0);
+        }
+        let data = self.pending_write.take().unwrap_or_default();
+        self.send.send_data(data, true).map_err(h2_to_io)
+    }
+
+    pub(crate) fn best_effort_eos(&mut self) {
+        let _ = self.close_result();
+    }
+
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn abort(&mut self) {
+        if self.eos_sent {
+            return;
+        }
+        self.eos_sent = true;
+        self.wb_reserved = 0;
+        self.pending_write = None;
+        self.send.send_reset(h2::Reason::CANCEL);
     }
 
     fn poll_drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1158,7 +1185,7 @@ impl H2WriteState {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_write_bytes(
+    pub(crate) fn poll_write_bytes(
         &mut self,
         cx: &mut Context<'_>,
         bytes: &mut Option<BytesMut>,
@@ -1204,10 +1231,10 @@ impl H2WriteState {
                     return Poll::Pending;
                 }
                 self.wb_reserved = 0;
-                let chunk = if allowed == len {
+                let full = allowed == len;
+                let chunk = if full {
                     bytes.take().expect("checked Some").freeze()
                 } else {
-                    self.send.reserve_capacity(0);
                     bytes
                         .as_mut()
                         .expect("checked Some")
@@ -1215,12 +1242,79 @@ impl H2WriteState {
                         .freeze()
                 };
                 self.send.send_data(chunk, false).map_err(h2_to_io)?;
+                if !full {
+                    self.send.reserve_capacity(0);
+                }
                 Poll::Ready(Ok(()))
             }
         }
     }
 
-    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn poll_send_slice_eos(
+        &mut self,
+        cx: &mut Context<'_>,
+        body: &[u8],
+        offset: &mut usize,
+    ) -> Poll<io::Result<()>> {
+        if self.eos_sent {
+            return Poll::Ready(Ok(()));
+        }
+        while *offset < body.len() {
+            let rem = body.len() - *offset;
+            let want = rem.min(WRITE_STASH_CAP);
+            if self.wb_reserved != want {
+                self.send.reserve_capacity(want);
+                self.wb_reserved = want;
+            }
+            match poll_send_capacity(&mut self.send, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.wb_reserved = 0;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "h2: send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.wb_reserved = 0;
+                    return Poll::Ready(Err(h2_to_io(error)));
+                }
+                Poll::Ready(Some(Ok(capacity))) => {
+                    let allowed = capacity.min(want);
+                    if allowed == 0 {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    self.wb_reserved = 0;
+                    let chunk = Bytes::copy_from_slice(&body[*offset..*offset + allowed]);
+                    *offset += allowed;
+                    let is_eos = *offset == body.len();
+                    if is_eos {
+                        self.eos_sent = true;
+                    }
+                    self.send.send_data(chunk, is_eos).map_err(h2_to_io)?;
+                }
+            }
+        }
+        if !self.eos_sent {
+            self.eos_sent = true;
+            self.send.send_data(Bytes::new(), true).map_err(h2_to_io)?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.eos_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "h2: send stream closed",
+            )));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -1326,8 +1420,34 @@ pub struct H2Stream {
     shared_driver: Option<Arc<StreamLease>>,
 }
 
+fn h2_is_instance(any: &dyn std::any::Any) -> bool {
+    any.is::<H2Stream>()
+}
+
+fn h2_poll_write_bytes(
+    any: &mut dyn std::any::Any,
+    cx: &mut Context<'_>,
+    bytes: &mut Option<BytesMut>,
+) -> Poll<io::Result<()>> {
+    any.downcast_mut::<H2Stream>()
+        .expect("type checked above")
+        .poll_write_bytes(cx, bytes)
+}
+
+fn h2_into_split(stream: Box<dyn crate::Stream>) -> crate::SplitStream {
+    <dyn crate::Stream>::into_any(stream)
+        .downcast::<H2Stream>()
+        .expect("type checked above")
+        .into_split()
+}
+
 impl H2Stream {
     pub fn new(send: h2::SendStream<Bytes>, recv: RecvState) -> Self {
+        crate::register_h2_stream_hooks(crate::DynamicStreamHooks {
+            is_instance: h2_is_instance,
+            poll_write_bytes: h2_poll_write_bytes,
+            into_split: h2_into_split,
+        });
         Self {
             read: H2ReadState::new(recv),
             write: Some(H2WriteState::new(send)),
@@ -2401,5 +2521,229 @@ mod io_preserve_tests {
         drop(r);
         assert_eq!(down.len(), 256 * 1024);
         assert_eq!(server.await.unwrap(), expected_up);
+    }
+
+    #[tokio::test]
+    async fn h2_poll_write_bytes_partial_grant_consumes_window_and_releases_excess_reservation() {
+        use std::future::poll_fn;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut srv = h2::server::Builder::new()
+                .initial_window_size(32 * 1024)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let (req1, mut resp1) = srv.accept().await.unwrap().unwrap();
+            let (req2, mut resp2) = srv.accept().await.unwrap().unwrap();
+            let _ = resp1
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            let _ = resp2
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            poll_fn(|cx| {
+                let _ = srv.poll_closed(cx);
+                Poll::Ready(())
+            })
+            .await;
+            let _ = srv_ready_tx.send(());
+            release_rx.await.unwrap();
+
+            let drv = tokio::spawn(async move { while srv.accept().await.is_some() {} });
+            let mut b1 = req1.into_body();
+            let mut b2 = req2.into_body();
+            let mut out1 = Vec::new();
+            let mut out2 = Vec::new();
+            while let Some(chunk) = b1.data().await {
+                let chunk = chunk.unwrap();
+                b1.flow_control().release_capacity(chunk.len()).unwrap();
+                out1.extend_from_slice(&chunk);
+            }
+            while let Some(chunk) = b2.data().await {
+                let chunk = chunk.unwrap();
+                b2.flow_control().release_capacity(chunk.len()).unwrap();
+                out2.extend_from_slice(&chunk);
+            }
+            let _ = drv.await;
+            (out1, out2)
+        });
+
+        let (mut h2_client, cli_conn) = h2::client::Builder::new()
+            .initial_window_size(16 * 1024)
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let cli_driver = tokio::spawn(async move {
+            let _ = cli_conn.await;
+        });
+        let mk_req = |p: &str| {
+            let uri = build_h2_uri("https", "example.com", p, "test").unwrap();
+            http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(())
+                .unwrap()
+        };
+        let (r1, mut s1) = h2_client.send_request(mk_req("/s1"), false).unwrap();
+        let (r2, s2) = h2_client.send_request(mk_req("/s2"), false).unwrap();
+        drop(h2_client);
+        srv_ready_rx.await.unwrap();
+
+        // Pre-consume 16 KiB of stream 1's 32 KiB stream window so only 16 KiB
+        // remains on stream 1 when it submits a 64 KiB `poll_write_bytes` slab.
+        s1.reserve_capacity(16 * 1024);
+        let cap1 = poll_fn(|cx| s1.poll_capacity(cx)).await.unwrap().unwrap();
+        assert_eq!(cap1, 16 * 1024);
+        s1.send_data(Bytes::from(vec![0x11; 16 * 1024]), false)
+            .unwrap();
+
+        let mut stream1 = H2Stream::new(s1, RecvState::new(r1));
+        let mut stream2 = H2Stream::new(s2, RecvState::new(r2)).with_conn_driver(cli_driver);
+
+        // Stream 1 submits 64 KiB; only 16 KiB of stream window remains, so
+        // `poll_write_bytes` must accept 16 KiB (leaving 48 KiB) and release its
+        // excess 48 KiB reservation after `send_data` so stream 2 can immediately
+        // claim the remaining 32 KiB - 1 B of the 65,535 B connection window.
+        let mut slab1 = Some(BytesMut::from(&vec![0x22; 64 * 1024][..]));
+        poll_fn(|cx| stream1.poll_write_bytes(cx, &mut slab1))
+            .await
+            .unwrap();
+        assert_eq!(slab1.as_ref().map(BytesMut::len), Some(48 * 1024));
+
+        let mut slab2 = Some(BytesMut::from(&vec![0x33; 16 * 1024][..]));
+        poll_fn(|cx| stream2.poll_write_bytes(cx, &mut slab2))
+            .await
+            .unwrap();
+        assert!(
+            slab2.is_none(),
+            "stream 2 must obtain unpinned connection window"
+        );
+
+        let _ = release_tx.send(());
+        while slab1.is_some() {
+            poll_fn(|cx| stream1.poll_write_bytes(cx, &mut slab1))
+                .await
+                .unwrap();
+        }
+        while slab2.is_some() {
+            poll_fn(|cx| stream2.poll_write_bytes(cx, &mut slab2))
+                .await
+                .unwrap();
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut stream1)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut stream2)
+            .await
+            .unwrap();
+        drop(stream1);
+        drop(stream2);
+
+        let (got1, got2) = server.await.unwrap();
+        assert_eq!(got1.len(), 80 * 1024);
+        assert!(got1[..16 * 1024].iter().all(|&b| b == 0x11));
+        assert!(got1[16 * 1024..].iter().all(|&b| b == 0x22));
+        assert_eq!(got2, vec![0x33; 16 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn h2_read_coalesced_data_plus_remote_no_error_reset_retires_recv_cleanly() {
+        use std::future::poll_fn;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let (hdr_ack_tx, hdr_ack_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut srv = h2::server::Builder::new()
+                .handshake(server_io)
+                .await
+                .unwrap();
+            let (_req, mut respond) = srv.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    false,
+                )
+                .unwrap();
+            poll_fn(|cx| {
+                let _ = srv.poll_closed(cx);
+                Poll::Ready(())
+            })
+            .await;
+            hdr_ack_rx.await.unwrap();
+
+            send.send_data(Bytes::from(vec![0x5A; 8 * 1024]), false)
+                .unwrap();
+            poll_fn(|cx| {
+                let _ = srv.poll_closed(cx);
+                Poll::Ready(())
+            })
+            .await;
+            send.send_reset(h2::Reason::NO_ERROR);
+            poll_fn(|cx| {
+                let _ = srv.poll_closed(cx);
+                Poll::Ready(())
+            })
+            .await;
+            let _ = ready_tx.send(());
+            while srv.accept().await.is_some() {}
+        });
+
+        let (mut h2_client, mut cli_conn) = client_builder().handshake(client_io).await.unwrap();
+        let uri = build_h2_uri("https", "example.com", "/no-error-eof", "test").unwrap();
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(())
+            .unwrap();
+        let (response, send_stream) = h2_client.send_request(req, true).unwrap();
+        drop(h2_client);
+
+        let mut recv_state = RecvState::new(response);
+        loop {
+            let _ = poll_fn(|cx| Poll::Ready(Pin::new(&mut cli_conn).poll(cx))).await;
+            let r = poll_fn(|cx| Poll::Ready(recv_state.poll_ready(cx))).await;
+            if let Poll::Ready(res) = r {
+                res.unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = hdr_ack_tx.send(());
+        ready_rx.await.unwrap();
+        for _ in 0..4 {
+            let _ = poll_fn(|cx| Poll::Ready(Pin::new(&mut cli_conn).poll(cx))).await;
+            tokio::task::yield_now().await;
+        }
+        let cli_driver = tokio::spawn(async move {
+            let _ = cli_conn.await;
+        });
+
+        let mut stream = H2Stream::new(send_stream, recv_state)
+            .with_conn_driver(cli_driver)
+            .with_remote_no_error_eof();
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, 8 * 1024);
+        assert!(buf[..n].iter().all(|&b| b == 0x5A));
+        assert!(
+            stream.read.recv.is_none(),
+            "EOF via RST_STREAM(NO_ERROR) must retire recv immediately"
+        );
+        let eof = stream.read(&mut buf).await.unwrap();
+        assert_eq!(eof, 0);
+        server.abort();
     }
 }

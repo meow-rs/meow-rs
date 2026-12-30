@@ -15,9 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 
 use super::packet::{PacketPipeClose, PacketUpload};
-use crate::h2_common::{
-    h2_to_io, poll_send_capacity, H2Stream, RecvState, StatusPolicy, StreamLease, WRITE_STASH_CAP,
-};
+use crate::h2_common::{H2Stream, H2WriteState, RecvState, StatusPolicy, StreamLease};
 use crate::Stream;
 
 /// First upload failure seen by a split tunnel, plus shared half-close flags
@@ -121,8 +119,10 @@ impl FailureState {
     }
 
     #[inline]
-    fn mark_packet_upload_closed(&self) -> bool {
-        !self.packet_upload_closed.swap(true, Ordering::AcqRel)
+    pub(super) fn notify_packet_upload_closed(&self) {
+        if !self.packet_upload_closed.swap(true, Ordering::AcqRel) {
+            self.wake_read();
+        }
     }
 
     #[inline]
@@ -199,10 +199,7 @@ impl FailureState {
 /// stream-up POST and the packet-up per-POST uploads. No receive side — the
 /// response future lives in its own monitor (or a `JoinSet` task).
 pub(super) struct SendHalf {
-    send: h2::SendStream<Bytes>,
-    pending_write: Option<Bytes>,
-    wb_reserved: usize,
-    eos_sent: bool,
+    write: H2WriteState,
     /// Packet-up POST streams must never turn a failed/cancelled partial
     /// body into a clean END_STREAM; stream-up keeps best-effort half-close.
     abort_on_drop: bool,
@@ -211,10 +208,7 @@ pub(super) struct SendHalf {
 impl SendHalf {
     pub(super) fn new(send: h2::SendStream<Bytes>) -> Self {
         Self {
-            send,
-            pending_write: None,
-            wb_reserved: 0,
-            eos_sent: false,
+            write: H2WriteState::new(send),
             abort_on_drop: false,
         }
     }
@@ -223,79 +217,14 @@ impl SendHalf {
     /// successfully sent (body write failure, sibling failure, timeout).
     pub(super) fn new_packet(send: h2::SendStream<Bytes>) -> Self {
         Self {
-            send,
-            pending_write: None,
-            wb_reserved: 0,
-            eos_sent: false,
+            write: H2WriteState::new(send),
             abort_on_drop: true,
         }
     }
 
-    /// Finish the request stream, surfacing the send error (if any).
-    fn close_result(&mut self) -> io::Result<()> {
-        if self.eos_sent {
-            return Ok(());
-        }
-        self.eos_sent = true;
-        if self.wb_reserved > 0 {
-            self.wb_reserved = 0;
-            self.send.reserve_capacity(0);
-        }
-        let data = self.pending_write.take().unwrap_or_default();
-        self.send.send_data(data, true).map_err(h2_to_io)
-    }
-
-    fn abort(&mut self) {
-        if self.eos_sent {
-            return;
-        }
-        self.eos_sent = true;
-        self.wb_reserved = 0;
-        self.pending_write = None;
-        self.send.send_reset(h2::Reason::CANCEL);
-    }
-
-    fn best_effort_eos(&mut self) {
-        let _ = self.close_result();
-    }
-
     /// Close the upload half (used when the downlink fails).
     pub(super) fn close(&mut self) {
-        self.best_effort_eos();
-    }
-
-    fn poll_drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.pending_write.is_some() {
-            match self.send.poll_capacity(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    self.pending_write = None;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "h2: send stream closed",
-                    )));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.pending_write = None;
-                    return Poll::Ready(Err(h2_to_io(error)));
-                }
-                Poll::Ready(Some(Ok(capacity))) => {
-                    let mut data = self.pending_write.take().expect("checked Some");
-                    let allowed = capacity.min(data.len());
-                    if allowed == 0 {
-                        self.pending_write = Some(data);
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    let chunk = data.split_to(allowed);
-                    if !data.is_empty() {
-                        self.pending_write = Some(data);
-                    }
-                    self.send.send_data(chunk, false).map_err(h2_to_io)?;
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        self.write.best_effort_eos();
     }
 
     pub(super) fn poll_write_bytes(
@@ -303,126 +232,25 @@ impl SendHalf {
         cx: &mut Context<'_>,
         bytes: &mut Option<BytesMut>,
     ) -> Poll<io::Result<()>> {
-        if self.eos_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2: send stream closed",
-            )));
-        }
-        if self.pending_write.is_some() {
-            std::task::ready!(self.poll_drain_pending_write(cx))?;
-        }
-        let Some(len) = bytes.as_ref().map(BytesMut::len) else {
-            return Poll::Ready(Ok(()));
-        };
-        if len == 0 {
-            *bytes = None;
-            return Poll::Ready(Ok(()));
-        }
-        let want = len.min(WRITE_STASH_CAP);
-        if self.wb_reserved != want {
-            self.send.reserve_capacity(want);
-            self.wb_reserved = want;
-        }
-        match poll_send_capacity(&mut self.send, cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                self.wb_reserved = 0;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "h2: send stream closed",
-                )))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                self.wb_reserved = 0;
-                Poll::Ready(Err(h2_to_io(error)))
-            }
-            Poll::Ready(Some(Ok(capacity))) => {
-                let allowed = capacity.min(want);
-                if allowed == 0 {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                self.wb_reserved = 0;
-                let chunk = if allowed == len {
-                    bytes.take().expect("checked Some").freeze()
-                } else {
-                    self.send.reserve_capacity(0);
-                    bytes
-                        .as_mut()
-                        .expect("checked Some")
-                        .split_to(allowed)
-                        .freeze()
-                };
-                self.send.send_data(chunk, false).map_err(h2_to_io)?;
-                Poll::Ready(Ok(()))
-            }
-        }
+        self.write.poll_write_bytes(cx, bytes)
     }
 
-    /// Stream a packet-up POST body in `<= 64 KiB` frames and attach
-    /// `END_STREAM` directly to the final `DATA` frame so the caller's backing
-    /// `Vec<u8>` can be recycled immediately without waiting on `h2` queue drain.
     pub(super) fn poll_send_slice_eos(
         &mut self,
         cx: &mut Context<'_>,
         body: &[u8],
         offset: &mut usize,
     ) -> Poll<io::Result<()>> {
-        if self.eos_sent {
-            return Poll::Ready(Ok(()));
-        }
-        while *offset < body.len() {
-            let rem = body.len() - *offset;
-            let want = rem.min(WRITE_STASH_CAP);
-            if self.wb_reserved != want {
-                self.send.reserve_capacity(want);
-                self.wb_reserved = want;
-            }
-            match poll_send_capacity(&mut self.send, cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    self.wb_reserved = 0;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "h2: send stream closed",
-                    )));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.wb_reserved = 0;
-                    return Poll::Ready(Err(h2_to_io(error)));
-                }
-                Poll::Ready(Some(Ok(capacity))) => {
-                    let allowed = capacity.min(want);
-                    if allowed == 0 {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    self.wb_reserved = 0;
-                    let chunk = Bytes::copy_from_slice(&body[*offset..*offset + allowed]);
-                    *offset += allowed;
-                    let is_eos = *offset == body.len();
-                    if is_eos {
-                        self.eos_sent = true;
-                    }
-                    self.send.send_data(chunk, is_eos).map_err(h2_to_io)?;
-                }
-            }
-        }
-        if !self.eos_sent {
-            self.eos_sent = true;
-            self.send.send_data(Bytes::new(), true).map_err(h2_to_io)?;
-        }
-        Poll::Ready(Ok(()))
+        self.write.poll_send_slice_eos(cx, body, offset)
     }
 }
 
 impl Drop for SendHalf {
     fn drop(&mut self) {
-        if self.abort_on_drop && !self.eos_sent {
-            self.abort();
+        if self.abort_on_drop && !self.write.eos_sent() {
+            self.write.abort();
         } else {
-            self.best_effort_eos();
+            self.write.best_effort_eos();
         }
     }
 }
@@ -433,65 +261,7 @@ impl AsyncWrite for SendHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.eos_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2: send stream closed",
-            )));
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(data) = &this.pending_write {
-            if buf.len() < data.len() || &buf[..data.len()] != data.as_ref() {
-                this.send.reserve_capacity(0);
-                this.pending_write = None;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "h2: write buffer changed after Pending; \
-                     AsyncWrite requires retrying with the same buffer",
-                )));
-            }
-        } else {
-            let stash_len = buf.len().min(WRITE_STASH_CAP);
-            let data = Bytes::copy_from_slice(&buf[..stash_len]);
-            this.wb_reserved = 0;
-            this.send.reserve_capacity(data.len());
-            this.pending_write = Some(data);
-        }
-        match poll_send_capacity(&mut this.send, cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.pending_write = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "h2: send stream closed",
-                )))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                this.pending_write = None;
-                Poll::Ready(Err(h2_to_io(error)))
-            }
-            Poll::Ready(Some(Ok(capacity))) => {
-                let data = this.pending_write.take().expect("set above");
-                let allowed = capacity.min(data.len());
-                if allowed == 0 {
-                    debug_assert!(allowed > 0, "h2: zero capacity grant with pending data");
-                    this.pending_write = Some(data);
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                let chunk = data.slice(..allowed);
-                if let Err(error) = this.send.send_data(chunk, false) {
-                    return Poll::Ready(Err(h2_to_io(error)));
-                }
-                if allowed < data.len() {
-                    this.send.reserve_capacity(0);
-                }
-                Poll::Ready(Ok(allowed))
-            }
-        }
+        self.get_mut().write.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -499,7 +269,7 @@ impl AsyncWrite for SendHalf {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.get_mut().close_result())
+        Poll::Ready(self.get_mut().write.close_result())
     }
 }
 
@@ -862,14 +632,18 @@ impl AsyncWrite for XhttpWriteHalf {
                 Poll::Ready(Err(error))
             }
             Poll::Ready(Ok(())) => {
-                if matches!(this.upload, Upload::Packet(_))
-                    && this.failure.mark_packet_upload_closed()
-                {
-                    this.failure.wake_read();
+                if matches!(this.upload, Upload::Packet(_)) {
+                    this.failure.notify_packet_upload_closed();
                 }
                 Poll::Ready(Ok(()))
             }
         }
+    }
+}
+
+impl Drop for XhttpWriteHalf {
+    fn drop(&mut self) {
+        self.failure.mark_upload_shutdown_started();
     }
 }
 
@@ -894,8 +668,34 @@ pub(crate) struct XhttpSplitStream {
     write: XhttpWriteHalf,
 }
 
+fn xhttp_is_instance(any: &dyn std::any::Any) -> bool {
+    any.is::<XhttpSplitStream>()
+}
+
+fn xhttp_poll_write_bytes(
+    any: &mut dyn std::any::Any,
+    cx: &mut Context<'_>,
+    bytes: &mut Option<BytesMut>,
+) -> Poll<io::Result<()>> {
+    any.downcast_mut::<XhttpSplitStream>()
+        .expect("type checked above")
+        .poll_write_bytes(cx, bytes)
+}
+
+fn xhttp_into_split(stream: Box<dyn Stream>) -> crate::SplitStream {
+    <dyn Stream>::into_any(stream)
+        .downcast::<XhttpSplitStream>()
+        .expect("type checked above")
+        .into_split()
+}
+
 impl XhttpSplitStream {
     fn from_parts(down: H2Stream, upload: Upload, failure: Arc<FailureState>) -> Self {
+        crate::register_xhttp_stream_hooks(crate::DynamicStreamHooks {
+            is_instance: xhttp_is_instance,
+            poll_write_bytes: xhttp_poll_write_bytes,
+            into_split: xhttp_into_split,
+        });
         Self {
             read: XhttpReadHalf {
                 down,
@@ -1018,7 +818,7 @@ mod tests {
             .await
             .expect_err("write after shutdown must fail immediately");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-        assert!(half.pending_write.is_none());
+        assert!(half.write.pending_write.is_none());
 
         let empty_err = half
             .write(b"")

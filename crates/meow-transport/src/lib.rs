@@ -276,15 +276,60 @@ impl SplitStreamWrite for tokio::net::tcp::OwnedWriteHalf {}
 /// Owned, lock-free read and write halves returned by [`try_split_stream`].
 pub type SplitStream = (Box<dyn AsyncRead + Unpin + Send>, Box<dyn SplitStreamWrite>);
 
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) type PollWriteBytesFn = fn(
+    &mut dyn Any,
+    &mut std::task::Context<'_>,
+    &mut Option<bytes::BytesMut>,
+) -> std::task::Poll<std::io::Result<()>>;
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) type IntoSplitStreamFn = fn(Box<dyn Stream>) -> SplitStream;
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) struct DynamicStreamHooks {
+    pub is_instance: fn(&dyn Any) -> bool,
+    pub poll_write_bytes: PollWriteBytesFn,
+    pub into_split: IntoSplitStreamFn,
+}
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+static H2_STREAM_HOOKS: std::sync::OnceLock<DynamicStreamHooks> = std::sync::OnceLock::new();
+
+#[cfg(feature = "xhttp")]
+static XHTTP_STREAM_HOOKS: std::sync::OnceLock<DynamicStreamHooks> = std::sync::OnceLock::new();
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+#[inline]
+pub(crate) fn register_h2_stream_hooks(hooks: DynamicStreamHooks) {
+    if H2_STREAM_HOOKS.get().is_none() {
+        let _ = H2_STREAM_HOOKS.set(hooks);
+    }
+}
+
+#[cfg(feature = "xhttp")]
+#[inline]
+pub(crate) fn register_xhttp_stream_hooks(hooks: DynamicStreamHooks) {
+    if XHTTP_STREAM_HOOKS.get().is_none() {
+        let _ = XHTTP_STREAM_HOOKS.set(hooks);
+    }
+}
+
 /// Whether `stream` supports zero-copy [`poll_write_bytes`] submission.
 pub fn supports_write_bytes(stream: &dyn Stream) -> bool {
     let any = stream.as_any();
     #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
-    if any.is::<h2_common::H2Stream>() {
+    if H2_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
         return true;
     }
     #[cfg(feature = "xhttp")]
-    if any.is::<xhttp::split::XhttpSplitStream>() {
+    if XHTTP_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
         return true;
     }
     let _ = any;
@@ -300,12 +345,16 @@ pub fn poll_write_bytes(
 ) -> std::task::Poll<std::io::Result<()>> {
     let any = stream.as_any_mut();
     #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
-    if let Some(h2) = any.downcast_mut::<h2_common::H2Stream>() {
-        return h2.poll_write_bytes(cx, bytes);
+    if let Some(hooks) = H2_STREAM_HOOKS.get() {
+        if (hooks.is_instance)(any) {
+            return (hooks.poll_write_bytes)(any, cx, bytes);
+        }
     }
     #[cfg(feature = "xhttp")]
-    if let Some(xhttp) = any.downcast_mut::<xhttp::split::XhttpSplitStream>() {
-        return xhttp.poll_write_bytes(cx, bytes);
+    if let Some(hooks) = XHTTP_STREAM_HOOKS.get() {
+        if (hooks.is_instance)(any) {
+            return (hooks.poll_write_bytes)(any, cx, bytes);
+        }
     }
     let _ = (any, cx, bytes);
     std::task::Poll::Ready(Err(std::io::Error::new(
@@ -323,11 +372,17 @@ pub fn can_split_stream(stream: &dyn Stream) -> bool {
         return reality.can_split();
     }
     #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
-    if any.is::<h2_common::H2Stream>() {
+    if H2_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
         return true;
     }
     #[cfg(feature = "xhttp")]
-    if any.is::<xhttp::split::XhttpSplitStream>() {
+    if XHTTP_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
         return true;
     }
     any.is::<tokio::net::TcpStream>()
@@ -358,18 +413,16 @@ pub fn try_split_stream(
         return reality.into_split();
     }
     #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
-    if (*stream).as_any().is::<h2_common::H2Stream>() {
-        let h2 = <dyn Stream>::into_any(stream)
-            .downcast::<h2_common::H2Stream>()
-            .expect("type checked above");
-        return Ok(h2.into_split());
+    if let Some(hooks) = H2_STREAM_HOOKS.get() {
+        if (hooks.is_instance)((*stream).as_any()) {
+            return Ok((hooks.into_split)(stream));
+        }
     }
     #[cfg(feature = "xhttp")]
-    if (*stream).as_any().is::<xhttp::split::XhttpSplitStream>() {
-        let xhttp = <dyn Stream>::into_any(stream)
-            .downcast::<xhttp::split::XhttpSplitStream>()
-            .expect("type checked above");
-        return Ok(xhttp.into_split());
+    if let Some(hooks) = XHTTP_STREAM_HOOKS.get() {
+        if (hooks.is_instance)((*stream).as_any()) {
+            return Ok((hooks.into_split)(stream));
+        }
     }
     Err(stream)
 }

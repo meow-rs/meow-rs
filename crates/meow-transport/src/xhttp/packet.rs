@@ -664,9 +664,12 @@ async fn run_packet_worker(
         &failure,
     )
     .await;
-    if let Err(error) = result {
-        failure.set(&error);
-        input.fail(&error);
+    match result {
+        Ok(()) => failure.notify_packet_upload_closed(),
+        Err(error) => {
+            failure.set(&error);
+            input.fail(&error);
+        }
     }
     let _ = done.send(());
 }
