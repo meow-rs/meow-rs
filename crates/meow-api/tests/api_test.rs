@@ -1521,6 +1521,90 @@ async fn provider_members_carry_provider_name() {
     assert_eq!(home["provider-name"], "");
 }
 
+/// Issue #1277: `/proxies` (`proxies.GLOBAL.all`) and `/proxies/GLOBAL` (`all`)
+/// expose auto-created GLOBAL members in YAML declaration order (matching
+/// `/api/proxy-groups` and upstream mihomo's `proxyList`), while keeping the
+/// non-first `MATCH` target as `now` and honoring selection updates. Explicit
+/// user-declared `GLOBAL` groups remain untouched.
+#[tokio::test]
+async fn auto_global_api_preserves_yaml_declaration_order_and_match_default() {
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+mode: rule
+proxy-groups:
+  - { name: Zebra, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Alpha, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Middle, type: select, proxies: [DIRECT, REJECT] }
+rules:
+  - MATCH,Middle
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+
+    let (status, groups_json) = get_json(&state, "/api/proxy-groups").await;
+    assert_eq!(status, StatusCode::OK);
+    let declared_groups: Vec<&str> = groups_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(declared_groups, vec!["Zebra", "Alpha", "Middle"]);
+
+    let (status, proxies_json) = get_json(&state, "/proxies").await;
+    assert_eq!(status, StatusCode::OK);
+    let global_in_map = &proxies_json["proxies"]["GLOBAL"];
+    let (status, global_single) = get_json(&state, "/proxies/GLOBAL").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let expected_all = serde_json::json!(["DIRECT", "REJECT", "Zebra", "Alpha", "Middle"]);
+    assert_eq!(global_in_map["all"], expected_all);
+    assert_eq!(global_single["all"], expected_all);
+    assert_eq!(global_in_map["now"], "Middle");
+    assert_eq!(global_single["now"], "Middle");
+
+    // Switching GLOBAL updates `now` without disturbing `all` order.
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/proxies/GLOBAL")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "name": "Alpha" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let (_, global_after) = get_json(&state, "/proxies/GLOBAL").await;
+    assert_eq!(global_after["all"], expected_all);
+    assert_eq!(global_after["now"], "Alpha");
+
+    // An explicitly configured GLOBAL group keeps its own member list and default.
+    let explicit_raw = meow_config::parse_raw_yaml(
+        r#"
+mode: rule
+proxy-groups:
+  - { name: Zebra, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Alpha, type: select, proxies: [DIRECT, REJECT] }
+  - { name: GLOBAL, type: select, proxies: [Alpha, DIRECT] }
+rules:
+  - MATCH,Zebra
+"#,
+    )
+    .unwrap();
+    let explicit_state = test_state(explicit_raw);
+    let (_, explicit_global) = get_json(&explicit_state, "/proxies/GLOBAL").await;
+    assert_eq!(
+        explicit_global["all"],
+        serde_json::json!(["Alpha", "DIRECT"])
+    );
+    assert_eq!(explicit_global["now"], "Alpha");
+}
+
 /// `GET /proxies/{name}/delay` used to 404 for a provider node, so a client
 /// probing each member of a `use:` group there saw every provider node as
 /// down. It now probes the provider's own adapter, the same one

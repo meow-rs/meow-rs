@@ -367,12 +367,47 @@ rules:
 
     assert_eq!(global.current().as_deref(), Some("Proxies"));
     let members = global.members().expect("GLOBAL selector members");
-    assert_eq!(members.first().map(String::as_str), Some("Proxies"));
-    assert!(members.contains(&"137.15 G | 500.00 G".to_string()));
-    assert!(members.contains(&"AutoSelect".to_string()));
-    assert!(members.contains(&"HK 01".to_string()));
-    assert!(members.contains(&"DIRECT".to_string()));
-    assert!(members.contains(&"REJECT".to_string()));
+    assert_eq!(
+        members,
+        vec![
+            "DIRECT",
+            "REJECT",
+            "137.15 G | 500.00 G",
+            "HK 01",
+            "AutoSelect",
+            "Proxies",
+        ]
+    );
+}
+
+/// Issue #1277: auto-created GLOBAL preserves YAML declaration order for both
+/// `proxies:` and `proxy-groups:` (matching mihomo's `proxyList`), even when
+/// the final `MATCH` target is not the first declared group, while keeping
+/// `MATCH` as the initial outbound and honoring persisted selections.
+#[test]
+fn auto_global_preserves_yaml_declaration_order_with_non_first_match_target() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+proxies:
+  - {name: "Node Z", type: socks5, server: 127.0.0.1, port: 1}
+  - {name: "Node A", type: socks5, server: 127.0.0.1, port: 2}
+proxy-groups:
+  - {name: Zebra, type: select, proxies: [DIRECT, REJECT]}
+  - {name: Alpha, type: select, proxies: [DIRECT, REJECT]}
+  - {name: Middle, type: select, proxies: [DIRECT, REJECT]}
+rules:
+  - MATCH,Middle
+"#,
+    )
+    .unwrap();
+
+    let proxies = rebuild_from_raw(&raw).unwrap().proxies;
+    let global = proxies.get("GLOBAL").expect("auto-created GLOBAL");
+    assert_eq!(global.current().as_deref(), Some("Middle"));
+    assert_eq!(
+        global.members().expect("GLOBAL members"),
+        vec!["DIRECT", "REJECT", "Node Z", "Node A", "Zebra", "Alpha", "Middle"]
+    );
 }
 
 /// Issue #533: the match-loop signal adapters register as real built-ins,
@@ -417,11 +452,10 @@ rules:
     }
 }
 
-/// A rematch leaf that sorts before DIRECT would open the member list —
-/// and `members[0]` is the auto-GLOBAL selector's default pick. A control
-/// outbound can never be the default: the first non-rematch member opens
-/// the list instead, while the leaf stays selectable like upstream
-/// `proxyList` members (issue #974 review).
+/// A rematch leaf cannot become auto-GLOBAL's default pick even when no
+/// transport node exists; the default falls back to a dialable outbound
+/// (`DIRECT`) while the rematch leaf stays selectable in declaration order
+/// like upstream `proxyList` members (issue #974 review, issue #1277).
 #[test]
 fn auto_global_default_never_lands_on_a_rematch_leaf() {
     let raw: RawConfig = serde_saphyr::from_str(

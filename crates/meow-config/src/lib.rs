@@ -3744,59 +3744,80 @@ fn build_proxy_layer(
         ));
     }
 
-    // Auto-create `GLOBAL` with the primary outbound first so global mode doesn't default to `DIRECT`.
+    // Auto-create `GLOBAL` preserving YAML declaration order (matching mihomo's
+    // `proxyList`: DIRECT, REJECT, `proxies:` in declaration order, then
+    // `proxy-groups:` in declaration order) while keeping the primary outbound
+    // as the initial selection via `default_selected` instead of relocating it
+    // to index 0 (issue #1277).
     let had_global = proxies.contains_key("GLOBAL");
     if !had_global {
-        let mut all_proxy_names: Vec<String> = proxies
-            .iter()
-            // Exclude `RejectDrop`/`Compatible`/`Pass`/`PassRule` from `GLOBAL` members (matching mihomo).
-            .filter(|(_, p)| {
-                !matches!(
-                    p.adapter_type(),
-                    AdapterType::Pass
-                        | AdapterType::PassRule
-                        | AdapterType::Compatible
-                        | AdapterType::RejectDrop
-                )
-            })
-            .map(|(name, _)| name.to_string())
-            .collect();
-        all_proxy_names.sort();
-        let primary = primary_global_target(raw, &proxies).map(str::to_string);
-        // Default pick (`index 0`) must be a dialable outbound, never a `Rematch`/`Dns` leaf.
-        let default_position = match primary.as_deref() {
-            Some(primary) => all_proxy_names.iter().position(|name| name == primary),
-            None => all_proxy_names.iter().position(|name| {
-                proxies.get(name.as_str()).is_some_and(|p| {
-                    !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
-                })
-            }),
+        let is_global_member = |p: &Arc<dyn Proxy>| {
+            !matches!(
+                p.adapter_type(),
+                AdapterType::Pass
+                    | AdapterType::PassRule
+                    | AdapterType::Compatible
+                    | AdapterType::RejectDrop
+            )
         };
-        if let Some(position) = default_position {
-            let name = all_proxy_names.remove(position);
-            all_proxy_names.insert(0, name);
-        }
-        let global_config = raw::RawProxyGroup {
-            name: "GLOBAL".to_string(),
-            group_type: "select".to_string(),
-            proxies: Some(all_proxy_names),
-            ..Default::default()
-        };
-        match proxy_parser::parse_proxy_group_with_store(
-            &global_config,
-            &proxies,
-            &[],
-            providers,
-            selection,
-        ) {
-            Ok(group) => {
-                proxies.insert(SmolStr::new_static("GLOBAL"), group);
-                info!(
-                    primary = primary.as_deref().unwrap_or("DIRECT"),
-                    "Auto-created GLOBAL selector with all proxies"
-                );
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut global_names: Vec<SmolStr> = Vec::with_capacity(proxies.len());
+        let mut push_member = |name: &str| {
+            if let Some((key, proxy)) = proxies.get_key_value(name) {
+                if is_global_member(proxy) && seen.insert(key.as_str()) {
+                    global_names.push(key.clone());
+                }
             }
-            Err(e) => warn!("Failed to create GLOBAL selector: {}", e),
+        };
+        push_member("DIRECT");
+        push_member("REJECT");
+        for raw_proxy in raw_proxies {
+            if let Some(name) = bindable_leaf_name(raw_proxy) {
+                push_member(name);
+            }
+        }
+        for raw_group in raw_groups {
+            push_member(&raw_group.name);
+        }
+        let mut remaining_names: Vec<&str> = proxies
+            .iter()
+            .filter(|(name, p)| is_global_member(p) && !seen.contains(name.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        remaining_names.sort_unstable();
+        for name in remaining_names {
+            global_names.push(SmolStr::new(name));
+        }
+
+        let primary = primary_global_target(raw, &proxies).map(SmolStr::new);
+        // Default pick must be a dialable outbound, never a `Rematch`/`Dns` leaf.
+        let default_selected = primary.or_else(|| {
+            global_names
+                .iter()
+                .find(|name| {
+                    proxies.get(name.as_str()).is_some_and(|p| {
+                        !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
+                    })
+                })
+                .cloned()
+        });
+        let global_proxies: Vec<Arc<dyn Proxy>> = global_names
+            .iter()
+            .filter_map(|name| proxies.get(name.as_str()).cloned())
+            .collect();
+        if !global_proxies.is_empty() {
+            let mut group = meow_proxy::SelectorGroup::new("GLOBAL", global_proxies);
+            if let Some(default_name) = default_selected.as_deref() {
+                group = group.with_default_selected(default_name);
+            }
+            if let Some(store) = selection {
+                group = group.with_store(store.clone());
+            }
+            proxies.insert(SmolStr::new_static("GLOBAL"), Arc::new(group));
+            info!(
+                primary = default_selected.as_deref().unwrap_or("DIRECT"),
+                "Auto-created GLOBAL selector with all proxies"
+            );
         }
     }
     let global_auto_created = !had_global && proxies.contains_key("GLOBAL");
