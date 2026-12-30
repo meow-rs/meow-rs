@@ -252,11 +252,67 @@ pub fn enable_bulk_read(stream: &mut dyn Stream) -> bool {
     false
 }
 
+/// Write half returned by [`try_split_stream`], optionally exposing zero-copy
+/// [`bytes::BytesMut`] writes without breaking `meow-transport`'s leaf status.
+pub trait SplitStreamWrite: AsyncWrite + Unpin + Send {
+    fn supports_write_bytes(&self) -> bool {
+        false
+    }
+
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _bytes: &mut Option<bytes::BytesMut>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "SplitStreamWrite does not support WriteBytes",
+        )))
+    }
+}
+
+impl SplitStreamWrite for tokio::net::tcp::OwnedWriteHalf {}
+
 /// Owned, lock-free read and write halves returned by [`try_split_stream`].
-pub type SplitStream = (
-    Box<dyn AsyncRead + Unpin + Send>,
-    Box<dyn AsyncWrite + Unpin + Send>,
-);
+pub type SplitStream = (Box<dyn AsyncRead + Unpin + Send>, Box<dyn SplitStreamWrite>);
+
+/// Whether `stream` supports zero-copy [`poll_write_bytes`] submission.
+pub fn supports_write_bytes(stream: &dyn Stream) -> bool {
+    let any = stream.as_any();
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if any.is::<h2_common::H2Stream>() {
+        return true;
+    }
+    #[cfg(feature = "xhttp")]
+    if any.is::<xhttp::split::XhttpSplitStream>() {
+        return true;
+    }
+    let _ = any;
+    false
+}
+
+/// Zero-copy [`bytes::BytesMut`] write path for transport streams that frame
+/// `Bytes` directly (`H2Stream`, `XhttpSplitStream`).
+pub fn poll_write_bytes(
+    stream: &mut dyn Stream,
+    cx: &mut std::task::Context<'_>,
+    bytes: &mut Option<bytes::BytesMut>,
+) -> std::task::Poll<std::io::Result<()>> {
+    let any = stream.as_any_mut();
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if let Some(h2) = any.downcast_mut::<h2_common::H2Stream>() {
+        return h2.poll_write_bytes(cx, bytes);
+    }
+    #[cfg(feature = "xhttp")]
+    if let Some(xhttp) = any.downcast_mut::<xhttp::split::XhttpSplitStream>() {
+        return xhttp.poll_write_bytes(cx, bytes);
+    }
+    let _ = (any, cx, bytes);
+    std::task::Poll::Ready(Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "stream does not support poll_write_bytes",
+    )))
+}
 
 /// Side-effect-free predicate reporting whether [`try_split_stream`] can split
 /// `stream` into independent read and write halves without locking.
@@ -266,11 +322,20 @@ pub fn can_split_stream(stream: &dyn Stream) -> bool {
     if let Some(reality) = any.downcast_ref::<reality_tls::RealityTlsStream>() {
         return reality.can_split();
     }
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if any.is::<h2_common::H2Stream>() {
+        return true;
+    }
+    #[cfg(feature = "xhttp")]
+    if any.is::<xhttp::split::XhttpSplitStream>() {
+        return true;
+    }
     any.is::<tokio::net::TcpStream>()
 }
 
 /// Split `stream` into lock-free read and write halves when its transport layer
-/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`).
+/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`,
+/// `H2Stream`, `XhttpSplitStream`).
 /// Returns `Err(stream)` untouched when the stream cannot be split.
 pub fn try_split_stream(
     stream: Box<dyn Stream>,
@@ -291,6 +356,20 @@ pub fn try_split_stream(
             .downcast::<reality_tls::RealityTlsStream>()
             .expect("type checked above");
         return reality.into_split();
+    }
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if (*stream).as_any().is::<h2_common::H2Stream>() {
+        let h2 = <dyn Stream>::into_any(stream)
+            .downcast::<h2_common::H2Stream>()
+            .expect("type checked above");
+        return Ok(h2.into_split());
+    }
+    #[cfg(feature = "xhttp")]
+    if (*stream).as_any().is::<xhttp::split::XhttpSplitStream>() {
+        let xhttp = <dyn Stream>::into_any(stream)
+            .downcast::<xhttp::split::XhttpSplitStream>()
+            .expect("type checked above");
+        return Ok(xhttp.into_split());
     }
     Err(stream)
 }
