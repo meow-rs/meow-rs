@@ -986,4 +986,26 @@ async fn xhttp_h3_dialer_proxy_routes_udp_and_forwards_internal_flag() {
         seen_internal.load(Ordering::SeqCst),
         "H3 dialer-proxy UDP association must receive the caller's internal flag"
     );
+
+    // A fresh socket for a rotated key must still traverse the same front.
+    // A direct retry would succeed on loopback while bypassing the dialer.
+    let (_, stale) = ech_fixture_for(c"public.test");
+    let (keys, _) = ech_fixture_for(c"public.test");
+    let rotating =
+        XhttpH3Server::start_with_keys(XhttpH3ServerConfig::stream_one(), Some(keys)).await;
+    let mut config = verified_config(&rotating);
+    let front = Arc::new(ForwardDialer {
+        peer: rotating.addr(),
+        tcp_dials: Arc::clone(&tcp_dials),
+        udp_dials: Arc::new(AtomicUsize::new(0)),
+        seen_internal: Arc::new(AtomicBool::new(false)),
+    });
+    config.dialer = Some(Arc::<ForwardDialer>::clone(&front));
+    let layer = XhttpH3Layer::new_with_ech(config, Some(stale)).unwrap();
+    let stream = layer.connect(true).await.expect("ECH retry through front");
+    assert_eq!(echo_stream(stream, b"retry").await, b"retry");
+    assert_eq!(tcp_dials.load(Ordering::SeqCst), 0);
+    assert_eq!(front.udp_dials.load(Ordering::SeqCst), 2);
+    assert!(front.seen_internal.load(Ordering::SeqCst));
+    assert_eq!(rotating.requests().len(), 1);
 }
