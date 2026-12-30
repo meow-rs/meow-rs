@@ -823,3 +823,43 @@ async fn budget_expires_and_follows_the_selected_member_and_network() {
     group.reset_sessions();
     assert!(pair(&b).await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_sweep_cannot_carry_a_miss_to_the_new_network() {
+    let (t, group, a, b) = active(true).await;
+    sleep(Duration::from_secs(12)).await;
+    miss(&*group, &a).await;
+    b.set_mode(Timeout);
+    group.probe_wake().unwrap().notify_one();
+    settle().await;
+    assert_eq!(b.dials(), 2);
+
+    // Both edges arrive before the interrupted sweep resumes. No session
+    // flush here, so the supervisor must invalidate the old budget itself.
+    t.set_outbound_network_available(false);
+    b.set_mode(Healthy);
+    t.set_outbound_network_available(true);
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(b.dials(), 3);
+    miss(&*group, &a).await;
+    settle().await;
+    assert_eq!(b.dials(), 3, "only one miss on the new network");
+    miss(&*group, &a).await;
+    settle().await;
+    assert_eq!(b.dials(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_refresh_preserves_soft_evidence_on_the_same_network() {
+    let (t, group, a, b) = active(true).await;
+    miss(&*group, &a).await;
+    let wake = Arc::clone(&t.inner().health_checks.lock().wakes.lock()[0].1);
+    wake.refreshed
+        .store(true, std::sync::atomic::Ordering::Release);
+    wake.notify.notify_one();
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(b.dials(), 2);
+    miss(&*group, &a).await;
+    settle().await;
+    assert_eq!(b.dials(), 3);
+}

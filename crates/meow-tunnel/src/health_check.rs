@@ -666,9 +666,13 @@ async fn run_health_check_loop_with_wakes(
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
             hold,
         );
+        // Cancellation consumes the watch version. Leave it unseen by the
+        // loop so the next wake also rebinds the soft budget, even if loss
+        // and recovery were coalesced into a single change.
+        let mut sweep_network = offline.clone();
         let results = tokio::select! {
             biased;
-            _ = offline.changed() => {
+            _ = sweep_network.changed() => {
                 stale = true;
                 // The pre-sweep drain may have consumed the change's permit.
                 if !*offline.borrow() {
@@ -729,7 +733,7 @@ async fn run_health_check_loop_with_wakes(
             // that still fails stays blocked, one that passes is cleared.
             tokio::select! {
                 biased;
-                _ = offline.changed() => {
+                _ = sweep_network.changed() => {
                     stale = true;
                     continue;
                 }
