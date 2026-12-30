@@ -1144,12 +1144,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: openwrt-e2e-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
@@ -1212,29 +1212,44 @@ jobs:
           toolchain: ${{ steps.tc.outputs.channel }}
           targets: ${{ env.TARGET }},armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf,riscv64gc-unknown-linux-musl
 
+      # Keep RUSTFLAGS identical to build.yml so the PR size gate measures
+      # the exact same binary layout that Alpha / Release build. Set before
+      # rust-cache so cache keys hash the exact RUSTFLAGS.
+      - name: Configure reproducible path remapping
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          remap="--remap-path-prefix=${cargo_home}/registry/src= --remap-path-prefix=${cargo_home}/registry/src/index.crates.io-1949cf8c6b5b557f= --remap-path-prefix=${PWD}=."
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }${remap}" >> "$GITHUB_ENV"
+
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: size-${{ env.TARGET }}-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Same pin as build.yml (see the comment there).
       - run: cargo install --locked cargo-zigbuild --version 0.23.2
 
       - name: Cross-link QuickJS tests for ARM and RISC-V Linux
         run: |
-          for arch in "$TARGET" armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
+          for arch in "$TARGET" armv7-unknown-linux-gnueabihf.2.28 armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
             cargo zigbuild --release --locked --target "$arch" -p meow-quickjs --tests
           done
 
       - name: Build minimal release binary
+        env:
+          # Mirror build.yml / alpha.yml: separate target dir plus an
+          # alpha-length version suffix so the PR gate measures the exact
+          # same binary layout Alpha builds.
+          CARGO_TARGET_DIR: target/minimal
         run: |
+          export MEOW_VERSION_SUFFIX="-alpha+${GITHUB_SHA::7}"
           cargo zigbuild --release --locked \
             --no-default-features --features minimal,alloc-mimalloc \
             --target "$TARGET" \
@@ -1256,7 +1271,7 @@ jobs:
               exit 1
               ;;
           esac
-          size=$(stat -c%s "target/$TARGET/release/meow")
+          size=$(stat -c%s "target/minimal/$TARGET/release/meow")
           echo "$TARGET minimal: $size bytes, cap $cap bytes, headroom $((cap - size)) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$size" -gt "$cap" ]; then
             if [ "$soft" = "true" ]; then

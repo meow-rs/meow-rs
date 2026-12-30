@@ -2978,7 +2978,7 @@ mod tests {
             state: AtomicUsize::new(0),
         });
         let mut first_buf = [0u8; 1];
-        let mut first = Box::pin(stream.read_data(&mut first_buf));
+        let mut first = std::pin::pin!(stream.read_data(&mut first_buf));
         let first_waker = Waker::from(Arc::clone(&probe));
         assert!(
             first
@@ -2989,7 +2989,7 @@ mod tests {
 
         stream.readiness.arm_wake_inside_physical_probe();
         let mut second_buf = [0u8; 1];
-        let mut second = Box::pin(stream.read_data(&mut second_buf));
+        let mut second = std::pin::pin!(stream.read_data(&mut second_buf));
         assert!(
             second
                 .as_mut()
@@ -3228,7 +3228,7 @@ mod tests {
     #[tokio::test]
     async fn final6_stale_explicit_write_permit_is_returned_and_readmitted_once() {
         let (stream, rx) = stream();
-        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let mut acquire = std::pin::pin!(WritePermitAcquire::new(&stream, 1));
         let granted = match acquire
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -3250,7 +3250,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(WriteRequest::Flush(Some(_)))));
         assert!(rx.try_recv().is_err());
 
-        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let mut acquire = std::pin::pin!(WritePermitAcquire::new(&stream, 1));
         let granted = match acquire
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -3271,7 +3271,7 @@ mod tests {
     #[tokio::test]
     async fn final6_close_before_explicit_admission_appends_zero_frames() {
         let (stream, rx) = stream();
-        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let mut acquire = std::pin::pin!(WritePermitAcquire::new(&stream, 1));
         let granted = match acquire
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

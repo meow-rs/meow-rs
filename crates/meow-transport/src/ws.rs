@@ -1802,7 +1802,7 @@ mod tests {
         let reader = tokio::spawn(async move {
             let mut scratch = [0u8; 1];
             {
-                let mut read = Box::pin(rd.read(&mut scratch));
+                let mut read = std::pin::pin!(rd.read(&mut scratch));
                 let waker = futures_util::task::noop_waker_ref();
                 let mut cx = Context::from_waker(waker);
                 assert!(

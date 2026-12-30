@@ -3573,7 +3573,7 @@ fn build_proxy_layer(
         for member in group.proxies.as_deref().unwrap_or(&[]) {
             if proxies
                 .get(member.as_str())
-                .is_some_and(&is_non_transport_leaf)
+                .is_some_and(is_non_transport_leaf)
             {
                 anyhow::bail!(
                     "relay group '{}': member '{member}' is a control/resolver \

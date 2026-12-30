@@ -2204,7 +2204,7 @@ mod tests {
 
         let mut out = [0u8; 4];
         {
-            let mut read_exact = Box::pin(cli.read_exact(&mut out));
+            let mut read_exact = std::pin::pin!(cli.read_exact(&mut out));
             let waker = futures::task::noop_waker();
             let mut cx = std::task::Context::from_waker(&waker);
             let first = std::future::Future::poll(read_exact.as_mut(), &mut cx);
