@@ -11,6 +11,7 @@ the canonical, in-repo source a release is cut from.
 ### Fixed
 
 - **Keep the configured name of a `type: direct` proxy:** A user-declared direct proxy reported itself as `DIRECT`, so two direct proxies that differ by `interface-name` showed up as `DIRECT`, `DIRECT` in a `select` group and in `GET /proxies`, and selecting one by its configured name failed with `proxy not exist`. They now keep their configured names, as in mihomo. The built-in `DIRECT` and `COMPATIBLE` adapters are unchanged.
+- **HTTP/mixed listener no longer recursively self-dials on a plain HTTP request to its own port (#1282):** A non-proxy request naming the listener itself (origin-form `GET /` with `Host: 127.0.0.1:<port>`, absolute-form, `localhost`, or `CONNECT` to the listener) is now refused with `400 Bad Request` before rule matching instead of being routed `DIRECT` back into the listener until the 256-connection limit saturated permanently. Proxying to other local ports is unaffected.
 
 ## [0.34.1] - 2026-12-29
 

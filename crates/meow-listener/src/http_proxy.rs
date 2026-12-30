@@ -192,6 +192,11 @@ async fn handle_http_inner(
             return Err(format!("CONNECT target {target:?} is not host:port").into());
         }
 
+        if is_self_target(host, port, &stream) {
+            write_bad_request(&mut stream).await?;
+            return Err(format!("request target {host}:{port} is this listener").into());
+        }
+
         let mut metadata = Metadata {
             network: Network::Tcp,
             conn_type: ConnType::Https,
@@ -273,6 +278,11 @@ async fn handle_http_inner(
         if !meow_common::is_valid_host(host) {
             write_bad_request(&mut stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
+        }
+
+        if is_self_target(host, port, &stream) {
+            write_bad_request(&mut stream).await?;
+            return Err(format!("request target {host}:{port} is this listener").into());
         }
 
         let mut metadata = Metadata {
@@ -2012,6 +2022,32 @@ fn host_to_ip(host: &str) -> Option<IpAddr> {
         .unwrap_or(host)
         .parse::<IpAddr>()
         .ok()
+}
+
+/// True when `host:port` is the address this connection was accepted on, so
+/// dialing it would come straight back to this listener (issue #1282). A
+/// wildcard-bound listener reached through one of its other addresses is
+/// caught on the next hop, where the accepted address is the target. The
+/// comparison is exact, so another service on the same port of a different
+/// local address stays reachable. A hostname other than `localhost` that
+/// resolves to a local address is not caught here.
+fn is_self_target(host: &str, port: u16, stream: &TcpStream) -> bool {
+    let Ok(local) = stream.local_addr() else {
+        return false;
+    };
+    if port != local.port() {
+        return false;
+    }
+    // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`.
+    let local_ip = local.ip().to_canonical();
+    if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return local_ip.is_loopback();
+    }
+    host_to_ip(host).is_some_and(|ip| {
+        let ip = ip.to_canonical();
+        // Dialing the unspecified address reaches loopback.
+        ip == local_ip || (ip.is_unspecified() && local_ip.is_loopback())
+    })
 }
 
 fn parse_host_port(target: &str, default_port: u16) -> (&str, u16) {

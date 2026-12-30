@@ -93,6 +93,98 @@ async fn duplicate_host_headers_are_rejected() {
     assert_bad_request(b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n").await;
 }
 
+/// Issue #1282: a plain (non-proxy) HTTP request to the listener's own
+/// port — the shape health-check/watchdog scripts send — must be
+/// refused with 400 instead of being routed and recursively dialing
+/// the listener until its connection limit saturates. The same guard
+/// covers absolute-form and CONNECT targets naming the listener.
+/// Before the fix these reached the dial path (502 / 200 here, where
+/// nothing accepts the self-dial; a live listener recurses).
+#[tokio::test]
+async fn self_targeted_requests_are_rejected_instead_of_self_dialing() {
+    for template in [
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+        "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n",
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, connected) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let server_stream = accepted.unwrap().0;
+        let mut client_stream = connected.unwrap();
+        let tunnel = direct_tunnel();
+        let src: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let handle = tokio::spawn(async move {
+            meow_listener::http_proxy::handle_http(
+                &tunnel,
+                server_stream,
+                src,
+                None,
+                None,
+                "test",
+                addr.port(),
+                None,
+            )
+            .await;
+        });
+
+        let request = template.replace("{port}", &addr.port().to_string());
+        client_stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            client_stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxy did not reject a self-targeted request promptly")
+        .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "request {request:?} got unexpected response: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+        handle.await.unwrap();
+    }
+}
+
+/// The self-dial guard must not refuse a different service that shares the
+/// port number on another local address. Linux only: other platforms do not
+/// configure all of `127.0.0.0/8` on loopback.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn same_port_on_another_local_address_is_still_proxied() {
+    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = TcpListener::bind(("127.0.0.1", addr.port())).await.unwrap();
+    let (accepted, connected) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+    let server_stream = accepted.unwrap().0;
+    let mut client_stream = connected.unwrap();
+    let tunnel = direct_tunnel();
+    let src: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let handle = tokio::spawn(async move {
+        meow_listener::http_proxy::handle_http(
+            &tunnel,
+            server_stream,
+            src,
+            None,
+            None,
+            "test",
+            addr.port(),
+            None,
+        )
+        .await;
+    });
+
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+    client_stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), backend.accept())
+        .await
+        .expect("request was not forwarded to the other address")
+        .unwrap();
+    handle.abort();
+}
+
 /// The streaming validator runs per socket read, so a head delivered one byte
 /// at a time must reach the same verdict as one delivered in a single write.
 #[tokio::test]
