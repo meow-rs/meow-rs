@@ -121,8 +121,8 @@ impl GrpcLayer {
     async fn open(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
         let request = self.request()?;
         // `end_of_stream = false` — we will stream data.
-        let (response_future, send_stream) = session
-            .send_request(request, wait, TransportError::Grpc)
+        let (response_future, send_stream, lease) = session
+            .send_request(request, wait, false, TransportError::Grpc)
             .await?;
         // Do NOT await the response here: upstream's `Tun` handler reads the
         // client's first hunk before it writes anything, and grpc-go only
@@ -132,7 +132,7 @@ impl GrpcLayer {
         Ok(Box::new(GunStream::new(
             send_stream,
             RecvState::new(response_future),
-            session.lease(),
+            lease,
         )))
     }
 }

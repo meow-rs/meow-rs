@@ -131,6 +131,7 @@ pub async fn spawn_tls_server(
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         let Ok(tls_stream) = acceptor.accept(tcp).await else {
             eprintln!("loopback TLS accept error");
@@ -232,6 +233,7 @@ async fn spawn_grpc_server_inner(
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         let Ok(mut conn) = h2::server::handshake(tcp).await else {
             eprintln!("grpc loopback h2 handshake error");
@@ -374,6 +376,7 @@ pub async fn spawn_h2_server_with_body_result() -> (
     tokio::spawn(async move {
         let result = async {
             let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
             let mut conn = h2::server::handshake(tcp)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -434,6 +437,7 @@ async fn spawn_h2_server_inner(
             let Ok((tcp, _)) = listener.accept().await else {
                 break;
             };
+            let _ = tcp.set_nodelay(true);
             remaining -= 1;
             let tx = tx.clone();
             tokio::spawn(h2_handle_conn(tcp, tx, defer_response));
@@ -568,6 +572,7 @@ pub async fn spawn_httpupgrade_server(
         let Ok((mut tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         // Read request headers byte-by-byte until \r\n\r\n.
         let mut req_buf: Vec<u8> = Vec::new();
@@ -621,6 +626,7 @@ pub async fn spawn_httpupgrade_server(
 // ─── WebSocket loopback server ────────────────────────────────────────────────
 
 /// Metadata captured from the WebSocket upgrade request.
+#[cfg(feature = "ws")]
 #[derive(Debug, Default)]
 pub struct WsConnInfo {
     /// Value of the `Host` header sent by the client.
@@ -638,6 +644,7 @@ pub struct WsConnInfo {
 /// 2. Performs the WebSocket handshake, capturing upgrade-request headers.
 /// 3. Sends [`WsConnInfo`] through the oneshot channel.
 /// 4. Drains the connection until EOF.
+#[cfg(feature = "ws")]
 pub async fn spawn_ws_server() -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Receiver<WsConnInfo>,
@@ -652,6 +659,7 @@ pub async fn spawn_ws_server() -> (
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         // Use accept_hdr_async to capture the upgrade-request headers.
         use tokio_tungstenite::tungstenite::handshake::server::{Callback, Request, Response};
@@ -1135,6 +1143,7 @@ pub async fn spawn_boring_server(
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         let Ok(mut stream) = tokio_boring::accept(&acceptor, tcp).await else {
             eprintln!("boring loopback accept error");
@@ -1235,6 +1244,7 @@ pub async fn spawn_ech_server(
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         let Ok(mut stream) = tokio_boring::accept(&acceptor, tcp).await else {
             eprintln!("boring ECH loopback accept error");
@@ -1319,6 +1329,7 @@ pub async fn spawn_ech_server_multi(
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
+            let _ = tcp.set_nodelay(true);
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {

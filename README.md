@@ -23,7 +23,7 @@ meow-rs is the engine of the meow apps:
 - **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, `sing-mux` (`smux`/`yamux`/`h2mux` + Brutal), SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander and Gecko obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
 - **TUIC** -- TUIC v5 outbound over QUIC on the same vendored BoringSSL (`uuid` + `password`, TLS 1.3 exporter auth, TCP, UDP in `native`/`quic`/`udp-over-stream` v2, 0-RTT, heartbeat; `tuic` feature, in `full`, not `minimal`) — see [docs/tuic.md](docs/tuic.md)
-- **VLESS** -- Plain VLESS, XTLS-Vision, REALITY, and post-quantum Encryption (`mlkem768x25519plus`); TLS, WebSocket, gRPC, H2, HTTPUpgrade, and XHTTP (`stream-one`) transports; `Mux.Cool` and `sing-mux` (`smux`/`yamux`/`h2mux` + Brutal) multiplexing
+- **VLESS** -- Plain VLESS, XTLS-Vision, REALITY, and post-quantum Encryption (`mlkem768x25519plus`); TLS, WebSocket, gRPC, H2, HTTPUpgrade, and XHTTP (`stream-one` / `stream-up` / `packet-up` over HTTP/2; HTTP/1.1-only and HTTP/3 unsupported, mixed `[h2, http/1.1]` narrowed to h2) transports; `Mux.Cool` and `sing-mux` (`smux`/`yamux`/`h2mux` + Brutal) multiplexing
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports and `Mux.Cool` / `sing-mux` (`smux`/`yamux`/`h2mux` + Brutal) multiplexing
 - **HTTP** -- HTTP CONNECT outbound proxy with optional TLS and basic auth
 - **SOCKS5** -- SOCKS5 outbound proxy (TCP CONNECT and UDP ASSOCIATE) with optional TLS and auth
