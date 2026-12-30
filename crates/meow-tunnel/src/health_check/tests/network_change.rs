@@ -199,6 +199,197 @@ async fn failed_first_sweep_retries_even_if_lazy() {
     assert_eq!(group.current().as_deref(), Some("b"));
 }
 
+async fn recover_idle_parent(lazy: bool) {
+    let node = Node::named("node", Refused);
+    let child = Arc::new(FallbackGroup::new("child", vec![Arc::clone(&node) as _]));
+    let parent = Arc::new(FallbackGroup::new("parent", vec![Arc::clone(&child) as _]));
+    let t = start(
+        vec![Arc::clone(&parent) as _, Arc::clone(&child) as _],
+        &[
+            HealthCheckSpec {
+                interval_secs: 30,
+                ..spec("parent", lazy)
+            },
+            spec("child", true),
+        ],
+    );
+    if lazy {
+        assert!(!dial(&*parent).await);
+    } else {
+        assert!(!dial(&*child).await);
+    }
+    settle().await;
+    assert!(!node.alive() && !child.health().alive());
+    t.set_outbound_network_available(false);
+    sleep(Duration::from_secs(35)).await;
+    assert!(!parent.used_within(Duration::from_secs(30)));
+    node.set_mode(Healthy);
+    t.set_outbound_network_available(true);
+    settle().await;
+    assert!(node.alive());
+    assert!(
+        child.health().alive(),
+        "parent must recheck the recovered child"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_reaches_an_unused_eager_parent() {
+    recover_idle_parent(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_reaches_a_lazy_all_dead_parent_after_a_long_gap() {
+    recover_idle_parent(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsuccessful_change_sweeps_do_not_refresh_parents() {
+    let node = Node::named("node", Healthy);
+    let slot: meow_common::ProviderSlot =
+        Arc::new(parking_lot::RwLock::new(vec![Arc::clone(&node) as _]));
+    let child = Arc::new(FallbackGroup::new_with_providers(
+        "child",
+        vec![],
+        vec![Arc::clone(&slot)],
+    ));
+    let parent = Arc::new(FallbackGroup::new("parent", vec![Arc::clone(&child) as _]));
+    let t = start(
+        vec![Arc::clone(&parent) as _, child as _],
+        &[spec("child", true)],
+    );
+    assert!(dial(&*parent).await);
+    settle().await;
+    // Observe the notification directly, independent of task polling order.
+    let wake = Arc::new(ParentWake {
+        interval: Duration::from_secs(300),
+        ..Default::default()
+    });
+    t.inner()
+        .health_checks
+        .lock()
+        .wakes
+        .lock()
+        .push(("parent".into(), Arc::clone(&wake)));
+    node.set_mode(Refused);
+    change(&t);
+    settle().await;
+    assert!(!node.alive());
+    let dead = wake
+        .refreshed
+        .swap(false, std::sync::atomic::Ordering::Acquire);
+    slot.write().clear();
+    change(&t);
+    sleep(Duration::from_secs(2)).await;
+    let empty = wake.refreshed.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!((dead, empty), (false, false));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), wake.notify.notified())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_does_not_inherit_a_failed_change_retry() {
+    for pending_recovery in [false, true] {
+        let (t, _, a, b) = active(true).await;
+        a.set_mode(Refused);
+        b.set_mode(Refused);
+        change(&t);
+        settle().await;
+        assert!(!a.alive() && !b.alive());
+        if pending_recovery {
+            // An old child wake can win the race with the route watch.
+            t.inner().health_checks.lock().wakes.lock()[0]
+                .1
+                .notify
+                .notify_one();
+        }
+        let node = Node::named("new", Healthy);
+        let new = Arc::new(FallbackGroup::new("auto", vec![Arc::clone(&node) as _]));
+        t.update_proxies(
+            [("auto".into(), Arc::clone(&new) as Arc<dyn Proxy>)].into(),
+            Default::default(),
+        );
+        sleep(Duration::from_secs(11)).await;
+        assert_eq!(node.dials(), 0);
+        assert!(dial(&*new).await);
+        settle().await;
+        assert_eq!(node.dials(), 2, "new group still wakes on first use");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalesced_change_disarms_the_one_shot_wake() {
+    let (t, group, _, b) = active(true).await;
+    change(&t);
+    settle().await;
+    change(&t);
+    // Register ahead of the loop's next wait to observe any wake from use.
+    let notified = group.probe_wake().unwrap().notified();
+    tokio::pin!(notified);
+    assert!(!notified.as_mut().enable());
+    settle().await;
+    assert!(dial(&*group).await);
+    assert!(tokio::time::timeout(Duration::from_millis(1), notified)
+        .await
+        .is_err());
+    assert_eq!(b.dials(), 2);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.dials(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_during_member_lookup_is_consumed_with_its_permit() {
+    let wake = Arc::new(ParentWake::default());
+    let mut parent = ProbeMock::named("parent");
+    Arc::get_mut(&mut parent).unwrap().refresh_on_lookup = Some(Arc::clone(&wake));
+    let t = start(vec![parent as _], &[]);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run_health_check_loop_with_wakes(
+        Arc::downgrade(t.inner()),
+        spec("parent", false),
+        Arc::default(),
+        Arc::clone(&wake),
+        rx,
+    ));
+    settle().await;
+    task.abort();
+    assert!(!wake.refreshed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), wake.notify.notified())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn change_and_parent_wakes_share_the_interval_ceiling() {
+    let (t, group, _, _) = active(true).await;
+    t.reconcile_health_checks(&[]);
+    let mut sup = HealthCheckSupervisor::default();
+    sup.reconcile(
+        t.inner(),
+        &[HealthCheckSpec {
+            interval_secs: u64::MAX,
+            ..spec("auto", true)
+        }],
+    );
+    // Keep the loop from consuming the supervisor notification.
+    sup.tasks["auto"].1.abort();
+    let limit = Duration::from_secs(meow_common::MAX_DURATION_SECS);
+    tokio::time::advance(limit).await;
+    sup.network_changed(t.inner(), None);
+    let notified = tokio::time::timeout(
+        Duration::from_millis(1),
+        group.probe_wake().unwrap().notified(),
+    )
+    .await
+    .is_ok();
+    assert_eq!((sup.wakes.lock()[0].1.interval, notified), (limit, false));
+}
+
 #[tokio::test(start_paused = true)]
 async fn child_switch_reaches_parent_even_if_child_was_never_all_dead() {
     let a = Node::named("a", Healthy);
