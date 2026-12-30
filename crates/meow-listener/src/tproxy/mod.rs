@@ -368,6 +368,7 @@ impl TProxyListener {
         }
         // The guard keeps the managed ruleset alive for the loop's lifetime.
         let _firewall = prepared.firewall;
+        let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound_addr);
         let local_addrs = prepared.local_addrs;
 
         #[cfg(target_os = "linux")]

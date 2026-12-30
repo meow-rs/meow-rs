@@ -220,6 +220,7 @@ impl AnytlsListener {
         listener: TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound = listener.local_addr()?;
+        let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound);
         let in_port = bound.port();
         let max_connections = self.conn_max;
         info!(

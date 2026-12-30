@@ -1,7 +1,7 @@
 use crate::atomic::{AtomicU, Uint};
 use parking_lot::{Mutex, RwLock};
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -251,10 +251,46 @@ enum HostAddrSource {
     Custom(Arc<HostAddrCache>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalTcpListenerEntry {
+    id: u64,
+    addr: SocketAddr,
+    v6_wildcard_accepts_v4: bool,
+}
+
+#[derive(Debug, Default)]
+struct LocalTcpListeners {
+    next_id: u64,
+    entries: Vec<LocalTcpListenerEntry>,
+}
+
 #[derive(Debug)]
 struct DirectPolicyState {
     bits: AtomicU8,
     host_addrs: HostAddrSource,
+    local_tcp_listeners_len: AtomicUsize,
+    local_tcp_listeners: RwLock<LocalTcpListeners>,
+}
+
+/// RAII registration of an active inbound TCP listener bound by a tunnel.
+/// Dropping the guard removes only this registration so port reuse or
+/// overlapping listener lifetimes never leave stale entries or erase a newer
+/// socket on the same address.
+#[must_use = "dropping LocalTcpListenerGuard immediately unregisters the listener"]
+#[derive(Debug)]
+pub struct LocalTcpListenerGuard {
+    state: Arc<DirectPolicyState>,
+    id: u64,
+}
+
+impl Drop for LocalTcpListenerGuard {
+    fn drop(&mut self) {
+        let mut listeners = self.state.local_tcp_listeners.write();
+        listeners.entries.retain(|entry| entry.id != self.id);
+        self.state
+            .local_tcp_listeners_len
+            .store(listeners.entries.len(), Ordering::Release);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +310,8 @@ impl DirectPolicyCell {
                 disallow_inbound_private,
             )),
             host_addrs: HostAddrSource::Global,
+            local_tcp_listeners_len: AtomicUsize::new(0),
+            local_tcp_listeners: RwLock::new(LocalTcpListeners::default()),
         }))
     }
 
@@ -288,6 +326,8 @@ impl DirectPolicyCell {
                 disallow_inbound_private,
             )),
             host_addrs: HostAddrSource::Custom(Arc::new(HostAddrCache::fixed_for_tests(host_ips))),
+            local_tcp_listeners_len: AtomicUsize::new(0),
+            local_tcp_listeners: RwLock::new(LocalTcpListeners::default()),
         }))
     }
 
@@ -344,6 +384,85 @@ impl DirectPolicyCell {
             HostAddrSource::Custom(cache) => cache.contains(ip),
         }
     }
+
+    /// Record an active inbound TCP listener bound on `addr` so direct
+    /// outbound dials belonging to the same tunnel refuse to self-dial it.
+    /// `v6_wildcard_accepts_v4` must reflect the socket's actual `IPV6_V6ONLY`
+    /// state for `[::]` binds; it is ignored for non-v6-wildcard addresses.
+    pub fn register_local_tcp_listener(
+        &self,
+        addr: SocketAddr,
+        v6_wildcard_accepts_v4: bool,
+    ) -> LocalTcpListenerGuard {
+        let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        let is_v6_wildcard = matches!(canonical.ip(), IpAddr::V6(ip) if ip.is_unspecified());
+        let id = {
+            let mut listeners = self.0.local_tcp_listeners.write();
+            let id = listeners.next_id;
+            listeners.next_id = listeners.next_id.wrapping_add(1);
+            listeners.entries.push(LocalTcpListenerEntry {
+                id,
+                addr: canonical,
+                v6_wildcard_accepts_v4: is_v6_wildcard && v6_wildcard_accepts_v4,
+            });
+            self.0
+                .local_tcp_listeners_len
+                .store(listeners.entries.len(), Ordering::Release);
+            id
+        };
+        LocalTcpListenerGuard {
+            state: Arc::clone(&self.0),
+            id,
+        }
+    }
+
+    /// True when dialing `target` over TCP would connect back into one of this
+    /// tunnel's own active TCP listeners.
+    pub fn is_local_tcp_listener(&self, target: SocketAddr) -> bool {
+        if self.0.local_tcp_listeners_len.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let target_ip = target.ip().to_canonical();
+        let target_port = target.port();
+        let mut needs_host_ip_check = false;
+        {
+            let listeners = self.0.local_tcp_listeners.read();
+            for entry in &listeners.entries {
+                if entry.addr.port() != target_port {
+                    continue;
+                }
+                let bind_ip = entry.addr.ip();
+                if target_ip == bind_ip {
+                    return true;
+                }
+                if !bind_ip.is_unspecified() {
+                    // On Unix, connecting to `0.0.0.0:P` / `[::]:P` targets
+                    // `127.0.0.1:P` / `[::1]:P` specifically (not `127.0.0.2`).
+                    if target_ip.is_unspecified()
+                        && ((bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && target_ip.is_ipv4())
+                            || (bind_ip == IpAddr::V6(Ipv6Addr::LOCALHOST) && target_ip.is_ipv6()))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                let wildcard_covers_family = match bind_ip {
+                    IpAddr::V4(_) => target_ip.is_ipv4(),
+                    IpAddr::V6(_) => target_ip.is_ipv6() || entry.v6_wildcard_accepts_v4,
+                };
+                if !wildcard_covers_family {
+                    continue;
+                }
+                if target_ip.is_unspecified() || target_ip.is_loopback() {
+                    return true;
+                }
+                needs_host_ip_check = true;
+            }
+        }
+        // Check local interface IPs outside the listeners lock so a cold
+        // HostAddrCache refresh cannot nest locks.
+        needs_host_ip_check && self.is_host_interface_ip(target_ip)
+    }
 }
 
 #[cfg(test)]
@@ -396,5 +515,88 @@ mod tests {
         policy.set_allow_inbound_loopback(false);
         assert!(!policy.allow_inbound_loopback());
         assert!(policy.disallow_inbound_private());
+    }
+
+    #[test]
+    fn local_tcp_listener_matching_covers_specific_wildcard_dual_stack_and_raii() {
+        let policy = DirectPolicyCell::with_fixed_host_addrs(
+            false,
+            false,
+            [
+                "192.168.1.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ],
+        );
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+
+        // Specific `127.0.0.1:7890` matches itself, its v4-mapped form, and
+        // `0.0.0.0:7890`, but NOT other loopback addresses (`127.0.0.2`, `::1`)
+        // or other ports.
+        let g1 = policy.register_local_tcp_listener("127.0.0.1:7890".parse().unwrap(), false);
+        assert!(policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[::ffff:127.0.0.1]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("0.0.0.0:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("127.0.0.2:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("[::1]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("[::]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7891".parse().unwrap()));
+
+        // Overlapping registration on the same address: dropping the first guard
+        // must not erase the second.
+        let g2 = policy.register_local_tcp_listener("127.0.0.1:7890".parse().unwrap(), false);
+        drop(g1);
+        assert!(policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        drop(g2);
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+
+        // Specific `127.0.0.2:7890` leaves `127.0.0.1:7890` and `0.0.0.0:7890`
+        // reachable so another service on the same port stays accessible.
+        let g_alt = policy.register_local_tcp_listener("127.0.0.2:7890".parse().unwrap(), false);
+        assert!(policy.is_local_tcp_listener("127.0.0.2:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("0.0.0.0:7890".parse().unwrap()));
+        drop(g_alt);
+
+        // Specific `[::1]:7890` matches `[::1]` and `[::]`, not `127.0.0.1`.
+        let g_v6 = policy.register_local_tcp_listener("[::1]:7890".parse().unwrap(), false);
+        assert!(policy.is_local_tcp_listener("[::1]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[::]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        drop(g_v6);
+
+        // IPv4 wildcard `0.0.0.0:7890` covers v4 loopback, `0.0.0.0`, and v4 host
+        // interface IPs, but NOT remote IPv4s or IPv6 addresses.
+        let g_w4 = policy.register_local_tcp_listener("0.0.0.0:7890".parse().unwrap(), false);
+        assert!(policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("127.0.0.2:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("0.0.0.0:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("192.168.1.1:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[::ffff:192.168.1.1]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("192.168.1.2:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("[::1]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("[2001:db8::1]:7890".parse().unwrap()));
+        drop(g_w4);
+
+        // IPv6-only wildcard `[::]:7890` (`v6_wildcard_accepts_v4 = false`) covers
+        // IPv6 loopback/host IPs only, leaving IPv4 on the same port untouched.
+        let g_w6_only = policy.register_local_tcp_listener("[::]:7890".parse().unwrap(), false);
+        assert!(policy.is_local_tcp_listener("[::1]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[::]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[2001:db8::1]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("[2001:db8::2]:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("192.168.1.1:7890".parse().unwrap()));
+        drop(g_w6_only);
+
+        // Dual-stack wildcard `[::]:7890` (`v6_wildcard_accepts_v4 = true`) covers
+        // both IPv6 and IPv4 loopback/host interface IPs.
+        let g_w6_dual = policy.register_local_tcp_listener("[::]:7890".parse().unwrap(), true);
+        assert!(policy.is_local_tcp_listener("[::1]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("[2001:db8::1]:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("127.0.0.1:7890".parse().unwrap()));
+        assert!(policy.is_local_tcp_listener("192.168.1.1:7890".parse().unwrap()));
+        assert!(!policy.is_local_tcp_listener("192.168.1.2:7890".parse().unwrap()));
+        drop(g_w6_dual);
+        assert!(!policy.is_local_tcp_listener("192.168.1.1:7890".parse().unwrap()));
     }
 }
