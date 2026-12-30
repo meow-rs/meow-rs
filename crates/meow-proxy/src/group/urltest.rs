@@ -40,7 +40,7 @@ pub struct UrlTestGroup {
     health: ProxyHealth,
     display: GroupDisplay,
     usage: UsageTracker,
-    dial_failures: DialFailureTracker,
+    dial_failures: Arc<DialFailureTracker>,
     chain_health: Arc<ChainHealth>,
 }
 
@@ -481,10 +481,14 @@ impl ProxyAdapter for UrlTestGroup {
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
+        if front_hop.is_none() && !metadata.is_internal() {
+            self.dial_failures.select(&proxy);
+        }
         super::dial_group_member_tcp(
             &self.name,
             &self.dial_failures,
             &self.chain_health,
+            (&self.static_proxies, &self.provider_slots),
             &proxy,
             front_hop,
             metadata,
@@ -499,7 +503,7 @@ impl ProxyAdapter for UrlTestGroup {
         let proxy = super::udp_pick_with_lease(lease_key, || self.pick_for_dial())
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        attempt.run(proxy.dial_udp(metadata)).await
+        attempt.run(proxy.dial_udp(metadata), |_| None).await
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -517,6 +521,10 @@ impl ProxyAdapter for UrlTestGroup {
             });
         }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
+    }
+
+    fn reset_sessions(&self) {
+        self.dial_failures.invalidate();
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -627,6 +635,7 @@ impl ProxySelection for UrlTestGroup {
         // fenced out; `""` on disk is the same cleared pin upstream
         // persists.
         *self.fixed.write() = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        self.dial_failures.invalidate();
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }

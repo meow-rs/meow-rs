@@ -2667,6 +2667,10 @@ impl meow_common::WriteBytes for CountedHopConn {
 }
 
 impl ProxyConn for CountedHopConn {
+    fn open_observation(&self) -> Option<&meow_common::conn::OpenObservation> {
+        self.conn.open_observation()
+    }
+
     fn remote_destination(&self) -> String {
         self.conn.remote_destination()
     }

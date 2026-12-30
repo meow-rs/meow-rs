@@ -1,4 +1,5 @@
 use meow_common::atomic::AtomicU;
+use meow_common::conn::{OpenObservation, OpenOutcome};
 use meow_common::logbook::{self, Level};
 use meow_common::{
     conn_note, failure_reason, AdapterType, Blame, CarrierChange, ChainHealth, ChainTarget,
@@ -181,6 +182,7 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// regardless of who asked.  The asymmetry is deliberate — housekeeping
 /// traffic neither keeps a lazy group awake nor hides a dead member.
 pub(super) struct DialFailureTracker {
+    selection: parking_lot::RwLock<Selection>,
     state: Mutex<DialFailureState>,
     probe_wake: Arc<tokio::sync::Notify>,
 }
@@ -190,14 +192,38 @@ struct DialFailureState {
     first_at: Option<Instant>,
 }
 
+#[derive(Default)]
+struct Selection {
+    epoch: u64,
+    member: Option<std::sync::Weak<dyn Proxy>>,
+}
+
 impl DialFailureTracker {
-    pub(super) fn new() -> Self {
-        Self {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            selection: Default::default(),
             state: Mutex::new(DialFailureState {
                 count: 0,
                 first_at: None,
             }),
             probe_wake: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    fn invalidate(&self) {
+        self.selection.write().epoch += 1;
+    }
+
+    fn select(&self, member: &Arc<dyn Proxy>) {
+        let mut selection = self.selection.write();
+        let next = Arc::downgrade(member);
+        if selection
+            .member
+            .as_ref()
+            .is_none_or(|old| !old.ptr_eq(&next))
+        {
+            selection.epoch += 1;
+            selection.member = Some(next);
         }
     }
 
@@ -245,7 +271,7 @@ impl DialFailureTracker {
         }
         // mihomo escalates immediately on "connection refused" and leaves the
         // streak untouched.
-        if err.to_string().contains("refused") {
+        if err.is_io_kind(io::ErrorKind::ConnectionRefused) || err.to_string().contains("refused") {
             return true;
         }
         let mut state = self.state.lock();
@@ -1010,6 +1036,8 @@ pub(crate) async fn watch_member_dial<T>(
         .await
 }
 
+type MemberSources<'a> = (&'a [Arc<dyn Proxy>], &'a [meow_common::ProviderSlot]);
+
 /// Counts the outcome of one member dial. The dial runs under the outer
 /// dial deadline itself, so expiry settles like any failure, front-hop
 /// verdicts included: the innermost dial on a path times out first, and a
@@ -1020,22 +1048,26 @@ pub(crate) async fn watch_member_dial<T>(
 /// destruction. Ordinary cancellation before expiry is not a node failure,
 /// and completed dials are counted once.
 struct DialAttempt<'a> {
-    group_name: &'a str,
-    tracker: &'a DialFailureTracker,
+    epoch: u64,
+    sources: MemberSources<'a>,
+    group_name: &'a SmolStr,
+    tracker: &'a Arc<DialFailureTracker>,
     member: &'a Arc<dyn Proxy>,
     deadline: Option<tokio::time::Instant>,
 }
 
 impl<'a> DialAttempt<'a> {
     fn new(
-        group_name: &'a str,
-        tracker: &'a DialFailureTracker,
+        group_name: &'a SmolStr,
+        tracker: &'a Arc<DialFailureTracker>,
         member: &'a Arc<dyn Proxy>,
     ) -> Self {
         Self {
             group_name,
             tracker,
             member,
+            epoch: tracker.selection.read().epoch,
+            sources: (&[], &[]),
             deadline: meow_common::dial::dial_deadline(),
         }
     }
@@ -1044,6 +1076,7 @@ impl<'a> DialAttempt<'a> {
     async fn run<T>(
         mut self,
         dial: impl Future<Output = meow_common::Result<T>>,
+        observation: impl FnOnce(&T) -> Option<&OpenObservation>,
     ) -> meow_common::Result<T> {
         // The member dial enclosing this one learns which member was taken.
         let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(self.member))));
@@ -1063,6 +1096,53 @@ impl<'a> DialAttempt<'a> {
             })
             .await;
         self.deadline = None;
+        if let Some(open) = result.as_ref().ok().and_then(observation) {
+            let name = self.group_name.clone();
+            let tracker = Arc::clone(self.tracker);
+            let member = Arc::clone(self.member);
+            let epoch = self.epoch;
+            // Resolve a live slot only on the provisional path. A refresh
+            // can replace a member even while its dial is returning.
+            let (fixed, slots) = self.sources;
+            let slot = if slots.is_empty() || fixed.iter().any(|p| Arc::ptr_eq(p, &member)) {
+                None
+            } else {
+                let Some(slot) = slots
+                    .iter()
+                    .find(|s| s.read().iter().any(|p| Arc::ptr_eq(p, &member)))
+                else {
+                    return result;
+                };
+                Some(Arc::clone(slot))
+            };
+            open.observe(move |outcome| {
+                let selection = tracker.selection.read();
+                if epoch != selection.epoch
+                    || slot.is_some_and(|s| !s.read().iter().any(|p| Arc::ptr_eq(p, &member)))
+                {
+                    return;
+                }
+                let error = match outcome {
+                    OpenOutcome::Confirmed => None,
+                    OpenOutcome::Failed(err) => Some(err),
+                    OpenOutcome::Unanswered => {
+                        if !member.alive() {
+                            tracker.wake_probe();
+                        }
+                        return;
+                    }
+                };
+                settle_dial_attempt(
+                    &name,
+                    &tracker,
+                    &member,
+                    error,
+                    front_failed,
+                    chain.as_ref(),
+                );
+            });
+            return result;
+        }
         settle_dial_attempt(
             self.group_name,
             self.tracker,
@@ -1217,9 +1297,10 @@ fn record_front_hop_dial_failure(
 /// streams in [`FrontHopConn`].
 #[inline(never)]
 pub(super) async fn dial_group_member_tcp(
-    group_name: &str,
-    tracker: &DialFailureTracker,
+    group_name: &SmolStr,
+    tracker: &Arc<DialFailureTracker>,
     chain_health: &Arc<ChainHealth>,
+    sources: MemberSources<'_>,
     proxy: &Arc<dyn Proxy>,
     front_hop: Option<ChainTarget>,
     metadata: &Metadata,
@@ -1227,8 +1308,12 @@ pub(super) async fn dial_group_member_tcp(
     if let Some(target) = &front_hop {
         note_front_hop_member(chain_health, target, proxy);
     }
-    let attempt = DialAttempt::new(group_name, tracker, proxy);
-    let conn = match attempt.run(proxy.dial_tcp(metadata)).await {
+    let mut attempt = DialAttempt::new(group_name, tracker, proxy);
+    attempt.sources = sources;
+    let conn = match attempt
+        .run(proxy.dial_tcp(metadata), ProxyConn::open_observation)
+        .await
+    {
         Ok(conn) => conn,
         Err(err) => {
             if let Some(target) = &front_hop {
@@ -1537,6 +1622,10 @@ impl meow_common::WriteBytes for FrontHopConn {
 }
 
 impl ProxyConn for FrontHopConn {
+    fn open_observation(&self) -> Option<&meow_common::conn::OpenObservation> {
+        self.conn.open_observation()
+    }
+
     fn remote_destination(&self) -> String {
         self.conn.remote_destination()
     }

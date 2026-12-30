@@ -27,7 +27,7 @@ pub struct FallbackGroup {
     health: ProxyHealth,
     display: GroupDisplay,
     usage: UsageTracker,
-    dial_failures: DialFailureTracker,
+    dial_failures: Arc<DialFailureTracker>,
     chain_health: Arc<ChainHealth>,
     /// Round-robin cursor used only while every member is marked dead so live
     /// dials explore other members instead of pinning 100% of attempts to
@@ -411,10 +411,14 @@ impl ProxyAdapter for FallbackGroup {
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
+        if front_hop.is_none() && !metadata.is_internal() {
+            self.dial_failures.select(&proxy);
+        }
         super::dial_group_member_tcp(
             &self.name,
             &self.dial_failures,
             &self.chain_health,
+            (&self.static_proxies, &self.provider_slots),
             &proxy,
             front_hop,
             metadata,
@@ -438,7 +442,7 @@ impl ProxyAdapter for FallbackGroup {
         })
         .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        attempt.run(proxy.dial_udp(metadata)).await
+        attempt.run(proxy.dial_udp(metadata), |_| None).await
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -453,6 +457,10 @@ impl ProxyAdapter for FallbackGroup {
             });
         }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
+    }
+
+    fn reset_sessions(&self) {
+        self.dial_failures.invalidate();
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -572,6 +580,7 @@ impl ProxySelection for FallbackGroup {
         // stored pin for this generation; `""` on disk is upstream's
         // cleared pin.
         *self.fixed.write() = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        self.dial_failures.invalidate();
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }
