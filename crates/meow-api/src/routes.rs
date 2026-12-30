@@ -401,12 +401,58 @@ impl AppState {
     }
 }
 
+/// Pin the peer-only surface to known controller routes. New routes and
+/// meow-specific services such as HTTP Capture still require the secret.
+fn mihomo_peer_route(req: &Request) -> bool {
+    let Some(route) = req.extensions().get::<axum::extract::MatchedPath>() else {
+        return false;
+    };
+    match route.as_str() {
+        "/rules" => req.method() == axum::http::Method::GET,
+        "/"
+        | "/version"
+        | "/configs"
+        | "/proxies"
+        | "/proxies/{name}"
+        | "/proxies/{name}/delay"
+        | "/group"
+        | "/group/{name}"
+        | "/group/{name}/delay"
+        | "/connections"
+        | "/connections/{id}"
+        | "/traffic"
+        | "/memory"
+        | "/logs"
+        | "/providers/proxies"
+        | "/providers/proxies/{name}"
+        | "/providers/proxies/{name}/healthcheck"
+        | "/providers/rules"
+        | "/providers/rules/{name}"
+        | "/dns/query"
+        | "/cache/dns/flush"
+        | "/cache/fakeip/flush" => true,
+        _ => false,
+    }
+}
+
 /// Auth middleware for all API routes. Accepts `Authorization: Bearer <secret>`
 /// header. For WebSocket upgrade requests on WebSocket endpoints, also accepts
 /// `?token=<secret>` query param (browser WebSocket clients cannot set custom
 /// headers). Parses the query string manually so unauthenticated requests with
 /// malformed query strings still receive 401 rather than 400.
 async fn require_auth_ws(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    // A verified Unix peer can omit the secret. Never fall back to peer
+    // identity for an explicit credential, including a malformed token.
+    if req.extensions().get::<crate::MihomoUnixPeer>().is_some()
+        && mihomo_peer_route(&req)
+        && !req.headers().contains_key(header::AUTHORIZATION)
+        && !req.uri().query().is_some_and(|q| {
+            q.split('&')
+                .any(|p| p == "token" || p.starts_with("token="))
+        })
+    {
+        return require_controller_origin(req, next).await;
+    }
     let expected = state.secret.as_deref().unwrap_or("");
 
     let bearer = req
@@ -1068,15 +1114,29 @@ async fn unfix_proxy(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_groups(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+async fn get_groups(
+    State(state): State<Arc<AppState>>,
+    peer: Option<axum::Extension<crate::MihomoUnixPeer>>,
+) -> Response {
     let route = state.tunnel.route_snapshot();
     let proxies = route
         .proxies
         .iter()
-        .filter(|(_, proxy)| proxy.members().is_some())
-        .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
+        .filter(|(_, proxy)| proxy.members().is_some());
+    if peer.is_some() {
+        // mihomo returns a list for /group and a map for /proxies.
+        #[derive(Serialize)]
+        struct Groups {
+            proxies: Vec<ProxyInfo>,
+        }
+        let mut proxies: Vec<_> = proxies.map(|(_, p)| ProxyInfo::from_proxy(p, "")).collect();
+        proxies.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        return Json(Groups { proxies }).into_response();
+    }
+    let proxies = proxies
+        .map(|(name, p)| (name.to_string(), ProxyInfo::from_proxy(p, "")))
         .collect();
-    Json(ProxiesResponse { proxies })
+    Json(ProxiesResponse { proxies }).into_response()
 }
 
 async fn get_group(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {

@@ -75,12 +75,12 @@ reloads file-backed identities; meow snapshots them at bind),
 
 ## Runtime semantics
 
-- All configured endpoints bind at startup and serve the one shared
-  `AppState`/router — same routes, same Bearer/origin checks, same CORS
-  middleware — concurrently and independently. Any subset may be
+- All configured endpoints bind at startup and share one `AppState`.
+  They use the same router and authentication defaults, subject to the
+  [opt-in Unix launcher policy](#mihomo-unix-launchers). Any subset may be
   configured; TLS-only and Unix-only are valid.
 - The plain `external-controller` bind stays startup-fatal (issue #641).
-  The new endpoints are best-effort like upstream: a failed bind/identity
+  Other endpoints are normally best-effort. A failed bind/identity
   is logged and skipped (`… — endpoint skipped`), never silently
   downgraded; if every configured endpoint failed, startup logs that no
   controller is available.
@@ -186,12 +186,36 @@ serves without auth, and leaves a stale socket on exit. meow:
   `link()`+drop elsewhere — so a racing occupant's file (another
   daemon's live socket or an unrelated path) is never overwritten;
   `EEXIST` keeps the target and skips the endpoint;
-- keeps Bearer auth (and the no-secret origin guard) on the socket —
+- keeps Bearer auth (and the no-secret origin guard) on ordinary sockets,
   like the pipe and TLS transports;
 - removes only the socket path it created, via a guard that lives for
   the daemon's lifetime and re-verifies the path is still a socket with
   the same `(dev, ino)` it bound — a swapped or recreated file is left
   alone.
+
+### Mihomo Unix launchers
+
+An explicit `--mihomo-compat --ext-ctl-unix /absolute/path` selects
+the launcher policy. The single-dash Go spelling is accepted in this mode.
+YAML alone cannot request peer authentication. A relative or empty CLI
+path fails even during validation. Failure to bind the requested socket
+stops startup so the launcher cannot mistake a different controller for it.
+
+Mihomo [uses a mode 0666 socket and an empty router secret](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/server.go#L281-L292).
+Under [ADR-0002](../adr/0002-upstream-divergence-policy.md) this is a
+Class A divergence. Meow requires mode `0600` and compares the kernel
+peer UID with the socket owner's UID on **each accept**. A privileged
+launcher can hand the socket to the desktop user after binding. That
+user can control the daemon. Protect the socket directory and transfer
+ownership only to a trusted account. Changing ownership does not revoke
+established connections.
+
+The listener records the device and inode before publishing the socket.
+Failed credential or metadata lookups, symlinks, a replaced socket,
+unexpected permissions or a UID mismatch all reject the connection.
+Only this verified listener marks requests for the
+[mihomo controller routes](../mihomo-api-compatibility.md#unix-launcher-mode).
+TCP, TLS, pipes and ordinary Unix listeners never receive that marker.
 
 ### Windows pipe
 

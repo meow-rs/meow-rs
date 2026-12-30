@@ -183,6 +183,11 @@ struct Args {
     #[arg(long = "ext-ctl-unix")]
     ext_ctl_unix: Option<String>,
 
+    /// Use mihomo group responses and socket-owner authentication on an explicit Unix controller
+    #[cfg(unix)]
+    #[arg(long, visible_alias = "compatibility")]
+    mihomo_compat: bool,
+
     /// Override external controller pipe address
     #[arg(long = "ext-ctl-pipe")]
     ext_ctl_pipe: Option<String>,
@@ -225,6 +230,47 @@ struct Args {
 }
 
 impl Args {
+    #[cfg(unix)]
+    fn parse_launcher() -> Result<Self> {
+        // A service may provide a fixed argument list. Only packagers opting
+        // in can enable this by executable name. Never trust argv[0].
+        let bundled = cfg!(feature = "mihomo-bundle")
+            && std::env::current_exe().is_ok_and(|path| {
+                matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("mihomo" | "verge-mihomo" | "verge-mihomo-alpha")
+                )
+            });
+        let mut argv: Vec<_> = std::env::args_os().collect();
+        let opt_in = bundled
+            || argv
+                .iter()
+                .skip(1)
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--mihomo-compat" || a == "--compatibility");
+        // Go accepts both -ext-ctl-unix PATH and -ext-ctl-unix=PATH.
+        if opt_in {
+            for arg in argv.iter_mut().skip(1).take_while(|a| *a != "--") {
+                if arg == "-ext-ctl-unix" || arg.as_encoded_bytes().starts_with(b"-ext-ctl-unix=") {
+                    let mut normalized = std::ffi::OsString::from("-");
+                    normalized.push(&*arg);
+                    *arg = normalized;
+                }
+            }
+        }
+        let mut args = Self::parse_from(argv);
+        args.mihomo_compat |= bundled;
+        if args.mihomo_compat {
+            if let Some(path) = &args.ext_ctl_unix {
+                anyhow::ensure!(
+                    Path::new(path).is_absolute(),
+                    "mihomo permits relative Unix socket paths, but owner authentication requires an absolute --ext-ctl-unix path"
+                );
+            }
+        }
+        Ok(args)
+    }
+
     fn config_path(&self) -> String {
         let Some(dir) = &self.directory else {
             return self.config.clone();
@@ -365,6 +411,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(unix)]
+    let args = Args::parse_launcher()?;
+    #[cfg(not(unix))]
     let args = Args::parse();
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
@@ -783,6 +832,8 @@ fn run_application_inner(
             None => meow_config::DiskConfigBaseline::new(),
         });
 
+        #[cfg(unix)]
+        let mihomo_unix = args.mihomo_compat && args.ext_ctl_unix.is_some();
         run(
             config,
             // Omit config_path for --config-string so mutations never invent a backing file.
@@ -793,6 +844,8 @@ fn run_application_inner(
             on_ready,
             early_binding,
             reclaimer,
+            #[cfg(unix)]
+            mihomo_unix,
         )
         .await
     })?;
@@ -1130,6 +1183,7 @@ async fn run(
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
     reclaimer: Option<meow_app::memory_reclaim::MemoryReclaimer>,
+    #[cfg(unix)] mihomo_unix: bool,
 ) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
     // Startup is the first live generation: claim persistent fake-IP paths
@@ -1914,19 +1968,27 @@ async fn run(
         }
         #[cfg(unix)]
         if let Some(ref unix_path) = config.api.external_controller_unix {
-            match meow_api::endpoint::bind_unix(unix_path).await {
+            let bound = if mihomo_unix {
+                meow_api::endpoint::bind_mihomo_unix(unix_path).await
+            } else {
+                meow_api::endpoint::bind_unix(unix_path).await
+            };
+            match bound {
                 Ok((endpoint, guard)) => {
                     bound_any = true;
                     info!("REST API listening on unix://{}", guard.path().display());
                     _unix_socket_guard = Some(guard);
                     let server = std::sync::Arc::clone(&api_server);
                     tokio::spawn(async move {
-                        if let Err(e) = server.serve_on(endpoint).await {
+                        if let Err(e) = server.serve_unix_on(endpoint).await {
                             error!("API unix server error: {e}");
                         }
                     });
                 }
                 Err(e) => {
+                    if mihomo_unix {
+                        anyhow::bail!("cannot start the requested mihomo Unix controller: {e:#}");
+                    }
                     error!("external-controller-unix {unix_path}: {e:#} — endpoint skipped");
                 }
             }

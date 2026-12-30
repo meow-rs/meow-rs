@@ -13,7 +13,7 @@ Status meanings:
 
 ## Listener transports
 
-Every route below serves identically over each configured controller
+By default the same routes are available on each configured controller
 endpoint — the plain `external-controller` TCP listener plus, like
 upstream, any of these coexisting listeners (issue #974, see
 [api-listener.md](specs/api-listener.md)):
@@ -29,10 +29,10 @@ upstream, any of these coexisting listeners (issue #974, see
 
 The listener surface is a startup snapshot: `PUT /configs` commits these
 keys to the document for the next boot and warns that a restart applies
-them — it never rebinds, reads PEMs or mutates CORS live. The plain TCP
-bind is the only startup-fatal endpoint; the new ones log-and-skip like
-upstream, and a config where every endpoint failed to bind logs that no
-controller is available.
+them — it never rebinds, reads PEMs or mutates CORS live. Failure to
+bind plain TCP or an explicitly requested mihomo Unix socket stops startup.
+Other endpoints log and skip bind errors. If every optional bind fails,
+the daemon logs that no controller is available.
 
 The same holds for named `listeners:` — including `type: anytls` and
 `type: vless`: a PUT that changes the effective listener set (its own keys OR
@@ -54,6 +54,28 @@ rule leniency therefore requires an explicit `strict: false` in the
 candidate, and a rejected candidate leaves the committed document and live
 routing untouched.
 
+## Unix launcher mode
+
+Launchers that normally run mihomo can pass `--mihomo-compat` (alias
+`--compatibility`) to meow on Unix. Use the same flag for `-t` and startup.
+The launcher must supply an absolute socket path using
+[`-ext-ctl-unix`](https://github.com/MetaCubeX/mihomo/blob/Meta/main.go#L69)
+or `--ext-ctl-unix`. Either spelling accepts a separate argument or
+`=PATH`. A socket from YAML alone keeps the ordinary policy.
+
+For services with fixed arguments, build `meow-app` with the optional
+`mihomo-bundle` feature. It enables the mode when the current executable
+is named `mihomo`, `verge-mihomo` or `verge-mihomo-alpha`. A caller-supplied
+`argv[0]` cannot enable it. The daemon retains its own version and identity.
+
+On this socket only, [verified peers](specs/api-listener.md#mihomo-unix-launchers)
+may omit a configured Bearer token for controller discovery, configuration
+reload and updates, proxy and group selection and delays, connection
+management, traffic, memory, logs, provider lists and updates, DNS queries,
+cache flushes and reading rules. The local Host and Origin checks apply to
+these requests. An explicit invalid credential still fails. Meow extensions
+such as subscription management and HTTP Capture retain their token checks.
+
 ## Panel runtime API
 
 | Route | Status | Notes |
@@ -64,7 +86,7 @@ routing untouched.
 | `PUT /proxies/{name}` | Compatible | Supports Selector, URLTest, and Fallback groups. |
 | `DELETE /proxies/{name}` | Compatible | Unfixes URLTest/Fallback; Selector and leaf adapters return 400. |
 | `GET /proxies/{name}/delay` | Compatible | Implements mihomo delay/error semantics. |
-| `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
+| `GET /group[/{name}]` | Partial | Lists and returns groups only. `GET /group` returns the [mihomo array](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/groups.go#L31-L40) under `proxies` in Unix launcher mode. Other listeners return the existing name-keyed map. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe; maps each member that passed within `timeout` to its delay, leaving out the rest, and is 504 only when none passed. |
 | `GET /traffic` | Compatible | HTTP newline-delimited JSON and WebSocket, including current and total counters. |
 | `GET /connections` | Compatible | HTTP snapshot and WebSocket interval mode track live TCP and UDP flows (with matched rule, committed proxy chain, sniffed/request host, and bidirectional counters); `metadata.dscp` is always a number (`0` when the inbound saw none). |
@@ -84,7 +106,8 @@ routing untouched.
 | `POST /cache/dns/flush` | Compatible | Clears resolver cache. |
 | `POST /cache/fakeip/flush` | Compatible | Clears fake-IP allocations. |
 
-With a controller secret, HTTP requires the exact `Authorization: Bearer <secret>`
+Outside [Unix launcher mode](#unix-launcher-mode), HTTP with a controller
+secret requires the exact `Authorization: Bearer <secret>`
 scheme, and WebSocket upgrades also accept `?token=<secret>`. Authentication
 failures use `{"message":"Unauthorized"}`.
 

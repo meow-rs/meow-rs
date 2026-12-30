@@ -18,6 +18,9 @@ categories = ["network-programming", "command-line-utilities"]
 # `full` and `minimal` bundles alike, so every build needs cmake + a C++
 # compiler. `hysteria2` runs quiche on the same BoringSSL; no rustls.
 default = ["full", "alloc-mimalloc"]
+# Fixed-argument Unix launchers can opt in by staging a mihomo-named binary.
+# Keep this out of full and minimal.
+mihomo-bundle = []
 # Compatibility alias: BoringSSL is the only TLS backend now, so this is a
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []

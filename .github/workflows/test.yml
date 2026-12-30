@@ -360,6 +360,7 @@ jobs:
             --test config_persistence_test \
             --test systemd_config_test \
             --test launchd_config_test \
+            --test mihomo_compat \
             --test trojan_integration \
             --test vless_config_test \
             --test vless_integration \
@@ -381,6 +382,9 @@ jobs:
             --test yaml_boundary_test \
             --test smux_singbox_integration \
             --test tuic_singbox_integration --retries 2 --no-fail-fast
+
+      - name: Fixed-argument mihomo launchers
+        run: cargo test -p meow-app --features mihomo-bundle --test mihomo_compat
 
       - uses: actions/setup-node@v4
         with:

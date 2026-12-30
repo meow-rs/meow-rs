@@ -17,6 +17,7 @@ meow [OPTIONS] [COMMAND]
 | `-d, --directory <DIR>` | Home directory for resource discovery (geodata, caches); relative config paths resolve under it |
 | `-t, --test` | Validate the config and exit without starting — performs no network access (validates `--config-string` when given) |
 | `--secret-file <PATH>` | Read the controller secret from a private file containing a single line of printable ASCII without trailing spaces. Overrides the YAML `secret` and conflicts with `--secret` |
+| `--mihomo-compat` | Unix only. Accept mihomo's `-ext-ctl-unix` spelling and use verified socket ownership for local controller requests. Requires an absolute CLI path to activate. Alias `--compatibility`. |
 
 ```bash
 # build, validate, run
