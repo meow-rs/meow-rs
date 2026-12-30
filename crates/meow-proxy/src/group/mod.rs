@@ -196,6 +196,22 @@ struct DialFailureState {
 struct Selection {
     epoch: u64,
     member: Option<std::sync::Weak<dyn Proxy>>,
+    soft: Option<std::sync::Weak<meow_common::adapter::SoftProbe>>,
+}
+
+impl Selection {
+    fn note(&self, member: &Arc<dyn Proxy>, epoch: u64, outcome: &OpenOutcome) {
+        if self.epoch == epoch
+            && self
+                .member
+                .as_ref()
+                .is_some_and(|p| p.ptr_eq(&Arc::downgrade(member)))
+        {
+            if let Some(probe) = self.soft.as_ref().and_then(std::sync::Weak::upgrade) {
+                probe(member, epoch, outcome);
+            }
+        }
+    }
 }
 
 impl DialFailureTracker {
@@ -298,6 +314,18 @@ impl DialFailureTracker {
     }
 }
 
+fn exempt(kind: AdapterType) -> bool {
+    matches!(
+        kind,
+        AdapterType::Direct
+            | AdapterType::Compatible
+            | AdapterType::Reject
+            | AdapterType::RejectDrop
+            | AdapterType::Pass
+            | AdapterType::PassRule
+    )
+}
+
 /// Shared dial-failure policy for automatic groups, mirroring the exemptions
 /// in mihomo's `GroupBase.onDialFailed`: adapter types whose dial errors
 /// describe the *target* (Direct / Reject family) are never tracked, and
@@ -313,15 +341,7 @@ pub(super) fn record_dial_failure(
     err: &MeowError,
     chain: Option<&ChainedDial>,
 ) {
-    if matches!(
-        member.adapter_type(),
-        AdapterType::Direct
-            | AdapterType::Compatible
-            | AdapterType::Reject
-            | AdapterType::RejectDrop
-            | AdapterType::Pass
-            | AdapterType::PassRule
-    ) {
+    if exempt(member.adapter_type()) {
         return;
     }
     if err.is_capability_error() || err.is_local_resource_error() {
@@ -1049,6 +1069,7 @@ type MemberSources<'a> = (&'a [Arc<dyn Proxy>], &'a [meow_common::ProviderSlot])
 /// and completed dials are counted once.
 struct DialAttempt<'a> {
     epoch: u64,
+    user_tcp: bool,
     sources: MemberSources<'a>,
     group_name: &'a SmolStr,
     tracker: &'a Arc<DialFailureTracker>,
@@ -1067,6 +1088,7 @@ impl<'a> DialAttempt<'a> {
             tracker,
             member,
             epoch: tracker.selection.read().epoch,
+            user_tcp: false,
             sources: (&[], &[]),
             deadline: meow_common::dial::dial_deadline(),
         }
@@ -1101,6 +1123,7 @@ impl<'a> DialAttempt<'a> {
             let tracker = Arc::clone(self.tracker);
             let member = Arc::clone(self.member);
             let epoch = self.epoch;
+            let user_tcp = self.user_tcp;
             // Resolve a live slot only on the provisional path. A refresh
             // can replace a member even while its dial is returning.
             let (fixed, slots) = self.sources;
@@ -1121,6 +1144,9 @@ impl<'a> DialAttempt<'a> {
                     || slot.is_some_and(|s| !s.read().iter().any(|p| Arc::ptr_eq(p, &member)))
                 {
                     return;
+                }
+                if user_tcp && !front_failed {
+                    selection.note(&member, epoch, outcome);
                 }
                 let error = match outcome {
                     OpenOutcome::Confirmed => None,
@@ -1143,15 +1169,35 @@ impl<'a> DialAttempt<'a> {
             });
             return result;
         }
+        let error = result.as_ref().err();
+        if self.user_tcp && !front_failed {
+            match error {
+                None => self.note(&OpenOutcome::Confirmed),
+                Some(e)
+                    if e.is_io_kind(io::ErrorKind::TimedOut)
+                        && deadline.is_some_and(|d| Instant::now() >= d) =>
+                {
+                    self.note(&OpenOutcome::Unanswered);
+                }
+                _ => {}
+            }
+        }
         settle_dial_attempt(
             self.group_name,
             self.tracker,
             self.member,
-            result.as_ref().err(),
+            error,
             front_failed,
             chain.as_ref(),
         );
         result
+    }
+
+    fn note(&self, outcome: &OpenOutcome) {
+        self.tracker
+            .selection
+            .read()
+            .note(self.member, self.epoch, outcome);
     }
 }
 
@@ -1194,6 +1240,9 @@ impl Drop for DialAttempt<'_> {
                 std::io::ErrorKind::TimedOut,
                 "outbound dial deadline elapsed",
             ));
+            if self.user_tcp {
+                self.note(&OpenOutcome::Unanswered);
+            }
             // The dial's path went with its scope: a chained outbound taken
             // down here is not in the logbook until its health check fails.
             record_dial_failure(self.group_name, self.tracker, self.member, &err, None);
@@ -1310,6 +1359,8 @@ pub(super) async fn dial_group_member_tcp(
     }
     let mut attempt = DialAttempt::new(group_name, tracker, proxy);
     attempt.sources = sources;
+    attempt.user_tcp =
+        front_hop.is_none() && !metadata.is_internal() && !exempt(proxy.adapter_type());
     let conn = match attempt
         .run(proxy.dial_tcp(metadata), ProxyConn::open_observation)
         .await

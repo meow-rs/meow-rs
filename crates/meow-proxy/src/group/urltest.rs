@@ -610,6 +610,20 @@ impl Proxy for UrlTestGroup {
         Some(&self.chain_health)
     }
 
+    fn set_soft_probe(&self, probe: std::sync::Weak<meow_common::adapter::SoftProbe>) {
+        let mut selection = self.dial_failures.selection.write();
+        if selection.soft.replace(probe).is_some() {
+            selection.epoch += 1;
+        }
+    }
+
+    fn automatic_member(&self) -> Option<Arc<dyn Proxy>> {
+        if self.effective_fixed().is_some() {
+            return None;
+        }
+        self.fastest_proxy().filter(|p| p.alive())
+    }
+
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
         Some(self.dial_failures.probe_wake())
     }
@@ -634,8 +648,11 @@ impl ProxySelection for UrlTestGroup {
         // suppressed for this generation even if the store write is
         // fenced out; `""` on disk is the same cleared pin upstream
         // persists.
+        let changed = self.effective_fixed().as_deref() != name.filter(|n| !n.is_empty());
         *self.fixed.write() = Some(name.map_or_else(SmolStr::default, SmolStr::from));
-        self.dial_failures.invalidate();
+        if changed {
+            self.dial_failures.invalidate();
+        }
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }

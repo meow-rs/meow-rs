@@ -402,7 +402,18 @@ pub trait ProxySelection: Send + Sync {
     fn can_unfix(&self) -> bool;
 }
 
+/// User TCP evidence for a supervised automatic selection. The loop owns
+/// this callback and its interval budget, groups keep a weak reference.
+pub type SoftProbe = dyn Fn(&Arc<dyn Proxy>, u64, &crate::conn::OpenOutcome) + Send + Sync;
+
 pub trait Proxy: ProxyAdapter {
+    fn set_soft_probe(&self, _probe: std::sync::Weak<SoftProbe>) {}
+
+    /// The live automatic incumbent, without changing selection or pins.
+    fn automatic_member(&self) -> Option<Arc<dyn Proxy>> {
+        None
+    }
+
     fn alive(&self) -> bool;
     fn alive_for_url(&self, url: &str) -> bool;
     fn last_delay(&self) -> u16;

@@ -92,8 +92,8 @@ async fn serial_timeouts_after_change() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn without_a_change_serial_timeouts_do_not_form_a_burst() {
-    assert!(serial(true, 166, false).await >= Duration::from_secs(139));
+async fn without_a_change_serial_timeouts_request_a_sweep() {
+    assert!(serial(true, 166, false).await < Duration::from_secs(19));
 }
 
 #[tokio::test(start_paused = true)]
@@ -319,4 +319,316 @@ async fn an_idle_change_follows_the_group_across_a_route_rebuild() {
     assert!(dial(&*group).await);
     settle().await;
     assert_eq!(a.dials(), 2);
+}
+
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use meow_common::conn::{OpenObservation, OpenOutcome};
+
+pub(super) struct PendingOpen {
+    open: OpenObservation,
+    started: Instant,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    wrote: bool,
+}
+
+impl PendingOpen {
+    pub(super) fn new() -> Self {
+        Self {
+            open: OpenObservation::default(),
+            started: Instant::now(),
+            deadline: Box::pin(sleep(meow_common::DIAL_TIMEOUT)),
+            wrote: false,
+        }
+    }
+
+    fn wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(std::future::Future::poll(self.deadline.as_mut(), cx));
+        self.open.publish(OpenOutcome::Unanswered);
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncWrite for PendingOpen {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.wrote |= !bytes.is_empty();
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.wait(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.wait(cx)
+    }
+}
+
+impl AsyncRead for PendingOpen {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.wait(cx)
+    }
+}
+
+impl meow_common::ProxyConn for PendingOpen {
+    fn open_observation(&self) -> Option<&OpenObservation> {
+        Some(&self.open)
+    }
+}
+
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        if self.wrote && self.started.elapsed() >= Duration::from_secs(3) {
+            self.open.publish(OpenOutcome::Unanswered);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn serial_black_hole_recovery() {
+    let mut times = Vec::new();
+    for provisional in [false, true] {
+        for end in ["patient", "FIN", "reset"] {
+            let (_t, group, a, b) = active(true).await;
+            sleep(Duration::from_secs(166)).await;
+            a.set_mode(if provisional {
+                ProbeMode::Opening
+            } else {
+                Timeout
+            });
+            let start = Instant::now();
+            for n in 0..55 {
+                tokio::time::sleep_until(start + Duration::from_millis(n * 6070)).await;
+                let client = Instant::now() + Duration::from_millis(4500);
+                let meta = Metadata::default();
+                let dial = meow_common::with_dial_timeout(group.name(), group.dial_tcp(&meta));
+                tokio::pin!(dial);
+                // During an ordinary dial no relay is reading the inbound end yet.
+                if end != "patient" && !provisional && a.alive() {
+                    assert!(tokio::time::timeout_at(client, &mut dial).await.is_err());
+                }
+                let Ok(mut conn) = dial.await else { continue };
+                if group.current().as_deref() == Some("b") {
+                    assert!(!a.alive());
+                    assert_eq!(b.dials(), 3);
+                    eprintln!(
+                        "provisional={provisional} end={end} failures={n} first B at {:?}",
+                        start.elapsed()
+                    );
+                    times.push(start.elapsed());
+                    break;
+                }
+                conn.write_all(b"request").await.unwrap();
+                if end != "patient" {
+                    tokio::time::sleep_until(client).await;
+                }
+                match end {
+                    "reset" => drop(conn),
+                    "FIN" => assert!(conn.shutdown().await.is_err()),
+                    _ => assert!(conn.flush().await.is_err()),
+                }
+            }
+        }
+    }
+    assert_eq!(times.len(), 6);
+    assert!(times.iter().all(|&t| t == Duration::from_millis(18210)));
+}
+
+async fn opening(group: &dyn Proxy, a: &Node, internal: bool) -> Box<dyn meow_common::ProxyConn> {
+    a.set_mode(ProbeMode::Opening);
+    let conn = group
+        .dial_tcp(&Metadata {
+            internal,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    a.set_mode(Healthy);
+    conn
+}
+
+async fn miss(group: &dyn Proxy, a: &Node) {
+    opening(group, a, false)
+        .await
+        .open_observation()
+        .unwrap()
+        .publish(OpenOutcome::Unanswered);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_traffic_retains_spacing_without_autonomous_retries() {
+    let (_t, group, a, b) = active(true).await;
+    sleep(Duration::from_secs(15)).await;
+    let start = Instant::now();
+    let mut wakes = Vec::new();
+    for sec in (0..=200).step_by(5) {
+        tokio::time::sleep_until(start + Duration::from_secs(sec)).await;
+        let before = b.dials();
+        // A confirmed user request resets only the streak.
+        assert!(dial(&*group).await);
+        miss(&*group, &a).await;
+        miss(&*group, &a).await;
+        settle().await;
+        if b.dials() != before {
+            wakes.push(sec);
+        }
+    }
+    eprintln!("mixed traffic sweep times: {wakes:?}");
+    assert_eq!(wakes, [0, 10, 30, 70, 150]);
+    sleep(Duration::from_secs(90)).await;
+    assert_eq!(b.dials(), 6, "no timer-driven soft retry");
+    // The next hard wake cannot be held by the soft rate limit.
+    a.set_mode(Refused);
+    assert!(!dial(&*group).await);
+    settle().await;
+    assert_eq!(b.dials(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_user_tcp_evidence_on_the_current_selection_counts() {
+    let (_t, group, a, b) = active(true).await;
+    sleep(Duration::from_secs(15)).await;
+    let old = opening(&*group, &a, false).await;
+    for _ in 0..3 {
+        opening(&*group, &a, true)
+            .await
+            .open_observation()
+            .unwrap()
+            .publish(OpenOutcome::Unanswered);
+    }
+    group.selection().unwrap().force_set(Some("a"));
+    for _ in 0..3 {
+        miss(&*group, &a).await;
+    }
+    group.selection().unwrap().force_set(None);
+    miss(&*group, &a).await;
+    old.open_observation()
+        .unwrap()
+        .publish(OpenOutcome::Unanswered);
+    opening(&*group, &a, false)
+        .await
+        .open_observation()
+        .unwrap()
+        .publish(OpenOutcome::Confirmed);
+    miss(&*group, &a).await;
+    settle().await;
+    assert_eq!(b.dials(), 1);
+    opening(&*group, &a, true)
+        .await
+        .open_observation()
+        .unwrap()
+        .publish(OpenOutcome::Confirmed);
+    miss(&*group, &a).await;
+    settle().await;
+    assert_eq!(b.dials(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_open_deadlines_are_soft_only() {
+    for kind in ["fallback", "lb", "disabled", "selector"] {
+        let a = Node::named("a", Healthy);
+        let b = Node::named("b", Healthy);
+        let members = vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as _];
+        let group: Arc<dyn Proxy> = match kind {
+            "lb" => Arc::new(LoadBalanceGroup::new("g", members, LbStrategy::RoundRobin)),
+            "selector" => Arc::new(SelectorGroup::new("g", members)),
+            _ => Arc::new(FallbackGroup::new("g", members)),
+        };
+        let specs = if kind == "disabled" || kind == "selector" {
+            vec![]
+        } else {
+            vec![spec("g", true)]
+        };
+        let _t = start(vec![Arc::clone(&group)], &specs);
+        assert!(dial(&*group).await);
+        settle().await;
+        sleep(Duration::from_secs(20)).await;
+        let mut pending = Vec::new();
+        for _ in 0..12 {
+            let conn = opening(&*group, &a, false).await;
+            if conn.open_observation().is_some() {
+                pending.push(conn);
+            }
+        }
+        let before = b.dials();
+        assert!(pending.len() >= 5);
+        for conn in pending {
+            conn.open_observation()
+                .unwrap()
+                .publish(OpenOutcome::Unanswered);
+            assert!(a.alive());
+        }
+        settle().await;
+        assert_eq!(
+            b.dials() - before,
+            usize::from(kind == "fallback"),
+            "{kind}"
+        );
+        if kind == "disabled" {
+            let wake = group.probe_wake().unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), wake.notified())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_expires_and_follows_the_selected_member_and_network() {
+    let a = Node::named("a", Healthy);
+    let b = Node::named("b", Healthy);
+    let group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new(
+        "g",
+        vec![Arc::clone(&a) as _, Arc::clone(&b) as _],
+    ));
+    let _budget = bind_soft_probe(&group, Duration::from_secs(25));
+    let wake = group.probe_wake().unwrap();
+    let pair = async |node: &Node| {
+        miss(&*group, node).await;
+        miss(&*group, node).await;
+        tokio::time::timeout(Duration::from_millis(1), wake.notified())
+            .await
+            .is_ok()
+    };
+    let start = Instant::now();
+    for (time, accepted) in [
+        (0, true),
+        (9, false),
+        (10, true),
+        (29, false),
+        (30, true),
+        (54, false),
+        (55, true),
+        (65, true),
+    ] {
+        tokio::time::sleep_until(start + Duration::from_secs(time)).await;
+        assert_eq!(pair(&a).await, accepted, "at {time}s");
+    }
+    let stale = opening(&*group, &a, false).await;
+    a.health().set_alive(false);
+    assert!(pair(&b).await);
+    stale
+        .open_observation()
+        .unwrap()
+        .publish(OpenOutcome::Failed(meow_common::MeowError::Io(
+            io::ErrorKind::ConnectionRefused.into(),
+        )));
+    assert!(!pair(&b).await);
+    group.reset_sessions();
+    assert!(pair(&b).await);
 }
