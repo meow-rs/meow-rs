@@ -1581,6 +1581,28 @@ fn direct_config(yaml: &str) -> HashMap<String, serde_json::Value> {
 }
 
 #[test]
+fn named_direct_proxies_keep_their_names_in_a_select_group() {
+    // Two direct proxies that differ only by interface-name, as in a
+    // per-WAN select group (issue #1294).
+    let a = parse_proxy(&direct_config(
+        "name: WAN-A-direct\ntype: direct\ninterface-name: pppoe-wan\n",
+    ))
+    .unwrap();
+    let b = parse_proxy(&direct_config(
+        "name: WAN-B-direct\ntype: direct\ninterface-name: pppoe-yidong\n",
+    ))
+    .unwrap();
+    assert_eq!(a.name(), "WAN-A-direct");
+    assert_eq!(b.name(), "WAN-B-direct");
+    assert_eq!(a.adapter_type(), meow_common::AdapterType::Direct);
+
+    let group = meow_proxy::SelectorGroup::new("Direct Select", vec![a, b]);
+    assert_eq!(group.proxy_names(), vec!["WAN-A-direct", "WAN-B-direct"]);
+    assert!(group.select("WAN-B-direct"));
+    assert_eq!(group.selected_proxy().unwrap().name(), "WAN-B-direct");
+}
+
+#[test]
 fn parse_direct_without_dns_ok() {
     let cfg = direct_config("name: my-direct\ntype: direct\n");
     assert!(parse_proxy(&cfg).is_ok());
