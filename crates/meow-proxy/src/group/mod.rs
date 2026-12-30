@@ -60,12 +60,13 @@ impl ProviderUsage {
 
     fn touch(&self, now: Instant) {
         // Concurrent dials may publish their timestamps out of order.
-        self.last
-            .fetch_max(self.stamp(now, true), Ordering::Relaxed);
+        // For group usage, publish before checking wake_on_use in the
+        // same total order as the supervisor's arm-then-check pair.
+        self.last.fetch_max(self.stamp(now, true), Ordering::SeqCst);
     }
 
     pub fn used_within(&self, interval: Duration) -> bool {
-        let last = self.last.load(Ordering::Relaxed);
+        let last = self.last.load(Ordering::SeqCst);
         if last == 0 {
             return false;
         }
