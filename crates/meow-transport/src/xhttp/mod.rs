@@ -304,7 +304,7 @@ impl XhttpLayer {
             .send_request_with_lease(get_request, wait, true, get_lease, TransportError::Xhttp)
             .await?;
         let down = downlink_h2_stream(get_response, get_send, get_lease);
-        packet::open_h2_packet_stream(
+        Ok(packet::open_h2_packet_stream(
             down,
             &self.config,
             session.clone(),
@@ -312,7 +312,7 @@ impl XhttpLayer {
             session_id,
             failure,
             reservation,
-        )
+        ))
     }
 }
 

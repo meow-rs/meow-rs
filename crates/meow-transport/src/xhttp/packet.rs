@@ -14,9 +14,9 @@ use tokio::sync::oneshot;
 use tokio::task::{coop, JoinHandle, JoinSet};
 
 use super::request::RequestFactory;
-use super::split::{FailureState, SendHalf, XhttpReadHalf};
+use super::split::{FailureState, SendHalf};
 use super::{draw_range, XhttpConfig};
-use crate::h2_common::{RecvState, SharedH2, StatusPolicy, UploadReservation};
+use crate::h2_common::{H2Stream, RecvState, SharedH2, StatusPolicy, UploadReservation};
 use crate::{Stream, TransportError};
 
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -505,40 +505,18 @@ impl Drop for PacketUpload {
 
 /// Open a packet-up stream over shared HTTP/2 (`down` is the GET body).
 pub(super) fn open_h2_packet_stream(
-    down: crate::h2_common::H2Stream,
+    down: H2Stream,
     config: &XhttpConfig,
     session: SharedH2,
     factory: RequestFactory,
     session_id: String,
     failure: Arc<FailureState>,
     reservation: UploadReservation,
-) -> Result<Box<dyn Stream>, TransportError> {
+) -> Box<dyn Stream> {
     let sender: Arc<dyn XhttpPacketSender> = Arc::new(H2PacketSender {
         session,
         failure: Arc::clone(&failure),
     });
-    packet_stream(
-        Box::new(down),
-        config,
-        factory,
-        sender,
-        session_id,
-        failure,
-        reservation,
-    )
-}
-
-/// Open a packet-up stream whose uploads ride `sender`.
-fn packet_stream(
-    down: XhttpReadHalf,
-    config: &XhttpConfig,
-    factory: RequestFactory,
-    sender: Arc<dyn XhttpPacketSender>,
-    session_id: String,
-    failure: Arc<FailureState>,
-    reservation: UploadReservation,
-) -> Result<Box<dyn Stream>, TransportError> {
-    super::validate_config(config)?;
     let capacity = draw_range(config.sc_max_each_post_bytes);
     let interval = config.sc_min_posts_interval_ms;
     let upload = start_packet_upload(
@@ -550,7 +528,7 @@ fn packet_stream(
         Arc::clone(&failure),
         reservation,
     );
-    Ok(super::split::packet_stream(down, upload, failure))
+    super::split::packet_stream(down, upload, failure)
 }
 
 fn start_packet_upload(

@@ -7,6 +7,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -111,6 +112,17 @@ impl FailureState {
             _ => inner.read_waker = Some(waker.clone()),
         }
         None
+    }
+
+    fn wake_read(&self) {
+        let waker = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.read_waker.take());
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Register the task's waker for an upload half that returned `Pending`,
@@ -408,8 +420,12 @@ impl Drop for StreamUpUpload {
     }
 }
 
-/// Read half of an XHTTP split stream.
-pub(super) type XhttpReadHalf = Box<dyn AsyncRead + Send + Sync + Unpin>;
+/// Matches Xray's `policy.SessionDefault().Timeouts.DownlinkOnly` (1 s).
+/// Unlike `stream-one` / `stream-up` (where local `SHUT_WR` sends `END_STREAM`
+/// on the upload `POST` so the server reaps an idle downlink), `packet-up` has
+/// no upload-EOF wire frame, so the client enforces the post-half-close
+/// downlink inactivity bound once all buffered `POST`s are acknowledged.
+const PACKET_UP_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) enum Upload {
     StreamUp(StreamUpUpload),
@@ -451,11 +467,14 @@ impl Upload {
 /// Bidirectional XHTTP split-mode stream: downlink GET body on the read side,
 /// upload half (streaming POST or packet-up POST queue) on the write side.
 pub(super) struct XhttpSplitStream {
-    down: XhttpReadHalf,
+    down: H2Stream,
     upload: Upload,
     failure: Arc<FailureState>,
     downlink_eof: bool,
     upload_shutdown_started: bool,
+    packet_upload_closed: bool,
+    downlink_idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    downlink_idle_armed: bool,
 }
 
 impl XhttpSplitStream {
@@ -473,36 +492,38 @@ impl XhttpSplitStream {
             post_lease,
         ));
         Self {
-            down: Box::new(down),
+            down,
             upload,
             failure,
             downlink_eof: false,
             upload_shutdown_started: false,
+            packet_upload_closed: false,
+            downlink_idle: None,
+            downlink_idle_armed: false,
         }
     }
 
-    pub(super) fn packet_boxed(
-        down: XhttpReadHalf,
-        upload: PacketUpload,
-        failure: Arc<FailureState>,
-    ) -> Self {
+    pub(super) fn packet(down: H2Stream, upload: PacketUpload, failure: Arc<FailureState>) -> Self {
         Self {
             down,
             upload: Upload::Packet(upload),
             failure,
             downlink_eof: false,
             upload_shutdown_started: false,
+            packet_upload_closed: false,
+            downlink_idle: None,
+            downlink_idle_armed: false,
         }
     }
 }
 
 /// Pair an externally driven downlink with the packet-up upload engine.
 pub(super) fn packet_stream(
-    down: XhttpReadHalf,
+    down: H2Stream,
     upload: PacketUpload,
     failure: Arc<FailureState>,
 ) -> Box<dyn Stream> {
-    Box::new(XhttpSplitStream::packet_boxed(down, upload, failure))
+    Box::new(XhttpSplitStream::packet(down, upload, failure))
 }
 
 impl AsyncRead for XhttpSplitStream {
@@ -519,11 +540,39 @@ impl AsyncRead for XhttpSplitStream {
             return Poll::Ready(Err(error));
         }
         let filled_before = buf.filled().len();
-        match Pin::new(&mut *this.down).poll_read(cx, buf) {
-            Poll::Pending => match this.failure.register_read(cx.waker()) {
-                Some(error) => Poll::Ready(Err(error)),
-                None => Poll::Pending,
-            },
+        match Pin::new(&mut this.down).poll_read(cx, buf) {
+            Poll::Pending => {
+                if let Some(error) = this.failure.register_read(cx.waker()) {
+                    return Poll::Ready(Err(error));
+                }
+                if this.packet_upload_closed {
+                    let sleep = match &mut this.downlink_idle {
+                        Some(sleep) => {
+                            if !this.downlink_idle_armed {
+                                sleep.as_mut().reset(
+                                    tokio::time::Instant::now() + PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
+                                );
+                                this.downlink_idle_armed = true;
+                            }
+                            sleep
+                        }
+                        slot @ None => {
+                            this.downlink_idle_armed = true;
+                            slot.insert(Box::pin(tokio::time::sleep(
+                                PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
+                            )))
+                        }
+                    };
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        this.downlink_idle = None;
+                        this.downlink_idle_armed = false;
+                        this.downlink_eof = true;
+                        this.down.cancel();
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Poll::Pending
+            }
             Poll::Ready(Err(error)) => {
                 this.upload.close_upload();
                 this.failure.set(&error);
@@ -542,6 +591,8 @@ impl AsyncRead for XhttpSplitStream {
                         this.upload.close_upload();
                         this.failure.set(&error);
                     }
+                } else {
+                    this.downlink_idle_armed = false;
                 }
                 Poll::Ready(Ok(()))
             }
@@ -608,7 +659,13 @@ impl AsyncWrite for XhttpSplitStream {
                 this.failure.set(&error);
                 Poll::Ready(Err(error))
             }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(())) => {
+                if matches!(this.upload, Upload::Packet(_)) && !this.packet_upload_closed {
+                    this.packet_upload_closed = true;
+                    this.failure.wake_read();
+                }
+                Poll::Ready(Ok(()))
+            }
         }
     }
 }
@@ -658,5 +715,245 @@ mod tests {
 
         server.abort();
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn packet_up_half_close_reaps_idle_downlink_and_releases_lease() {
+        use crate::xhttp::{XhttpConfig, XhttpLayer};
+        use crate::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        const PAYLOAD_SIZE: usize = 300_000;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .max_concurrent_streams(2)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .expect("h2 server handshake");
+            let mut sessions = std::collections::HashMap::<
+                String,
+                tokio::sync::mpsc::UnboundedSender<Bytes>,
+            >::new();
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let mut segs = path
+                    .trim_start_matches("/x/")
+                    .split('/')
+                    .filter(|s| !s.is_empty());
+                let sid = segs.next().unwrap_or("").to_string();
+                let mut body = req.into_body();
+                if method == http::Method::GET {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+                    sessions.insert(sid, tx);
+                    tokio::spawn(async move {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        loop {
+                            tokio::select! {
+                                _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => return,
+                                item = rx.recv() => match item {
+                                    Some(mut chunk) => {
+                                        while !chunk.is_empty() {
+                                            send.reserve_capacity(chunk.len());
+                                            let Some(Ok(cap)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await else {
+                                                return;
+                                            };
+                                            if cap == 0 {
+                                                return;
+                                            }
+                                            let part = chunk.split_to(cap.min(chunk.len()));
+                                            if send.send_data(part, false).is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    // Keep GET open on echo silence (no server EOF), matching Xray packet-up.
+                                    None => std::future::pending::<()>().await,
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    let tx = sessions.get(&sid).cloned();
+                    tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            data.extend_from_slice(&chunk);
+                        }
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Bytes::from(data));
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                    });
+                }
+            }
+        });
+
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: "packet-up".into(),
+            sc_max_each_post_bytes: (64 * 1024, 64 * 1024),
+            sc_min_posts_interval_ms: (1, 1),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let mut first = layer
+            .connect_shared(Box::new(client_io))
+            .await
+            .expect("connect_shared");
+        // Ensure GET stream reaches server before first POST chunk.
+        tokio::task::yield_now().await;
+        let payload: Vec<u8> = (0u8..=250).cycle().take(PAYLOAD_SIZE).collect();
+        first.write_all(&payload).await.expect("write 300 KiB");
+
+        let started = std::time::Instant::now();
+        let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut shut_done = false;
+            let mut read_done = false;
+            let mut out = Vec::with_capacity(PAYLOAD_SIZE);
+            let mut scratch = [0u8; 16 * 1024];
+            std::future::poll_fn(|cx| {
+                let mut read_parked = false;
+                while !read_done && !read_parked {
+                    let mut rb = ReadBuf::new(&mut scratch);
+                    match Pin::new(&mut *first).poll_read(cx, &mut rb) {
+                        Poll::Ready(Ok(())) => {
+                            let filled = rb.filled();
+                            if filled.is_empty() {
+                                read_done = true;
+                            } else {
+                                out.extend_from_slice(filled);
+                            }
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => read_parked = true,
+                    }
+                }
+                if !shut_done {
+                    match Pin::new(&mut *first).poll_shutdown(cx) {
+                        Poll::Ready(Ok(())) => shut_done = true,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {}
+                    }
+                }
+                if shut_done && read_done {
+                    Poll::Ready(Ok(std::mem::take(&mut out)))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        })
+        .await
+        .expect("half-close timeout")
+        .expect("half-close read");
+
+        let elapsed = started.elapsed();
+        assert_eq!(echoed, payload);
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+            "expected ~1s post-shutdown downlink idle close, got {elapsed:?}"
+        );
+        let mut extra = [0u8; 4];
+        assert_eq!(first.read(&mut extra).await.expect("idempotent EOF"), 0);
+        drop(first);
+
+        let mut second = tokio::time::timeout(Duration::from_secs(1), layer.reuse())
+            .await
+            .expect("reuse timeout")
+            .expect("immediate reuse after RST_STREAM(CANCEL) released lease");
+        tokio::task::yield_now().await;
+        second.write_all(b"hi").await.expect("second write");
+        second.shutdown().await.expect("second shutdown");
+        let mut pong = [0u8; 2];
+        second.read_exact(&mut pong).await.expect("second echo");
+        assert_eq!(&pong, b"hi");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn packet_up_half_close_preserves_active_streaming_downlink() {
+        use crate::xhttp::{XhttpConfig, XhttpLayer};
+        use crate::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io)
+                .await
+                .expect("h2 handshake");
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let mut tx = Some(tx);
+            let mut rx = Some(rx);
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                if req.method() == http::Method::GET {
+                    let rx = rx.take().expect("one GET");
+                    tokio::spawn(async move {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        let _ = rx.await;
+                        for idx in 0u8..5 {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            if send
+                                .send_data(Bytes::from(vec![b'a' + idx; 512]), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let _ = send.send_data(Bytes::new(), true);
+                    });
+                } else {
+                    let tx = tx.take();
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                    });
+                }
+            }
+        });
+
+        let layer = XhttpLayer::new(XhttpConfig {
+            path: "/x".into(),
+            hosts: vec!["example.com".into()],
+            mode: "packet-up".into(),
+            sc_max_each_post_bytes: (1024, 1024),
+            sc_min_posts_interval_ms: (1, 1),
+            x_padding_bytes: None,
+            ..Default::default()
+        });
+        let stream = layer.connect(Box::new(client_io)).await.expect("connect");
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        wr.write_all(b"req").await.expect("write");
+        wr.shutdown().await.expect("shutdown");
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), rd.read_to_end(&mut received))
+            .await
+            .expect("streaming download timeout")
+            .expect("read_to_end");
+        assert_eq!(received.len(), 5 * 512);
+        for idx in 0u8..5 {
+            assert!(
+                received[usize::from(idx) * 512..(usize::from(idx) + 1) * 512]
+                    .iter()
+                    .all(|&b| b == b'a' + idx)
+            );
+        }
+        server.abort();
     }
 }

@@ -992,6 +992,18 @@ impl H2Stream {
         self
     }
 
+    /// Immediately reset the HTTP/2 stream with `RST_STREAM(CANCEL)` and
+    /// release any shared stream lease without spawning a drain task.
+    #[cfg(feature = "xhttp")]
+    pub(crate) fn cancel(&mut self) {
+        self.eos_sent = true;
+        self.pending_write = None;
+        self.read_buf = Bytes::new();
+        self.send.send_reset(h2::Reason::CANCEL);
+        self.recv = None;
+        self.shared_driver = None;
+    }
+
     fn best_effort_eos(&mut self) {
         if !self.eos_sent {
             self.eos_sent = true;
@@ -1076,7 +1088,9 @@ impl AsyncRead for H2Stream {
                 let _ = this.read_buf.split_to(count);
                 return Poll::Ready(Ok(()));
             }
-            let recv = this.recv.as_mut().expect("receive state present");
+            let Some(recv) = this.recv.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
             #[cfg(feature = "xhttp")]
             let awaiting_headers = recv.stream().is_none();
             match recv.poll_ready(cx) {

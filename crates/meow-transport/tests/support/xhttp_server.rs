@@ -187,6 +187,7 @@ pub async fn spawn_xhttp_server(
             let Ok((tcp, _)) = listener.accept().await else {
                 break;
             };
+            let _ = tcp.set_nodelay(true);
             accepted_task.fetch_add(1, Ordering::SeqCst);
             let info_tx = info_tx.clone();
             let config = Arc::clone(&config);
