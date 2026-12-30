@@ -13,11 +13,14 @@ pub struct SelectorGroup {
     static_proxies: Vec<Arc<dyn Proxy>>,
     provider_slots: Vec<ProviderSlot>,
     provider_usage: Vec<Arc<super::ProviderUsage>>,
-    /// Name of the currently selected proxy; `None` means use the first.
-    /// (Upstream prefers a `COMPATIBLE` member as the initial default;
-    /// we keep the simpler first-member default — COMPATIBLE dials like
-    /// DIRECT either way, so the divergence is cosmetic.)
+    /// Name of the currently selected proxy; `None` means fall back to the
+    /// persisted store choice, then `default_selected`, then the first member.
     selected: RwLock<Option<SmolStr>>,
+    /// Optional default pick used when neither an in-memory selection nor a
+    /// valid persisted store entry is present (e.g. auto-created `GLOBAL`
+    /// defaults to the final `MATCH` target without disturbing YAML
+    /// declaration order in `all`).
+    default_selected: Option<SmolStr>,
     /// Optional write-through persistence; primed at construction.
     store: Option<SelectorWriter>,
     health: ProxyHealth,
@@ -32,6 +35,7 @@ impl SelectorGroup {
             provider_slots: Vec::new(),
             provider_usage: Vec::new(),
             selected: RwLock::new(None),
+            default_selected: None,
             store: None,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
@@ -49,10 +53,20 @@ impl SelectorGroup {
             provider_slots: slots,
             provider_usage: Vec::new(),
             selected: RwLock::new(None),
+            default_selected: None,
             store: None,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
         }
+    }
+
+    /// Set an initial default member independent of index 0 in `members()`.
+    /// Used when no runtime pick or live persisted choice applies (and as the
+    /// fallback if a persisted choice no longer exists).
+    #[must_use]
+    pub fn with_default_selected(mut self, name: impl Into<SmolStr>) -> Self {
+        self.default_selected = Some(name.into());
+        self
     }
 
     /// Attach the epoch-fenced persistence writer. The saved choice is
@@ -122,34 +136,24 @@ impl SelectorGroup {
         })
     }
 
-    /// Resolve `selected` to an `Arc<dyn Proxy>` without allocating a unified
-    /// `Vec`. Walks `static_proxies` then provider slots; falls back to the
-    /// first proxy if `selected` is unset or names something no longer present.
-    pub fn selected_proxy(&self) -> Option<Arc<dyn Proxy>> {
-        let sel: Option<SmolStr> = self.effective_selection();
-        let mut first_any: Option<Arc<dyn Proxy>> = None;
-        if let Some(name) = sel {
-            for p in &self.static_proxies {
-                if first_any.is_none() {
-                    first_any = Some(Arc::clone(p));
-                }
+    fn find_member(&self, name: &str) -> Option<Arc<dyn Proxy>> {
+        for p in &self.static_proxies {
+            if p.name() == name {
+                return Some(Arc::clone(p));
+            }
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
                 if p.name() == name {
                     return Some(Arc::clone(p));
                 }
             }
-            for slot in &self.provider_slots {
-                let guard = slot.read();
-                for p in guard.iter() {
-                    if first_any.is_none() {
-                        first_any = Some(Arc::clone(p));
-                    }
-                    if p.name() == name {
-                        return Some(Arc::clone(p));
-                    }
-                }
-            }
-            return first_any;
         }
+        None
+    }
+
+    fn first_member(&self) -> Option<Arc<dyn Proxy>> {
         if let Some(p) = self.static_proxies.first() {
             return Some(Arc::clone(p));
         }
@@ -160,6 +164,24 @@ impl SelectorGroup {
             }
         }
         None
+    }
+
+    /// Resolve the active member to an `Arc<dyn Proxy>` without allocating a
+    /// unified `Vec`. Precedence: runtime `select()` / `force_set` pick (else
+    /// persisted store choice), then `default_selected` (if present — including
+    /// when a saved choice is stale), then the first member.
+    pub fn selected_proxy(&self) -> Option<Arc<dyn Proxy>> {
+        if let Some(name) = self.effective_selection() {
+            if let Some(proxy) = self.find_member(&name) {
+                return Some(proxy);
+            }
+        }
+        if let Some(name) = &self.default_selected {
+            if let Some(proxy) = self.find_member(name) {
+                return Some(proxy);
+            }
+        }
+        self.first_member()
     }
 
     pub fn proxy_names(&self) -> Vec<String> {
@@ -538,5 +560,44 @@ mod tests {
         let _ = g.dial_tcp(&Metadata::default()).await; // mock returns Err
         assert_eq!(a_ref.dials(), 0);
         assert_eq!(b_ref.dials(), 1);
+    }
+
+    #[test]
+    fn default_selected_picks_non_first_member_without_reordering_and_handles_stale_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            crate::group::selector_store::SelectorStore::open(dir.path().join("selected.json"));
+        let writer = crate::group::selector_store::SelectorWriter::standalone(Arc::clone(&store));
+
+        let make_group = || {
+            SelectorGroup::new(
+                "GLOBAL",
+                vec![
+                    MockProxy::new("DIRECT"),
+                    MockProxy::new("Zebra"),
+                    MockProxy::new("Alpha"),
+                    MockProxy::new("Middle"),
+                ],
+            )
+            .with_default_selected("Middle")
+            .with_store(writer.clone())
+        };
+
+        // No persisted pick: default_selected wins while members stay in order.
+        let g = make_group();
+        assert_eq!(g.proxy_names(), vec!["DIRECT", "Zebra", "Alpha", "Middle"]);
+        assert_eq!(g.current().as_deref(), Some("Middle"));
+
+        // Valid persisted pick overrides default_selected.
+        assert!(g.select("Alpha"));
+        assert_eq!(g.current().as_deref(), Some("Alpha"));
+        let reloaded = make_group();
+        assert_eq!(reloaded.current().as_deref(), Some("Alpha"));
+
+        // Stale persisted pick (member removed in a later config) falls back
+        // to default_selected rather than leaking to index 0 (DIRECT).
+        store.set("GLOBAL", "RemovedGroup");
+        let stale_reloaded = make_group();
+        assert_eq!(stale_reloaded.current().as_deref(), Some("Middle"));
     }
 }

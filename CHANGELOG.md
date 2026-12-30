@@ -10,6 +10,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- **Preserve YAML declaration order in auto-created `GLOBAL.all` (#1277):** Automatically generated `GLOBAL` selectors previously sorted member names alphabetically and relocated the `MATCH` target to index 0, causing Clash dashboards (MetaCubeXD, Yacd-meta) that order proxy groups by `GLOBAL.all` to display groups out of YAML order. `GLOBAL.all` now preserves YAML declaration order (`DIRECT`, `REJECT`, `proxies:` in declaration order, `proxy-groups:` in declaration order, matching mihomo's `proxyList`), while keeping the `MATCH` target (or first dialable outbound) as the default selection via `SelectorGroup::with_default_selected`. Persisted choices, exclusions, and explicitly configured `GLOBAL` groups are unchanged.
 - **Keep the configured name of a `type: direct` proxy:** A user-declared direct proxy reported itself as `DIRECT`, so two direct proxies that differ by `interface-name` showed up as `DIRECT`, `DIRECT` in a `select` group and in `GET /proxies`, and selecting one by its configured name failed with `proxy not exist`. They now keep their configured names, as in mihomo. The built-in `DIRECT` and `COMPATIBLE` adapters are unchanged.
 
 ## [0.34.1] - 2026-12-29
