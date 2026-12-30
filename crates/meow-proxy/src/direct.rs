@@ -4,6 +4,7 @@ use meow_common::{
     PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use meow_dns::Resolver;
+use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,6 +196,8 @@ pub struct DirectAdapter {
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
     /// `C.Compatible` type tag, used as GLOBAL's default member).
     adapter_type: AdapterType,
+    /// Configured node name, or the fixed name of a built-in adapter.
+    name: SmolStr,
     /// Optional internal DNS resolver. When set, `dial_tcp` resolves
     /// hostnames via this resolver instead of the OS resolver — this is
     /// important when meow-rs *is* the system DNS, because routing a direct
@@ -225,8 +228,18 @@ pub struct DirectAdapter {
 
 impl DirectAdapter {
     pub fn new() -> Self {
+        Self::with_type_and_name(AdapterType::Direct, SmolStr::new_static("DIRECT"))
+    }
+
+    /// A user-declared direct proxy, retaining its configured name in groups and the API.
+    pub fn named(name: impl Into<SmolStr>) -> Self {
+        Self::with_type_and_name(AdapterType::Direct, name.into())
+    }
+
+    fn with_type_and_name(adapter_type: AdapterType, name: SmolStr) -> Self {
         Self {
-            adapter_type: AdapterType::Direct,
+            adapter_type,
+            name,
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
@@ -240,10 +253,7 @@ impl DirectAdapter {
     /// resolver/timeout options as `DIRECT` via the `with_*`
     /// builders.
     pub fn compatible() -> Self {
-        Self {
-            adapter_type: AdapterType::Compatible,
-            ..Self::new()
-        }
+        Self::with_type_and_name(AdapterType::Compatible, SmolStr::new_static("COMPATIBLE"))
     }
 
     /// Wrap `resolver` in a fresh private slot — this adapter will not
@@ -825,10 +835,7 @@ where
 #[async_trait]
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
-        match self.adapter_type {
-            AdapterType::Compatible => "COMPATIBLE",
-            _ => "DIRECT",
-        }
+        &self.name
     }
 
     fn adapter_type(&self) -> AdapterType {
@@ -1068,6 +1075,23 @@ mod tests {
     use meow_dns::HostEntry;
     use meow_trie::DomainTrie;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn direct_names_and_adapter_types() {
+        let direct = DirectAdapter::new();
+        assert_eq!(direct.name(), "DIRECT");
+        assert_eq!(direct.adapter_type(), AdapterType::Direct);
+
+        let compatible = DirectAdapter::compatible();
+        assert_eq!(compatible.name(), "COMPATIBLE");
+        assert_eq!(compatible.adapter_type(), AdapterType::Compatible);
+
+        for name in ["uplink-a", "a configured direct proxy with a long name"] {
+            let named = DirectAdapter::named(name);
+            assert_eq!(named.name(), name);
+            assert_eq!(named.adapter_type(), AdapterType::Direct);
+        }
+    }
 
     fn fake_dest() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)

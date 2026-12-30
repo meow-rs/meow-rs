@@ -100,6 +100,57 @@ mixed-port: 7890
 }
 
 #[tokio::test]
+async fn named_direct_proxies_survive_config_load() {
+    use meow_common::AdapterType;
+
+    let yaml = r#"
+proxies:
+  - {name: uplink-a, type: direct}
+  - {name: uplink-b, type: direct}
+  - {name: chained, type: direct, dialer-proxy: uplink-a}
+proxy-providers:
+  direct-nodes:
+    type: inline
+    payload:
+      - {name: provider-direct, type: direct}
+proxy-groups:
+  - {name: Group, type: select, proxies: [uplink-a, uplink-b, chained], use: [direct-nodes]}
+rules: ["MATCH,Group"]
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    for (name, kind) in [
+        ("DIRECT", AdapterType::Direct),
+        ("COMPATIBLE", AdapterType::Compatible),
+        ("uplink-a", AdapterType::Direct),
+        ("uplink-b", AdapterType::Direct),
+        ("chained", AdapterType::Direct),
+    ] {
+        let proxy = &config.proxies[name];
+        assert_eq!(proxy.name(), name);
+        assert_eq!(proxy.adapter_type(), kind);
+        assert!(proxy.alive(), "{name}");
+    }
+
+    let chained = &config.proxies["chained"];
+    let wrapper = chained
+        .as_any()
+        .and_then(|any| any.downcast_ref::<meow_proxy::DialerProxyAdapter>())
+        .expect("direct node with a dialer-proxy must use the wrapper");
+    assert_eq!(wrapper.dialer_name(), "uplink-a");
+    assert!(chained.has_configured_dialer());
+
+    let provider = config.proxy_providers["direct-nodes"].proxies();
+    assert_eq!(provider.len(), 1);
+    assert_eq!(provider[0].name(), "provider-direct");
+    assert_eq!(provider[0].adapter_type(), AdapterType::Direct);
+    assert!(provider[0].alive());
+    assert_eq!(
+        config.proxies["Group"].members().unwrap(),
+        ["uplink-a", "uplink-b", "chained", "provider-direct"]
+    );
+}
+
+#[tokio::test]
 async fn test_connection_notes_flag() {
     let config = load_config_from_str("connection-notes: true\n")
         .await

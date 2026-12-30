@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Keep the configured name of a `type: direct` proxy:** A user-declared direct proxy reported itself as `DIRECT`, so two direct proxies that differ by `interface-name` showed up as `DIRECT`, `DIRECT` in a `select` group and in `GET /proxies`, and selecting one by its configured name failed with `proxy not exist`. They now keep their configured names, as in mihomo. The built-in `DIRECT` and `COMPATIBLE` adapters are unchanged.
+
 ## [0.34.1] - 2026-12-29
 
 This release ships the complete prebuilt GitHub Release binaries and OpenWrt `.ipk`/`.apk` packages covering all `0.34.0` features (native Tailscale/Headscale, TUIC v5, Surge modules/scripts/MITM/HTTP Capture, Linux TPROXY, and WireGuard/Tailscale throughput improvements), whose `v0.34.0` GitHub Release artifact assembly was skipped due to the 32-bit ARM build error fixed below.
