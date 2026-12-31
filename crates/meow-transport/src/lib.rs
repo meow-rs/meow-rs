@@ -252,11 +252,116 @@ pub fn enable_bulk_read(stream: &mut dyn Stream) -> bool {
     false
 }
 
+/// Write half returned by [`try_split_stream`], optionally exposing zero-copy
+/// [`bytes::BytesMut`] writes without breaking `meow-transport`'s leaf status.
+pub trait SplitStreamWrite: AsyncWrite + Unpin + Send {
+    fn supports_write_bytes(&self) -> bool {
+        false
+    }
+
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _bytes: &mut Option<bytes::BytesMut>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "SplitStreamWrite does not support WriteBytes",
+        )))
+    }
+}
+
+impl SplitStreamWrite for tokio::net::tcp::OwnedWriteHalf {}
+
 /// Owned, lock-free read and write halves returned by [`try_split_stream`].
-pub type SplitStream = (
-    Box<dyn AsyncRead + Unpin + Send>,
-    Box<dyn AsyncWrite + Unpin + Send>,
-);
+pub type SplitStream = (Box<dyn AsyncRead + Unpin + Send>, Box<dyn SplitStreamWrite>);
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) type PollWriteBytesFn = fn(
+    &mut dyn Any,
+    &mut std::task::Context<'_>,
+    &mut Option<bytes::BytesMut>,
+) -> std::task::Poll<std::io::Result<()>>;
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) type IntoSplitStreamFn = fn(Box<dyn Stream>) -> SplitStream;
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+pub(crate) struct DynamicStreamHooks {
+    pub is_instance: fn(&dyn Any) -> bool,
+    pub poll_write_bytes: PollWriteBytesFn,
+    pub into_split: IntoSplitStreamFn,
+}
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+static H2_STREAM_HOOKS: std::sync::OnceLock<DynamicStreamHooks> = std::sync::OnceLock::new();
+
+#[cfg(feature = "xhttp")]
+static XHTTP_STREAM_HOOKS: std::sync::OnceLock<DynamicStreamHooks> = std::sync::OnceLock::new();
+
+#[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+#[inline]
+pub(crate) fn register_h2_stream_hooks(hooks: DynamicStreamHooks) {
+    if H2_STREAM_HOOKS.get().is_none() {
+        let _ = H2_STREAM_HOOKS.set(hooks);
+    }
+}
+
+#[cfg(feature = "xhttp")]
+#[inline]
+pub(crate) fn register_xhttp_stream_hooks(hooks: DynamicStreamHooks) {
+    if XHTTP_STREAM_HOOKS.get().is_none() {
+        let _ = XHTTP_STREAM_HOOKS.set(hooks);
+    }
+}
+
+/// Whether `stream` supports zero-copy [`poll_write_bytes`] submission.
+pub fn supports_write_bytes(stream: &dyn Stream) -> bool {
+    let any = stream.as_any();
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if H2_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
+        return true;
+    }
+    #[cfg(feature = "xhttp")]
+    if XHTTP_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
+        return true;
+    }
+    let _ = any;
+    false
+}
+
+/// Zero-copy [`bytes::BytesMut`] write path for transport streams that frame
+/// `Bytes` directly (`H2Stream`, `XhttpSplitStream`).
+pub fn poll_write_bytes(
+    stream: &mut dyn Stream,
+    cx: &mut std::task::Context<'_>,
+    bytes: &mut Option<bytes::BytesMut>,
+) -> std::task::Poll<std::io::Result<()>> {
+    let any = stream.as_any_mut();
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if let Some(hooks) = H2_STREAM_HOOKS.get() {
+        if (hooks.is_instance)(any) {
+            return (hooks.poll_write_bytes)(any, cx, bytes);
+        }
+    }
+    #[cfg(feature = "xhttp")]
+    if let Some(hooks) = XHTTP_STREAM_HOOKS.get() {
+        if (hooks.is_instance)(any) {
+            return (hooks.poll_write_bytes)(any, cx, bytes);
+        }
+    }
+    let _ = (any, cx, bytes);
+    std::task::Poll::Ready(Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "stream does not support poll_write_bytes",
+    )))
+}
 
 /// Side-effect-free predicate reporting whether [`try_split_stream`] can split
 /// `stream` into independent read and write halves without locking.
@@ -266,11 +371,26 @@ pub fn can_split_stream(stream: &dyn Stream) -> bool {
     if let Some(reality) = any.downcast_ref::<reality_tls::RealityTlsStream>() {
         return reality.can_split();
     }
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if H2_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
+        return true;
+    }
+    #[cfg(feature = "xhttp")]
+    if XHTTP_STREAM_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_instance)(any))
+    {
+        return true;
+    }
     any.is::<tokio::net::TcpStream>()
 }
 
 /// Split `stream` into lock-free read and write halves when its transport layer
-/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`).
+/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`,
+/// `H2Stream`, `XhttpSplitStream`).
 /// Returns `Err(stream)` untouched when the stream cannot be split.
 pub fn try_split_stream(
     stream: Box<dyn Stream>,
@@ -291,6 +411,18 @@ pub fn try_split_stream(
             .downcast::<reality_tls::RealityTlsStream>()
             .expect("type checked above");
         return reality.into_split();
+    }
+    #[cfg(any(feature = "grpc", feature = "h2", feature = "xhttp"))]
+    if let Some(hooks) = H2_STREAM_HOOKS.get() {
+        if (hooks.is_instance)((*stream).as_any()) {
+            return Ok((hooks.into_split)(stream));
+        }
+    }
+    #[cfg(feature = "xhttp")]
+    if let Some(hooks) = XHTTP_STREAM_HOOKS.get() {
+        if (hooks.is_instance)((*stream).as_any()) {
+            return Ok((hooks.into_split)(stream));
+        }
     }
     Err(stream)
 }

@@ -468,6 +468,7 @@ impl ProxyConn for VisionConn {
             && !self.write_padding
             && self.write_pending.is_none()
             && !self.write_terminated
+            && !self.inner.response_pending
             && self.inner.can_split()
     }
 
