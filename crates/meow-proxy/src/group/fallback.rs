@@ -527,6 +527,10 @@ impl Proxy for FallbackGroup {
         Some(&self.display)
     }
 
+    fn used_within(&self, interval: std::time::Duration) -> bool {
+        self.usage.used_within(interval)
+    }
+
     fn usage_generation(&self) -> u64 {
         self.usage.generation()
     }

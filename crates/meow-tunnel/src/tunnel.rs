@@ -2604,6 +2604,10 @@ impl Tunnel {
             TrackedTcp::AlreadyCancelled => 0,
         };
         let udp = self.close_all_udp_sessions();
+        self.inner
+            .health_checks
+            .lock()
+            .network_changed(&self.inner, None);
         let flush = OutboundFlush {
             tcp,
             udp,
@@ -2655,6 +2659,16 @@ impl Tunnel {
     /// `DIRECT` adapter — tracks `set_resolver` swaps (issue #514).
     pub fn resolver_slot(&self) -> meow_dns::ResolverSlot {
         Arc::clone(&self.inner.resolver)
+    }
+
+    /// Pause automatic checks across a gap in outbound connectivity. Report
+    /// availability again after the replacement network is ready for dials.
+    /// Repeated reports of the same state are harmless.
+    pub fn set_outbound_network_available(&self, available: bool) {
+        self.inner
+            .health_checks
+            .lock()
+            .network_changed(&self.inner, Some(available));
     }
 
     /// Reconcile health-check tasks with a committed config's proxy-group
