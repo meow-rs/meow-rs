@@ -893,7 +893,7 @@ async fn ui_wildcard_serves_same_html() {
 
 #[cfg(feature = "ui-i18n")]
 #[tokio::test]
-async fn ui_i18n_serves_all_eight_locales_and_rejects_unknown_paths() {
+async fn ui_i18n_serves_all_locales_and_rejects_unknown_paths() {
     let state = test_state_default();
     let app = create_router(state);
 
@@ -919,7 +919,7 @@ async fn ui_i18n_serves_all_eight_locales_and_rejects_unknown_paths() {
         .collect();
     assert_eq!(
         codes,
-        vec!["en", "zh-CN", "ru", "fa", "ar", "vi", "tr", "my"]
+        vec!["en", "zh-CN", "zh-TW", "ru", "fa", "ar", "vi", "tr", "my"]
     );
     for entry in &locales {
         let code = entry["code"].as_str().unwrap();
@@ -931,7 +931,7 @@ async fn ui_i18n_serves_all_eight_locales_and_rejects_unknown_paths() {
         assert_eq!(entry["dir"].as_str().unwrap(), expected_dir, "code={code}");
     }
 
-    for code in ["zh-CN", "ru", "fa", "ar", "vi", "tr", "my"] {
+    for code in ["zh-CN", "zh-TW", "ru", "fa", "ar", "vi", "tr", "my"] {
         let path = format!("/ui/i18n/{code}.json");
         let resp = app
             .clone()

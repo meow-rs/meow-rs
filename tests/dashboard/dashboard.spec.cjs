@@ -6,6 +6,7 @@ const i18nDir = path.join(__dirname, '../../crates/meow-api/static/i18n');
 const localesJson = [
   { code: 'en', label: 'English', dir: 'ltr' },
   { code: 'zh-CN', label: '简体中文', dir: 'ltr' },
+  { code: 'zh-TW', label: '繁體中文', dir: 'ltr' },
   { code: 'ru', label: 'Русский', dir: 'ltr' },
   { code: 'fa', label: 'فارسی', dir: 'rtl' },
   { code: 'ar', label: 'العربية', dir: 'rtl' },

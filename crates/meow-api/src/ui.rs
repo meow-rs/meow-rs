@@ -14,6 +14,7 @@ const LOCALES_JSON: &str = concat!(
     "[",
     r#"{"code":"en","label":"English","dir":"ltr"},"#,
     r#"{"code":"zh-CN","label":"简体中文","dir":"ltr"},"#,
+    r#"{"code":"zh-TW","label":"繁體中文","dir":"ltr"},"#,
     r#"{"code":"ru","label":"Русский","dir":"ltr"},"#,
     r#"{"code":"fa","label":"فارسی","dir":"rtl"},"#,
     r#"{"code":"ar","label":"العربية","dir":"rtl"},"#,
@@ -37,6 +38,7 @@ pub fn serve_i18n_file(file: &str) -> Response {
     let body: Option<&'static str> = match file {
         "locales.json" => Some(LOCALES_JSON),
         "zh-CN.json" => Some(include_str!("../static/i18n/zh-CN.json")),
+        "zh-TW.json" => Some(include_str!("../static/i18n/zh-TW.json")),
         "ru.json" => Some(include_str!("../static/i18n/ru.json")),
         "fa.json" => Some(include_str!("../static/i18n/fa.json")),
         "ar.json" => Some(include_str!("../static/i18n/ar.json")),

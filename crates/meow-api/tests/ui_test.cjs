@@ -12,6 +12,7 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const ALL_LOCALES = [
   { code: 'en', label: 'English', dir: 'ltr' },
   { code: 'zh-CN', label: '简体中文', dir: 'ltr' },
+  { code: 'zh-TW', label: '繁體中文', dir: 'ltr' },
   { code: 'ru', label: 'Русский', dir: 'ltr' },
   { code: 'fa', label: 'فارسی', dir: 'rtl' },
   { code: 'ar', label: 'العربية', dir: 'rtl' },
@@ -438,6 +439,21 @@ test('i18n: locale precedence respects localStorage > #lang > navigator > en and
   assert.equal(navUi.documentElement.lang, 'ru');
   assert.equal(navUi.documentElement.dir, 'ltr');
 
+  // zh-HK / zh-Hant / #lang=zh-tw resolve to zh-TW instead of falling back to zh-CN.
+  const hkUi = dashboard('http:', '', null, {
+    enableI18n: true,
+    navigator: { languages: ['zh-HK', 'en-US'] },
+  });
+  await settle();
+  await settle();
+  assert.equal(hkUi.documentElement.lang, 'zh-TW');
+  assert.equal(hkUi.element('tun-status').textContent, '已停用');
+
+  const twUi = dashboard('http:', '#lang=zh-tw', null, { enableI18n: true });
+  await settle();
+  await settle();
+  assert.equal(twUi.documentElement.lang, 'zh-TW');
+
   // localStorage overrides both #lang and navigator.
   const storedUi = dashboard('http:', '#lang=zh-cn', null, {
     enableI18n: true,
@@ -531,7 +547,7 @@ test('i18n: clearing localStorage preserves embedding #lang= hint on storage syn
   assert.equal(ui.documentElement.lang, 'zh-CN');
 });
 
-test('i18n: all 7 static JSON catalogs have 1:1 key and placeholder parity with index.html', () => {
+test('i18n: all static JSON catalogs have 1:1 key and placeholder parity with index.html', () => {
   const [headBody, scriptBody] = html.split('<script>');
   const js = scriptBody.split('</script>')[0];
   const unescapeHtml = s => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
