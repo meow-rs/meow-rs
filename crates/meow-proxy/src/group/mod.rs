@@ -232,6 +232,17 @@ impl DialFailureTracker {
     }
 
     fn select(&self, member: &Arc<dyn Proxy>) {
+        // Common case: the selected incumbent has not changed; avoid an
+        // exclusive write lock and Weak refcount churn on every TCP dial.
+        if self
+            .selection
+            .read()
+            .member
+            .as_ref()
+            .is_some_and(|old| std::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(member)))
+        {
+            return;
+        }
         let mut selection = self.selection.write();
         let next = Arc::downgrade(member);
         if selection
