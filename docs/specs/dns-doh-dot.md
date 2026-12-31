@@ -137,6 +137,23 @@ cert validation but the hostname is still used as the bootstrap
 lookup key — documented divergence-via-matching, engineers should not
 "optimise" this out.
 
+### Optional mihomo proxy fragments
+
+[Mihomo](https://github.com/MetaCubeX/mihomo/blob/Meta/config/config.go#L1205-L1235)
+uses a URL fragment to select the outbound. Meow already uses the same
+slot for TLS identity. A process started with `--mihomo-dns-proxy-tags`
+treats a fragment exactly matching a configured proxy or group as a
+literal outbound name in normal DoH, DoT and DoQ pools, including policy
+values. Resolution uses the candidate registry on each load. No raw YAML
+or DNS cache entry is rewritten.
+
+For ADR-0002 Class A, opt-in is explicit to avoid reinterpreting existing
+SNI overrides. Conflicting proxy parameters and ambiguous delimiters in
+matching names fail validation. Other fragments remain SNI. Bootstrap
+and node-resolution pools retain their existing grammar to avoid creating
+a dependency on the outbound being resolved. This switch does not parse
+mihomo's compound fragment parameters.
+
 ### `default-nameserver` rules
 
 - **Plain only.** Any `tls://`, `https://`, `quic://`, or unparseable

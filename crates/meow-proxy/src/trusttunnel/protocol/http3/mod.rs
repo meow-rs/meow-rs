@@ -9,13 +9,12 @@
 //! association (issue #899 parity with hysteria2), bridged into the driver
 //! by `PacketConnSocket` as a connected [`driver::Socket::Io`].
 
-mod driver;
-mod stream;
 #[cfg(test)]
 mod tests;
-mod tls;
 
-pub(super) use stream::H3Stream;
+pub(crate) use crate::http3_client::driver;
+pub(crate) use crate::http3_client::stream::H3Stream;
+pub(crate) use crate::http3_client::tls;
 
 use super::{Admission, Connection, Opener, StreamKind};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
@@ -216,8 +215,15 @@ impl QuicConnector {
             )
             .map_err(|e| io::Error::other(format!("TrustTunnel QUIC setup: {e}")))?
         };
-        let (cmd_tx, shared) =
-            driver::spawn(socket, local, conn, driver::AckCoalesce::default(), cancel).await?;
+        let (cmd_tx, shared) = driver::spawn(
+            socket,
+            local,
+            conn,
+            None,
+            driver::AckCoalesce::default(),
+            cancel,
+        )
+        .await?;
         Ok(Box::new(H3Connection { cmd_tx, shared }))
     }
 }

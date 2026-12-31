@@ -324,11 +324,61 @@ impl DemandGate {
 /// never stops on an IP one). Returns the gated flags so the caller can
 /// report them verbatim — staged sub-rule slots carry zero static
 /// demands and self-report through their evaluation instead.
-fn slot_blocked(slot: &CompiledRuleSlot, input: &MatchInput<'_>) -> Option<(bool, bool)> {
+fn slot_blocked(
+    slot: &CompiledRuleSlot,
+    input: &MatchInput<'_>,
+    helper: &RuleMatchHelper,
+) -> Option<(bool, bool)> {
     let gate = input.gate;
     let needs_ip = gate.ip && slot.demands_ip && ip_missing(input);
     let needs_process = gate.process && slot.demands_process && process_missing(input.metadata);
-    (needs_ip || needs_process).then_some((needs_ip, needs_process))
+    if !needs_ip && !needs_process {
+        return None;
+    }
+    // A logic slot's flags cover *all* children. If the ordinary ordered
+    // evaluation will short-circuit on immutable metadata, let it run now.
+    // E.g. AND(NETWORK=udp, GEOIP=...) must never resolve a TCP hostname.
+    if is_logic_tree(&slot.op) && logic_prefix(&slot.op, input, helper).is_some() {
+        return None;
+    }
+    Some((needs_ip, needs_process))
+}
+
+fn is_logic_tree(op: &RuleOp) -> bool {
+    matches!(op, RuleOp::AllOf(_) | RuleOp::AnyOf(_) | RuleOp::NotOp(_))
+}
+
+/// Only evaluate pure predicates that cannot change after enrichment.
+/// Stop at the first unknown in source order. In particular, never guess
+/// the result of NOT over a missing IP, or probe a mutable rule provider.
+fn logic_prefix(op: &RuleOp, input: &MatchInput<'_>, helper: &RuleMatchHelper) -> Option<bool> {
+    match op {
+        RuleOp::AllOf(children) | RuleOp::AnyOf(children) => {
+            let all = matches!(op, RuleOp::AllOf(_));
+            for child in children {
+                let matched = logic_prefix(child, input, helper)?;
+                if matched != all {
+                    return Some(matched);
+                }
+            }
+            Some(all)
+        }
+        RuleOp::NotOp(child) => logic_prefix(child, input, helper).map(|m| !m),
+        RuleOp::Network(_)
+        | RuleOp::SrcPort(_)
+        | RuleOp::DstPort(_)
+        | RuleOp::InPort(_)
+        | RuleOp::Dscp(_)
+        | RuleOp::InName(_)
+        | RuleOp::InType(_)
+        | RuleOp::InUser(_)
+        | RuleOp::RematchName(_)
+        | RuleOp::Domain(_)
+        | RuleOp::DomainSuffix(_)
+        | RuleOp::DomainKeyword(_)
+        | RuleOp::Match => Some(matches_op(op, input, helper)),
+        _ => None,
+    }
 }
 
 /// `dst_ip` is absent but resolvable: there is a hostname the enricher can
@@ -608,7 +658,9 @@ impl CompiledRuleSet {
 
             needs_ip_resolution |= demands_ip;
             needs_process_lookup |= demands_process;
-            seen_ip_demand |= demands_ip;
+            // A conditional demand may be skipped at runtime. It cannot
+            // justify pruning the next unconditional DNS demand carrier.
+            seen_ip_demand |= demands_ip && !is_logic_tree(&op);
 
             let terminator = matches!(op, RuleOp::Match);
 
@@ -1039,7 +1091,7 @@ impl CompiledRuleSet {
         let start = range.start;
         for (offset, slot) in self.slots[range].iter().enumerate() {
             if STOP_ON_DEMAND {
-                if let Some((needs_ip, needs_process)) = slot_blocked(slot, input) {
+                if let Some((needs_ip, needs_process)) = slot_blocked(slot, input, helper) {
                     return ScanOutcome::Blocked {
                         pos: start + offset,
                         needs_ip,
@@ -2314,6 +2366,7 @@ mod tests {
         in_port::InPortRule,
         ipcidr::IpCidrRule,
         logic::{AndRule, NotRule, OrRule},
+        network::NetworkRule,
         port::PortRule,
         rule_set::{build_rule_set, RuleSet, RuleSetBehavior},
         rule_set_rule::RuleSetRule,
@@ -4382,6 +4435,135 @@ mod tests {
     }
 
     #[test]
+    fn lazy_logic_skips_unreachable_udp_ip_checks_but_resolves_for_udp() {
+        for fillers in [0, 70] {
+            let udp = || Box::new(NetworkRule::new("udp", "unused").unwrap());
+            let port = || Box::new(PortRule::new("443", "unused", false).unwrap());
+            let ranges = Arc::new(IpRangeSet::from_nets(["203.0.113.0/24".parse().unwrap()]));
+            let mut rules: Vec<Box<dyn Rule>> = vec![
+                Box::new(AndRule::new(
+                    vec![
+                        udp(),
+                        port(),
+                        Box::new(
+                            IpCidrRule::new("203.0.113.0/24", "unused", false, false).unwrap(),
+                        ),
+                    ],
+                    "Cidr",
+                )),
+                Box::new(AndRule::new(
+                    vec![
+                        udp(),
+                        port(),
+                        Box::new(NotRule::new(
+                            Box::new(GeoIpRule::new("CN", "unused", false, ranges)),
+                            "unused",
+                        )),
+                    ],
+                    "Abroad",
+                )),
+                Box::new(DomainSuffixRule::new("site.test", "ByDomain")),
+            ];
+            rules.extend(filler_suffix_rules(fillers));
+            rules.push(Box::new(FinalRule::new("DIRECT")));
+            let set = CompiledRuleSet::build(&rules);
+            for (network, dst_port) in
+                [(Network::Tcp, 443), (Network::Udp, 80), (Network::Udp, 443)]
+            {
+                let mut meta = Metadata {
+                    network,
+                    dst_port,
+                    host: "site.test".into(),
+                    ..Default::default()
+                };
+                let result = set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL);
+                if network == Network::Udp && dst_port == 443 {
+                    assert!(matches!(
+                        result,
+                        LazyMatchOutcome::NeedsEnrichment {
+                            needs_ip: true,
+                            blocked_rule: 0,
+                            ..
+                        }
+                    ));
+                    for (ip, expected) in [("203.0.113.2", "Cidr"), ("198.51.100.3", "Abroad")] {
+                        meta.dst_ip = Some(ip.parse().unwrap());
+                        assert_eq!(
+                            set.match_rules(&meta, &rules, &|_: &str| true)
+                                .unwrap()
+                                .adapter_name,
+                            expected
+                        );
+                    }
+                } else {
+                    assert!(
+                        matches!(result, LazyMatchOutcome::Matched(m) if m.adapter_name == "ByDomain")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_or_short_circuits_but_never_negates_an_unknown_ip() {
+        let rules: Vec<Box<dyn Rule>> = vec![Box::new(OrRule::new(
+            vec![
+                Box::new(NetworkRule::new("tcp", "unused").unwrap()),
+                Box::new(NotRule::new(
+                    Box::new(IpCidrRule::new("203.0.113.0/24", "unused", false, false).unwrap()),
+                    "unused",
+                )),
+            ],
+            "Hit",
+        ))];
+        let set = CompiledRuleSet::build(&rules);
+        let mut meta = Metadata {
+            network: Network::Tcp,
+            host: "site.test".into(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL),
+            LazyMatchOutcome::Matched(m) if m.adapter_name == "Hit")
+        );
+        meta.network = Network::Udp;
+        assert!(matches!(
+            set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL),
+            LazyMatchOutcome::NeedsEnrichment { needs_ip: true, .. }
+        ));
+    }
+
+    #[test]
+    fn conditional_ip_demand_does_not_allow_pruning_a_later_dns_trigger() {
+        let rules: Vec<Box<dyn Rule>> = vec![
+            Box::new(AndRule::new(
+                vec![
+                    Box::new(NetworkRule::new("udp", "unused").unwrap()),
+                    Box::new(IpCidrRule::new("203.0.113.0/24", "unused", false, false).unwrap()),
+                ],
+                "Udp",
+            )),
+            Box::new(IpCidrRule::new("10.0.0.0/8", "Local", false, true).unwrap()),
+            Box::new(IpCidrRule::new("10.1.0.0/16", "Local", false, false).unwrap()),
+            Box::new(FinalRule::new("DIRECT")),
+        ];
+        let set = CompiledRuleSet::build(&rules);
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "site.test".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL),
+            LazyMatchOutcome::NeedsEnrichment {
+                needs_ip: true,
+                blocked_rule: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn lazy_match_respects_no_resolve() {
         // no-resolve IP-CIDR must not trigger resolution; unresolved
         // metadata simply does not match it.
@@ -4400,6 +4582,39 @@ mod tests {
             LazyMatchOutcome::Matched(m) => assert_eq!(m.adapter_name, "DIRECT"),
             _ => panic!("no-resolve rule must not demand enrichment"),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn lazy_network_guard_skips_only_unreachable_process_lookups() {
+        use meow_rules::process::ProcessRule;
+
+        let rules: Vec<Box<dyn Rule>> = vec![Box::new(AndRule::new(
+            vec![
+                Box::new(NetworkRule::new("udp", "unused").unwrap()),
+                Box::new(ProcessRule::new("some-binary", "unused")),
+            ],
+            "ProcProxy",
+        ))];
+        let set = CompiledRuleSet::build(&rules);
+        let mut meta = Metadata {
+            network: Network::Tcp,
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 50000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL),
+            LazyMatchOutcome::NoMatch
+        ));
+        meta.network = Network::Udp;
+        assert!(matches!(
+            set.match_rules_lazy(&meta, &rules, &|_: &str| true, DemandGate::ALL),
+            LazyMatchOutcome::NeedsEnrichment {
+                needs_process: true,
+                ..
+            }
+        ));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

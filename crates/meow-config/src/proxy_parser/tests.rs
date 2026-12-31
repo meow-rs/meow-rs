@@ -938,7 +938,7 @@ fn xhttp_config_resolves_fields_and_fallbacks() {
 
 #[cfg(feature = "vless")]
 #[test]
-fn xhttp_alpn_normalizes_to_h2() {
+fn xhttp_alpn_selects_h3_only_for_a_single_h3_token() {
     let alpn = |list: &[&str]| -> Vec<String> { list.iter().map(ToString::to_string).collect() };
     assert_eq!(normalize_xhttp_alpn(vec![]).unwrap(), alpn(&[]));
     assert_eq!(normalize_xhttp_alpn(alpn(&["h2"])).unwrap(), alpn(&["h2"]));
@@ -947,7 +947,9 @@ fn xhttp_alpn_normalizes_to_h2() {
         alpn(&["h2"]),
         "mixed ALPN is narrowed to h2"
     );
-    let err = normalize_xhttp_alpn(alpn(&["h3"])).expect_err("xhttp HTTP/3 is not supported");
+    assert_eq!(normalize_xhttp_alpn(alpn(&["h3"])).unwrap(), alpn(&["h3"]));
+    assert!(normalize_xhttp_alpn(alpn(&["h3", "h3"])).is_err());
+    let err = normalize_xhttp_alpn(alpn(&["h2", "h3"])).unwrap_err();
     assert!(err.contains("HTTP/3"), "{err}");
     assert!(normalize_xhttp_alpn(alpn(&["H3"])).is_err());
     let err =

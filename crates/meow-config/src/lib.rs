@@ -8680,7 +8680,7 @@ async fn build_config_inner(
     let module_cache = surge_modules::prepare(&mut raw, cache_dir).await?;
     // Pre-resolve DNS-sourced ECH configs so sync `parse_proxy` can stay synchronous.
     if let Some(ps) = raw.proxies.as_mut() {
-        ech_dns::preresolve_ech(ps, raw.strict.unwrap_or(false))
+        ech_dns::preresolve_ech_with_dns(ps, raw.strict.unwrap_or(false), raw.dns.as_ref())
             .await
             .map_err(|e| anyhow::anyhow!("{e} (strict mode)"))?;
     }

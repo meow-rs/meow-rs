@@ -40,9 +40,8 @@ In scope:
    outer transport enforce encryption.
 3. `flow: xtls-rprx-vision` — XTLS-Vision TLS-splice mode. Bundled
    in M1.B-2 (architect 2026-04-18). See §XTLS-Vision.
-4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade | xhttp` via
-   the `meow-transport` chain (`vless::transport::build_chain` in
-   `vless.rs`).
+4. TCP outbound. The adapter uses the `meow-transport` chain for stream
+   transports and opens a UDP association for [XHTTP over HTTP/3](#xhttp-over-http3).
 5. UDP-over-TCP: bare VLESS `cmd: 0x02` for non-vision flows
    (`vless/conn.rs`); a per-association Mux.Cool CommandMux session for
    `flow: xtls-rprx-vision` (see §Vision UDP).
@@ -68,10 +67,9 @@ Out of scope:
   supported; unknown protocols are rejected with warn+skip) for
   sing-box / mihomo servers, plus Xray Mux.Cool (`protocol: muxcool`,
   VLESS/VMess-only) for Xray servers. See `docs/specs/proxy-mux.md`.
-- **`encryption` field enforcement.** Upstream VLESS always sets
-  `encryption: none`; the field is present for forward compat. Accept
-  any value that is `""` or `"none"` silently; hard-error on anything
-  else (e.g. if a future upstream version adds a cipher).
+- **VLESS Encryption handshake details.** The optional record layer is
+  implemented in [`vless/encryption`](../../crates/meow-proxy/src/vless/encryption/mod.rs).
+  Its interaction with Vision is described under [Vision implementation note](#vision-implementation-note).
 
 ## Non-goals
 
@@ -136,9 +134,9 @@ Field reference:
 |-------|------|:-------:|---------|---------|
 | `uuid` | string | yes | — | RFC 4122 UUID. Used verbatim as the 16-byte VLESS auth ID. Hex or dashed form both accepted. |
 | `flow` | string | no | `""` | XTLS flow. `""` = plain VLESS. `"xtls-rprx-vision"` = Vision splice mode (see §XTLS-Vision). Any other value is a hard parse error. |
-| `encryption` | string | no | `"none"` | Forward-compat field. `""` or `"none"` accepted silently; any other value is a hard parse error. |
+| `encryption` | string | no | `"none"` | `""` or `"none"` disables VLESS Encryption. The `vless-encryption` feature accepts [`mlkem768x25519plus` settings](../../crates/meow-proxy/src/vless/encryption/factory.rs). |
 | `udp` | bool | no | `false` | Enable UDP-over-TCP relay. |
-| `network` | enum | no | `tcp` | Outer transport — `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp`. XHTTP supports `stream-one`, `stream-up`, `packet-up`, and `auto` over HTTP/2 only (`alpn` must be omitted or `h2` (duplicate `h2` entries normalize to `["h2"]`); HTTP/1.1-only and HTTP/3 are rejected, while mixed `[h2, http/1.1]` is narrowed to `["h2"]` with a warning); VLESS share links with `type=xhttp` / `type=splithttp` decode `extra` JSON into `xhttp-opts` (with top-level `path`, `host`, and `mode` query keys overriding `extra`); see `xhttp-opts`. |
+| `network` | enum | no | `tcp` | Outer transport — `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp`. XHTTP supports `stream-one`, `stream-up`, `packet-up`, and `auto` over HTTP/2 or [HTTP/3](#xhttp-over-http3). Omitted ALPN or `[h2]` selects HTTP/2. VLESS share links with `type=xhttp` / `type=splithttp` decode `extra` JSON into `xhttp-opts` (with top-level `path`, `host`, and `mode` query keys overriding `extra`); see `xhttp-opts`. |
 | `tls` | bool | no | `false` | Wrap in TLS. Without TLS or a TLS-enforcing transport, traffic is unauthenticated plaintext; we warn once at load. |
 | `flow: xtls-rprx-vision` | — | — | — | Requires `network: tcp` and `tls: true` (plain TLS or REALITY); any other network or no TLS is a hard error. With VLESS `encryption` the rule is `tls: true` or `network: grpc`/`h2`. See §Vision gating rules. |
 
@@ -151,15 +149,46 @@ Field reference:
 | 2 | `flow: xtls-rprx-direct` / `xtls-rprx-splice` — upstream accepts as deprecated aliases | A | Upstream's own docs say these are insecure; accepting them silently downgrades security. Hard-error and point to `xtls-rprx-vision`. |
 | 3 | `reality-opts` present — upstream routes to Reality transport | A | Reality is not implemented; silently ignoring would connect over plain TLS to a Reality-expecting server with no diagnostic. Hard-error with roadmap pointer. |
 | 4 | Unknown `flow` value — upstream ignores | A | An unknown flow might skip expected security processing. Hard-error. |
-| 5 | `encryption: <non-none>` — upstream hard-errors too | — | Both hard-error; this is a match, not a divergence. |
+| 5 | Unsupported `encryption` formats | — | Both reject unknown formats. See the Vision implementation note for the existing `random` mode limitation. |
 | 6 | `mux: { enabled: true }` — upstream runs Mux.Cool | B | Not implemented; warn-once and ignore. User gets same destination, just no muxing. |
 | 7 | `flow: xtls-rprx-vision` + `udp: true` — upstream clients route vision UDP over a CommandMux session, not a bare `Cmd::Udp` request | B | Matched (see §Vision UDP below): with `mux` compiled in `dial_udp` opens a per-association Mux.Cool session — `cmd=0x03` + the `xtls-rprx-vision` addon + a `network=0x02` substream — the only shape strict servers (sing-box ≥1.12, `request.Flow == account.Flow` on every command) accept. A domain UDP target cannot ride Mux.Cool and falls back to the bare request with one warn per adapter; without `mux` the capability is off (`support_udp() == false`). |
-| 8 | XHTTP over HTTP/1.1-only or HTTP/3 — upstream Xray/mihomo support both | A | This implementation supports HTTP/2 (TLS or h2c) only; `[http/1.1]`-only and H3 configurations hard-error at parse time instead of silently downgrading. |
+| 8 | XHTTP over HTTP/1.1 only | A | Reject an HTTP/1.1-only list because the client cannot encode that wire format. |
 | 9 | Recognized unimplemented XHTTP wire options (`download-settings`, non-path session/seq placement, non-body uplink-data, non-POST uplink method, `x-padding-obfs-mode`, remaining padding method/key/header/placement overrides, non-empty session/seq/uplink-data keys including `sessionIDKey`, `h2-params`, non-zero `uplink-chunk-size`, YAML/nested `extra`, non-default session-id shape) in YAML `xhttp-opts` or share-link `extra` JSON — upstream accepts them | A | Ignoring them would silently send a different wire layout or route downlinks to the wrong endpoint; hard parse error names the option. |
-| 10 | XHTTP unknown/case-variant ALPN tokens (e.g. `H3`, `http/2`) — upstream passes them through | A | Reject unknown tokens and any `h3` spelling (case-insensitive) so TLS cannot negotiate a protocol the HTTP/2-only client would mis-frame. |
+| 10 | XHTTP mixed HTTP/3 or unknown ALPN tokens | A | Accept `h3` only as a single, lowercase token. Reject mixed or unknown values to avoid using a different transport from the one requested. |
 | 11 | XHTTP mixed `alpn: [h2, http/1.1]` — upstream selects per negotiated protocol | B | Narrow to `["h2"]` with a warning until the HTTP/1.1 follow-up lands, so common exported configs still load on H2-capable servers. |
-| 12 | XHTTP `reuse-settings` (XMUX) / `max-receive-buffer-per-stream` — upstream accepts | B | Fixed shared HTTP/2 connection is used instead; warn-ignore (same destination, less tuning). |
+| 12 | XHTTP `reuse-settings` (XMUX) / `max-receive-buffer-per-stream` — upstream accepts | B | Warn and use the connection and flow-control defaults for the selected transport. |
 | 13 | XHTTP `x-padding-bytes` range ending at 0 (`0`, `0-0`, `[0,0]`, `{from:0,to:0}`) — Xray normalizes to `100-1000`, mihomo leaves it literal | B | Follow Xray's normalization so common exported configs send valid padding instead of an empty `x_padding`; empty/whitespace range strings fall back to defaults like mihomo. |
+| 14 | XHTTP over HTTP/3 with `fingerprint`, `name-cert-verify`, `certificate` or `private-key` | A | Reject these settings until the QUIC path can honor pinning, an alternate verification name and client certificates. |
+| 15 | XHTTP over HTTP/3 with `client-fingerprint` | B | Warn that QUIC uses the native ClientHello. Like mihomo's standard TLS configuration for QUIC, it does not apply the TCP uTLS profile. |
+
+### XHTTP over HTTP/3
+
+The `xhttp-h3` feature is included in `full`. With `network: xhttp`,
+`tls: true` and exactly `alpn: [h3]`, the client opens QUIC to the server
+over UDP. It uses `servername` for TLS and `xhttp-opts.host` for HTTP
+authority. The existing XHTTP mode and option rules still apply. With
+HTTP/3, `auto` resolves to `packet-up`. REALITY is unsupported.
+
+The client verifies the certificate by default. If `ech-opts.enable` is
+set, a missing or unusable ECHConfigList prevents the dial. The handshake
+must confirm ECH before the client sends HTTP requests. No retry switches
+to plain SNI or to HTTP/2.
+
+When a server rejects stale ECH keys and authenticates its public name,
+the client can use its replacement list for one fresh QUIC connection
+to the same address within the original deadline
+([RFC 9849 §6.1.6](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6)).
+Only a successful ECH handshake with a verified inner name updates the
+in-memory list for that node and address. Resetting sessions discards
+the update. Disabling certificate checks or using a relay that hides
+the peer address disables this retry.
+
+Direct user streams can share a QUIC connection. Split modes need room
+for both a GET and a POST. Probes and `dialer-proxy` connections use a
+dedicated association. A TCP relay stream cannot carry the UDP dial,
+so `connect_over` returns an error. Resetting sessions retires the
+connection for future dials. Active migration across network interfaces
+is outside the scope of this transport.
 
 ## Wire format
 
@@ -324,18 +353,29 @@ returns a `VisionConn` when `flow == Some(XtlsRprxVision)`, or a
 plain `VlessConn` otherwise. This keeps the adapter's transport chain
 and the vision-splice logic orthogonal.
 
-The DIRECT switch goes through `meow_transport::enable_raw_read_passthrough`
-/ `enable_raw_write_passthrough`, which the BoringSSL TLS stream and the
-REALITY stream implement: past the switch they read and write the socket
-under TLS, after draining plaintext BoringSSL already decrypted.  The
-uplink sends DIRECT only when `meow_transport::supports_raw_passthrough`
-says the transport can switch, and END otherwise (a Vision server accepts
-either).  The server decides DIRECT on the downlink by itself, so a
-transport that cannot switch reads fails with an `Unsupported` error.
+Vision DIRECT changes the framing of each direction independently. It
+keeps the existing connection and has no effect on routing rules. A
+TLS or REALITY stream delegates to the transport passthrough functions,
+which drain any buffered plaintext before returning data from the socket.
+
+With VLESS Encryption in `native` or `xorpub` mode, DIRECT switches to
+the stream immediately below the VLESS Encryption record layer, as in
+[mihomo](https://github.com/MetaCubeX/mihomo/blob/Meta/transport/vless/vision/vision.go#L73-L79)
+and [Xray](https://github.com/XTLS/Xray-core/blob/main/proxy/proxy.go#L669-L708).
+For example, XHTTP over TLS retains both XHTTP framing and the outer TLS
+session. The reader delivers any remaining authenticated data from the
+last record first. The writer flushes its final padded record before
+switching.
+
+The uplink sends END if the stream cannot switch. If the peer sends
+DIRECT on such a stream, reads return `Unsupported`. This remains the
+behaviour for `random` mode because its stateful header mask must stay
+active across the switch.
 
 ### Vision gating rules
 
-- `flow: xtls-rprx-vision` requires `network: tcp` (the default) with
+- Without VLESS Encryption, `flow: xtls-rprx-vision` requires
+  `network: tcp` (the default) with
   `tls: true` — plain TLS or REALITY.  Any other network (`ws`, `grpc`,
   `h2`, `httpupgrade`, `xhttp`) is a **hard error at config load**
   ("only works over `network: tcp`"), and so is `tls: false` ("requires
@@ -344,8 +384,8 @@ transport that cannot switch reads fails with an `Unsupported` error.
   under the outer TLS; a framed transport has no such socket, Xray's
   inbound rejects it ("XTLS only supports TLS and REALITY directly") and
   mihomo fails every dial (issue #495 item 5).  Class A per ADR-0002.
-  With VLESS `encryption` the earlier rule stays: `tls: true` or a
-  grpc/h2 network.
+- With VLESS Encryption, Vision requires `tls: true` or a transport
+  that enforces TLS (`grpc` or `h2`).
 - Vision does **not** require the application to be doing TLS — it
   falls through to pass-through if the first 5 bytes are not a TLS
   record header. No error at runtime, just a `trace!` log.
@@ -532,8 +572,8 @@ A PR implementing this spec must:
 11. Address encoding matches the VMess addr spec byte-for-byte (reuse
     test vectors or dedup the module). 100% branch coverage on the
     addr encoding path.
-12. `encryption: "aes-128-gcm"` (or any non-empty non-"none" value)
-    hard-errors at parse time.
+12. Unsupported settings such as `encryption: "aes-128-gcm"` fail at
+    parse time.
 13. The adapter's `ProxyHealth` integrates with the api-delay-endpoints
     probe path (same criterion as VMess).
 
@@ -605,7 +645,7 @@ Upstream file::fn references follow the established convention.
   `tls: false` → hard error. Class A: Vision without outer TLS is a
   no-op the user did not intend.
 - `parse_vless_encryption_non_none_hard_errors` — `encryption: aes-128-gcm`
-  → hard error (upstream match — both reject non-"none" values).
+  → hard error for this unsupported format.
 - `parse_vless_mux_enabled_warns_and_ignores` — `mux: { enabled: true }`
   → warn-once, proceed. Class B per ADR-0002.
 
@@ -667,7 +707,7 @@ Same skip-if-absent pattern as `vmess_integration.rs`. Binary name:
       - hard-error for `flow: xtls-rprx-vision` without TLS transport.
       - warn-once for `tls: false` on plain VLESS.
       - warn-once for `mux: { enabled: true }`.
-      - hard-error for `encryption:` values other than `""` or `"none"`.
+      - hard-error for unsupported `encryption` formats.
 - [ ] Add all unit tests from §Test plan.
 - [ ] Add integration tests — skip-if-binary-absent pattern.
 - [ ] Verify Vision padding header against upstream reference vector

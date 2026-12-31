@@ -41,7 +41,7 @@ pub struct LoadBalanceGroup {
     /// failures mark the member dead between sweeps — an additional
     /// liveness signal on top of the periodic sweep, which probes provider
     /// members too via `member_proxies()` (issue #543).
-    dial_failures: DialFailureTracker,
+    dial_failures: Arc<DialFailureTracker>,
     chain_health: Arc<ChainHealth>,
 }
 
@@ -403,6 +403,7 @@ impl ProxyAdapter for LoadBalanceGroup {
             &self.name,
             &self.dial_failures,
             &self.chain_health,
+            (&self.static_proxies, &self.provider_slots),
             &proxy,
             front_hop,
             metadata,
@@ -432,7 +433,7 @@ impl ProxyAdapter for LoadBalanceGroup {
                 }
             })?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        attempt.run(proxy.dial_udp(metadata)).await
+        attempt.run(proxy.dial_udp(metadata), |_| None).await
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -451,6 +452,10 @@ impl ProxyAdapter for LoadBalanceGroup {
             return self.pick(metadata, true, false);
         }
         self.pick_for(metadata, touch).map(|(pick, _)| pick)
+    }
+
+    fn reset_sessions(&self) {
+        self.dial_failures.invalidate();
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -532,6 +537,10 @@ impl Proxy for LoadBalanceGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
+    }
+
+    fn used_within(&self, interval: std::time::Duration) -> bool {
+        self.usage.used_within(interval)
     }
 
     fn usage_generation(&self) -> u64 {

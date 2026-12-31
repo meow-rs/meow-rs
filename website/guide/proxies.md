@@ -324,7 +324,7 @@ These sub-blocks apply to VLESS (and, where noted, VMess or Trojan) when `networ
 - **`grpc-opts`** — `grpc-service-name` (default `GunService`).
 - **`h2-opts`** — `path` (default `/`), `host` list (authorities, must be non-empty).
 - **`http-upgrade-opts`** — `path` (default `/`), `host`, extra `headers`.
-- **`xhttp-opts`** — `path` (default `/`), `host`, `mode` (`auto` · `stream-one` · `stream-up` · `packet-up`), `headers`, `x-padding-bytes`, `sc-max-each-post-bytes`, `sc-min-posts-interval-ms`, `no-grpc-header`. HTTP/2 only; `alpn` must be omitted or `[h2]` (HTTP/1.1-only and HTTP/3 are rejected; mixed `[h2, http/1.1]` is narrowed to `[h2]`).
+- **`xhttp-opts`** — `path` (default `/`), `host`, `mode` (`auto` · `stream-one` · `stream-up` · `packet-up`), `headers`, `x-padding-bytes`, `sc-max-each-post-bytes`, `sc-min-posts-interval-ms`, `no-grpc-header`. Omit `alpn` or use `[h2]` for HTTP/2. For HTTP/3 use `tls: true` and exactly `alpn: [h3]` with the `xhttp-h3` feature (included in `full`). HTTP/3 requires UDP connectivity and does not support REALITY. Mixed `[h2, http/1.1]` narrows to HTTP/2. HTTP/1.1 alone is unsupported.
 
 ```yaml
 - name: vless-ws-tls
@@ -348,6 +348,15 @@ Encrypted Client Hello, available with the BoringSSL backend (`boring-tls` featu
 | --- | --- | --- | --- |
 | `enable` | bool | `false` | Turn ECH on. When true, a missing or unusable config fails that node's dial instead of sending the real SNI |
 | `config` | string | — | Base64 ECH config; fetched from DNS HTTPS/SVCB records when omitted. A failed lookup leaves the node loaded and fails its dials |
+
+For static proxies at startup and full reload, builds with encrypted DNS
+can use `dns.proxy-server-nameserver` for this lookup. Enable DNS and add a
+direct DoH URL with an IP address, such as `https://1.1.1.1/dns-query`.
+Entries with hostnames, fragments, proxy tags or H3 enabled are skipped.
+If any eligible servers exist, only those servers are queried, even on
+failure. This early lookup runs before node policies are available.
+Otherwise, and for provider updates, the built-in lookup path still
+applies and can fall back to system DNS. Supply `config` to skip the lookup.
 
 ---
 

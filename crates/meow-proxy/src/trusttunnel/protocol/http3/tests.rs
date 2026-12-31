@@ -1267,6 +1267,7 @@ async fn open_with_coalesce(
         driver::Socket::Raw(socket),
         local,
         conn,
+        None,
         coalesce,
         CancellationToken::new(),
     )
@@ -1393,6 +1394,7 @@ async fn non_delivery_wakeup_ends_the_ack_hold() {
         driver::AckCoalesce {
             pkts: u32::MAX,
             delay: Duration::from_secs(60),
+            keepalive: None,
         },
     )
     .await;

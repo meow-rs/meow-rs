@@ -393,8 +393,14 @@ enum ReadPhase {
     Failed,
 }
 
-struct EncryptedStream {
+pub(in crate::vless) struct EncryptedStream {
     inner: Box<dyn Stream>,
+    // Vision switches the two directions independently. The stream beneath
+    // VLESS Encryption still owns its transport framing (e.g. XHTTP + TLS).
+    #[cfg(feature = "vless-vision")]
+    vision_direct_read: bool,
+    #[cfg(feature = "vless-vision")]
+    vision_direct_write: bool,
     read_phase: ReadPhase,
     peer_aead: Option<Aead>,
     read_ctr: Option<Aes256Ctr>,
@@ -437,6 +443,10 @@ impl EncryptedStream {
         let write_cap = dp.pre_write.len() + 5 + MAX_CHUNK + TAG_LEN;
         Self {
             inner,
+            #[cfg(feature = "vless-vision")]
+            vision_direct_read: false,
+            #[cfg(feature = "vless-vision")]
+            vision_direct_write: false,
             read_phase,
             peer_aead: dp.peer_aead,
             read_ctr: dp.read_ctr,
@@ -455,6 +465,54 @@ impl EncryptedStream {
             united_key: dp.united_key,
             use_aes: dp.use_aes,
         }
+    }
+
+    /// Xray's UnwrapRawConn stops one layer below VLESS Encryption. In
+    /// `random` mode that layer is an additional, stateful XorConn, which
+    /// this record codec cannot hand off separately.
+    #[cfg(feature = "vless-vision")]
+    pub(in crate::vless) fn supports_vision_direct(&self) -> bool {
+        !self.xor
+    }
+
+    /// Expose the test peer's transport after its final encrypted frame.
+    #[cfg(all(test, feature = "vless-vision"))]
+    pub(in crate::vless) fn into_test_transport(self) -> Box<dyn Stream> {
+        self.inner
+    }
+
+    #[cfg(feature = "vless-vision")]
+    pub(in crate::vless) fn enable_vision_direct_read(&mut self) -> bool {
+        // The DIRECT frame must come from authenticated input. Never change
+        // framing in a partial record, on an error, or during the handshake.
+        if !self.supports_vision_direct()
+            || !self.first_record_ok
+            || !matches!(
+                self.read_phase,
+                ReadPhase::Header { pos: 0, .. } | ReadPhase::Deliver { .. }
+            )
+        {
+            return false;
+        }
+        self.vision_direct_read = true;
+        true
+    }
+
+    #[cfg(feature = "vless-vision")]
+    pub(in crate::vless) fn enable_vision_direct_write(&mut self) -> bool {
+        // VisionConn flushes its last padded frame before the transition.
+        if !self.supports_vision_direct()
+            || !self.first_record_ok
+            || !self.pre_write.is_empty()
+            || !self.write_buf.is_empty()
+            || self.write_needs_flush
+            || self.write_failed
+            || self.pending_write_err.is_some()
+        {
+            return false;
+        }
+        self.vision_direct_write = true;
+        true
     }
 
     /// Any read failure or premature EOF before the first authenticated record
@@ -647,6 +705,12 @@ impl AsyncRead for EncryptedStream {
                         pos: 0,
                     };
                 }
+                // Deliver the complete authenticated tail first. The codec
+                // reads exactly one record and never reads ahead into the next.
+                #[cfg(feature = "vless-vision")]
+                ReadPhase::Header { pos: 0, .. } if this.vision_direct_read => {
+                    return Pin::new(&mut *this.inner).poll_read(cx, buf);
+                }
                 ReadPhase::Header { buf: hdr, pos } => {
                     while *pos < hdr.len() {
                         let mut rb = ReadBuf::new(&mut hdr[*pos..]);
@@ -796,6 +860,13 @@ impl AsyncWrite for EncryptedStream {
         ready!(this.poll_drain_write(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+
+        #[cfg(feature = "vless-vision")]
+        if this.vision_direct_write {
+            let n = ready!(Pin::new(&mut *this.inner).poll_write(cx, buf))?;
+            this.write_needs_flush |= n != 0;
+            return Poll::Ready(Ok(n));
         }
 
         let chunk_len = buf.len().min(MAX_CHUNK);
