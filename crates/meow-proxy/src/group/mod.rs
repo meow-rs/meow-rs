@@ -13,8 +13,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 use tracing::{debug, info};
 
 /// Last real use of one lazy provider, shared across all its group views.
@@ -57,8 +58,15 @@ impl ProviderUsage {
         ticks.saturating_add(1)
     }
 
+    fn touch(&self, now: Instant) {
+        // Concurrent dials may publish their timestamps out of order.
+        // For group usage, publish before checking wake_on_use in the
+        // same total order as the supervisor's arm-then-check pair.
+        self.last.fetch_max(self.stamp(now, true), Ordering::SeqCst);
+    }
+
     pub fn used_within(&self, interval: Duration) -> bool {
-        let last = self.last.load(Ordering::Relaxed);
+        let last = self.last.load(Ordering::SeqCst);
         if last == 0 {
             return false;
         }
@@ -79,10 +87,7 @@ fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
     }
     let now = tokio::time::Instant::now();
     for provider in providers {
-        // Concurrent dials may publish their timestamps out of order.
-        provider
-            .last
-            .fetch_max(provider.stamp(now, true), Ordering::Relaxed);
+        provider.touch(now);
     }
 }
 
@@ -93,6 +98,7 @@ fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
 /// wait for a full `interval` before running its initial or post-idle sweep.
 pub(super) struct UsageTracker {
     generation: AtomicU,
+    recent: ProviderUsage,
     wake_on_use: AtomicBool,
     providers: Vec<Arc<ProviderUsage>>,
 }
@@ -101,13 +107,14 @@ impl UsageTracker {
     pub(super) fn new() -> Self {
         Self {
             generation: AtomicU::new(0),
+            recent: ProviderUsage::default(),
             wake_on_use: AtomicBool::new(false),
             providers: Vec::new(),
         }
     }
 
-    pub(super) fn touch(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    pub(super) fn used_within(&self, interval: Duration) -> bool {
+        self.recent.used_within(interval)
     }
 
     pub(super) fn set_wake(&self, armed: bool) {
@@ -127,7 +134,8 @@ impl UsageTracker {
         if metadata.is_internal() {
             return;
         }
-        self.touch();
+        self.recent.touch(tokio::time::Instant::now());
+        self.generation.fetch_add(1, Ordering::SeqCst);
         touch_providers(&self.providers, metadata);
         if self.wake_on_use.load(Ordering::SeqCst) && self.wake_on_use.swap(false, Ordering::AcqRel)
         {

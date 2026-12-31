@@ -8,7 +8,7 @@
 
 mod packet;
 mod request;
-mod split;
+pub(crate) mod split;
 
 use async_trait::async_trait;
 use rand::Rng as _;

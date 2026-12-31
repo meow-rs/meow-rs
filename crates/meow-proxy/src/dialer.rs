@@ -1655,7 +1655,10 @@ pub(crate) fn try_split_dialed_stream(
         return (*conn).into_split();
     }
     let (r, w) = meow_transport::try_split_stream(stream).ok()?;
-    Some((Box::new(r), Box::new(w)))
+    Some((
+        Box::new(r),
+        Box::new(crate::stream_conn::TransportWriteHalf(w)),
+    ))
 }
 
 /// Build the `Metadata` for a chained front-hop dial by `host`/`port`.

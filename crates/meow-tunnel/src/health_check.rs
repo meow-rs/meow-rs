@@ -16,7 +16,16 @@ const WAKE_COOLDOWN: Duration = Duration::from_secs(10);
 /// per consecutive all-dead round up to `spec.interval_secs`.
 const ALL_DEAD_RETRY_BASE_SECS: u64 = 10;
 
-type WakeList = Arc<parking_lot::Mutex<Vec<(String, Arc<tokio::sync::Notify>)>>>;
+// A child may have switched its selected member while remaining alive.
+// Preserve that distinction from an ordinary all-dead recovery notification.
+#[derive(Default)]
+struct ParentWake {
+    notify: tokio::sync::Notify,
+    refreshed: std::sync::atomic::AtomicBool,
+    interval: Duration,
+}
+
+type WakeList = Arc<parking_lot::Mutex<Vec<(String, Arc<ParentWake>)>>>;
 
 /// Owns the set of running health-check tasks, keyed by group name.
 /// `reconcile` is called on every config commit (startup, `PUT /configs`,
@@ -36,9 +45,52 @@ pub struct HealthCheckSupervisor {
     /// Shared per-group wake handles used to notify dependent parent groups
     /// when a child automatic group recovers from `0/N` alive (issue #1266).
     wakes: WakeList,
+    // Each version invalidates the preceding network's measurements. Only
+    // in-flight sweeps wait on this channel, so idle loops stay asleep.
+    offline: tokio::sync::watch::Sender<bool>,
+}
+
+fn probe_interval(spec: &HealthCheckSpec) -> Duration {
+    // `interval(Duration::ZERO)` panics — extract clamps 0→300, but a
+    // spec constructed directly (embedders) must not kill the task.
+    // The ceiling matters too: `PUT /configs?force=true` persists a raw
+    // candidate that `build_proxy_layer` rejected, and the reconcile
+    // below still extracts its interval — clamping at the consumer
+    // covers every population path (issue #648 review).
+    Duration::from_secs(spec.interval_secs.clamp(1, meow_common::MAX_DURATION_SECS))
 }
 
 impl HealthCheckSupervisor {
+    // None is a binding change. A flush during a connectivity gap must
+    // not resume probes before the caller publishes the new network.
+    pub(crate) fn network_changed(&self, inner: &TunnelInner, available: Option<bool>) {
+        let offline = *self.offline.borrow();
+        match available {
+            Some(false) => {
+                if !offline {
+                    self.offline.send_replace(true);
+                }
+                return;
+            }
+            Some(true) if !offline => return,
+            None if offline => return,
+            _ => self.offline.send_replace(false),
+        };
+        let route = inner.route();
+        for (name, (spec, _)) in &self.tasks {
+            let Some(group) = route.proxies.get(name.as_str()) else {
+                continue;
+            };
+            // Arm before checking usage so a concurrent first dial can't be lost.
+            group.set_lazy_wake(true);
+            if group.used_within(probe_interval(spec)) {
+                if let Some(wake) = group.probe_wake() {
+                    wake.notify_one();
+                }
+            }
+        }
+    }
+
     pub fn reconcile(&mut self, inner: &Arc<TunnelInner>, specs: &[HealthCheckSpec]) {
         let wanted: HashMap<&str, &HealthCheckSpec> =
             specs.iter().map(|s| (s.group_name.as_str(), s)).collect();
@@ -66,7 +118,10 @@ impl HealthCheckSupervisor {
                 continue;
             }
             let spec = (*spec).clone();
-            let parent_wake = Arc::new(tokio::sync::Notify::new());
+            let parent_wake = Arc::new(ParentWake {
+                interval: probe_interval(&spec),
+                ..Default::default()
+            });
             self.wakes
                 .lock()
                 .push((spec.group_name.clone(), Arc::clone(&parent_wake)));
@@ -75,6 +130,7 @@ impl HealthCheckSupervisor {
                 spec.clone(),
                 Arc::clone(&self.wakes),
                 parent_wake,
+                self.offline.subscribe(),
             ));
             self.tasks.insert(spec.group_name.clone(), (spec, task));
         }
@@ -151,7 +207,7 @@ fn consume_notify_permit(notify: &tokio::sync::Notify) {
 fn group_immediately_depends_on(
     candidate: &Arc<dyn Proxy>,
     child_name: &str,
-    entries: &[(String, Arc<tokio::sync::Notify>)],
+    entries: &[(String, Arc<ParentWake>)],
 ) -> bool {
     let mut visited: Vec<*const ()> = vec![Arc::as_ptr(candidate).cast::<()>()];
     let mut stack: Vec<Arc<dyn Proxy>> = candidate.member_proxies().unwrap_or_default();
@@ -181,6 +237,8 @@ fn wake_dependent_parents(
     child_name: &str,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
     wakes: &WakeList,
+    after_change: bool,
+    recovered_from_all_dead: bool,
 ) {
     // Snapshot wake entries before touching any `Proxy::member_proxies()`
     // (`ProviderSlot` read lock) so `wakes` is never held across slot locks.
@@ -188,19 +246,29 @@ fn wake_dependent_parents(
     if entries.len() <= 1 {
         return;
     }
-    for (parent_name, notify) in &entries {
+    for (parent_name, wake) in &entries {
         if parent_name == child_name {
             continue;
         }
         let Some(candidate) = proxies.get(parent_name.as_str()) else {
             continue;
         };
+        // Recovery also matters to idle parents (#1266). Only a refresh
+        // without recovery requires recent traffic.
+        let refreshed = after_change && candidate.used_within(wake.interval);
+        if !recovered_from_all_dead && !refreshed {
+            continue;
+        }
         if group_immediately_depends_on(candidate, child_name, &entries) {
+            if refreshed {
+                wake.refreshed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             debug!(
-                "health-check: child '{}' recovered, waking parent '{}'",
+                "health-check: child '{}' updated, waking parent '{}'",
                 child_name, parent_name
             );
-            notify.notify_one();
+            wake.notify.notify_one();
         }
     }
 }
@@ -249,29 +317,19 @@ async fn wait_next_event(
 
 #[cfg(test)]
 async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) {
-    run_health_check_loop_with_wakes(
-        inner,
-        spec,
-        Arc::default(),
-        Arc::new(tokio::sync::Notify::new()),
-    )
-    .await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_health_check_loop_with_wakes(inner, spec, Arc::default(), Arc::default(), rx).await;
 }
 
 async fn run_health_check_loop_with_wakes(
     inner: Weak<TunnelInner>,
     spec: HealthCheckSpec,
     wakes: WakeList,
-    parent_wake: Arc<tokio::sync::Notify>,
+    parent_wake: Arc<ParentWake>,
+    mut offline: tokio::sync::watch::Receiver<bool>,
 ) {
-    // `interval(Duration::ZERO)` panics — extract clamps 0→300, but a
-    // spec constructed directly (embedders) must not kill the task.
-    // The ceiling matters too: `PUT /configs?force=true` persists a raw
-    // candidate that `build_proxy_layer` rejected, and the reconcile
-    // below still extracts its interval — clamping at the consumer
-    // covers every population path (issue #648 review).
-    let interval_secs = spec.interval_secs.clamp(1, meow_common::MAX_DURATION_SECS);
-    let interval = Duration::from_secs(interval_secs);
+    let interval = probe_interval(&spec);
+    let interval_secs = interval.as_secs();
     let wake_cooldown = WAKE_COOLDOWN.min(interval);
     let mut route_rx = match inner.upgrade() {
         Some(inner) => inner.proxies_epoch.subscribe(),
@@ -291,6 +349,9 @@ async fn run_health_check_loop_with_wakes(
     let mut all_dead_streak = 0u32;
     let mut dead_members: HashSet<SmolStr> = HashSet::new();
     let mut waiting_for_use = spec.lazy;
+    let mut stale = false;
+    let mut retry_change = false;
+    let mut last_change_start = None;
     let now = tokio::time::Instant::now();
     let mut next_deadline = if spec.lazy {
         deadline_after(now, interval)
@@ -317,16 +378,22 @@ async fn run_health_check_loop_with_wakes(
                     let current = Arc::downgrade(group);
                     if last_group
                         .as_ref()
-                        .is_some_and(|prev| !prev.ptr_eq(&current))
+                        .is_none_or(|prev| !prev.ptr_eq(&current))
                     {
                         last_probed_generation = 0;
+                        // A route swap replaces the one-shot wake, including
+                        // one armed on an idle group during a handover.
+                        waiting_for_use |= stale
+                            || (spec.lazy && retry_change)
+                            || offline.has_changed().unwrap_or(false);
+                        retry_change = false;
                     }
                     last_group = Some(current);
                 }
                 let ready_on_use = if waiting_for_use {
                     if let Some(group) = group.as_ref() {
                         group.set_lazy_wake(true);
-                        should_probe(spec.lazy, group.usage_generation(), last_probed_generation)
+                        should_probe(true, group.usage_generation(), last_probed_generation)
                     } else {
                         false
                     }
@@ -341,7 +408,7 @@ async fn run_health_check_loop_with_wakes(
 
             match wait_next_event(
                 next_deadline,
-                &parent_wake,
+                &parent_wake.notify,
                 group_wake.as_deref(),
                 &mut route_rx,
             )
@@ -349,6 +416,9 @@ async fn run_health_check_loop_with_wakes(
             {
                 WaitEvent::Deadline => break WakeReason::Scheduled,
                 WaitEvent::ParentWake => break WakeReason::ChildRecovered,
+                WaitEvent::GroupWake if stale || offline.has_changed().unwrap_or(false) => {
+                    break WakeReason::GroupWake;
+                }
                 WaitEvent::GroupWake => {
                     let now = tokio::time::Instant::now();
                     match last_probe_finished.map(|t| deadline_after(t, wake_cooldown)) {
@@ -398,14 +468,67 @@ async fn run_health_check_loop_with_wakes(
             );
             continue;
         };
+        // A deadline or child wake can win the race with the route watch.
+        // Rebind before applying any of the previous group's probe state.
+        if last_group
+            .as_ref()
+            .is_none_or(|prev| !prev.ptr_eq(&Arc::downgrade(&group)))
+        {
+            if wake_reason == WakeReason::Scheduled {
+                next_deadline = now;
+            }
+            continue;
+        }
         let generation = group.usage_generation();
-        if !should_probe_on_wake(
+        {
+            let network = offline.borrow_and_update();
+            stale |= network.has_changed();
+            if *network {
+                retry_change = false;
+                waiting_for_use = false;
+                continue;
+            }
+        }
+        if parent_wake
+            .refreshed
+            .swap(false, std::sync::atomic::Ordering::Acquire)
+        {
+            stale = true;
+        }
+        let due = should_probe_on_wake(
             spec.lazy,
             generation,
             last_probed_generation,
             last_alive_count,
             wake_reason,
-        ) {
+        );
+        if stale {
+            waiting_for_use = false;
+            // An idle parent may first see the network change on recovery.
+            let scheduled = !spec.lazy && wake_reason == WakeReason::Scheduled;
+            let recovering = wake_reason == WakeReason::ChildRecovered && due;
+            if !scheduled && !recovering && !group.used_within(interval) {
+                // Close the race with first use before going back to sleep.
+                group.set_lazy_wake(true);
+                if !group.used_within(interval) {
+                    continue;
+                }
+            }
+            // The leading edge bypasses the dial-failure cooldown. Collapse
+            // rapid subsequent switches onto the loop's existing deadline.
+            if let Some(start) = last_change_start {
+                let earliest = deadline_after(start, Duration::from_secs(1));
+                if now < earliest {
+                    group.set_lazy_wake(false);
+                    next_deadline = earliest;
+                    continue;
+                }
+            }
+            last_change_start = Some(now);
+            all_dead_streak = 0;
+        }
+        let after_change = stale || retry_change;
+        if !after_change && !due {
             let probe_stale =
                 last_probe_finished.is_none_or(|t| now >= deadline_after(t, interval));
             if spec.lazy && wake_reason == WakeReason::Scheduled && probe_stale {
@@ -431,7 +554,12 @@ async fn run_health_check_loop_with_wakes(
         // a redundant follow-up immediately after the sweep; wakes arriving
         // *during* the sweep stay pending.
         group.set_lazy_wake(false);
-        consume_notify_permit(&parent_wake);
+        consume_notify_permit(&parent_wake.notify);
+        // Drain first so a refresh racing member lookup cannot leave a
+        // flag without a permit. This sweep covers the refreshed child.
+        let refreshed = parent_wake
+            .refreshed
+            .swap(false, std::sync::atomic::Ordering::Acquire);
         if let Some(group_wake) = group.probe_wake() {
             consume_notify_permit(group_wake);
         }
@@ -462,7 +590,7 @@ async fn run_health_check_loop_with_wakes(
         let mut alive_count = 0u32;
         let mut total_count = 0u32;
         let mut current_dead = HashSet::new();
-        for member in meow_proxy::health::sweep_members(
+        let sweep = meow_proxy::health::sweep_members(
             members,
             &fronts,
             &spec.url,
@@ -471,9 +599,22 @@ async fn run_health_check_loop_with_wakes(
             PROBE_TIMEOUT,
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
             hold,
-        )
-        .await
-        {
+        );
+        let results = tokio::select! {
+            biased;
+            _ = offline.changed() => {
+                stale = true;
+                // The pre-sweep drain may have consumed the change's permit.
+                if !*offline.borrow() {
+                    if let Some(wake) = group.probe_wake() {
+                        wake.notify_one();
+                    }
+                }
+                continue;
+            }
+            results = sweep => results,
+        };
+        for member in results {
             total_count += 1;
             if member.delay > 0 {
                 alive_count += 1;
@@ -520,26 +661,42 @@ async fn run_health_check_loop_with_wakes(
             // A block outlives the gap to the next round, which probes
             // the member again if it is among those the round tries: one
             // that still fails stays blocked, one that passes is cleared.
-            probe_chain_targets(&spec, &group, chain, proxies, expected_status, hold).await;
+            tokio::select! {
+                biased;
+                _ = offline.changed() => {
+                    stale = true;
+                    continue;
+                }
+                () = probe_chain_targets(&spec, &group, chain, proxies, expected_status, hold) => {}
+            }
         }
 
-        let recovered_from_all_dead = total_count > 0
-            && alive_count > 0
-            && (!had_any_alive_before || last_alive_count == Some(0));
-        if recovered_from_all_dead {
-            wake_dependent_parents(&spec.group_name, proxies, &wakes);
+        let after_change = after_change || refreshed;
+        let was_all_dead = !had_any_alive_before || last_alive_count == Some(0);
+        if alive_count > 0 && (was_all_dead || after_change) {
+            wake_dependent_parents(
+                &spec.group_name,
+                proxies,
+                &wakes,
+                after_change,
+                was_all_dead,
+            );
         }
 
         let finished_at = tokio::time::Instant::now();
         last_probe_finished = Some(finished_at);
         last_alive_count = (total_count > 0).then_some(alive_count);
 
+        // One retry at the existing all-dead deadline even for a lazy
+        // group whose first sweep raced network setup.
+        retry_change = stale && total_count > 0 && alive_count == 0;
+        stale = false;
         let next_delay = if total_count > 0 && alive_count == 0 {
             all_dead_streak = all_dead_streak.saturating_add(1);
             // Eager groups always use capped exponential backoff while 0/N;
             // lazy groups fast-retry only when new traffic arrived during this
             // probe (otherwise they wait for `probe_wake` or `parent_wake`).
-            if !spec.lazy || group.usage_generation() != last_probed_generation {
+            if retry_change || !spec.lazy || group.usage_generation() != last_probed_generation {
                 all_dead_retry_delay(interval_secs, all_dead_streak)
             } else {
                 interval
@@ -629,6 +786,7 @@ fn resolve_owner(proxies: &HashMap<SmolStr, Arc<dyn Proxy>>, name: &str) -> Opti
 
 #[cfg(test)]
 mod tests {
+    mod network_change;
     use super::*;
     use crate::Tunnel;
     use meow_common::{Metadata, Proxy, ProxyAdapter};
@@ -1015,6 +1173,7 @@ mod tests {
     /// so tests can tell probe dials apart from group-use dials.
     struct ProbeMock {
         name: String,
+        refresh_on_lookup: Option<Arc<ParentWake>>,
         health: meow_common::ProxyHealth,
         dials: std::sync::atomic::AtomicUsize,
     }
@@ -1023,6 +1182,7 @@ mod tests {
         fn named(name: &str) -> std::sync::Arc<Self> {
             std::sync::Arc::new(Self {
                 name: name.to_string(),
+                refresh_on_lookup: None,
                 health: meow_common::ProxyHealth::new(),
                 dials: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -1075,6 +1235,14 @@ mod tests {
     }
 
     impl meow_common::Proxy for ProbeMock {
+        fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+            let wake = self.refresh_on_lookup.as_ref()?;
+            wake.refreshed
+                .store(true, std::sync::atomic::Ordering::Release);
+            wake.notify.notify_one();
+            Some(vec![])
+        }
+
         fn alive(&self) -> bool {
             self.health.alive()
         }

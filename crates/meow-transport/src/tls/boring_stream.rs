@@ -14,7 +14,10 @@ use crate::Stream;
 const INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
 const BULK_READ_AHEAD: usize = 68 * 1024;
 const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
-const MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
+/// Five full TLS records (`80 KiB`) so a 64 KiB bulk write plus transport
+/// framing (H2 9 B, gRPC 10 B, WS 14 B, VLESS header) seals and flushes in a
+/// single batch without leaving a trailing runt record for a second syscall.
+const MAX_WRITE_BATCH: usize = 5 * TLS_RECORD_PLAINTEXT_CAP;
 const TLS_RECORD_OVERHEAD_CAP: usize = 64;
 
 pub(crate) struct BufferedTlsIo<S> {
@@ -289,6 +292,35 @@ impl BoringTlsStream {
         tracing::debug!("BoringSSL TLS raw write passthrough enabled");
         true
     }
+
+    fn poll_seal_record(
+        &mut self,
+        cx: &mut Context<'_>,
+        record: &[u8],
+        batch_err: &mut Option<io::Error>,
+    ) -> Option<usize> {
+        debug_assert!(record.len() <= TLS_RECORD_PLAINTEXT_CAP);
+        let mut done = 0usize;
+        while done < record.len() {
+            match Pin::new(&mut self.tls).poll_write(cx, &record[done..]) {
+                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(n)) => {
+                    done += n;
+                    self.tls_write_pending = false;
+                }
+                Poll::Pending => {
+                    self.tls_write_pending = true;
+                    break;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.tls_write_pending = false;
+                    *batch_err = Some(e);
+                    break;
+                }
+            }
+        }
+        (done > 0).then_some(done)
+    }
 }
 
 impl AsyncRead for BoringTlsStream {
@@ -417,15 +449,116 @@ impl AsyncWrite for BoringTlsStream {
         if this.raw_write {
             return Pin::new(this.tls.get_mut()).poll_write_vectored(cx, bufs);
         }
-        let buf = bufs
-            .iter()
-            .find(|b| !b.is_empty())
-            .map_or(&[][..], |b| &**b);
-        Pin::new(this).poll_write(cx, buf)
+        if this.tls_write_pending {
+            let buf = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &**b);
+            return Pin::new(this).poll_write(cx, buf);
+        }
+
+        let mut non_empty = 0usize;
+        let mut first_slice: &[u8] = &[];
+        let mut total = 0usize;
+        for b in bufs {
+            if !b.is_empty() {
+                if non_empty == 0 {
+                    first_slice = b;
+                }
+                non_empty += 1;
+                total = total.saturating_add(b.len());
+            }
+        }
+        if non_empty == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if non_empty == 1 {
+            return Pin::new(this).poll_write(cx, first_slice);
+        }
+
+        // Coalesce multi-slice writes (such as `h2` `[9 B header, payload]`
+        // frames) across `IoSlice` boundaries into full 16 KiB TLS records in
+        // one buffered batch so `h2`/`tokio_util::io::poll_write_buf` does not
+        // fall back to 1 KiB + 15 KiB split records and double syscalls.
+        let chunk_len = total.min(MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(TLS_RECORD_PLAINTEXT_CAP);
+        let mut stage = [0u8; TLS_RECORD_PLAINTEXT_CAP];
+        let mut stage_len = 0usize;
+        let mut remaining = chunk_len;
+        let mut written = 0usize;
+        let mut batch_err = None;
+
+        this.tls
+            .get_mut()
+            .begin_write_batch(chunk_len + records * TLS_RECORD_OVERHEAD_CAP);
+
+        'outer: for b in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take_total = b.len().min(remaining);
+            let mut slice = &b[..take_total];
+            remaining -= take_total;
+
+            while !slice.is_empty() {
+                if stage_len == 0 && slice.len() >= TLS_RECORD_PLAINTEXT_CAP {
+                    let record = &slice[..TLS_RECORD_PLAINTEXT_CAP];
+                    match this.poll_seal_record(cx, record, &mut batch_err) {
+                        Some(n) => {
+                            written += n;
+                            if n < record.len() {
+                                break 'outer;
+                            }
+                            slice = &slice[TLS_RECORD_PLAINTEXT_CAP..];
+                        }
+                        None => break 'outer,
+                    }
+                } else {
+                    let copy_n = (TLS_RECORD_PLAINTEXT_CAP - stage_len).min(slice.len());
+                    stage[stage_len..stage_len + copy_n].copy_from_slice(&slice[..copy_n]);
+                    stage_len += copy_n;
+                    slice = &slice[copy_n..];
+                    if stage_len == TLS_RECORD_PLAINTEXT_CAP {
+                        match this.poll_seal_record(cx, &stage, &mut batch_err) {
+                            Some(n) => {
+                                written += n;
+                                stage_len = 0;
+                                if n < TLS_RECORD_PLAINTEXT_CAP {
+                                    break 'outer;
+                                }
+                            }
+                            None => {
+                                stage_len = 0;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if stage_len > 0 && batch_err.is_none() && !this.tls_write_pending {
+            if let Some(n) = this.poll_seal_record(cx, &stage[..stage_len], &mut batch_err) {
+                written += n;
+            }
+        }
+        this.tls.get_mut().end_write_batch();
+
+        if written == 0 {
+            return match batch_err {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Pending,
+            };
+        }
+        this.pending_write_err = batch_err;
+        match this.tls.get_mut().poll_drain_write(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(written)),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.raw_write && self.tls.get_ref().is_write_vectored()
+        !self.raw_write || self.tls.get_ref().is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -746,5 +879,148 @@ mod tests {
 
         let err = client.read(&mut out).await.unwrap_err();
         assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn boring_stream_vectored_writes_coalesce_h2_frames_into_single_batch() {
+        struct WriteRecorder {
+            inner: DuplexStream,
+            recording: Arc<AtomicBool>,
+            writes: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl AsyncRead for WriteRecorder {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for WriteRecorder {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+                if self.recording.load(Ordering::Relaxed) {
+                    self.writes.lock().unwrap().push(n);
+                }
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let generated = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let server_tls = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: generated.cert.pem().into_bytes(),
+            private_key_pem: generated.key_pair.serialize_pem().into_bytes(),
+            alpn: vec![],
+        })
+        .unwrap();
+        let client_layer = TlsLayer::new(&TlsConfig {
+            skip_cert_verify: true,
+            ..TlsConfig::new("example.test")
+        })
+        .unwrap();
+
+        let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+        let recording = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let c_rec = WriteRecorder {
+            inner: c_raw,
+            recording: Arc::clone(&recording),
+            writes: Arc::clone(&writes),
+        };
+        let (c_res, s_res) = tokio::join!(
+            client_layer.connect(Box::new(c_rec)),
+            server_tls.accept(Box::new(s_raw)),
+        );
+        let mut client = c_res.unwrap();
+        let mut server = s_res.unwrap();
+        assert!(crate::enable_bulk_read(&mut *server));
+        assert!(client.is_write_vectored());
+        recording.store(true, Ordering::Relaxed);
+
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let hdr1 = vec![0x11u8; 256];
+        let body1 = vec![0x22u8; 16_137];
+        let hdr2 = vec![0x33u8; 256];
+        let body2 = vec![0x44u8; 16_137];
+        let slices1 = [
+            io::IoSlice::new(&hdr1),
+            io::IoSlice::new(&body1),
+            io::IoSlice::new(&hdr2),
+            io::IoSlice::new(&body2),
+        ];
+        let n1 =
+            std::future::poll_fn(|cx| Pin::new(&mut *client).poll_write_vectored(cx, &slices1))
+                .await
+                .unwrap();
+        assert_eq!(n1, 32_786);
+        client.flush().await.unwrap();
+
+        {
+            let recorded = writes.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "expected 1 coalesced write, got {recorded:?}"
+            );
+            // 32,786 B packs into 2 full 16 KiB TLS 1.3 records + 18 B tail (3 records, not 4).
+            assert_eq!(recorded[0], 32_786 + 3 * 22);
+        }
+        writes.lock().unwrap().clear();
+
+        let hdr3 = vec![0x55u8; 256];
+        let body3 = vec![0x66u8; 65_289];
+        let slices2 = [io::IoSlice::new(&hdr3), io::IoSlice::new(&body3)];
+        let n2 =
+            std::future::poll_fn(|cx| Pin::new(&mut *client).poll_write_vectored(cx, &slices2))
+                .await
+                .unwrap();
+        assert_eq!(n2, 65_545);
+        client.flush().await.unwrap();
+
+        {
+            let recorded = writes.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "expected 1 coalesced write, got {recorded:?}"
+            );
+            // 65,545 B packs into 4 full 16 KiB TLS 1.3 records + 9 B tail (5 records).
+            assert_eq!(recorded[0], 65_545 + 5 * 22);
+        }
+
+        recording.store(false, Ordering::Relaxed);
+        client.shutdown().await.unwrap();
+
+        let mut expected = Vec::with_capacity(32_786 + 65_545);
+        expected.extend_from_slice(&hdr1);
+        expected.extend_from_slice(&body1);
+        expected.extend_from_slice(&hdr2);
+        expected.extend_from_slice(&body2);
+        expected.extend_from_slice(&hdr3);
+        expected.extend_from_slice(&body3);
+        assert_eq!(reader.await.unwrap(), expected);
     }
 }
