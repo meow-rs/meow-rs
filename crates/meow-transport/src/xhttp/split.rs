@@ -1,5 +1,5 @@
 //! Split-mode (stream-up / packet-up) stream plumbing: a downlink
-//! `H2Stream` paired with an upload half, plus failure propagation that wakes
+//! GET body paired with an upload half, plus failure propagation that wakes
 //! a parked downlink reader when an upload fails.
 
 use std::future::Future;
@@ -394,7 +394,23 @@ impl Drop for StreamUpUpload {
 /// Matches Xray's `policy.SessionDefault().Timeouts.DownlinkOnly` (1 s).
 const PACKET_UP_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// A split-mode GET body. Cancellation must release its stream credit
+/// promptly, even if the application keeps the other half alive.
+pub trait XhttpDownlink: AsyncRead + Unpin + Send + Sync + 'static {
+    fn cancel(&mut self);
+}
+
+impl XhttpDownlink for H2Stream {
+    fn cancel(&mut self) {
+        H2Stream::cancel(self);
+    }
+}
+
+type ExternalUpload = Box<dyn AsyncWrite + Send + Sync + Unpin>;
+
 pub(super) enum Upload {
+    External(ExternalUpload),
+    Closed,
     StreamUp(StreamUpUpload),
     Packet(PacketUpload),
 }
@@ -404,6 +420,8 @@ impl Upload {
         match self {
             Self::StreamUp(upload) => Pin::new(&mut upload.send).poll_write(cx, buf),
             Self::Packet(upload) => upload.poll_write(cx, buf),
+            Self::External(upload) => Pin::new(upload).poll_write(cx, buf),
+            Self::Closed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -415,6 +433,32 @@ impl Upload {
         match self {
             Self::StreamUp(upload) => upload.send.poll_write_bytes(cx, bytes),
             Self::Packet(upload) => upload.poll_write_bytes(cx, bytes),
+            Self::External(upload) => {
+                let Some(bm) = bytes.as_mut() else {
+                    return Poll::Ready(Ok(()));
+                };
+                if bm.is_empty() {
+                    *bytes = None;
+                    return Poll::Ready(Ok(()));
+                }
+                match Pin::new(upload.as_mut()).poll_write(cx, bm.as_ref()) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "xhttp: zero write on external upload",
+                    ))),
+                    Poll::Ready(Ok(n)) => {
+                        if n >= bm.len() {
+                            *bytes = None;
+                        } else {
+                            let _ = bm.split_to(n);
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            }
+            Self::Closed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -422,6 +466,7 @@ impl Upload {
         match self {
             Self::StreamUp(upload) => upload.send.close(),
             Self::Packet(upload) => upload.close(),
+            Self::External(_) | Self::Closed => *self = Self::Closed,
         }
     }
 
@@ -429,6 +474,8 @@ impl Upload {
         match self {
             Self::StreamUp(upload) => Pin::new(&mut upload.send).poll_flush(cx),
             Self::Packet(upload) => upload.poll_flush(cx),
+            Self::External(upload) => Pin::new(upload).poll_flush(cx),
+            Self::Closed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -436,12 +483,41 @@ impl Upload {
         match self {
             Self::StreamUp(upload) => upload.poll_shutdown(cx),
             Self::Packet(upload) => upload.poll_shutdown(cx),
+            Self::External(upload) => Pin::new(upload).poll_shutdown(cx),
+            Self::Closed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+enum Downlink {
+    H2(H2Stream),
+    External(Box<dyn XhttpDownlink>),
+}
+
+impl Downlink {
+    fn cancel(&mut self) {
+        match self {
+            Self::H2(down) => down.cancel(),
+            Self::External(down) => down.cancel(),
+        }
+    }
+}
+
+impl AsyncRead for Downlink {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::H2(down) => Pin::new(down).poll_read(cx, buf),
+            Self::External(down) => Pin::new(down.as_mut()).poll_read(cx, buf),
         }
     }
 }
 
 pub(crate) struct XhttpReadHalf {
-    down: H2Stream,
+    down: Downlink,
     failure: Arc<FailureState>,
     downlink_eof: bool,
     downlink_idle: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -649,7 +725,7 @@ impl Drop for XhttpWriteHalf {
 
 impl crate::SplitStreamWrite for XhttpWriteHalf {
     fn supports_write_bytes(&self) -> bool {
-        true
+        matches!(self.upload, Upload::StreamUp(_) | Upload::Packet(_))
     }
 
     fn poll_write_bytes(
@@ -690,7 +766,7 @@ fn xhttp_into_split(stream: Box<dyn Stream>) -> crate::SplitStream {
 }
 
 impl XhttpSplitStream {
-    fn from_parts(down: H2Stream, upload: Upload, failure: Arc<FailureState>) -> Self {
+    fn from_parts(down: Downlink, upload: Upload, failure: Arc<FailureState>) -> Self {
         crate::register_xhttp_stream_hooks(crate::DynamicStreamHooks {
             is_instance: xhttp_is_instance,
             poll_write_bytes: xhttp_poll_write_bytes,
@@ -721,11 +797,7 @@ impl XhttpSplitStream {
             Arc::clone(&failure),
             post_lease,
         ));
-        Self::from_parts(down, upload, failure)
-    }
-
-    pub(super) fn packet(down: H2Stream, upload: PacketUpload, failure: Arc<FailureState>) -> Self {
-        Self::from_parts(down, Upload::Packet(upload), failure)
+        Self::from_parts(Downlink::H2(down), upload, failure)
     }
 
     pub(crate) fn poll_write_bytes(
@@ -741,13 +813,42 @@ impl XhttpSplitStream {
     }
 }
 
-/// Pair an externally driven downlink with the packet-up upload engine.
-pub(super) fn packet_stream(
+/// Pair an external streaming POST with its GET, preserving the same
+/// backpressure and error handling used by the built-in HTTP/2 transport.
+pub fn split_stream(
+    down: impl XhttpDownlink,
+    upload: ExternalUpload,
+    failure: Arc<FailureState>,
+) -> Box<dyn Stream> {
+    Box::new(XhttpSplitStream::from_parts(
+        Downlink::External(Box::new(down)),
+        Upload::External(upload),
+        failure,
+    ))
+}
+
+pub(super) fn packet_stream_h2(
     down: H2Stream,
     upload: PacketUpload,
     failure: Arc<FailureState>,
 ) -> Box<dyn Stream> {
-    Box::new(XhttpSplitStream::packet(down, upload, failure))
+    Box::new(XhttpSplitStream::from_parts(
+        Downlink::H2(down),
+        Upload::Packet(upload),
+        failure,
+    ))
+}
+
+pub(super) fn packet_stream_external(
+    down: impl XhttpDownlink,
+    upload: PacketUpload,
+    failure: Arc<FailureState>,
+) -> Box<dyn Stream> {
+    Box::new(XhttpSplitStream::from_parts(
+        Downlink::External(Box::new(down)),
+        Upload::Packet(upload),
+        failure,
+    ))
 }
 
 impl AsyncRead for XhttpSplitStream {

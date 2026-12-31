@@ -66,6 +66,39 @@ struct DialPhases {
     reused: bool,
 }
 
+/// A stream chain consumes a caller-supplied TCP connection. XHTTP over H3
+/// instead opens a UDP association, so it cannot ride a TCP relay.
+pub enum VlessTransport {
+    Tcp(TransportChain),
+    #[cfg(feature = "xhttp-h3")]
+    XhttpH3(Box<crate::xhttp_h3::XhttpH3Layer>),
+}
+
+impl From<TransportChain> for VlessTransport {
+    fn from(chain: TransportChain) -> Self {
+        Self::Tcp(chain)
+    }
+}
+
+impl VlessTransport {
+    #[cfg_attr(
+        not(feature = "xhttp-h3"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "only XHTTP over HTTP/3 rejects a TCP relay, but callers handle both builds uniformly"
+        )
+    )]
+    fn tcp(&self) -> Result<&TransportChain> {
+        match self {
+            Self::Tcp(chain) => Ok(chain),
+            #[cfg(feature = "xhttp-h3")]
+            Self::XhttpH3(_) => Err(MeowError::NotSupported(
+                "VLESS XHTTP over HTTP/3 cannot use a supplied TCP relay stream".into(),
+            )),
+        }
+    }
+}
+
 pub struct VlessAdapter {
     name: SmolStr,
     server: SmolStr,
@@ -74,7 +107,7 @@ pub struct VlessAdapter {
     uuid_bytes: [u8; 16],
     flow: Option<VlessFlow>,
     udp: bool,
-    transport: Arc<TransportChain>,
+    transport: Arc<VlessTransport>,
     dialer: Arc<dyn crate::dialer::TcpDialer>,
     #[cfg(feature = "mux")]
     mux: Option<Arc<MuxClient>>,
@@ -103,7 +136,7 @@ impl VlessAdapter {
         uuid_bytes: [u8; 16],
         flow: Option<VlessFlow>,
         udp: bool,
-        transport: TransportChain,
+        transport: impl Into<VlessTransport>,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Self {
         Self {
@@ -114,7 +147,7 @@ impl VlessAdapter {
             uuid_bytes,
             flow,
             udp,
-            transport: Arc::new(transport),
+            transport: Arc::new(transport.into()),
             dialer,
             #[cfg(feature = "mux")]
             mux: None,
@@ -172,11 +205,20 @@ impl VlessAdapter {
                 // Mux session dial — `internal: false`: a shared mux conn
                 // exists to serve user streams regardless of which dial
                 // triggered its establishment.
-                let stream = dialer
-                    .dial(&server, port, false)
-                    .await
-                    .map_err(MeowError::Io)?;
-                let stream = transport.connect(stream).await?;
+                let stream = match &*transport {
+                    VlessTransport::Tcp(chain) => {
+                        let stream = dialer
+                            .dial(&server, port, false)
+                            .await
+                            .map_err(MeowError::Io)?;
+                        chain.connect(stream).await?
+                    }
+                    #[cfg(feature = "xhttp-h3")]
+                    VlessTransport::XhttpH3(layer) => layer
+                        .connect(false)
+                        .await
+                        .map_err(crate::transport_to_proxy_err)?,
+                };
                 #[cfg(feature = "vless-encryption")]
                 let stream = match &encryption {
                     Some(encryption) => encryption.handshake(stream).await?,
@@ -286,7 +328,7 @@ impl VlessAdapter {
         self.encryption = encryption;
     }
 
-    /// Dial a raw TCP + transport-chain stream to the VLESS server, then run the
+    /// Dial a TCP transport chain or an XHTTP/3 stream, then run the
     /// VLESS Encryption handshake if one is configured.  Returns the stream
     /// plus the per-phase timings [`dial_tcp`](ProxyAdapter::dial_tcp) reports
     /// as the `vless connect breakdown` debug line.
@@ -299,8 +341,23 @@ impl VlessAdapter {
         // (gRPC/xhttp) connection; probes and `dialer-proxy` chains keep
         // their own.
         let shared = !internal && !self.dialer.is_proxy();
+        #[cfg(feature = "xhttp-h3")]
+        if let VlessTransport::XhttpH3(layer) = &*self.transport {
+            let t = Instant::now();
+            let (stream, reused) = if shared {
+                layer.shared_stream().await
+            } else {
+                layer.connect(internal).await.map(|stream| (stream, false))
+            }
+            .map_err(crate::transport_to_proxy_err)?;
+            phases.reused = reused;
+            let stream = self.encrypt(stream).await?;
+            phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
+            return Ok((stream, phases));
+        }
+        let chain = self.transport.tcp()?;
         if shared {
-            if let Some(stream) = self.transport.reuse().await {
+            if let Some(stream) = chain.reuse().await {
                 phases.reused = true;
                 let t = Instant::now();
                 let stream = self.encrypt(stream).await?;
@@ -317,7 +374,7 @@ impl VlessAdapter {
         phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let stream = if shared {
-            let stream = self.transport.connect_shared(stream).await?;
+            let stream = chain.connect_shared(stream).await?;
             self.encrypt(stream).await?
         } else {
             self.wrap_stream(stream).await?
@@ -345,7 +402,7 @@ impl VlessAdapter {
         &self,
         stream: Box<dyn meow_transport::Stream>,
     ) -> Result<Box<dyn meow_transport::Stream>> {
-        let stream = self.transport.connect(stream).await?;
+        let stream = self.transport.tcp()?.connect(stream).await?;
         self.encrypt(stream).await
     }
 
@@ -635,7 +692,11 @@ impl ProxyAdapter for VlessAdapter {
         if let Some(mux) = &self.mux {
             mux.reset();
         }
-        self.transport.reset();
+        match &*self.transport {
+            VlessTransport::Tcp(chain) => chain.reset(),
+            #[cfg(feature = "xhttp-h3")]
+            VlessTransport::XhttpH3(layer) => layer.reset(),
+        }
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -643,7 +704,7 @@ impl ProxyAdapter for VlessAdapter {
     }
 
     fn client_fingerprint(&self) -> Option<&str> {
-        self.transport.tls_fingerprint()
+        self.transport.tcp().ok()?.tls_fingerprint()
     }
 }
 
@@ -695,7 +756,11 @@ mod tests {
     #[test]
     fn vless_tcp_no_tls_empty_chain() {
         let a = make_adapter(None, false);
-        assert_eq!(a.transport.len(), 0, "no-TLS TCP chain must be empty");
+        assert_eq!(
+            a.transport.tcp().unwrap().len(),
+            0,
+            "no-TLS TCP chain must be empty"
+        );
     }
 
     // ─── E2: TCP + TLS → chain length 1 ──────────────────────────────────────
@@ -717,7 +782,11 @@ mod tests {
             chain,
             Arc::new(DirectDialer),
         );
-        assert_eq!(a.transport.len(), 1, "TLS-only chain must have 1 layer");
+        assert_eq!(
+            a.transport.tcp().unwrap().len(),
+            1,
+            "TLS-only chain must have 1 layer"
+        );
     }
 
     // ─── E3: WS + TLS → chain length 2, TLS before WS ────────────────────────
@@ -746,7 +815,11 @@ mod tests {
             chain,
             Arc::new(DirectDialer),
         );
-        assert_eq!(a.transport.len(), 2, "TLS+WS chain must have 2 layers");
+        assert_eq!(
+            a.transport.tcp().unwrap().len(),
+            2,
+            "TLS+WS chain must have 2 layers"
+        );
     }
 
     // ─── E5: Vision flow dial_tcp returns VisionConn ─────────────────────────

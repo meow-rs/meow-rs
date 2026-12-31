@@ -34,7 +34,8 @@ use smol_str::SmolStr;
     feature = "hysteria2",
     feature = "tuic",
     feature = "masque",
-    feature = "trusttunnel-h3"
+    feature = "trusttunnel-h3",
+    feature = "xhttp-h3"
 ))]
 pub(crate) fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     if matches!(
@@ -362,7 +363,8 @@ pub trait TcpDialer: Send + Sync {
     feature = "hysteria2",
     feature = "tuic",
     feature = "wireguard",
-    feature = "trusttunnel-h3"
+    feature = "trusttunnel-h3",
+    feature = "xhttp-h3"
 ))]
 pub(crate) enum UdpNameFallbackError<E> {
     /// Local resolution failed after a `Name` target was refused with `Unsupported`.
@@ -393,7 +395,8 @@ pub(crate) enum UdpNameFallbackError<E> {
     feature = "hysteria2",
     feature = "tuic",
     feature = "wireguard",
-    feature = "trusttunnel-h3"
+    feature = "trusttunnel-h3",
+    feature = "xhttp-h3"
 ))]
 pub(crate) async fn dial_udp_with_name_fallback<F, Fut, E>(
     dialer: &dyn TcpDialer,
@@ -695,6 +698,7 @@ impl ProxyDialer {
     feature = "hysteria2",
     feature = "tuic",
     feature = "trusttunnel-h3",
+    feature = "xhttp-h3",
     feature = "masque"
 ))]
 mod packet_conn_socket {
@@ -773,7 +777,8 @@ mod packet_conn_socket {
             test,
             feature = "hysteria2",
             feature = "tuic",
-            feature = "trusttunnel-h3"
+            feature = "trusttunnel-h3",
+            feature = "xhttp-h3"
         ))]
         DropAsUdp,
         RetryableCongestion,
@@ -909,7 +914,8 @@ mod packet_conn_socket {
             test,
             feature = "hysteria2",
             feature = "tuic",
-            feature = "trusttunnel-h3"
+            feature = "trusttunnel-h3",
+            feature = "xhttp-h3"
         ))]
         pub fn new(conn: Arc<dyn meow_common::ProxyPacketConn>, remote: SocketAddr) -> Self {
             Self::with_queue(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE)
@@ -942,7 +948,8 @@ mod packet_conn_socket {
             test,
             feature = "hysteria2",
             feature = "tuic",
-            feature = "trusttunnel-h3"
+            feature = "trusttunnel-h3",
+            feature = "xhttp-h3"
         ))]
         pub(super) fn with_queue(
             conn: Arc<dyn meow_common::ProxyPacketConn>,
@@ -1483,6 +1490,7 @@ mod packet_conn_socket {
     feature = "hysteria2",
     feature = "tuic",
     feature = "trusttunnel-h3",
+    feature = "xhttp-h3",
     feature = "masque"
 ))]
 pub(crate) use packet_conn_socket::PacketConnSocket;
@@ -3286,6 +3294,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4137,6 +4146,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4252,6 +4262,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4309,6 +4320,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[cfg(any(unix, windows))]
@@ -4403,6 +4415,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4469,6 +4482,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test(flavor = "current_thread")]
@@ -4511,6 +4525,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4563,6 +4578,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4607,6 +4623,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4647,6 +4664,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4737,6 +4755,7 @@ mod tests {
             feature = "hysteria2",
             feature = "tuic",
             feature = "trusttunnel-h3",
+            feature = "xhttp-h3",
             feature = "masque"
         ))]
         fn calls(counter: &std::sync::atomic::AtomicU64) -> u64 {
@@ -4834,6 +4853,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4870,6 +4890,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4943,6 +4964,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -4998,6 +5020,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -5079,6 +5102,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -5126,6 +5150,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[cfg(any(unix, windows))]
@@ -5223,6 +5248,7 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
         feature = "masque"
     ))]
     #[tokio::test]
@@ -6618,7 +6644,8 @@ mod tests {
         feature = "hysteria2",
         feature = "tuic",
         feature = "wireguard",
-        feature = "trusttunnel-h3"
+        feature = "trusttunnel-h3",
+        feature = "xhttp-h3",
     ))]
     #[tokio::test]
     async fn udp_name_fallback_retries_past_per_family_unsupported_and_pairs_errno_target() {
