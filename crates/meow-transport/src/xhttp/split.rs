@@ -5,22 +5,25 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 
-use super::packet::PacketUpload;
-use crate::h2_common::{h2_to_io, H2Stream, RecvState, StatusPolicy, StreamLease, WRITE_STASH_CAP};
+use super::packet::{PacketPipeClose, PacketUpload};
+use crate::h2_common::{H2Stream, H2WriteState, RecvState, StatusPolicy, StreamLease};
 use crate::Stream;
 
-/// First upload failure seen by a split tunnel. Wakes a parked downlink
-/// reader so an upload rejection (non-200 POST, h2 reset) surfaces instead of
-/// leaving `read()` parked until some unrelated timeout.
+/// First upload failure seen by a split tunnel, plus shared half-close flags
+/// so split read/write halves coordinate lock-free on the steady-state hot path.
 pub struct FailureState {
+    failed: AtomicBool,
+    upload_shutdown_started: AtomicBool,
+    packet_upload_closed: AtomicBool,
     inner: Mutex<FailureInner>,
 }
 
@@ -29,35 +32,58 @@ struct FailureInner {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     worker_waker: Option<Waker>,
+    packet_closer: Option<PacketPipeClose>,
 }
 
 impl FailureState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            failed: AtomicBool::new(false),
+            upload_shutdown_started: AtomicBool::new(false),
+            packet_upload_closed: AtomicBool::new(false),
             inner: Mutex::new(FailureInner {
                 error: None,
                 read_waker: None,
                 write_waker: None,
                 worker_waker: None,
+                packet_closer: None,
             }),
         })
     }
 
+    pub(super) fn set_packet_closer(&self, closer: PacketPipeClose) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.error.is_some() {
+            drop(inner);
+            closer.close();
+        } else {
+            inner.packet_closer = Some(closer);
+        }
+    }
+
     pub fn set(&self, error: &io::Error) {
-        let (read_waker, write_waker, worker_waker) = {
+        let (read_waker, write_waker, worker_waker, closer) = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.error.is_none() {
                 inner.error = Some((error.kind(), error.to_string()));
+                self.failed.store(true, Ordering::Release);
             }
             (
                 inner.read_waker.take(),
                 inner.write_waker.take(),
                 inner.worker_waker.take(),
+                inner.packet_closer.take(),
             )
         };
+        if let Some(closer) = closer {
+            closer.close();
+        }
         if let Some(waker) = read_waker {
             waker.wake();
         }
@@ -69,13 +95,39 @@ impl FailureState {
         }
     }
 
+    #[inline]
     pub fn error(&self) -> Option<io::Error> {
+        if !self.failed.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner.lock().ok().and_then(|inner| {
             inner
                 .error
                 .as_ref()
                 .map(|(kind, message)| io::Error::new(*kind, message.clone()))
         })
+    }
+
+    #[inline]
+    fn mark_upload_shutdown_started(&self) {
+        self.upload_shutdown_started.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_upload_shutdown_started(&self) -> bool {
+        self.upload_shutdown_started.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn notify_packet_upload_closed(&self) {
+        if !self.packet_upload_closed.swap(true, Ordering::AcqRel) {
+            self.wake_read();
+        }
+    }
+
+    #[inline]
+    fn is_packet_upload_closed(&self) -> bool {
+        self.packet_upload_closed.load(Ordering::Acquire)
     }
 
     /// Resolves once [`Self::set`] has recorded a failure. Used by the
@@ -147,9 +199,7 @@ impl FailureState {
 /// stream-up POST and the packet-up per-POST uploads. No receive side — the
 /// response future lives in its own monitor (or a `JoinSet` task).
 pub(super) struct SendHalf {
-    send: h2::SendStream<Bytes>,
-    pending_write: Option<Bytes>,
-    eos_sent: bool,
+    write: H2WriteState,
     /// Packet-up POST streams must never turn a failed/cancelled partial
     /// body into a clean END_STREAM; stream-up keeps best-effort half-close.
     abort_on_drop: bool,
@@ -158,9 +208,7 @@ pub(super) struct SendHalf {
 impl SendHalf {
     pub(super) fn new(send: h2::SendStream<Bytes>) -> Self {
         Self {
-            send,
-            pending_write: None,
-            eos_sent: false,
+            write: H2WriteState::new(send),
             abort_on_drop: false,
         }
     }
@@ -169,48 +217,40 @@ impl SendHalf {
     /// successfully sent (body write failure, sibling failure, timeout).
     pub(super) fn new_packet(send: h2::SendStream<Bytes>) -> Self {
         Self {
-            send,
-            pending_write: None,
-            eos_sent: false,
+            write: H2WriteState::new(send),
             abort_on_drop: true,
         }
     }
 
-    /// Finish the request stream, surfacing the send error (if any).
-    fn close_result(&mut self) -> io::Result<()> {
-        if self.eos_sent {
-            return Ok(());
-        }
-        self.eos_sent = true;
-        let data = self.pending_write.take().unwrap_or_default();
-        self.send.send_data(data, true).map_err(h2_to_io)
-    }
-
-    fn abort(&mut self) {
-        if self.eos_sent {
-            return;
-        }
-        self.eos_sent = true;
-        self.pending_write = None;
-        self.send.send_reset(h2::Reason::CANCEL);
-    }
-
-    fn best_effort_eos(&mut self) {
-        let _ = self.close_result();
-    }
-
     /// Close the upload half (used when the downlink fails).
     pub(super) fn close(&mut self) {
-        self.best_effort_eos();
+        self.write.best_effort_eos();
+    }
+
+    pub(super) fn poll_write_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        self.write.poll_write_bytes(cx, bytes)
+    }
+
+    pub(super) fn poll_send_slice_eos(
+        &mut self,
+        cx: &mut Context<'_>,
+        body: &[u8],
+        offset: &mut usize,
+    ) -> Poll<io::Result<()>> {
+        self.write.poll_send_slice_eos(cx, body, offset)
     }
 }
 
 impl Drop for SendHalf {
     fn drop(&mut self) {
-        if self.abort_on_drop && !self.eos_sent {
-            self.abort();
+        if self.abort_on_drop && !self.write.eos_sent() {
+            self.write.abort();
         } else {
-            self.best_effort_eos();
+            self.write.best_effort_eos();
         }
     }
 }
@@ -221,64 +261,7 @@ impl AsyncWrite for SendHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.eos_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2: send stream closed",
-            )));
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(data) = &this.pending_write {
-            if buf.len() < data.len() || &buf[..data.len()] != data.as_ref() {
-                this.send.reserve_capacity(0);
-                this.pending_write = None;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "h2: write buffer changed after Pending; \
-                     AsyncWrite requires retrying with the same buffer",
-                )));
-            }
-        } else {
-            let stash_len = buf.len().min(WRITE_STASH_CAP);
-            let data = Bytes::copy_from_slice(&buf[..stash_len]);
-            this.send.reserve_capacity(data.len());
-            this.pending_write = Some(data);
-        }
-        match this.send.poll_capacity(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.pending_write = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "h2: send stream closed",
-                )))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                this.pending_write = None;
-                Poll::Ready(Err(h2_to_io(error)))
-            }
-            Poll::Ready(Some(Ok(capacity))) => {
-                let data = this.pending_write.take().expect("set above");
-                let allowed = capacity.min(data.len());
-                if allowed == 0 {
-                    debug_assert!(allowed > 0, "h2: zero capacity grant with pending data");
-                    this.pending_write = Some(data);
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                let chunk = data.slice(..allowed);
-                if let Err(error) = this.send.send_data(chunk, false) {
-                    return Poll::Ready(Err(h2_to_io(error)));
-                }
-                if allowed < data.len() {
-                    this.send.reserve_capacity(0);
-                }
-                Poll::Ready(Ok(allowed))
-            }
-        }
+        self.get_mut().write.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -286,7 +269,7 @@ impl AsyncWrite for SendHalf {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.get_mut().close_result())
+        Poll::Ready(self.get_mut().write.close_result())
     }
 }
 
@@ -307,16 +290,10 @@ async fn watch_upload_status(
     }
     if let Err(error) = result {
         failure.set(&error);
-        // Dropping the unanswered lease marks the shared h2 connection
-        // suspect so the next reuse check pings instead of trusting it.
         let _ = done.send(());
         return;
     }
     lease.note_recv();
-    // The upload response body stays open for the session lifetime on real
-    // Xray/mihomo servers (padding is streamed on it), so shutdown completes
-    // once the status headers are accepted. Draining continues detached to
-    // return flow-control capacity; later resets surface via `failure`.
     let _ = done.send(());
     if let Err(error) = recv.drain().await {
         failure.set(&error);
@@ -326,8 +303,6 @@ async fn watch_upload_status(
 pub(super) struct StreamUpUpload {
     send: SendHalf,
     monitor: Option<JoinHandle<()>>,
-    /// Stream slot for the POST stream, held for the upload's whole life
-    /// (the status response arrives before the body stream ends).
     lease: Arc<StreamLease>,
     failure: Arc<FailureState>,
     done: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -363,9 +338,6 @@ impl StreamUpUpload {
         }
     }
 
-    /// Half-close the POST and wait (bounded) for the response status headers,
-    /// so a rejection sent only after body EOF is surfaceable by `shutdown()`
-    /// without gating half-close on the session-lifetime response body.
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match Pin::new(&mut self.send).poll_shutdown(cx) {
             Poll::Pending => return Poll::Pending,
@@ -415,16 +387,11 @@ impl Drop for StreamUpUpload {
         if let Some(monitor) = self.monitor.take() {
             monitor.abort();
         }
-        // `lease` drops with the struct after the monitor is aborted.
         let _ = &self.lease;
     }
 }
 
 /// Matches Xray's `policy.SessionDefault().Timeouts.DownlinkOnly` (1 s).
-/// Unlike `stream-one` / `stream-up` (where local `SHUT_WR` sends `END_STREAM`
-/// on the upload `POST` so the server reaps an idle downlink), `packet-up` has
-/// no upload-EOF wire frame, so the client enforces the post-half-close
-/// downlink inactivity bound once all buffered `POST`s are acknowledged.
 const PACKET_UP_DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) enum Upload {
@@ -440,8 +407,17 @@ impl Upload {
         }
     }
 
-    /// Stop accepting uploads after a downlink failure so a packet worker
-    /// exits and a stream-up POST is half-closed.
+    fn poll_write_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        match self {
+            Self::StreamUp(upload) => upload.send.poll_write_bytes(cx, bytes),
+            Self::Packet(upload) => upload.poll_write_bytes(cx, bytes),
+        }
+    }
+
     fn close_upload(&mut self) {
         match self {
             Self::StreamUp(upload) => upload.send.close(),
@@ -464,20 +440,274 @@ impl Upload {
     }
 }
 
-/// Bidirectional XHTTP split-mode stream: downlink GET body on the read side,
-/// upload half (streaming POST or packet-up POST queue) on the write side.
-pub(super) struct XhttpSplitStream {
+pub(crate) struct XhttpReadHalf {
     down: H2Stream,
-    upload: Upload,
     failure: Arc<FailureState>,
     downlink_eof: bool,
-    upload_shutdown_started: bool,
-    packet_upload_closed: bool,
     downlink_idle: Option<Pin<Box<tokio::time::Sleep>>>,
     downlink_idle_armed: bool,
 }
 
+impl XhttpReadHalf {
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> (Poll<io::Result<()>>, bool) {
+        if buf.remaining() == 0 || self.downlink_eof {
+            return (Poll::Ready(Ok(())), false);
+        }
+        if let Some(error) = self.failure.error() {
+            return (Poll::Ready(Err(error)), false);
+        }
+        let filled_before = buf.filled().len();
+        match Pin::new(&mut self.down).poll_read(cx, buf) {
+            Poll::Pending => {
+                if let Some(error) = self.failure.register_read(cx.waker()) {
+                    return (Poll::Ready(Err(error)), false);
+                }
+                if self.failure.is_packet_upload_closed() {
+                    let sleep = match &mut self.downlink_idle {
+                        Some(sleep) => {
+                            if !self.downlink_idle_armed {
+                                sleep.as_mut().reset(
+                                    tokio::time::Instant::now() + PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
+                                );
+                                self.downlink_idle_armed = true;
+                            }
+                            sleep
+                        }
+                        slot @ None => {
+                            self.downlink_idle_armed = true;
+                            slot.insert(Box::pin(tokio::time::sleep(
+                                PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
+                            )))
+                        }
+                    };
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        self.downlink_idle = None;
+                        self.downlink_idle_armed = false;
+                        self.downlink_eof = true;
+                        self.down.cancel();
+                        return (Poll::Ready(Ok(())), false);
+                    }
+                }
+                (Poll::Pending, false)
+            }
+            Poll::Ready(Err(error)) => {
+                self.failure.set(&error);
+                (Poll::Ready(Err(error)), true)
+            }
+            Poll::Ready(Ok(())) => {
+                let mut close_upload = false;
+                if buf.filled().len() == filled_before {
+                    self.downlink_eof = true;
+                    if !self.failure.is_upload_shutdown_started() {
+                        let error =
+                            io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: downlink ended");
+                        self.failure.set(&error);
+                        close_upload = true;
+                    }
+                } else {
+                    self.downlink_idle_armed = false;
+                }
+                (Poll::Ready(Ok(())), close_upload)
+            }
+        }
+    }
+}
+
+impl AsyncRead for XhttpReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().poll_read_inner(cx, buf).0
+    }
+}
+
+pub(crate) struct XhttpWriteHalf {
+    upload: Upload,
+    failure: Arc<FailureState>,
+}
+
+impl XhttpWriteHalf {
+    fn poll_write_bytes_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(error) = self.failure.error() {
+            self.upload.close_upload();
+            return Poll::Ready(Err(error));
+        }
+        match self.upload.poll_write_bytes(cx, bytes) {
+            Poll::Pending => match self.failure.register_write(cx.waker()) {
+                Some(error) => {
+                    self.upload.close_upload();
+                    Poll::Ready(Err(error))
+                }
+                None => Poll::Pending,
+            },
+            Poll::Ready(Err(error)) => {
+                self.upload.close_upload();
+                self.failure.set(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncWrite for XhttpWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(error) = this.failure.error() {
+            this.upload.close_upload();
+            return Poll::Ready(Err(error));
+        }
+        match this.upload.poll_write(cx, buf) {
+            Poll::Pending => match this.failure.register_write(cx.waker()) {
+                Some(error) => {
+                    this.upload.close_upload();
+                    Poll::Ready(Err(error))
+                }
+                None => Poll::Pending,
+            },
+            Poll::Ready(Err(error)) => {
+                this.upload.close_upload();
+                this.failure.set(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(written)) => Poll::Ready(Ok(written)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.failure.error() {
+            this.upload.close_upload();
+            return Poll::Ready(Err(error));
+        }
+        match this.upload.poll_flush(cx) {
+            Poll::Pending => match this.failure.register_write(cx.waker()) {
+                Some(error) => {
+                    this.upload.close_upload();
+                    Poll::Ready(Err(error))
+                }
+                None => Poll::Pending,
+            },
+            Poll::Ready(Err(error)) => {
+                this.upload.close_upload();
+                this.failure.set(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.failure.error() {
+            this.upload.close_upload();
+            return Poll::Ready(Err(error));
+        }
+        this.failure.mark_upload_shutdown_started();
+        match this.upload.poll_shutdown(cx) {
+            Poll::Pending => match this.failure.register_write(cx.waker()) {
+                Some(error) => {
+                    this.upload.close_upload();
+                    Poll::Ready(Err(error))
+                }
+                None => Poll::Pending,
+            },
+            Poll::Ready(Err(error)) => {
+                this.upload.close_upload();
+                this.failure.set(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) => {
+                if matches!(this.upload, Upload::Packet(_)) {
+                    this.failure.notify_packet_upload_closed();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl Drop for XhttpWriteHalf {
+    fn drop(&mut self) {
+        self.failure.mark_upload_shutdown_started();
+    }
+}
+
+impl crate::SplitStreamWrite for XhttpWriteHalf {
+    fn supports_write_bytes(&self) -> bool {
+        true
+    }
+
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().poll_write_bytes_inner(cx, bytes)
+    }
+}
+
+/// Bidirectional XHTTP split-mode stream: downlink GET body on the read side,
+/// upload half (streaming POST or packet-up POST queue) on the write side.
+pub(crate) struct XhttpSplitStream {
+    read: XhttpReadHalf,
+    write: XhttpWriteHalf,
+}
+
+fn xhttp_is_instance(any: &dyn std::any::Any) -> bool {
+    any.is::<XhttpSplitStream>()
+}
+
+fn xhttp_poll_write_bytes(
+    any: &mut dyn std::any::Any,
+    cx: &mut Context<'_>,
+    bytes: &mut Option<BytesMut>,
+) -> Poll<io::Result<()>> {
+    any.downcast_mut::<XhttpSplitStream>()
+        .expect("type checked above")
+        .poll_write_bytes(cx, bytes)
+}
+
+fn xhttp_into_split(stream: Box<dyn Stream>) -> crate::SplitStream {
+    <dyn Stream>::into_any(stream)
+        .downcast::<XhttpSplitStream>()
+        .expect("type checked above")
+        .into_split()
+}
+
 impl XhttpSplitStream {
+    fn from_parts(down: H2Stream, upload: Upload, failure: Arc<FailureState>) -> Self {
+        crate::register_xhttp_stream_hooks(crate::DynamicStreamHooks {
+            is_instance: xhttp_is_instance,
+            poll_write_bytes: xhttp_poll_write_bytes,
+            into_split: xhttp_into_split,
+        });
+        Self {
+            read: XhttpReadHalf {
+                down,
+                failure: Arc::clone(&failure),
+                downlink_eof: false,
+                downlink_idle: None,
+                downlink_idle_armed: false,
+            },
+            write: XhttpWriteHalf { upload, failure },
+        }
+    }
+
     pub(super) fn stream_up(
         down: H2Stream,
         send: h2::SendStream<Bytes>,
@@ -491,29 +721,23 @@ impl XhttpSplitStream {
             Arc::clone(&failure),
             post_lease,
         ));
-        Self {
-            down,
-            upload,
-            failure,
-            downlink_eof: false,
-            upload_shutdown_started: false,
-            packet_upload_closed: false,
-            downlink_idle: None,
-            downlink_idle_armed: false,
-        }
+        Self::from_parts(down, upload, failure)
     }
 
     pub(super) fn packet(down: H2Stream, upload: PacketUpload, failure: Arc<FailureState>) -> Self {
-        Self {
-            down,
-            upload: Upload::Packet(upload),
-            failure,
-            downlink_eof: false,
-            upload_shutdown_started: false,
-            packet_upload_closed: false,
-            downlink_idle: None,
-            downlink_idle_armed: false,
-        }
+        Self::from_parts(down, Upload::Packet(upload), failure)
+    }
+
+    pub(crate) fn poll_write_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        self.write.poll_write_bytes_inner(cx, bytes)
+    }
+
+    pub(crate) fn into_split(self) -> crate::SplitStream {
+        (Box::new(self.read), Box::new(self.write))
     }
 }
 
@@ -533,70 +757,11 @@ impl AsyncRead for XhttpSplitStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 || this.downlink_eof {
-            return Poll::Ready(Ok(()));
+        let (poll, close_upload) = this.read.poll_read_inner(cx, buf);
+        if close_upload {
+            this.write.upload.close_upload();
         }
-        if let Some(error) = this.failure.error() {
-            return Poll::Ready(Err(error));
-        }
-        let filled_before = buf.filled().len();
-        match Pin::new(&mut this.down).poll_read(cx, buf) {
-            Poll::Pending => {
-                if let Some(error) = this.failure.register_read(cx.waker()) {
-                    return Poll::Ready(Err(error));
-                }
-                if this.packet_upload_closed {
-                    let sleep = match &mut this.downlink_idle {
-                        Some(sleep) => {
-                            if !this.downlink_idle_armed {
-                                sleep.as_mut().reset(
-                                    tokio::time::Instant::now() + PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
-                                );
-                                this.downlink_idle_armed = true;
-                            }
-                            sleep
-                        }
-                        slot @ None => {
-                            this.downlink_idle_armed = true;
-                            slot.insert(Box::pin(tokio::time::sleep(
-                                PACKET_UP_DOWNLINK_ONLY_TIMEOUT,
-                            )))
-                        }
-                    };
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        this.downlink_idle = None;
-                        this.downlink_idle_armed = false;
-                        this.downlink_eof = true;
-                        this.down.cancel();
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                Poll::Pending
-            }
-            Poll::Ready(Err(error)) => {
-                this.upload.close_upload();
-                this.failure.set(&error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Ready(Ok(())) => {
-                if buf.filled().len() == filled_before {
-                    this.downlink_eof = true;
-                    // Only fail the upload side when the GET session ended
-                    // while our upload side was still open; after caller
-                    // half-close (`poll_shutdown`), downlink EOF is expected
-                    // and must not abort in-flight POST status completion.
-                    if !this.upload_shutdown_started {
-                        let error =
-                            io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: downlink ended");
-                        this.upload.close_upload();
-                        this.failure.set(&error);
-                    }
-                } else {
-                    this.downlink_idle_armed = false;
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
+        poll
     }
 }
 
@@ -606,67 +771,15 @@ impl AsyncWrite for XhttpSplitStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if let Some(error) = this.failure.error() {
-            return Poll::Ready(Err(error));
-        }
-        match this.upload.poll_write(cx, buf) {
-            Poll::Pending => match this.failure.register_write(cx.waker()) {
-                Some(error) => Poll::Ready(Err(error)),
-                None => Poll::Pending,
-            },
-            Poll::Ready(Err(error)) => {
-                this.upload.close_upload();
-                this.failure.set(&error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Ready(Ok(written)) => Poll::Ready(Ok(written)),
-        }
+        Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(error) = this.failure.error() {
-            return Poll::Ready(Err(error));
-        }
-        match this.upload.poll_flush(cx) {
-            Poll::Pending => match this.failure.register_write(cx.waker()) {
-                Some(error) => Poll::Ready(Err(error)),
-                None => Poll::Pending,
-            },
-            Poll::Ready(Err(error)) => {
-                this.upload.close_upload();
-                this.failure.set(&error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-        }
+        Pin::new(&mut self.get_mut().write).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(error) = this.failure.error() {
-            return Poll::Ready(Err(error));
-        }
-        this.upload_shutdown_started = true;
-        match this.upload.poll_shutdown(cx) {
-            Poll::Pending => match this.failure.register_write(cx.waker()) {
-                Some(error) => Poll::Ready(Err(error)),
-                None => Poll::Pending,
-            },
-            Poll::Ready(Err(error)) => {
-                this.upload.close_upload();
-                this.failure.set(&error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Ready(Ok(())) => {
-                if matches!(this.upload, Upload::Packet(_)) && !this.packet_upload_closed {
-                    this.packet_upload_closed = true;
-                    this.failure.wake_read();
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
+        Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
     }
 }
 
@@ -705,7 +818,7 @@ mod tests {
             .await
             .expect_err("write after shutdown must fail immediately");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-        assert!(half.pending_write.is_none());
+        assert!(half.write.pending_write.is_none());
 
         let empty_err = half
             .write(b"")
@@ -770,7 +883,6 @@ mod tests {
                                             }
                                         }
                                     }
-                                    // Keep GET open on echo silence (no server EOF), matching Xray packet-up.
                                     None => std::future::pending::<()>().await,
                                 }
                             }
@@ -804,66 +916,43 @@ mod tests {
             x_padding_bytes: None,
             ..Default::default()
         });
-        let mut first = layer
+        let first = layer
             .connect_shared(Box::new(client_io))
             .await
             .expect("connect_shared");
-        // Ensure GET stream reaches server before first POST chunk.
+        assert!(crate::can_split_stream(&*first));
+        let (mut rd, mut wr) = crate::try_split_stream(first)
+            .ok()
+            .expect("split packet-up");
+        assert!(wr.supports_write_bytes());
         tokio::task::yield_now().await;
+
         let payload: Vec<u8> = (0u8..=250).cycle().take(PAYLOAD_SIZE).collect();
-        first.write_all(&payload).await.expect("write 300 KiB");
+        let mut pending = Some(BytesMut::from(payload.as_slice()));
+        while pending.is_some() {
+            std::future::poll_fn(|cx| Pin::new(&mut *wr).poll_write_bytes(cx, &mut pending))
+                .await
+                .expect("poll_write_bytes 300 KiB");
+        }
 
         let started = std::time::Instant::now();
-        let echoed = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut shut_done = false;
-            let mut read_done = false;
+        let (shut_res, echoed) = tokio::join!(wr.shutdown(), async {
             let mut out = Vec::with_capacity(PAYLOAD_SIZE);
-            let mut scratch = [0u8; 16 * 1024];
-            std::future::poll_fn(|cx| {
-                let mut read_parked = false;
-                while !read_done && !read_parked {
-                    let mut rb = ReadBuf::new(&mut scratch);
-                    match Pin::new(&mut *first).poll_read(cx, &mut rb) {
-                        Poll::Ready(Ok(())) => {
-                            let filled = rb.filled();
-                            if filled.is_empty() {
-                                read_done = true;
-                            } else {
-                                out.extend_from_slice(filled);
-                            }
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => read_parked = true,
-                    }
-                }
-                if !shut_done {
-                    match Pin::new(&mut *first).poll_shutdown(cx) {
-                        Poll::Ready(Ok(())) => shut_done = true,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {}
-                    }
-                }
-                if shut_done && read_done {
-                    Poll::Ready(Ok(std::mem::take(&mut out)))
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await
-        })
-        .await
-        .expect("half-close timeout")
-        .expect("half-close read");
+            rd.read_to_end(&mut out).await.expect("read_to_end");
+            out
+        });
+        shut_res.expect("shutdown");
+        drop(wr);
 
         let elapsed = started.elapsed();
         assert_eq!(echoed, payload);
         assert!(
             elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
-            "expected ~1s post-shutdown downlink idle close, got {elapsed:?}"
+            "expected ~1s post-shutdown downlink idle close after into_split, got {elapsed:?}"
         );
         let mut extra = [0u8; 4];
-        assert_eq!(first.read(&mut extra).await.expect("idempotent EOF"), 0);
-        drop(first);
+        assert_eq!(rd.read(&mut extra).await.expect("idempotent EOF"), 0);
+        drop(rd);
 
         let mut second = tokio::time::timeout(Duration::from_secs(1), layer.reuse())
             .await
@@ -937,7 +1026,7 @@ mod tests {
             ..Default::default()
         });
         let stream = layer.connect(Box::new(client_io)).await.expect("connect");
-        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (mut rd, mut wr) = crate::try_split_stream(stream).ok().expect("split");
         wr.write_all(b"req").await.expect("write");
         wr.shutdown().await.expect("shutdown");
 

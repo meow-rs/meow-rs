@@ -2389,3 +2389,84 @@ async fn xhttp_packet_up_half_close_preserves_active_streaming_downlink() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn xhttp_packet_up_split_drop_write_half_reaps_idle_downlink_cleanly() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(socket).await.expect("h2 handshake");
+        let (post_tx, post_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let mut post_tx = Some(post_tx);
+        let mut post_rx = Some(post_rx);
+        while let Some(Ok((req, mut respond))) = h2.accept().await {
+            if req.method() == http::Method::GET {
+                let rx = post_rx.take().expect("one GET");
+                tokio::spawn(async move {
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    if let Ok(payload) = rx.await {
+                        let _ = send.send_data(bytes::Bytes::from(payload), false);
+                    }
+                    // Intentionally keep `send` open without END_STREAM so only
+                    // the 1 s packet-up downlink-only reaper closes the reader.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(send);
+                });
+            } else {
+                let tx = post_tx.take();
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let mut got = Vec::new();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        got.extend_from_slice(&chunk);
+                    }
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let _ = respond.send_response(resp, true);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(got);
+                    }
+                });
+            }
+        }
+    });
+
+    let tcp = connect_tcp(addr).await;
+    let layer = XhttpLayer::new(XhttpConfig {
+        path: "/x".into(),
+        hosts: vec!["example.com".into()],
+        mode: "packet-up".into(),
+        sc_max_each_post_bytes: (4096, 4096),
+        sc_min_posts_interval_ms: (1, 1),
+        x_padding_bytes: None,
+        ..Default::default()
+    });
+    let stream = layer.connect(Box::new(tcp)).await.expect("connect");
+    assert!(meow_transport::can_split_stream(&*stream));
+    assert!(meow_transport::supports_write_bytes(&*stream));
+    let (mut rd, mut wr) = meow_transport::try_split_stream(stream)
+        .ok()
+        .expect("split");
+    assert!(wr.supports_write_bytes());
+
+    let mut payload = Some(bytes::BytesMut::from(&b"hello-split-drop"[..]));
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *wr).poll_write_bytes(cx, &mut payload))
+        .await
+        .expect("poll_write_bytes");
+    assert!(payload.is_none());
+
+    // Half-close by dropping `wr` directly without calling `shutdown().await`.
+    drop(wr);
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), rd.read_to_end(&mut received))
+        .await
+        .expect("idle downlink must be reaped after write-half drop")
+        .expect("clean EOF without BrokenPipe");
+    assert_eq!(received, b"hello-split-drop");
+    server.abort();
+}
