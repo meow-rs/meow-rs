@@ -184,7 +184,58 @@ pub mod https_idle {
     }
 }
 
+/// A transport may return a writable stream before its Open is confirmed.
+/// Only a completed Open (including a verified destination error) proves
+/// reachability. A missed Open deadline is ambiguous.
+pub enum OpenOutcome {
+    Confirmed,
+    Failed(crate::MeowError),
+    Unanswered,
+}
+
+type Observer = Box<dyn FnOnce(&OpenOutcome) + Send>;
+
+/// One result shared by all enclosing groups, even if the opening task
+/// finished before registration. Never invoke a callback under the lock.
+#[derive(Default)]
+pub struct OpenObservation {
+    outcome: std::sync::OnceLock<OpenOutcome>,
+    observer: parking_lot::Mutex<Option<Observer>>,
+}
+
+impl OpenObservation {
+    pub fn publish(&self, outcome: OpenOutcome) {
+        if self.outcome.set(outcome).is_ok() {
+            let observer = self.observer.lock().take();
+            if let Some(observer) = observer {
+                observer(self.outcome.get().unwrap());
+            }
+        }
+    }
+
+    pub fn observe(&self, observer: impl FnOnce(&OpenOutcome) + Send + 'static) {
+        let mut slot = self.observer.lock();
+        if let Some(outcome) = self.outcome.get() {
+            drop(slot);
+            observer(outcome);
+        } else {
+            let previous = slot.take();
+            *slot = Some(Box::new(move |outcome| {
+                if let Some(previous) = previous {
+                    previous(outcome);
+                }
+                observer(outcome);
+            }));
+        }
+    }
+}
+
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
+    /// None for ordinary dials. Transparent wrappers forward this hook.
+    fn open_observation(&self) -> Option<&OpenObservation> {
+        None
+    }
+
     fn remote_destination(&self) -> String {
         String::new()
     }
@@ -260,6 +311,10 @@ impl ProxyConn for tokio::net::TcpStream {
 }
 
 impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
+    fn open_observation(&self) -> Option<&OpenObservation> {
+        (**self).open_observation()
+    }
+
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         (**self).tcp_stream()
     }

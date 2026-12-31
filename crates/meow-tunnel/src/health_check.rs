@@ -321,6 +321,63 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     run_health_check_loop_with_wakes(inner, spec, Arc::default(), Arc::default(), rx).await;
 }
 
+#[derive(Default)]
+struct SoftBudget {
+    epoch: u64,
+    missed: bool,
+    last: Option<(tokio::time::Instant, Duration)>,
+}
+
+fn bind_soft_probe(
+    group: &Arc<dyn Proxy>,
+    interval: Duration,
+) -> Arc<meow_common::adapter::SoftProbe> {
+    use meow_common::conn::OpenOutcome;
+    let owner = Arc::downgrade(group);
+    let budget = parking_lot::Mutex::new(SoftBudget::default());
+    let probe: Arc<meow_common::adapter::SoftProbe> = Arc::new(move |member, epoch, outcome| {
+        let mut state = budget.lock();
+        if state.epoch != epoch {
+            *state = SoftBudget {
+                epoch,
+                ..Default::default()
+            };
+        }
+        match outcome {
+            OpenOutcome::Confirmed => state.missed = false,
+            OpenOutcome::Failed(_) => {}
+            OpenOutcome::Unanswered => {
+                let Some(group) = owner.upgrade() else { return };
+                if !group
+                    .automatic_member()
+                    .is_some_and(|p| Arc::ptr_eq(&p, member))
+                {
+                    state.missed = false;
+                    return;
+                }
+                if !std::mem::replace(&mut state.missed, true) {
+                    return;
+                }
+                // Only fresh evidence spends the budget. No deferred wake,
+                // and successful traffic cannot refill it.
+                let now = tokio::time::Instant::now();
+                let spacing = match state.last {
+                    Some((at, gap)) if now - at < gap => return,
+                    Some((at, gap)) if now - at < interval => gap * 2,
+                    _ => WAKE_COOLDOWN,
+                };
+                state.missed = false;
+                state.last = Some((now, spacing.min(interval)));
+                if let Some(wake) = group.probe_wake() {
+                    wake.notify_one();
+                }
+            }
+        }
+    });
+    group.set_soft_probe(Arc::downgrade(&probe));
+    probe
+}
+
 async fn run_health_check_loop_with_wakes(
     inner: Weak<TunnelInner>,
     spec: HealthCheckSpec,
@@ -344,6 +401,7 @@ async fn run_health_check_loop_with_wakes(
 
     let mut last_probed_generation = 0u64;
     let mut last_group: Option<Weak<dyn Proxy>> = None;
+    let mut _soft_probe = None;
     let mut last_probe_finished: Option<tokio::time::Instant> = None;
     let mut last_alive_count: Option<u32> = None;
     let mut all_dead_streak = 0u32;
@@ -380,6 +438,8 @@ async fn run_health_check_loop_with_wakes(
                         .as_ref()
                         .is_none_or(|prev| !prev.ptr_eq(&current))
                     {
+                        _soft_probe =
+                            (spec.interval_secs != 0).then(|| bind_soft_probe(group, interval));
                         last_probed_generation = 0;
                         // A route swap replaces the one-shot wake, including
                         // one armed on an idle group during a handover.
@@ -389,6 +449,9 @@ async fn run_health_check_loop_with_wakes(
                         retry_change = false;
                     }
                     last_group = Some(current);
+                } else {
+                    last_group = None;
+                    _soft_probe = None;
                 }
                 let ready_on_use = if waiting_for_use {
                     if let Some(group) = group.as_ref() {
@@ -482,7 +545,10 @@ async fn run_health_check_loop_with_wakes(
         let generation = group.usage_generation();
         {
             let network = offline.borrow_and_update();
-            stale |= network.has_changed();
+            if network.has_changed() {
+                _soft_probe = (spec.interval_secs != 0).then(|| bind_soft_probe(&group, interval));
+                stale = true;
+            }
             if *network {
                 retry_change = false;
                 waiting_for_use = false;
@@ -600,9 +666,13 @@ async fn run_health_check_loop_with_wakes(
             meow_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
             hold,
         );
+        // Cancellation consumes the watch version. Leave it unseen by the
+        // loop so the next wake also rebinds the soft budget, even if loss
+        // and recovery were coalesced into a single change.
+        let mut sweep_network = offline.clone();
         let results = tokio::select! {
             biased;
-            _ = offline.changed() => {
+            _ = sweep_network.changed() => {
                 stale = true;
                 // The pre-sweep drain may have consumed the change's permit.
                 if !*offline.borrow() {
@@ -663,7 +733,7 @@ async fn run_health_check_loop_with_wakes(
             // that still fails stays blocked, one that passes is cleared.
             tokio::select! {
                 biased;
-                _ = offline.changed() => {
+                _ = sweep_network.changed() => {
                     stale = true;
                     continue;
                 }
@@ -2135,6 +2205,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum ProbeMode {
+        Opening,
         Healthy,
         Refused,
         Timeout,
@@ -2184,6 +2255,7 @@ mod tests {
                 ProbeMode::Refused => {
                     Err(meow_common::MeowError::Proxy("connection refused".into()))
                 }
+                ProbeMode::Opening => Ok(Box::new(network_change::PendingOpen::new())),
                 ProbeMode::Timeout => std::future::pending().await,
             }
         }
@@ -2467,6 +2539,7 @@ mod tests {
                 ProbeMode::Refused => {
                     Err(meow_common::MeowError::Proxy("connection refused".into()))
                 }
+                ProbeMode::Opening => Ok(Box::new(network_change::PendingOpen::new())),
                 ProbeMode::Timeout => std::future::pending().await,
             }
         }

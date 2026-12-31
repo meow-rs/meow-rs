@@ -530,6 +530,14 @@ impl Proxy for DialerProxyAdapter {
         self.inner.set_lazy_wake(armed);
     }
 
+    fn set_soft_probe(&self, probe: std::sync::Weak<meow_common::adapter::SoftProbe>) {
+        self.inner.set_soft_probe(probe);
+    }
+
+    fn automatic_member(&self) -> Option<Arc<dyn Proxy>> {
+        self.inner.automatic_member()
+    }
+
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
         self.inner.probe_wake()
     }
