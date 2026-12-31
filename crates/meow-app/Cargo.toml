@@ -24,6 +24,9 @@ mihomo-bundle = []
 # Compatibility alias: BoringSSL is the only TLS backend now, so this is a
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []
+# Built-in `/ui` non-English translation catalogs (issue #1232). In `full`;
+# excluded from `minimal` (ADR-0007 binary-size caps).
+ui-i18n = ["meow-api/ui-i18n"]
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
 # In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
@@ -185,6 +188,7 @@ full = [
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless", "listener-tailscale",
     "api-tls",
+    "ui-i18n",
     "external-ui-download",
     "logbook",
     "traffic-ledger",

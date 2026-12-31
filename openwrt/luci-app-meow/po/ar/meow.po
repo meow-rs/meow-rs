@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ar\n"
+"Plural-Forms: nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5;\n"
+
+msgid "%d lines · %s"
+msgstr "%d سطر · %s"
+
+msgid "%d of %d entries"
+msgstr "%d من %d سجل"
+
+msgid "(meow restarts briefly)"
+msgstr "(سيُعاد تشغيل meow لثوانٍ)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "مفتاح API. اتركه فارغًا لقصر الوصول على هذا الموجه، أو عيّن مفتاحًا للسماح لأجهزة LAN."
+
+msgid "ARP client steering (advanced)"
+msgstr "توجيه العملاء عبر ARP (متقدم)"
+
+msgid "Active"
+msgstr "نشط"
+
+msgid "Active connections"
+msgstr "الاتصالات النشطة"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "أضف خوادم البروكسي في «التكوين» (أو استورد اشتراكًا في «اللوحة»)، ثم فعّل الخدمة."
+
+msgid "Advanced"
+msgstr "متقدم"
+
+msgid "All levels"
+msgstr "جميع المستويات"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "تخرج جميع البيانات مباشرة دون المرور بالبروكسي."
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "تمر جميع البيانات عبر البروكسي المحدد في مجموعة GLOBAL."
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "تمرير حركة IPv6 عبر البروكسي أيضًا (TCP، وUDP في وضع TPROXY). اتركه مغلقًا إذا كان fake-ip مقتصرًا على IPv4."
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "الرد على جميع استعلامات DNS من أجهزة LAN عبر meow (مطلوب لوضع fake-ip)."
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "تمرير أجهزة LAN التي تستخدم هذا الموجه كبوابة وDNS تلقائيًا عبر البروكسي. العناوين المحلية والخاصة تمر مباشرة دائمًا. يمكنك استثناء أجهزة محددة في «العملاء»، وتُحدَّث إعدادات YAML عند الحفظ."
+
+msgid "Available while meow is running."
+msgstr "متاح أثناء تشغيل meow."
+
+msgid "Basic"
+msgstr "أساسي"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "لوحة الويب المدمجة عبر REST API الخاص بـ meow."
+
+msgid "Bypass"
+msgstr "تجاوز"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "تجاوز %d عميل؛ توجيه %d."
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "تجاوز %d عميل؛ التوجيه معطّل."
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "تعذرت استعادة YAML: عُدّل التكوين من جلسة أخرى."
+
+msgid "Clients"
+msgstr "العملاء"
+
+msgid "Collecting data…"
+msgstr "جارٍ جمع البيانات…"
+
+msgid "Command failed"
+msgstr "فشل تنفيذ الأمر"
+
+msgid "Configuration"
+msgstr "التكوين"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "تغيّر التكوين أثناء التحقق. أعد التحميل وحاول مجددًا."
+
+msgid "Configuration file"
+msgstr "ملف التكوين"
+
+msgid "Configuration saved and service restarted."
+msgstr "حُفظ التكوين وأُعيد تشغيل الخدمة."
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "حُفظ التكوين، لكن فشلت إعادة التشغيل: %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "حُفظ التكوين؛ ولا تزال الخدمة متوقفة."
+
+msgid "Configuration test failed"
+msgstr "فشل اختبار التكوين"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "فشل اختبار التكوين؛ لم تُحفظ الإعدادات."
+
+msgid "Configuration test passed"
+msgstr "نجح اختبار التكوين"
+
+msgid "Current speed"
+msgstr "السرعة الحالية"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "منفذ DNS"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "تُمرَّر الأجهزة المتصلة عبر هذه الواجهة من خلال البروكسي."
+
+msgid "Direct"
+msgstr "مباشر"
+
+msgid "Disabled"
+msgstr "معطّل"
+
+msgid "Download"
+msgstr "تنزيل"
+
+msgid "Enable and start"
+msgstr "تفعيل وتشغيل"
+
+msgid "Enable meow"
+msgstr "تفعيل meow"
+
+msgid "Enable steering"
+msgstr "تفعيل التوجيه"
+
+msgid "Errors only"
+msgstr "الأخطاء فقط"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "شبكات إضافية (CIDR، مثل 203.0.113.0/24) تمر مباشرة دائمًا إلى جانب النطاقات الخاصة والمحجوزة."
+
+msgid "Failed to apply: %s"
+msgstr "فشل التطبيق: %s"
+
+msgid "Failed to enable: %s"
+msgstr "فشل التفعيل: %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "فشل تعيين كلمة مرور اللوحة: %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "فشل تبديل الوضع: %s"
+
+msgid "Filter…"
+msgstr "تصفية…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "مسار ثابت تستخدمه الخدمة. عدّل الملف في «التكوين»."
+
+msgid "Generate password and enable panel"
+msgstr "إنشاء كلمة مرور وتفعيل اللوحة"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "تُحفظ هنا قواعد بيانات GeoIP وذاكرة التخزين المؤقت ومجموعات القواعد."
+
+msgid "Global"
+msgstr "شامل"
+
+msgid "Handle LAN DNS"
+msgstr "معالجة DNS للشبكة المحلية"
+
+msgid "Hostname"
+msgstr "اسم المضيف"
+
+msgid "IP address"
+msgstr "عنوان IP"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "إذا لم توقفه يدويًا، فربما فشل تحميل التكوين."
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "غير نشط: بانتظار meow (راجع «السجلات» إذا استمرت الحالة)"
+
+msgid "Invalid configuration"
+msgstr "تكوين غير صالح"
+
+msgid "Invalid configuration, not saved"
+msgstr "تكوين غير صالح، لم يُحفظ"
+
+msgid "Invalid port: %s"
+msgstr "منفذ غير صالح: %s"
+
+msgid "LAN interface"
+msgstr "واجهة LAN"
+
+msgid "Listener port"
+msgstr "منفذ الاستماع"
+
+msgid "Log"
+msgstr "السجلات"
+
+msgid "Low-memory mode"
+msgstr "وضع الذاكرة المنخفضة"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "يتطلب التعديل من LuCI الملف /etc/meow/config.yaml ومجلد العمل /etc/meow."
+
+msgid "MAC address"
+msgstr "عنوان MAC"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "المفتاح الرئيسي. يعرض عمود «توجيه» وجيران LAN من غير DHCP؛ وعند إيقافه لا يُوجَّه أي عميل."
+
+msgid "NOT RUNNING"
+msgstr "متوقف"
+
+msgid "Neighbor"
+msgstr "جار الشبكة"
+
+msgid "Never proxy these destinations"
+msgstr "وجهات مباشرة دائمًا"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "لا يوجد عملاء DHCP. فعّل توجيه ARP أدناه لعرض جيران LAN الآخرين."
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "لا يوجد عملاء LAN بعد. ستظهر عقود DHCP النشطة وجيران الشبكة هنا."
+
+msgid "No entries match the filter."
+msgstr "لا توجد سجلات تطابق التصفية."
+
+msgid "No log entries."
+msgstr "لا توجد سجلات."
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "لم تُعيَّن كلمة مرور للوحة (مفتاح API)، لذا فإن الوصول من LAN معطّل. عيّن كلمة مرور لفتح اللوحة من هذا المتصفح، وسيمرّرها LuCI تلقائيًا."
+
+msgid "Not running"
+msgstr "متوقف"
+
+msgid "Off"
+msgstr "متوقف"
+
+msgid "Offline"
+msgstr "غير متصل"
+
+msgid "Open in a new tab"
+msgstr "فتح في تبويب جديد"
+
+msgid "Open panel"
+msgstr "فتح اللوحة"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "افتح اللوحة في تبويب جديد. تستخدم اللوحة المستقلة HTTP ولا يمكن تضمينها داخل صفحة HTTPS."
+
+msgid "Overview"
+msgstr "نظرة عامة"
+
+msgid "Panel"
+msgstr "اللوحة"
+
+msgid "Panel password"
+msgstr "كلمة مرور اللوحة"
+
+msgid "Panel port"
+msgstr "منفذ اللوحة"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "يجب أن تكون منافذ اللوحة والبروكسي الشفاف وDNS مختلفة."
+
+msgid "Pause"
+msgstr "إيقاف مؤقت"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "المنفذ الذي يستمع عليه خادم DNS في meow (dns.listen في YAML)."
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "منفذ لوحة الويب المدمجة وREST API (external-controller في YAML)."
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "منفذ استماع البروكسي الشفاف في تكوين YAML."
+
+msgid "Proxy IPv6"
+msgstr "تمرير IPv6"
+
+msgid "Proxy LAN devices"
+msgstr "تمرير أجهزة LAN"
+
+msgid "Proxy mode"
+msgstr "وضع البروكسي"
+
+msgid "RUNNING"
+msgstr "قيد التشغيل"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "تحرير الذاكرة غير المستخدمة أسرع بعد ذروات الحركة في الموجهات محدودة الذاكرة (128–256 MiB) مقابل استهلاك بسيط إضافي للمعالج. ينطبق فقط على إصدارات mimalloc؛ وتستخدم حزم OpenWrt الرسمية مخصّص ذاكرة النظام."
+
+msgid "Reload list"
+msgstr "تحديث القائمة"
+
+msgid "Restart"
+msgstr "إعادة التشغيل"
+
+msgid "Resume"
+msgstr "استئناف"
+
+msgid "Revert"
+msgstr "تراجع"
+
+msgid "Rule"
+msgstr "قواعد"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "بروكسي يعتمد على القواعد ومتوافق مع تكوينات mihomo (Clash Meta). أدر البروكسي والاشتراكات والاتصالات في «اللوحة»."
+
+msgid "Rules load once meow is listening."
+msgstr "تُحمَّل القواعد فور بدء استماع meow."
+
+msgid "Running"
+msgstr "قيد التشغيل"
+
+msgid "Save"
+msgstr "حفظ"
+
+msgid "Saved"
+msgstr "محفوظ"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "هل الصفحة فارغة؟ تأكد من تشغيل meow (راجع «نظرة عامة») وأن جدار الحماية لا يمنع المنفذ %s."
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "حدّد عميلًا لتجاوز البروكسي الشفاف فتمر بياناته وDNS مباشرة. تُطابق الأجهزة بعنوان MAC، لذا يبقى الإعداد بعد تجديد DHCP."
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "يتلقى العملاء المحددون في عمود «توجيه» إعلانات ARP تمرّر بياناتهم عبر هذا الموجه ليعالجها meow دون تعديل العميل أو الموجه الرئيسي. استخدمه فقط على الشبكات والأجهزة التي تتحكم بها. أزل التحديد لتحرير العميل. يتطلب تفعيل البروكسي الشفاف في «الإعدادات»."
+
+msgid "Service"
+msgstr "الخدمة"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "إعدادات الخدمة والبروكسي الشفاف. يزامن الحفظ ملف YAML، ويعيد «حفظ وتطبيق» تشغيل meow. عدّل البروكسي والقواعد وDNS الخارجي في «التكوين»."
+
+msgid "Service did not start"
+msgstr "لم تبدأ الخدمة"
+
+msgid "Service restart failed"
+msgstr "فشلت إعادة تشغيل الخدمة"
+
+msgid "Settings"
+msgstr "الإعدادات"
+
+msgid "Source"
+msgstr "المصدر"
+
+msgid "Start"
+msgstr "تشغيل"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "تشغيل meow الآن وعند كل إقلاع. «حفظ وتطبيق» يعيد تشغيله."
+
+msgid "Static"
+msgstr "ثابت"
+
+msgid "Status"
+msgstr "الحالة"
+
+msgid "Steer"
+msgstr "توجيه"
+
+msgid "Stop"
+msgstr "إيقاف"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "سجلات meow من سجل النظام (الأقدم أولًا، تُحدَّث كل 5 ثوانٍ). الأخطاء بالأحمر والتحذيرات بالبرتقالي."
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP وUDP (موصى به)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "TCP فقط (للنوى التي لا تدعم TPROXY)"
+
+msgid "TPROXY port"
+msgstr "منفذ TPROXY"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "لا يمكن الوصول إلى اللوحة إلا من الموجه نفسه."
+
+msgid "Total traffic"
+msgstr "إجمالي البيانات"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "تتبع البيانات قواعدك (موصى به)."
+
+msgid "Traffic to proxy"
+msgstr "البيانات المُمرَّرة"
+
+msgid "Transparent proxy"
+msgstr "البروكسي الشفاف"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "البروكسي الشفاف متوقف في «الإعدادات»، لذا لا يُمرَّر أي عميل حاليًا."
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "منفذ البروكسي الشفاف مستخدم بالفعل في %s"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "منفذ البروكسي الشفاف مستخدم بالفعل في منفذ الاستماع: %s"
+
+msgid "Unable to reach meow API"
+msgstr "تعذر الاتصال بـ API الخاص بـ meow"
+
+msgid "Unable to read log: %s"
+msgstr "تعذرت قراءة السجل: %s"
+
+msgid "Unable to save: %s"
+msgstr "تعذر الحفظ: %s"
+
+msgid "Unable to validate: %s"
+msgstr "تعذر التحقق: %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "وضع بروكسي شفاف غير معروف."
+
+msgid "Unsaved changes"
+msgstr "تغييرات غير محفوظة"
+
+msgid "Upload request failed"
+msgstr "فشل طلب الرفع"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "استخدم أحرف ASCII قابلة للطباعة دون مسافات في النهاية."
+
+msgid "Validate"
+msgstr "تحقق"
+
+msgid "View log"
+msgstr "عرض السجل"
+
+msgid "Waiting"
+msgstr "بالانتظار"
+
+msgid "Warnings and errors"
+msgstr "التحذيرات والأخطاء"
+
+msgid "Web panel port"
+msgstr "منفذ لوحة الويب"
+
+msgid "Working directory"
+msgstr "مجلد العمل"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "تكوين YAML في %s (تنسيق mihomo / Clash Meta). تُدمج خيارات «الإعدادات» ويُتحقق منها قبل الحفظ؛ ولا يُكتب أي تكوين غير صالح. Tab للمسافة البادئة، وCtrl/Cmd+S للحفظ."
+
+msgid "YAML root must be a mapping."
+msgstr "يجب أن يكون جذر YAML خريطة (mapping)."
+
+msgid "dns must be a YAML mapping."
+msgstr "يجب أن يكون الحقل dns خريطة YAML."
+
+msgid "enable in Settings"
+msgstr "التفعيل في «الإعدادات»"
+
+msgid "listeners must be a YAML sequence."
+msgstr "يجب أن يكون الحقل listeners قائمة YAML."
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "عملاء meow"
+
+msgid "meow Configuration"
+msgstr "تكوين meow"
+
+msgid "meow Log"
+msgstr "سجلات meow"
+
+msgid "meow Panel"
+msgstr "لوحة meow"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "لم يبدأ meow. راجع تبويب «السجلات»."
+
+msgid "meow is not enabled."
+msgstr "meow غير مفعّل."
+
+msgid "meow is still running."
+msgstr "meow لا يزال قيد التشغيل."
+
+msgid "meow is stopped."
+msgstr "meow متوقف."
+
+msgid "meow restarted."
+msgstr "أُعيد تشغيل meow."
+
+msgid "meow started."
+msgstr "بدأ تشغيل meow."
+
+msgid "meow stopped."
+msgstr "توقف meow."
+
+msgid "or set one in Settings"
+msgstr "أو عيّن واحدة في «الإعدادات»"

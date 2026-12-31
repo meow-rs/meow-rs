@@ -113,8 +113,8 @@ return view.extend({
 		var node = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('meow Log')),
 			E('div', { 'class': 'cbi-map-descr' },
-				_('meow entries from the system log, oldest first; refreshes every 5 seconds. ' +
-				  'Errors are shown in red and warnings in orange.')),
+				_('System log entries for meow (oldest first, refreshed every 5s). ' +
+				  'Errors are red; warnings are orange.')),
 			E('div', { 'style': 'display: flex; flex-wrap: wrap; gap: .5em; align-items: center; margin-bottom: .5em;' }, [
 				this.filter, this.levelSel, this.pauseBtn,
 				E('button', {

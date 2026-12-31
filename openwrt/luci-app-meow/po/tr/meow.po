@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: tr\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+
+msgid "%d lines · %s"
+msgstr "%d satır · %s"
+
+msgid "%d of %d entries"
+msgstr "%d / %d kayıt"
+
+msgid "(meow restarts briefly)"
+msgstr "(meow kısa süreliğine yeniden başlatılır)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "API anahtarı. Erişimi yalnızca bu yönlendiriciyle sınırlamak için boş bırakın; LAN cihazlarına izin vermek için bir parola belirleyin."
+
+msgid "ARP client steering (advanced)"
+msgstr "ARP istemci yönlendirme (gelişmiş)"
+
+msgid "Active"
+msgstr "Etkin"
+
+msgid "Active connections"
+msgstr "Etkin bağlantılar"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "Yapılandırma sekmesinde proxy ekleyin (veya Panelden abonelik içe aktarın), ardından hizmeti etkinleştirin."
+
+msgid "Advanced"
+msgstr "Gelişmiş"
+
+msgid "All levels"
+msgstr "Tüm düzeyler"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "Tüm trafik proxyleri atlayarak doğrudan gider."
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "Tüm trafik GLOBAL grubunda seçilen proxy üzerinden geçer."
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "IPv6 trafiğini de proxy üzerinden geçirir (TCP ve TPROXY modunda UDP). fake-ip yalnızca IPv4 ise kapalı bırakın."
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "LAN cihazlarının tüm DNS sorgularını meow yanıtlar (fake-ip modu için gereklidir)."
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "Bu yönlendiriciyi ağ geçidi ve DNS olarak kullanan LAN cihazları otomatik olarak proxy üzerinden geçer. Yerel ve özel adresler her zaman doğrudan gider. Belirli cihazları İstemciler sekmesinden hariç tutabilirsiniz. Kaydettiğinizde değişiklikler YAML yapılandırmasına yansır."
+
+msgid "Available while meow is running."
+msgstr "meow çalışırken kullanılabilir."
+
+msgid "Basic"
+msgstr "Temel"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "meow REST API tarafından sunulan yerleşik web paneli."
+
+msgid "Bypass"
+msgstr "Atla"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "%d istemci atlanıyor; %d yönlendiriliyor."
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "%d istemci atlanıyor; yönlendirme devre dışı."
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "YAML geri yüklenemedi: yapılandırma başka bir oturumda değiştirildi."
+
+msgid "Clients"
+msgstr "İstemciler"
+
+msgid "Collecting data…"
+msgstr "Veriler toplanıyor…"
+
+msgid "Command failed"
+msgstr "Komut başarısız oldu"
+
+msgid "Configuration"
+msgstr "Yapılandırma"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "Doğrulama sırasında yapılandırma değişti. Sayfayı yenileyip tekrar deneyin."
+
+msgid "Configuration file"
+msgstr "Yapılandırma dosyası"
+
+msgid "Configuration saved and service restarted."
+msgstr "Yapılandırma kaydedildi ve hizmet yeniden başlatıldı."
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "Yapılandırma kaydedildi ancak yeniden başlatma başarısız oldu: %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "Yapılandırma kaydedildi; hizmet durdurulmuş durumda."
+
+msgid "Configuration test failed"
+msgstr "Yapılandırma testi başarısız"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "Yapılandırma testi başarısız; ayarlar kaydedilmedi."
+
+msgid "Configuration test passed"
+msgstr "Yapılandırma testi başarılı"
+
+msgid "Current speed"
+msgstr "Anlık hız"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "DNS portu"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "Bu arayüzden bağlanan cihazların trafiği proxy üzerinden geçer."
+
+msgid "Direct"
+msgstr "Doğrudan"
+
+msgid "Disabled"
+msgstr "Devre dışı"
+
+msgid "Download"
+msgstr "İndir"
+
+msgid "Enable and start"
+msgstr "Etkinleştir ve başlat"
+
+msgid "Enable meow"
+msgstr "meow'u etkinleştir"
+
+msgid "Enable steering"
+msgstr "Yönlendirmeyi etkinleştir"
+
+msgid "Errors only"
+msgstr "Yalnızca hatalar"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "Özel ve ayrılmış aralıklara ek olarak her zaman doğrudan gidecek ağlar (CIDR, ör. 203.0.113.0/24)."
+
+msgid "Failed to apply: %s"
+msgstr "Uygulanamadı: %s"
+
+msgid "Failed to enable: %s"
+msgstr "Etkinleştirilemedi: %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "Panel parolası ayarlanamadı: %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "Mod değiştirilemedi: %s"
+
+msgid "Filter…"
+msgstr "Filtrele…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "Hizmetin kullandığı sabit yol. Dosyayı Yapılandırma sekmesinde düzenleyin."
+
+msgid "Generate password and enable panel"
+msgstr "Parola oluştur ve paneli etkinleştir"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "GeoIP veritabanları, önbellekler ve indirilen kural kümeleri burada tutulur."
+
+msgid "Global"
+msgstr "Global"
+
+msgid "Handle LAN DNS"
+msgstr "LAN DNS'ini yönet"
+
+msgid "Hostname"
+msgstr "Host adı"
+
+msgid "IP address"
+msgstr "IP adresi"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "Siz durdurmadıysanız yapılandırma yüklenememiş olabilir."
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "Etkin değil: meow bekleniyor (devam ederse Günlük sekmesine bakın)"
+
+msgid "Invalid configuration"
+msgstr "Geçersiz yapılandırma"
+
+msgid "Invalid configuration, not saved"
+msgstr "Geçersiz yapılandırma, kaydedilmedi"
+
+msgid "Invalid port: %s"
+msgstr "Geçersiz port: %s"
+
+msgid "LAN interface"
+msgstr "LAN arayüzü"
+
+msgid "Listener port"
+msgstr "Dinleme portu"
+
+msgid "Log"
+msgstr "Günlük"
+
+msgid "Low-memory mode"
+msgstr "Düşük bellek modu"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "LuCI düzenlemeleri için /etc/meow/config.yaml dosyası ve /etc/meow çalışma dizini gerekir."
+
+msgid "MAC address"
+msgstr "MAC adresi"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "Ana anahtar. Yönlendir sütununu ve DHCP dışı LAN komşularını gösterir; kapalıyken hiçbir istemci yönlendirilmez."
+
+msgid "NOT RUNNING"
+msgstr "ÇALIŞMIYOR"
+
+msgid "Neighbor"
+msgstr "Komşu"
+
+msgid "Never proxy these destinations"
+msgstr "Proxy dışı hedefler"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "DHCP istemcisi yok. Diğer LAN komşularını görmek için aşağıdan ARP yönlendirmeyi etkinleştirin."
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "Henüz LAN istemcisi bulunamadı. Etkin DHCP kiraları ve ağ komşuları burada görünür."
+
+msgid "No entries match the filter."
+msgstr "Filtreyle eşleşen kayıt yok."
+
+msgid "No log entries."
+msgstr "Günlük kaydı yok."
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "Panel parolası (API anahtarı) belirlenmediği için LAN erişimi kapalı. Paneli bu tarayıcıdan açmak için bir parola belirleyin; LuCI bunu otomatik olarak doldurur."
+
+msgid "Not running"
+msgstr "Çalışmıyor"
+
+msgid "Off"
+msgstr "Kapalı"
+
+msgid "Offline"
+msgstr "Çevrimdışı"
+
+msgid "Open in a new tab"
+msgstr "Yeni sekmede aç"
+
+msgid "Open panel"
+msgstr "Paneli aç"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "Paneli yeni sekmede açın. Bağımsız panel HTTP kullanır ve HTTPS sayfasına gömülemez."
+
+msgid "Overview"
+msgstr "Genel Bakış"
+
+msgid "Panel"
+msgstr "Panel"
+
+msgid "Panel password"
+msgstr "Panel parolası"
+
+msgid "Panel port"
+msgstr "Panel portu"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "Panel, şeffaf proxy ve DNS portları farklı olmalıdır."
+
+msgid "Pause"
+msgstr "Duraklat"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "meow DNS sunucusunun dinlediği port (YAML'de dns.listen)."
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "Yerleşik web paneli ve REST API portu (YAML'de external-controller)."
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "YAML yapılandırmasındaki şeffaf proxy dinleme portu."
+
+msgid "Proxy IPv6"
+msgstr "IPv6 proxy"
+
+msgid "Proxy LAN devices"
+msgstr "LAN cihazlarını proxy'den geçir"
+
+msgid "Proxy mode"
+msgstr "Proxy modu"
+
+msgid "RUNNING"
+msgstr "ÇALIŞIYOR"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "Düşük bellekli yönlendiricilerde (128–256 MiB) trafik artışlarından sonra kullanılmayan belleği daha hızlı serbest bırakır; biraz daha fazla CPU kullanır. Yalnızca mimalloc derlemelerinde geçerlidir; resmi OpenWrt paketleri sistem ayırıcısını kullanır."
+
+msgid "Reload list"
+msgstr "Listeyi yenile"
+
+msgid "Restart"
+msgstr "Yeniden başlat"
+
+msgid "Resume"
+msgstr "Devam et"
+
+msgid "Revert"
+msgstr "Geri al"
+
+msgid "Rule"
+msgstr "Kural"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "mihomo (Clash Meta) yapılandırmalarıyla uyumlu kural tabanlı proxy. Proxyleri, abonelikleri ve bağlantıları Panelde yönetin."
+
+msgid "Rules load once meow is listening."
+msgstr "meow dinlemeye başladığında kurallar yüklenir."
+
+msgid "Running"
+msgstr "Çalışıyor"
+
+msgid "Save"
+msgstr "Kaydet"
+
+msgid "Saved"
+msgstr "Kaydedildi"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "Boş sayfa mı görünüyor? meow'un çalıştığından emin olun (Genel Bakış) ve güvenlik duvarının %s portunu engellemediğini kontrol edin."
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "Şeffaf proxy'yi atlamak için bir istemci seçin; trafiği ve DNS sorguları doğrudan gider. MAC adresiyle eşleştiğinden DHCP yenilemelerinde ayar korunur."
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "Yönlendir sütununda seçilen istemcilere gönderilen ARP duyuruları, trafiği bu yönlendirici üzerinden geçirir; böylece istemci veya ana yönlendirici ayarlarına dokunmadan meow üzerinden proxy sağlanır. Yalnızca kontrolünüzdeki ağ ve cihazlarda kullanın. Serbest bırakmak için seçimi kaldırın. Ayarlar'da Şeffaf proxy'nin etkin olmasını gerektirir."
+
+msgid "Service"
+msgstr "Hizmet"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "Hizmet ve şeffaf proxy ayarları. Kaydetmek YAML'yi günceller; Kaydet ve Uygula meow'u yeniden başlatır. Proxyleri, kuralları ve harici DNS'i Yapılandırma'da düzenleyin."
+
+msgid "Service did not start"
+msgstr "Hizmet başlatılamadı"
+
+msgid "Service restart failed"
+msgstr "Hizmet yeniden başlatılamadı"
+
+msgid "Settings"
+msgstr "Ayarlar"
+
+msgid "Source"
+msgstr "Kaynak"
+
+msgid "Start"
+msgstr "Başlat"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "meow'u şimdi ve her açılışta başlatın. Kaydet ve Uygula yeniden başlatır."
+
+msgid "Static"
+msgstr "Statik"
+
+msgid "Status"
+msgstr "Durum"
+
+msgid "Steer"
+msgstr "Yönlendir"
+
+msgid "Stop"
+msgstr "Durdur"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "Sistem günlüğündeki meow kayıtları (eskiden yeniye, 5 sn'de bir yenilenir). Hatalar kırmızı, uyarılar turuncudur."
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP ve UDP (önerilen)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "Yalnızca TCP (TPROXY desteği olmayan çekirdekler için)"
+
+msgid "TPROXY port"
+msgstr "TPROXY portu"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "Panele yalnızca yönlendiricinin kendisinden erişilebilir."
+
+msgid "Total traffic"
+msgstr "Toplam trafik"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "Trafik kurallarınızı izler (önerilen)."
+
+msgid "Traffic to proxy"
+msgstr "Proxy trafiği"
+
+msgid "Transparent proxy"
+msgstr "Şeffaf proxy"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "Ayarlar'da şeffaf proxy kapalı olduğundan şu anda hiçbir istemci proxy üzerinden geçmiyor."
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "Şeffaf proxy portu zaten %s tarafından kullanılıyor"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "Şeffaf proxy portu zaten şu dinleme portuyla çakışıyor: %s"
+
+msgid "Unable to reach meow API"
+msgstr "meow API'sine ulaşılamıyor"
+
+msgid "Unable to read log: %s"
+msgstr "Günlük okunamadı: %s"
+
+msgid "Unable to save: %s"
+msgstr "Kaydedilemedi: %s"
+
+msgid "Unable to validate: %s"
+msgstr "Doğrulanamadı: %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "Bilinmeyen şeffaf proxy modu."
+
+msgid "Unsaved changes"
+msgstr "Kaydedilmemiş değişiklikler"
+
+msgid "Upload request failed"
+msgstr "Yükleme isteği başarısız oldu"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "Sonda boşluk olmadan yazdırılabilir ASCII karakterler kullanın."
+
+msgid "Validate"
+msgstr "Doğrula"
+
+msgid "View log"
+msgstr "Günlüğü aç"
+
+msgid "Waiting"
+msgstr "Bekleniyor"
+
+msgid "Warnings and errors"
+msgstr "Uyarılar ve hatalar"
+
+msgid "Web panel port"
+msgstr "Web panel portu"
+
+msgid "Working directory"
+msgstr "Çalışma dizini"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "%s konumundaki YAML yapılandırması (mihomo / Clash Meta biçimi). Kaydetmeden önce Ayarlar'daki seçenekler birleştirilip doğrulanır; geçersiz yapılandırma yazılmaz. Tab girinti verir, Ctrl/Cmd+S kaydeder."
+
+msgid "YAML root must be a mapping."
+msgstr "YAML kökü bir eşleme (mapping) olmalıdır."
+
+msgid "dns must be a YAML mapping."
+msgstr "dns bir YAML eşlemesi olmalıdır."
+
+msgid "enable in Settings"
+msgstr "Ayarlar'dan etkinleştirin"
+
+msgid "listeners must be a YAML sequence."
+msgstr "listeners bir YAML listesi olmalıdır."
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "meow İstemcileri"
+
+msgid "meow Configuration"
+msgstr "meow Yapılandırması"
+
+msgid "meow Log"
+msgstr "meow Günlüğü"
+
+msgid "meow Panel"
+msgstr "meow Paneli"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "meow başlatılamadı. Günlük sekmesini kontrol edin."
+
+msgid "meow is not enabled."
+msgstr "meow etkin değil."
+
+msgid "meow is still running."
+msgstr "meow hâlâ çalışıyor."
+
+msgid "meow is stopped."
+msgstr "meow durduruldu."
+
+msgid "meow restarted."
+msgstr "meow yeniden başlatıldı."
+
+msgid "meow started."
+msgstr "meow başlatıldı."
+
+msgid "meow stopped."
+msgstr "meow durduruldu."
+
+msgid "or set one in Settings"
+msgstr "veya Ayarlar'dan belirleyin"

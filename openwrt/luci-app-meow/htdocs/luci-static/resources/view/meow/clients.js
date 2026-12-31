@@ -156,7 +156,7 @@ return view.extend({
 		var clients = this.buildClients(data[2], data[3], statics, bypass, steer, data[4]);
 		var hidden = 'display: none;';
 		var sourceLabel = {
-			dhcp: _('DHCP'), static: _('Static'), neighbour: _('Neighbour'), offline: _('Offline')
+			dhcp: _('DHCP'), static: _('Static'), neighbour: _('Neighbor'), offline: _('Offline')
 		};
 
 		this.bypassChecks = {};
@@ -192,12 +192,12 @@ return view.extend({
 		if (!clients.length) {
 			rows.push(E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'colspan': '6' },
-					E('em', {}, _('No LAN clients known yet. DHCP leases and neighbours appear here once clients are active.')))
+					E('em', {}, _('No LAN clients found yet. Active DHCP leases and network neighbors will appear here.')))
 			]));
 		} else if (!clients.some(dhcpVisible)) {
 			rows.push(this.dhcpOnly[this.dhcpOnly.push(E('tr', { 'class': 'tr', 'style': arpEnabled ? hidden : '' }, [
 				E('td', { 'class': 'td', 'colspan': '6' },
-					E('em', {}, _('No DHCP clients. Enable ARP client steering below to list other LAN neighbours.')))
+					E('em', {}, _('No DHCP clients. Enable ARP steering below to list other LAN neighbors.')))
 			])) - 1]);
 		}
 
@@ -235,11 +235,10 @@ return view.extend({
 		});
 
 		var intro = E('p', {}, [
-			_('Tick a client to bypass the transparent proxy: its traffic (including DNS) ' +
-			  'goes out directly. Clients are matched by MAC address, so a new DHCP ' +
-			  'lease keeps the setting.'),
+			_('Select a client to bypass the transparent proxy so its traffic and DNS go direct. ' +
+			  'Matched by MAC address, so settings persist across DHCP renewals.'),
 			tproxyEnabled ? '' : E('strong', {}, [ ' ',
-				_('Transparent proxy is disabled (Settings), so no client is proxied right now.') ])
+				_('Transparent proxy is off in Settings, so no clients are currently proxied.') ])
 		]);
 
 		this.arpToggle = E('input', {
@@ -252,18 +251,17 @@ return view.extend({
 		var arp = E('details', { 'class': 'cbi-section', 'open': arpEnabled ? '' : null }, [
 			E('summary', {}, E('strong', {}, _('ARP client steering (advanced)'))),
 			E('div', { 'class': 'alert-message warning', 'style': 'margin: 1em 0;' }, [
-				_('For the clients you tick in the Steer column, this router announces itself ' +
-				  'as their gateway (ARP spoofing) so meow transparently proxies them without ' +
-				  'touching the client or the main router. Only use it for devices you ' +
-				  'administer on a network you control. Untick a client to release it. ' +
-				  'Transparent proxy must be enabled (Settings) for steered traffic to be handled.')
+				_('Selected clients in the Steer column receive ARP announcements routing them ' +
+				  'through this router, letting meow proxy them without changing client or ' +
+				  'main-router settings. Only use this on networks and devices you control. ' +
+				  'Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings.')
 			]),
 			E('div', { 'class': 'cbi-value' }, [
 				E('label', { 'class': 'cbi-value-title', 'for': 'arp-enabled' }, _('Enable steering')),
 				E('div', { 'class': 'cbi-value-field' }, [
 					this.arpToggle,
 					E('span', { 'style': 'margin-left: .5em; color: #888;' },
-						_('Master switch. Shows the Steer column and non-DHCP LAN neighbours; when off, no client is steered.'))
+						_('Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered.'))
 				])
 			])
 		]);

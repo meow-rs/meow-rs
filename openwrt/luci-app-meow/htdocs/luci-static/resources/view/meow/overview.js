@@ -13,10 +13,16 @@
 
 var MODES = [ 'rule', 'global', 'direct' ];
 
+var MODE_LABELS = {
+	rule: _('Rule'),
+	global: _('Global'),
+	direct: _('Direct')
+};
+
 var MODE_HELP = {
 	rule: _('Traffic follows your rules (recommended).'),
 	global: _('All traffic goes through the proxy selected in the GLOBAL group.'),
-	direct: _('All traffic bypasses the proxies.')
+	direct: _('All traffic goes direct, bypassing proxies.')
 };
 
 var COLORS = { ok: '#2e7d32', warn: '#ef6c00', bad: '#c62828' };
@@ -57,7 +63,7 @@ return view.extend({
 		if (!enabled)
 			return E('div', { 'class': 'alert-message notice' }, [
 				E('strong', {}, _('meow is not enabled.')), ' ',
-				_('Add your proxies in the Configuration tab (or import a subscription in the Panel), then enable the service. '),
+				_('Add proxies in Configuration (or import a subscription in Panel), then enable the service.'), ' ',
 				E('button', {
 					'class': 'cbi-button cbi-button-positive',
 					'click': ui.createHandlerFn(this, 'handleEnable')
@@ -65,8 +71,8 @@ return view.extend({
 			]);
 		return E('div', { 'class': 'alert-message warning' }, [
 			E('strong', {}, _('meow is stopped.')), ' ',
-			_('If you did not stop it, the configuration probably failed to load; the reason is in the '),
-			tabLink('log', _('Log')), '.'
+			_('If you did not stop it, the configuration may have failed to load.'), ' ',
+			tabLink('log', _('View log'))
 		]);
 	},
 
@@ -150,7 +156,7 @@ return view.extend({
 			return meow.serviceRunning();
 		}).then(function(running) {
 			if (running !== want)
-				throw new Error(want ? _('meow did not start; see the Log tab.') : _('meow is still running.'));
+				throw new Error(want ? _('meow did not start. Check the Log tab.') : _('meow is still running.'));
 			meow.addTimeLimitedNotification(null, E('p', {
 				start: _('meow started.'), stop: _('meow stopped.'), restart: _('meow restarted.')
 			}[action]), 3000, 'info');
@@ -199,7 +205,7 @@ return view.extend({
 					'data-mode': mode,
 					'disabled': true,
 					'click': ui.createHandlerFn(self, 'handleMode', mode)
-				}, mode.charAt(0).toUpperCase() + mode.slice(1));
+				}, MODE_LABELS[mode]);
 			}),
 			actions: {
 				start: action('handleStart', 'cbi-button-positive', _('Start')),
@@ -213,8 +219,8 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('meow')),
 			E('div', { 'class': 'cbi-map-descr' },
-				_('Rule-based proxy, compatible with mihomo (Clash Meta) configurations. ' +
-				  'Pick proxies, manage subscriptions and inspect connections in the Panel tab.')),
+				_('Rule-based proxy compatible with mihomo (Clash Meta) configs. ' +
+				  'Manage proxies, subscriptions, and connections in Panel.')),
 			nodes.banner,
 			E('div', { 'class': 'cbi-section' }, [
 				E('table', { 'class': 'table' }, [

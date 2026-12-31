@@ -42,12 +42,19 @@ return baseclass.extend({
 		return uci.get('meow', 'main', 'secret') || '';
 	},
 
-	// URL of the built-in web panel; the secret travels in the fragment so it
-	// is never sent to the server (the panel stores it in its localStorage).
+	// URL of the built-in web panel; the secret and LuCI language travel in the
+	// fragment so neither is sent to the server (the panel stores the secret in
+	// its localStorage and treats the language hint as non-persistent).
 	panelURL: function() {
 		var url = this.apiBase() + '/ui';
+		var params = [];
 		var secret = this.secret();
-		return secret ? url + '#token=' + encodeURIComponent(secret) : url;
+		if (secret)
+			params.push('token=' + encodeURIComponent(secret));
+		var lang = typeof L !== 'undefined' && L && L.env && L.env.lang;
+		if (lang)
+			params.push('lang=' + encodeURIComponent(lang));
+		return params.length ? url + '#' + params.join('&') : url;
 	},
 
 	api: function(method, path, body) {

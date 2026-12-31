@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: fa\n"
+"Plural-Forms: nplurals=2; plural=n > 1;\n"
+
+msgid "%d lines · %s"
+msgstr "%d خط · %s"
+
+msgid "%d of %d entries"
+msgstr "%d از %d مورد"
+
+msgid "(meow restarts briefly)"
+msgstr "(meow برای لحظه‌ای راه‌اندازی مجدد می‌شود)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "کلید API. خالی بگذارید تا پنل فقط از همین روتر در دسترس باشد، یا رمزی تعیین کنید تا دستگاه‌های LAN هم دسترسی داشته باشند."
+
+msgid "ARP client steering (advanced)"
+msgstr "هدایت کلاینت با ARP (پیشرفته)"
+
+msgid "Active"
+msgstr "فعال"
+
+msgid "Active connections"
+msgstr "اتصال‌های فعال"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "پروکسی‌ها را در «پیکربندی» اضافه کنید (یا اشتراکی در «پنل» وارد کنید)، سپس سرویس را فعال کنید."
+
+msgid "Advanced"
+msgstr "پیشرفته"
+
+msgid "All levels"
+msgstr "همه سطوح"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "تمام ترافیک مستقیم ارسال می‌شود و از پروکسی عبور نمی‌کند."
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "تمام ترافیک از پروکسی انتخاب‌شده در گروه GLOBAL عبور می‌کند."
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "ترافیک IPv6 را هم پروکسی کنید (TCP و در حالت TPROXY همچنین UDP). اگر fake-ip فقط IPv4 است خاموش بگذارید."
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "پاسخ‌دهی meow به تمام درخواست‌های DNS دستگاه‌های LAN (برای حالت fake-ip الزامی است)."
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "دستگاه‌های LAN که این روتر را دروازه و DNS خود قرار داده‌اند به‌طور خودکار پروکسی می‌شوند. نشانی‌های محلی و خصوصی همیشه مستقیم می‌روند. دستگاه‌های خاص را می‌توان در «کلاینت‌ها» مستثنی کرد. هنگام ذخیره، فایل YAML همگام‌سازی می‌شود."
+
+msgid "Available while meow is running."
+msgstr "هنگام اجرای meow در دسترس است."
+
+msgid "Basic"
+msgstr "پایه"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "پنل وب داخلی ارائه‌شده توسط REST API سرویس meow."
+
+msgid "Bypass"
+msgstr "دور زدن"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "دور زدن %d کلاینت؛ هدایت %d کلاینت."
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "دور زدن %d کلاینت؛ هدایت غیرفعال است."
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "بازیابی YAML ممکن نیست: پیکربندی در نشست دیگری تغییر کرده است."
+
+msgid "Clients"
+msgstr "کلاینت‌ها"
+
+msgid "Collecting data…"
+msgstr "در حال جمع‌آوری داده‌ها…"
+
+msgid "Command failed"
+msgstr "اجرای دستور ناموفق بود"
+
+msgid "Configuration"
+msgstr "پیکربندی"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "پیکربندی هنگام اعتبارسنجی تغییر کرد. صفحه را دوباره بارگذاری و تلاش کنید."
+
+msgid "Configuration file"
+msgstr "فایل پیکربندی"
+
+msgid "Configuration saved and service restarted."
+msgstr "پیکربندی ذخیره و سرویس راه‌اندازی مجدد شد."
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "پیکربندی ذخیره شد، اما راه‌اندازی مجدد ناموفق بود: %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "پیکربندی ذخیره شد؛ سرویس همچنان متوقف است."
+
+msgid "Configuration test failed"
+msgstr "آزمون پیکربندی ناموفق بود"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "آزمون پیکربندی ناموفق بود؛ تنظیمات ذخیره نشد."
+
+msgid "Configuration test passed"
+msgstr "آزمون پیکربندی موفق بود"
+
+msgid "Current speed"
+msgstr "سرعت فعلی"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "پورت DNS"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "دستگاه‌های متصل به این رابط پروکسی می‌شوند."
+
+msgid "Direct"
+msgstr "مستقیم"
+
+msgid "Disabled"
+msgstr "غیرفعال"
+
+msgid "Download"
+msgstr "دانلود"
+
+msgid "Enable and start"
+msgstr "فعال‌سازی و شروع"
+
+msgid "Enable meow"
+msgstr "فعال کردن meow"
+
+msgid "Enable steering"
+msgstr "فعال کردن هدایت"
+
+msgid "Errors only"
+msgstr "فقط خطاها"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "شبکه‌های اضافی (CIDR، مانند 203.0.113.0/24) که علاوه بر بازه‌های خصوصی و رزروشده همیشه مستقیم می‌روند."
+
+msgid "Failed to apply: %s"
+msgstr "اعمال ناموفق بود: %s"
+
+msgid "Failed to enable: %s"
+msgstr "فعال‌سازی ناموفق بود: %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "تنظیم رمز پنل ناموفق بود: %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "تغییر حالت ناموفق بود: %s"
+
+msgid "Filter…"
+msgstr "فیلتر…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "مسیر ثابت مورد استفاده سرویس. فایل را در «پیکربندی» ویرایش کنید."
+
+msgid "Generate password and enable panel"
+msgstr "ساخت رمز و فعال کردن پنل"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "پایگاه‌های داده GeoIP، کش‌ها و مجموعه قوانین دانلودشده اینجا نگهداری می‌شوند."
+
+msgid "Global"
+msgstr "سراسری"
+
+msgid "Handle LAN DNS"
+msgstr "مدیریت DNS شبکه LAN"
+
+msgid "Hostname"
+msgstr "نام میزبان"
+
+msgid "IP address"
+msgstr "نشانی IP"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "اگر خودتان آن را متوقف نکرده‌اید، ممکن است بارگذاری پیکربندی ناموفق بوده باشد."
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "غیرفعال: در انتظار meow (اگر ادامه یافت «گزارش‌ها» را بررسی کنید)"
+
+msgid "Invalid configuration"
+msgstr "پیکربندی نامعتبر"
+
+msgid "Invalid configuration, not saved"
+msgstr "پیکربندی نامعتبر است و ذخیره نشد"
+
+msgid "Invalid port: %s"
+msgstr "پورت نامعتبر: %s"
+
+msgid "LAN interface"
+msgstr "رابط LAN"
+
+msgid "Listener port"
+msgstr "پورت شنود"
+
+msgid "Log"
+msgstr "گزارش‌ها"
+
+msgid "Low-memory mode"
+msgstr "حالت کم‌مصرف حافظه"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "ویرایش از طریق LuCI نیازمند فایل /etc/meow/config.yaml و پوشه کاری /etc/meow است."
+
+msgid "MAC address"
+msgstr "نشانی MAC"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "کلید اصلی. ستون «هدایت» و همسایه‌های غیر DHCP در LAN را نمایش می‌دهد؛ در حالت خاموش هیچ کلاینتی هدایت نمی‌شود."
+
+msgid "NOT RUNNING"
+msgstr "در حال اجرا نیست"
+
+msgid "Neighbor"
+msgstr "همسایه"
+
+msgid "Never proxy these destinations"
+msgstr "مقصدهای همیشه مستقیم"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "کلاینت DHCP یافت نشد. برای مشاهده سایر دستگاه‌های LAN، هدایت ARP را در پایین فعال کنید."
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "هنوز کلاینت LAN شناسایی نشده است. اجاره‌های فعال DHCP و همسایه‌های شبکه اینجا نمایش داده می‌شوند."
+
+msgid "No entries match the filter."
+msgstr "موردی با فیلتر مطابقت ندارد."
+
+msgid "No log entries."
+msgstr "گزارشی وجود ندارد."
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "رمزی برای پنل (API secret) تنظیم نشده و دسترسی از LAN غیرفعال است. برای باز کردن پنل از این مرورگر رمز تعیین کنید؛ LuCI آن را خودکار وارد می‌کند."
+
+msgid "Not running"
+msgstr "متوقف"
+
+msgid "Off"
+msgstr "خاموش"
+
+msgid "Offline"
+msgstr "آفلاین"
+
+msgid "Open in a new tab"
+msgstr "باز کردن در تب جدید"
+
+msgid "Open panel"
+msgstr "باز کردن پنل"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "پنل را در تب جدید باز کنید. پنل مستقل از HTTP استفاده می‌کند و در صفحه HTTPS قابل جاسازی نیست."
+
+msgid "Overview"
+msgstr "نمای کلی"
+
+msgid "Panel"
+msgstr "پنل"
+
+msgid "Panel password"
+msgstr "رمز پنل"
+
+msgid "Panel port"
+msgstr "پورت پنل"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "پورت‌های پنل، پروکسی شفاف و DNS باید متفاوت باشند."
+
+msgid "Pause"
+msgstr "توقف موقت"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "پورتی که سرور DNS meow روی آن گوش می‌دهد (dns.listen در YAML)."
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "پورت پنل وب داخلی و REST API (external-controller در YAML)."
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "پورت ورودی پروکسی شفاف در پیکربندی YAML."
+
+msgid "Proxy IPv6"
+msgstr "پروکسی IPv6"
+
+msgid "Proxy LAN devices"
+msgstr "پروکسی دستگاه‌های LAN"
+
+msgid "Proxy mode"
+msgstr "حالت پروکسی"
+
+msgid "RUNNING"
+msgstr "در حال اجرا"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "آزادسازی سریع‌تر حافظه پس از اوج ترافیک در روترهای کم‌حافظه (۱۲۸ تا ۲۵۶ مگابایت) با کمی مصرف بیشتر CPU. فقط روی نسخه‌های mimalloc اثر دارد؛ بسته‌های رسمی OpenWrt از تخصیص‌گر سیستم استفاده می‌کنند."
+
+msgid "Reload list"
+msgstr "تازه‌سازی فهرست"
+
+msgid "Restart"
+msgstr "راه‌اندازی مجدد"
+
+msgid "Resume"
+msgstr "ادامه"
+
+msgid "Revert"
+msgstr "بازگردانی"
+
+msgid "Rule"
+msgstr "قوانین"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "پروکسی قانون‌محور سازگار با پیکربندی‌های mihomo (Clash Meta). پروکسی‌ها، اشتراک‌ها و اتصال‌ها را در «پنل» مدیریت کنید."
+
+msgid "Rules load once meow is listening."
+msgstr "قوانین پس از آماده شدن meow بارگذاری می‌شوند."
+
+msgid "Running"
+msgstr "در حال اجرا"
+
+msgid "Save"
+msgstr "ذخیره"
+
+msgid "Saved"
+msgstr "ذخیره شد"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "صفحه خالی است؟ مطمئن شوید meow در حال اجراست («نمای کلی») و فایروال پورت %s را مسدود نکرده است."
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "کلاینت را انتخاب کنید تا ترافیک و DNS آن مستقیم عبور کند و از پروکسی شفاف دور بزند. تطبیق بر اساس نشانی MAC است، پس با تمدید DHCP تنظیم حفظ می‌شود."
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "برای کلاینت‌های انتخاب‌شده در ستون «هدایت»، اعلان‌های ARP ترافیک آن‌ها را از این روتر عبور می‌دهد تا meow بدون تغییر در کلاینت یا روتر اصلی آن‌ها را پروکسی کند. فقط در شبکه‌ها و دستگاه‌های تحت کنترل خود استفاده کنید. برای آزادسازی، تیک کلاینت را بردارید. نیازمند فعال بودن پروکسی شفاف در «تنظیمات» است."
+
+msgid "Service"
+msgstr "سرویس"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "تنظیمات سرویس و پروکسی شفاف. ذخیره کردن فایل YAML را همگام می‌کند و «ذخیره و اعمال» meow را راه‌اندازی مجدد می‌کند. پروکسی‌ها، قوانین و DNS بالادستی را در «پیکربندی» ویرایش کنید."
+
+msgid "Service did not start"
+msgstr "سرویس اجرا نشد"
+
+msgid "Service restart failed"
+msgstr "راه‌اندازی مجدد سرویس ناموفق بود"
+
+msgid "Settings"
+msgstr "تنظیمات"
+
+msgid "Source"
+msgstr "منبع"
+
+msgid "Start"
+msgstr "شروع"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "اجرای meow هم‌اکنون و هنگام راه‌اندازی سیستم. «ذخیره و اعمال» آن را راه‌اندازی مجدد می‌کند."
+
+msgid "Static"
+msgstr "ایستا"
+
+msgid "Status"
+msgstr "وضعیت"
+
+msgid "Steer"
+msgstr "هدایت"
+
+msgid "Stop"
+msgstr "توقف"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "گزارش‌های meow از ثبت وقایع سیستم (از قدیمی‌ترین، تازه‌سازی هر ۵ ثانیه). خطاها قرمز و هشدارها نارنجی هستند."
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP و UDP (پیشنهادی)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "فقط TCP (برای هسته‌های بدون پشتیبانی TPROXY)"
+
+msgid "TPROXY port"
+msgstr "پورت TPROXY"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "پنل فقط از خود روتر در دسترس است."
+
+msgid "Total traffic"
+msgstr "کل ترافیک"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "ترافیک از قوانین شما پیروی می‌کند (پیشنهادی)."
+
+msgid "Traffic to proxy"
+msgstr "ترافیک پروکسی"
+
+msgid "Transparent proxy"
+msgstr "پروکسی شفاف"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "پروکسی شفاف در «تنظیمات» خاموش است، بنابراین اکنون هیچ کلاینتی پروکسی نمی‌شود."
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "پورت پروکسی شفاف در اختیار %s است"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "پورت پروکسی شفاف در اختیار پورت شنود %s است"
+
+msgid "Unable to reach meow API"
+msgstr "دسترسی به API meow ممکن نیست"
+
+msgid "Unable to read log: %s"
+msgstr "خواندن گزارش ناموفق بود: %s"
+
+msgid "Unable to save: %s"
+msgstr "ذخیره ناموفق بود: %s"
+
+msgid "Unable to validate: %s"
+msgstr "اعتبارسنجی ناموفق بود: %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "حالت پروکسی شفاف ناشناخته است."
+
+msgid "Unsaved changes"
+msgstr "تغییرات ذخیره‌نشده"
+
+msgid "Upload request failed"
+msgstr "درخواست بارگذاری ناموفق بود"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "از نویسه‌های قابل چاپ ASCII بدون فاصله در انتها استفاده کنید."
+
+msgid "Validate"
+msgstr "اعتبارسنجی"
+
+msgid "View log"
+msgstr "مشاهده گزارش"
+
+msgid "Waiting"
+msgstr "در انتظار"
+
+msgid "Warnings and errors"
+msgstr "هشدارها و خطاها"
+
+msgid "Web panel port"
+msgstr "پورت پنل وب"
+
+msgid "Working directory"
+msgstr "پوشه کاری"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "پیکربندی YAML در %s (قالب mihomo / Clash Meta). پیش از ذخیره، گزینه‌های «تنظیمات» ادغام و اعتبارسنجی می‌شوند و پیکربندی نامعتبر نوشته نمی‌شود. Tab برای تورفتگی و Ctrl/Cmd+S برای ذخیره است."
+
+msgid "YAML root must be a mapping."
+msgstr "ریشه YAML باید یک نگاشت (mapping) باشد."
+
+msgid "dns must be a YAML mapping."
+msgstr "بخش dns باید یک نگاشت YAML باشد."
+
+msgid "enable in Settings"
+msgstr "در «تنظیمات» فعال کنید"
+
+msgid "listeners must be a YAML sequence."
+msgstr "بخش listeners باید یک فهرست YAML باشد."
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "کلاینت‌های meow"
+
+msgid "meow Configuration"
+msgstr "پیکربندی meow"
+
+msgid "meow Log"
+msgstr "گزارش‌های meow"
+
+msgid "meow Panel"
+msgstr "پنل meow"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "meow اجرا نشد. تب «گزارش‌ها» را بررسی کنید."
+
+msgid "meow is not enabled."
+msgstr "meow فعال نیست."
+
+msgid "meow is still running."
+msgstr "meow هنوز در حال اجراست."
+
+msgid "meow is stopped."
+msgstr "meow متوقف است."
+
+msgid "meow restarted."
+msgstr "meow راه‌اندازی مجدد شد."
+
+msgid "meow started."
+msgstr "meow اجرا شد."
+
+msgid "meow stopped."
+msgstr "meow متوقف شد."
+
+msgid "or set one in Settings"
+msgstr "یا در «تنظیمات» تعیین کنید"

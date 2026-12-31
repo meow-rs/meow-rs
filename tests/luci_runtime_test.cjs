@@ -275,3 +275,24 @@ test('mode changes accept an empty successful API response', async () => {
   });
   assert.equal(await api.api('PATCH', '/configs', { mode: 'direct' }), null);
 });
+
+test('panelURL passes LuCI L.env.lang in the fragment alongside or without token', () => {
+  const uciWithSecret = { get: (c, s, o) => (o === 'secret' ? 's&1' : '9090') };
+  const uciNoSecret = { get: () => null };
+  const win = { location: { protocol: 'http:', hostname: 'router.test' } };
+
+  const both = load('tools/meow.js', {
+    baseclass: extend, rpc: { declare: () => () => {} }, uci: uciWithSecret
+  }, { window: win, L: { env: { lang: 'zh-cn' } } });
+  assert.equal(both.panelURL(), 'http://router.test:9090/ui#token=s%261&lang=zh-cn');
+
+  const langOnly = load('tools/meow.js', {
+    baseclass: extend, rpc: { declare: () => () => {} }, uci: uciNoSecret
+  }, { window: win, L: { env: { lang: 'fa' } } });
+  assert.equal(langOnly.panelURL(), 'http://router.test:9090/ui#lang=fa');
+
+  const plain = load('tools/meow.js', {
+    baseclass: extend, rpc: { declare: () => () => {} }, uci: uciNoSecret
+  }, { window: win });
+  assert.equal(plain.panelURL(), 'http://router.test:9090/ui');
+});

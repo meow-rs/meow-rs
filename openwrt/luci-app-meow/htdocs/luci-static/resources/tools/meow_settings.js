@@ -11,7 +11,7 @@ var LISTENER = 'tproxy-lan';
 
 function port(value, label) {
 	if (!/^\d+$/.test(String(value)) || Number(value) < 1 || Number(value) > 65535)
-		throw new Error(_('Invalid port: ') + label);
+		throw new Error(_('Invalid port: %s').replace('%s', function() { return String(label); }));
 	return Number(value);
 }
 
@@ -20,7 +20,7 @@ function transform(content, settings) {
 	if (doc.errors.length)
 		throw new Error(doc.errors[0].message);
 	if (!yaml.isMap(doc.contents))
-		throw new Error(_('The YAML configuration must be a mapping.'));
+		throw new Error(_('YAML root must be a mapping.'));
 	var config = doc.toJS();
 	var panelPort = port(settings.panel_port, _('Panel port'));
 	var enabled = settings.enabled === '1';
@@ -51,17 +51,17 @@ function transform(content, settings) {
 		});
 	}
 	if (enabled) {
-		var proxyPort = port(settings.tproxy_port, _('Tproxy port'));
+		var proxyPort = port(settings.tproxy_port, _('TPROXY port'));
 		var dnsPort = settings.dns_hijack === '1' ? port(settings.dns_port, _('DNS port')) : null;
 		if (proxyPort === panelPort || proxyPort === dnsPort || panelPort === dnsPort)
 			throw new Error(_('Panel, transparent proxy and DNS ports must be different.'));
 		(config.listeners || []).forEach(function(listener) {
 			if (listener && listener.name !== LISTENER && Number(listener.port) === proxyPort)
-				throw new Error(_('Transparent proxy port is already used by listener: ') + listener.name);
+				throw new Error(_('Transparent proxy port is already used by listener: %s').replace('%s', function() { return String(listener.name); }));
 		});
 		['port', 'socks-port', 'mixed-port'].forEach(function(key) {
 			if (Number(config[key]) === proxyPort)
-				throw new Error(_('Transparent proxy port is already used by ') + key);
+				throw new Error(_('Transparent proxy port is already used by %s').replace('%s', function() { return String(key); }));
 		});
 		if (!listeners) {
 			doc.set('listeners', doc.createNode([]));

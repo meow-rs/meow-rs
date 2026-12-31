@@ -47,10 +47,12 @@ pub(crate) fn mount_routes(
         }
         true
     }) else {
-        return router
+        let router = router
             .route("/ui", get(crate::ui::serve_ui))
-            .route("/ui/", get(crate::ui::serve_ui))
-            .route("/ui/{*rest}", get(crate::ui::serve_ui));
+            .route("/ui/", get(crate::ui::serve_ui));
+        #[cfg(feature = "ui-i18n")]
+        let router = router.route("/ui/i18n/{file}", get(crate::ui::serve_i18n));
+        return router.route("/ui/{*rest}", get(crate::ui::serve_ui));
     };
 
     let serve_dir = ServeDir::new(&cfg.root);
@@ -112,6 +114,10 @@ async fn serve_index(cfg: ExternalUiConfig, serve_dir: ServeDir, mut req: Reques
 
 async fn serve_asset(cfg: ExternalUiConfig, serve_dir: ServeDir, mut req: Request) -> Response {
     if !external_root_exists(&cfg.root).await {
+        #[cfg(feature = "ui-i18n")]
+        if let Some(file) = req.uri().path().strip_prefix("/ui/i18n/") {
+            return crate::ui::serve_i18n_file(file);
+        }
         return crate::ui::serve_ui().await.into_response();
     }
     let orig_query = req.uri().query().map(str::to_owned);

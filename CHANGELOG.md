@@ -10,6 +10,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- **8-language UI localization** (#1232) — Added English, Simplified Chinese (`zh-CN`), Russian (`ru`), Persian (`fa`, RTL), Arabic (`ar`, RTL), Vietnamese (`vi`), Turkish (`tr`), and Burmese (`my`) translations for both the built-in `/ui` console (`ui-i18n` feature, included in `full` and excluded from `minimal`) and OpenWrt `luci-app-meow` (compiled `.lmo` catalogs bundled directly in `.ipk` and `.apk`, with LuCI `#lang=` handoff to `/ui`).
 - **Mihomo Unix controller compatibility** — `--mihomo-compat` accepts the launcher's `-ext-ctl-unix` flag, checks the socket owner's UID for local controller access and returns a list from `GET /group` on that socket. Other listeners keep their existing behaviour.
 - **macOS TUN route exclusions** — Global auto-routing now honors `route-exclude-address` for IPv4 and IPv6 by splitting the TUN routes around the excluded networks. This also applies to named TUN listeners.
 - **VLESS XHTTP over HTTP/3** (#1151). Set `tls: true` and `alpn: [h3]` to use QUIC with `stream-one`, `stream-up` or `packet-up`. The `xhttp-h3` feature ships in `full`. Required ECH must be accepted before any HTTP request is sent.

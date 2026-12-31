@@ -151,6 +151,25 @@ build_luci() {
     # htdocs/ maps to /www, root/ overlays / verbatim.
     cp -R "$app/root/." "$staging/data/"
     cp -R "$app/htdocs/luci-static/." "$staging/data/www/luci-static/"
+
+    # Compile LuCI PO catalogs to binary .lmo archives under /usr/lib/lua/luci/i18n/.
+    if [ -d "$app/po" ]; then
+        mkdir -p "$staging/data/usr/lib/lua/luci/i18n"
+        local po_dir lang_dir luci_lang po_file stem
+        for po_dir in "$app/po"/*/; do
+            [ -d "$po_dir" ] || continue
+            lang_dir="$(basename "$po_dir")"
+            [ "$lang_dir" = "templates" ] && continue
+            luci_lang="$(python3 "$SCRIPT_DIR/tools/po2lmo.py" --map-lang "$lang_dir")"
+            for po_file in "$po_dir"*.po; do
+                [ -f "$po_file" ] || continue
+                stem="$(basename "$po_file" .po)"
+                python3 "$SCRIPT_DIR/tools/po2lmo.py" "$po_file" \
+                    "$staging/data/usr/lib/lua/luci/i18n/${stem}.${luci_lang}.lmo"
+            done
+        done
+    fi
+
     find "$staging/data" -type d -exec chmod 755 {} +
     find "$staging/data" -type f -exec chmod 644 {} +
 

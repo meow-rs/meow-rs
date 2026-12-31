@@ -22,7 +22,10 @@ Packaging sources for the official OpenWrt `.ipk` and `.apk` release artifacts
   ARP-based client steering, an advanced section of the Clients tab — ARP spoofing, for
   devices you administer only).
 - `luci-app-meow/` — LuCI app: `root/` overlays `/` on the device,
-  `htdocs/` maps to `/www`. Overview, config editor, clients, settings and log
+  `htdocs/` maps to `/www`, and `po/<lang>/meow.po` catalogs are compiled via
+  `tools/po2lmo.py` into `/usr/lib/lua/luci/i18n/meow.<lang>.lmo` during
+  packaging (bundled directly into `luci-app-meow`, no separate `luci-i18n-*`
+  package). Overview, config editor, clients, settings and log
   views talk to the meow REST API and UCI; the Panel tab embeds the built-in
   web UI served at `/ui` instead of reimplementing a dashboard.
 - `docker/side-router.sh` — runs OpenWrt in a Docker container on the LAN

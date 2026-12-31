@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: vi\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "%d lines · %s"
+msgstr "%d dòng · %s"
+
+msgid "%d of %d entries"
+msgstr "%d / %d mục"
+
+msgid "(meow restarts briefly)"
+msgstr "(meow sẽ khởi động lại nhanh)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "Khóa bí mật API. Để trống nếu chỉ truy cập từ router này, hoặc đặt mật khẩu để cho phép thiết bị LAN."
+
+msgid "ARP client steering (advanced)"
+msgstr "Điều hướng máy khách qua ARP (nâng cao)"
+
+msgid "Active"
+msgstr "Đang hoạt động"
+
+msgid "Active connections"
+msgstr "Kết nối đang hoạt động"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "Thêm proxy trong Cấu hình (hoặc nhập gói đăng ký trong Bảng điều khiển), rồi bật dịch vụ."
+
+msgid "Advanced"
+msgstr "Nâng cao"
+
+msgid "All levels"
+msgstr "Mọi mức độ"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "Toàn bộ lưu lượng đi trực tiếp, bỏ qua proxy."
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "Toàn bộ lưu lượng đi qua proxy đã chọn trong nhóm GLOBAL."
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "Proxy cả lưu lượng IPv6 (TCP và UDP ở chế độ TPROXY). Tắt nếu fake-ip chỉ dùng IPv4."
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "Để meow trả lời mọi truy vấn DNS từ thiết bị LAN (bắt buộc cho chế độ fake-ip)."
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "Tự động proxy các thiết bị LAN dùng router này làm cổng mặc định và DNS. Địa chỉ cục bộ và mạng riêng luôn đi trực tiếp. Loại trừ thiết bị riêng trong Máy khách. Cấu hình YAML tự đồng bộ khi lưu."
+
+msgid "Available while meow is running."
+msgstr "Khả dụng khi meow đang chạy."
+
+msgid "Basic"
+msgstr "Cơ bản"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "Bảng web tích hợp qua REST API của meow."
+
+msgid "Bypass"
+msgstr "Bỏ qua"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "Bỏ qua %d thiết bị; điều hướng %d."
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "Bỏ qua %d thiết bị; điều hướng đã tắt."
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "Không thể khôi phục YAML: cấu hình đã bị phiên khác thay đổi."
+
+msgid "Clients"
+msgstr "Máy khách"
+
+msgid "Collecting data…"
+msgstr "Đang thu thập dữ liệu…"
+
+msgid "Command failed"
+msgstr "Thực thi lệnh thất bại"
+
+msgid "Configuration"
+msgstr "Cấu hình"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "Cấu hình đã thay đổi trong lúc kiểm tra. Tải lại trang và thử lại."
+
+msgid "Configuration file"
+msgstr "Tệp cấu hình"
+
+msgid "Configuration saved and service restarted."
+msgstr "Đã lưu cấu hình và khởi động lại dịch vụ."
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "Đã lưu cấu hình nhưng khởi động lại thất bại: %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "Đã lưu cấu hình; dịch vụ vẫn đang dừng."
+
+msgid "Configuration test failed"
+msgstr "Kiểm tra cấu hình thất bại"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "Kiểm tra cấu hình thất bại; cài đặt chưa được lưu."
+
+msgid "Configuration test passed"
+msgstr "Kiểm tra cấu hình thành công"
+
+msgid "Current speed"
+msgstr "Tốc độ hiện tại"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "Cổng DNS"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "Thiết bị kết nối qua giao diện này sẽ đi qua proxy."
+
+msgid "Direct"
+msgstr "Trực tiếp"
+
+msgid "Disabled"
+msgstr "Đã tắt"
+
+msgid "Download"
+msgstr "Tải xuống"
+
+msgid "Enable and start"
+msgstr "Bật và khởi động"
+
+msgid "Enable meow"
+msgstr "Bật meow"
+
+msgid "Enable steering"
+msgstr "Bật điều hướng"
+
+msgid "Errors only"
+msgstr "Chỉ lỗi"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "Các mạng bổ sung (CIDR, vd 203.0.113.0/24) luôn đi trực tiếp, bên cạnh dải mạng riêng và dành riêng."
+
+msgid "Failed to apply: %s"
+msgstr "Áp dụng thất bại: %s"
+
+msgid "Failed to enable: %s"
+msgstr "Bật dịch vụ thất bại: %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "Đặt mật khẩu bảng điều khiển thất bại: %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "Chuyển chế độ thất bại: %s"
+
+msgid "Filter…"
+msgstr "Lọc…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "Đường dẫn cố định của dịch vụ. Chỉnh sửa tệp trong Cấu hình."
+
+msgid "Generate password and enable panel"
+msgstr "Tạo mật khẩu và bật bảng điều khiển"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "Nơi lưu cơ sở dữ liệu GeoIP, bộ đệm và các bộ quy tắc đã tải."
+
+msgid "Global"
+msgstr "Toàn cục"
+
+msgid "Handle LAN DNS"
+msgstr "Xử lý DNS LAN"
+
+msgid "Hostname"
+msgstr "Tên máy chủ"
+
+msgid "IP address"
+msgstr "Địa chỉ IP"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "Nếu bạn không tự dừng, có thể cấu hình đã gặp lỗi khi nạp."
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "Chưa hoạt động: đang chờ meow (xem Nhật ký nếu kéo dài)"
+
+msgid "Invalid configuration"
+msgstr "Cấu hình không hợp lệ"
+
+msgid "Invalid configuration, not saved"
+msgstr "Cấu hình không hợp lệ, chưa lưu"
+
+msgid "Invalid port: %s"
+msgstr "Cổng không hợp lệ: %s"
+
+msgid "LAN interface"
+msgstr "Giao diện LAN"
+
+msgid "Listener port"
+msgstr "Cổng lắng nghe"
+
+msgid "Log"
+msgstr "Nhật ký"
+
+msgid "Low-memory mode"
+msgstr "Chế độ bộ nhớ thấp"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "Chỉnh sửa qua LuCI cần tệp /etc/meow/config.yaml và thư mục làm việc /etc/meow."
+
+msgid "MAC address"
+msgstr "Địa chỉ MAC"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "Công tắc chính. Hiển thị cột Điều hướng và thiết bị LAN không dùng DHCP; khi tắt sẽ không điều hướng thiết bị nào."
+
+msgid "NOT RUNNING"
+msgstr "KHÔNG CHẠY"
+
+msgid "Neighbor"
+msgstr "Thiết bị lân cận"
+
+msgid "Never proxy these destinations"
+msgstr "Đích luôn đi trực tiếp"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "Không có máy khách DHCP. Bật điều hướng ARP bên dưới để liệt kê thiết bị LAN khác."
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "Chưa thấy máy khách LAN nào. Hợp đồng DHCP đang hoạt động và thiết bị lân cận sẽ hiện ở đây."
+
+msgid "No entries match the filter."
+msgstr "Không có mục nào khớp bộ lọc."
+
+msgid "No log entries."
+msgstr "Chưa có nhật ký."
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "Chưa đặt mật khẩu bảng điều khiển (API secret) nên truy cập từ LAN đang tắt. Đặt mật khẩu để mở từ trình duyệt này; LuCI sẽ tự điền."
+
+msgid "Not running"
+msgstr "Không chạy"
+
+msgid "Off"
+msgstr "Tắt"
+
+msgid "Offline"
+msgstr "Ngoại tuyến"
+
+msgid "Open in a new tab"
+msgstr "Mở trong tab mới"
+
+msgid "Open panel"
+msgstr "Mở bảng điều khiển"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "Mở bảng điều khiển trong tab mới. Bảng độc lập dùng HTTP nên không thể nhúng vào trang HTTPS."
+
+msgid "Overview"
+msgstr "Tổng quan"
+
+msgid "Panel"
+msgstr "Bảng điều khiển"
+
+msgid "Panel password"
+msgstr "Mật khẩu bảng điều khiển"
+
+msgid "Panel port"
+msgstr "Cổng bảng điều khiển"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "Cổng bảng điều khiển, cổng proxy trong suốt và cổng DNS phải khác nhau."
+
+msgid "Pause"
+msgstr "Tạm dừng"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "Cổng máy chủ DNS của meow lắng nghe (dns.listen trong YAML)."
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "Cổng của bảng web tích hợp và REST API (external-controller trong YAML)."
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "Cổng lắng nghe proxy trong suốt trong cấu hình YAML."
+
+msgid "Proxy IPv6"
+msgstr "Proxy IPv6"
+
+msgid "Proxy LAN devices"
+msgstr "Proxy thiết bị LAN"
+
+msgid "Proxy mode"
+msgstr "Chế độ proxy"
+
+msgid "RUNNING"
+msgstr "ĐANG CHẠY"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "Thu hồi bộ nhớ chưa dùng nhanh hơn sau đợt tăng lưu lượng trên router RAM thấp (128–256 MiB), tốn thêm chút CPU. Chỉ tác dụng với bản dựng mimalloc; gói OpenWrt chính thức dùng bộ cấp phát hệ thống."
+
+msgid "Reload list"
+msgstr "Tải lại danh sách"
+
+msgid "Restart"
+msgstr "Khởi động lại"
+
+msgid "Resume"
+msgstr "Tiếp tục"
+
+msgid "Revert"
+msgstr "Hoàn tác"
+
+msgid "Rule"
+msgstr "Quy tắc"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "Proxy theo quy tắc, tương thích cấu hình mihomo (Clash Meta). Quản lý proxy, gói đăng ký và kết nối trong Bảng điều khiển."
+
+msgid "Rules load once meow is listening."
+msgstr "Quy tắc sẽ nạp khi meow bắt đầu lắng nghe."
+
+msgid "Running"
+msgstr "Đang chạy"
+
+msgid "Save"
+msgstr "Lưu"
+
+msgid "Saved"
+msgstr "Đã lưu"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "Trang bị trống? Kiểm tra xem meow có đang chạy không (xem Tổng quan) và tường lửa có chặn cổng %s không."
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "Chọn thiết bị để bỏ qua proxy trong suốt, cho lưu lượng và DNS đi trực tiếp. Nhận diện theo địa chỉ MAC nên giữ nguyên khi gia hạn DHCP."
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "Các thiết bị chọn ở cột Điều hướng sẽ nhận quảng bá ARP để đi qua router này, giúp meow proxy mà không cần chỉnh thiết bị hay router chính. Chỉ dùng trên mạng và thiết bị bạn quản lý. Bỏ chọn để trả về bình thường. Cần bật Proxy trong suốt trong Cài đặt."
+
+msgid "Service"
+msgstr "Dịch vụ"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "Cài đặt dịch vụ và proxy trong suốt. Lưu sẽ đồng bộ tệp YAML, Lưu & Áp dụng sẽ khởi động lại meow. Chỉnh proxy, quy tắc và DNS cấp trên trong Cấu hình."
+
+msgid "Service did not start"
+msgstr "Dịch vụ không khởi động được"
+
+msgid "Service restart failed"
+msgstr "Khởi động lại dịch vụ thất bại"
+
+msgid "Settings"
+msgstr "Cài đặt"
+
+msgid "Source"
+msgstr "Nguồn"
+
+msgid "Start"
+msgstr "Khởi động"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "Chạy meow ngay và tự khởi động cùng hệ thống. Lưu & Áp dụng sẽ khởi động lại dịch vụ."
+
+msgid "Static"
+msgstr "Tĩnh"
+
+msgid "Status"
+msgstr "Trạng thái"
+
+msgid "Steer"
+msgstr "Điều hướng"
+
+msgid "Stop"
+msgstr "Dừng"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "Nhật ký hệ thống của meow (cũ nhất trước, làm mới mỗi 5 giây). Lỗi màu đỏ, cảnh báo màu cam."
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP và UDP (khuyên dùng)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "Chỉ TCP (cho nhân không hỗ trợ TPROXY)"
+
+msgid "TPROXY port"
+msgstr "Cổng TPROXY"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "Bảng điều khiển chỉ truy cập được từ chính router."
+
+msgid "Total traffic"
+msgstr "Tổng lưu lượng"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "Lưu lượng đi theo quy tắc của bạn (khuyên dùng)."
+
+msgid "Traffic to proxy"
+msgstr "Lưu lượng cần proxy"
+
+msgid "Transparent proxy"
+msgstr "Proxy trong suốt"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "Proxy trong suốt đang tắt trong Cài đặt nên hiện chưa proxy thiết bị nào."
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "Cổng proxy trong suốt đã được %s sử dụng"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "Cổng proxy trong suốt đã trùng với cổng lắng nghe: %s"
+
+msgid "Unable to reach meow API"
+msgstr "Không kết nối được tới API của meow"
+
+msgid "Unable to read log: %s"
+msgstr "Không đọc được nhật ký: %s"
+
+msgid "Unable to save: %s"
+msgstr "Không lưu được: %s"
+
+msgid "Unable to validate: %s"
+msgstr "Không kiểm tra được: %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "Chế độ proxy trong suốt không xác định."
+
+msgid "Unsaved changes"
+msgstr "Thay đổi chưa lưu"
+
+msgid "Upload request failed"
+msgstr "Yêu cầu tải lên thất bại"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "Dùng ký tự ASCII hiển thị được và không có khoảng trắng ở cuối."
+
+msgid "Validate"
+msgstr "Kiểm tra"
+
+msgid "View log"
+msgstr "Xem nhật ký"
+
+msgid "Waiting"
+msgstr "Đang chờ"
+
+msgid "Warnings and errors"
+msgstr "Cảnh báo và lỗi"
+
+msgid "Web panel port"
+msgstr "Cổng bảng web"
+
+msgid "Working directory"
+msgstr "Thư mục làm việc"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "Cấu hình YAML tại %s (định dạng mihomo / Clash Meta). Các tùy chọn trong Cài đặt được gộp và kiểm tra trước khi lưu; cấu hình lỗi sẽ không được ghi. Tab thụt lề, Ctrl/Cmd+S để lưu."
+
+msgid "YAML root must be a mapping."
+msgstr "Gốc YAML phải là một ánh xạ (mapping)."
+
+msgid "dns must be a YAML mapping."
+msgstr "dns phải là một ánh xạ YAML."
+
+msgid "enable in Settings"
+msgstr "bật trong Cài đặt"
+
+msgid "listeners must be a YAML sequence."
+msgstr "listeners phải là một danh sách YAML."
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "Máy khách meow"
+
+msgid "meow Configuration"
+msgstr "Cấu hình meow"
+
+msgid "meow Log"
+msgstr "Nhật ký meow"
+
+msgid "meow Panel"
+msgstr "Bảng điều khiển meow"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "meow không khởi động được. Xem tab Nhật ký."
+
+msgid "meow is not enabled."
+msgstr "meow chưa được bật."
+
+msgid "meow is still running."
+msgstr "meow vẫn đang chạy."
+
+msgid "meow is stopped."
+msgstr "meow đã dừng."
+
+msgid "meow restarted."
+msgstr "meow đã khởi động lại."
+
+msgid "meow started."
+msgstr "meow đã khởi động."
+
+msgid "meow stopped."
+msgstr "meow đã dừng."
+
+msgid "or set one in Settings"
+msgstr "hoặc đặt trong Cài đặt"
