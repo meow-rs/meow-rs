@@ -547,6 +547,50 @@ test('i18n: clearing localStorage preserves embedding #lang= hint on storage syn
   assert.equal(ui.documentElement.lang, 'zh-CN');
 });
 
+test('mobile header settings toggle updates .open, .is-open, and aria-expanded', () => {
+  const ui = dashboard();
+  assert.equal(ui.element('header-actions').classList.contains('open'), false);
+  assert.equal(ui.ctx.toggleHeaderSettings(), true);
+  assert.equal(ui.element('header-actions').classList.contains('open'), true);
+  assert.equal(ui.element('header-settings-btn').classList.contains('is-open'), true);
+  assert.equal(ui.element('header-settings-btn').getAttribute('aria-expanded'), 'true');
+  assert.equal(ui.ctx.toggleHeaderSettings(), false);
+  assert.equal(ui.element('header-actions').classList.contains('open'), false);
+  assert.equal(ui.element('header-settings-btn').classList.contains('is-open'), false);
+  assert.equal(ui.element('header-settings-btn').getAttribute('aria-expanded'), 'false');
+});
+
+test('mobile nav scroll hints track LTR/RTL overflow edges and scrollNav advances cleanly', () => {
+  const ui = dashboard();
+  const nav = ui.element('main-nav');
+  // Fallback scrollLeft path (LTR): at start -> right hint only; mid -> both; end -> left only.
+  nav.scrollWidth = 700;
+  nav.clientWidth = 300;
+  nav.scrollLeft = 0;
+  assert.deepEqual({ ...ui.ctx.updateNavScrollHints() }, { canLeft: false, canRight: true });
+  assert.equal(ui.element('nav-scroll-left').classList.contains('hidden'), true);
+  assert.equal(ui.element('nav-scroll-right').classList.contains('hidden'), false);
+  assert.equal(ui.element('nav-scroller').classList.contains('can-right'), true);
+
+  ui.ctx.scrollNav(1);
+  assert.equal(nav.scrollLeft, 195);
+  assert.deepEqual({ ...ui.ctx.updateNavScrollHints() }, { canLeft: true, canRight: true });
+  assert.equal(ui.element('nav-scroll-left').classList.contains('hidden'), false);
+  assert.equal(ui.element('nav-scroll-right').classList.contains('hidden'), false);
+
+  nav.scrollLeft = 400;
+  assert.deepEqual({ ...ui.ctx.updateNavScrollHints() }, { canLeft: true, canRight: false });
+  assert.equal(ui.element('nav-scroll-right').classList.contains('hidden'), true);
+
+  // Bounding-rect path handles RTL visual geometry (first tab at visual right, last overflows left).
+  nav.getBoundingClientRect = () => ({ left: 10, right: 310, width: 300 });
+  nav.firstElementChild = { getBoundingClientRect: () => ({ left: 240, right: 310 }) };
+  nav.lastElementChild = { getBoundingClientRect: () => ({ left: -120, right: -20 }) };
+  assert.deepEqual({ ...ui.ctx.updateNavScrollHints() }, { canLeft: true, canRight: false });
+  assert.equal(ui.element('nav-scroll-left').classList.contains('hidden'), false);
+  assert.equal(ui.element('nav-scroll-right').classList.contains('hidden'), true);
+});
+
 test('i18n: all static JSON catalogs have 1:1 key and placeholder parity with index.html', () => {
   const [headBody, scriptBody] = html.split('<script>');
   const js = scriptBody.split('</script>')[0];

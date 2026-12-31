@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1000' width='64' height='64'%3E%3Cstyle%3E.body%7Bfill:%23141513%7D@media(prefers-color-scheme:dark)%7B.body%7Bfill:%23FFFFFF%7D%7D%3C/style%3E%3Cpath class='body' d='M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z'/%3E%3Cg fill='%23FC8EAC'%3E%3Cellipse cx='554' cy='448' rx='64' ry='68'/%3E%3Cellipse cx='768' cy='453' rx='56' ry='65' transform='rotate(4 768 453)'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1055'%3E%3Cpath fill='%236B7CE0' d='M816.1 390.9C920.6 477.8 965 630.3 914.7 758 896.2 805 864.9 846.7 827 879.9 730.1 964.7 583.6 998.8 457.3 988.8 399.7 984.2 342.3 970.6 292.1 941.1 227.4 903.2 177 840.9 159.9 767.2 153.6 740.1 153.4 714.5 151.1 687.1 149.9 674.2 148.1 661.4 145.7 648.6 135.4 594.2 116.4 541.7 99.5 489.1 84.2 441.9 70.4 394.1 66 344.6 63.8 319.9 63.1 292.8 73.8 269.8 78.5 259.7 85.5 250.7 94 243.5 117.8 223.1 147.2 221.1 176.8 226.7 243.7 239.4 311.3 282.5 362.4 326.1 378.2 279.5 397 233.6 422.2 191.2 437.9 164.7 456.2 138.8 478 116.8 491.9 102.7 507.6 90.3 525.2 81.1 536.3 75.4 548.1 70.9 560.3 68.3 614 56.8 658.5 83.7 693.5 122.3 718.7 150.2 737.9 183 754.6 216.5 782.3 271.8 802.7 330.6 816.1 390.9Z'/%3E%3Cpath fill='%23F2D8B3' d='M760.8 484.7C781.6 506.6 799.2 531.9 811.2 559.7 821 582.5 826.9 606.8 828.6 631.6 829.8 651.3 828.3 671.2 823.8 690.5 820.6 704.2 816 717.6 810 730.4 801 749.4 789.1 767.1 774.7 782.6 717.1 844.8 620.6 875.7 538 882.1 517.5 883.7 497 884 476.6 883.1 414 880.3 347.6 862.7 303.3 815.6 270.9 781.1 261.5 742 258 696.1 255.6 665.7 257 634.9 263.8 605.2 278.5 541.4 317.3 483.4 370.3 445.1 398.3 424.8 430.2 410.1 463.5 401.3 569.8 373 684.8 405 760.8 484.7Z'/%3E%3Cellipse cx='440.2' cy='591.4' rx='48.5' ry='61.5' transform='rotate(-7.4 440.2 591.4)' fill='%23FA6E96'/%3E%3Cellipse cx='618.1' cy='568.3' rx='48.5' ry='61.5' transform='rotate(-7.4 618.1 568.3)' fill='%23FA6E96'/%3E%3C/svg%3E">
 <title>meow-rs</title>
 <style>
 :root {
@@ -164,18 +164,11 @@ header {
   display: block;
 }
 
-.brand-mark .cat-body {
-  fill: var(--text-primary);
-}
-
-.brand-mark .cat-eye {
-  fill: #FC8EAC;
-}
-
-@media (prefers-color-scheme: light) {
-  .brand-mark .cat-body {
-    fill: #141513;
-  }
+.brand-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
 }
 
 .brand h1 {
@@ -184,19 +177,51 @@ header {
   letter-spacing: -0.02em;
   color: var(--text-primary);
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .brand-sub {
   font-size: 12px;
   color: var(--text-muted);
   font-weight: 500;
-  margin-inline-start: 2px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.header-settings-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.header-settings-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.header-settings-btn.is-open {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.35);
 }
 
 .lang-select {
@@ -216,9 +241,17 @@ header {
   padding: 8px 24px;
 }
 
-nav {
+.nav-scroller {
+  position: relative;
   max-width: 1192px;
   margin: 0 auto;
+}
+
+.nav-scroll-btn {
+  display: none;
+}
+
+nav {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1251,21 +1284,106 @@ tbody tr:hover {
     z-index: 20;
     border-top: 1px solid var(--border);
     border-bottom: 1px solid var(--border);
-    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
+    padding: 0;
+  }
+
+  .header-settings-btn {
+    display: inline-flex;
   }
 
   .header-actions {
+    display: none;
     width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
   }
 
-  .secret-input {
-    flex: 1;
+  .header-actions.open {
+    display: flex;
+  }
+
+  .header-actions .lang-select {
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: none;
+  }
+
+  .header-actions .secret-input {
+    flex: 1 1 0;
     width: auto;
     min-width: 0;
   }
 
+  .nav-scroller::before,
+  .nav-scroller::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 18px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--ease);
+    z-index: 2;
+  }
+
+  .nav-scroller::before {
+    left: calc(22px + env(safe-area-inset-left));
+    background: linear-gradient(to right, var(--bg-surface), transparent);
+  }
+
+  .nav-scroller::after {
+    right: calc(22px + env(safe-area-inset-right));
+    background: linear-gradient(to left, var(--bg-surface), transparent);
+  }
+
+  .nav-scroller.can-left::before,
+  .nav-scroller.can-right::after {
+    opacity: 1;
+  }
+
+  .nav-scroll-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 3;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background var(--ease), color var(--ease);
+  }
+
+  .nav-scroll-btn:hover,
+  .nav-scroll-btn:active {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .nav-scroll-left {
+    left: 0;
+    padding-left: env(safe-area-inset-left);
+    width: calc(22px + env(safe-area-inset-left));
+    border-right: 1px solid var(--border);
+  }
+
+  .nav-scroll-right {
+    right: 0;
+    padding-right: env(safe-area-inset-right);
+    width: calc(22px + env(safe-area-inset-right));
+    border-left: 1px solid var(--border);
+  }
+
   nav {
     gap: 6px;
+    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
     -webkit-overflow-scrolling: touch;
     scroll-snap-type: x proximity;
   }
@@ -1594,18 +1712,22 @@ tbody tr:hover {
     <header>
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="64" height="64">
-            <path class="cat-body" d="M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z" />
-            <g class="cat-eye">
-              <ellipse cx="554" cy="448" rx="64" ry="68" />
-              <ellipse cx="768" cy="453" rx="56" ry="65" transform="rotate(4 768 453)" />
-            </g>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1055" width="30" height="30">
+            <path fill="#6B7CE0" d="M816.1 390.9C920.6 477.8 965 630.3 914.7 758 896.2 805 864.9 846.7 827 879.9 730.1 964.7 583.6 998.8 457.3 988.8 399.7 984.2 342.3 970.6 292.1 941.1 227.4 903.2 177 840.9 159.9 767.2 153.6 740.1 153.4 714.5 151.1 687.1 149.9 674.2 148.1 661.4 145.7 648.6 135.4 594.2 116.4 541.7 99.5 489.1 84.2 441.9 70.4 394.1 66 344.6 63.8 319.9 63.1 292.8 73.8 269.8 78.5 259.7 85.5 250.7 94 243.5 117.8 223.1 147.2 221.1 176.8 226.7 243.7 239.4 311.3 282.5 362.4 326.1 378.2 279.5 397 233.6 422.2 191.2 437.9 164.7 456.2 138.8 478 116.8 491.9 102.7 507.6 90.3 525.2 81.1 536.3 75.4 548.1 70.9 560.3 68.3 614 56.8 658.5 83.7 693.5 122.3 718.7 150.2 737.9 183 754.6 216.5 782.3 271.8 802.7 330.6 816.1 390.9Z"/>
+            <path fill="#F2D8B3" d="M760.8 484.7C781.6 506.6 799.2 531.9 811.2 559.7 821 582.5 826.9 606.8 828.6 631.6 829.8 651.3 828.3 671.2 823.8 690.5 820.6 704.2 816 717.6 810 730.4 801 749.4 789.1 767.1 774.7 782.6 717.1 844.8 620.6 875.7 538 882.1 517.5 883.7 497 884 476.6 883.1 414 880.3 347.6 862.7 303.3 815.6 270.9 781.1 261.5 742 258 696.1 255.6 665.7 257 634.9 263.8 605.2 278.5 541.4 317.3 483.4 370.3 445.1 398.3 424.8 430.2 410.1 463.5 401.3 569.8 373 684.8 405 760.8 484.7Z"/>
+            <ellipse cx="440.2" cy="591.4" rx="48.5" ry="61.5" transform="rotate(-7.4 440.2 591.4)" fill="#FA6E96"/>
+            <ellipse cx="618.1" cy="568.3" rx="48.5" ry="61.5" transform="rotate(-7.4 618.1 568.3)" fill="#FA6E96"/>
           </svg>
         </span>
-        <h1>meow-rs</h1>
-        <span class="brand-sub" data-i18n>Console</span>
+        <div class="brand-text">
+          <h1>meow-rs</h1>
+          <span class="brand-sub" data-i18n>Console</span>
+        </div>
       </div>
-      <div class="header-actions">
+      <button id="header-settings-btn" type="button" class="header-settings-btn" aria-expanded="false" aria-controls="header-actions" aria-label="Settings" title="Settings" data-i18n-a data-i18n-t onclick="toggleHeaderSettings()">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2" fill="currentColor"/></svg>
+      </button>
+      <div id="header-actions" class="header-actions">
         <select id="lang-select" class="lang-select hidden" aria-label="Language" data-i18n-a onchange="setLang(this.value)"></select>
         <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" data-i18n-p data-i18n-a class="secret-input" />
         <button class="btn btn-success" onclick="saveConfig()" title="Save configuration" data-i18n data-i18n-t>Save</button>
@@ -1614,17 +1736,25 @@ tbody tr:hover {
   </div>
 
   <div class="nav-wrap">
-    <nav aria-label="Console sections" data-i18n-a>
-      <button class="active" onclick="switchTab('overview', this)" data-i18n>Overview</button>
-      <button onclick="switchTab('proxies', this)" data-i18n>Proxies</button>
-      <button onclick="switchTab('connections', this)" data-i18n>Connections</button>
-      <button onclick="switchTab('capture', this)" data-i18n>HTTP Capture</button>
-      <button onclick="switchTab('rules', this)" data-i18n>Rules</button>
-      <button onclick="switchTab('logs', this)" data-i18n>Logs</button>
-      <button onclick="switchTab('dns', this)" data-i18n>DNS</button>
-      <button onclick="switchTab('subscriptions', this)" data-i18n>Subscriptions</button>
-      <button onclick="switchTab('groups', this)" data-i18n>Proxy Groups</button>
-    </nav>
+    <div id="nav-scroller" class="nav-scroller">
+      <button id="nav-scroll-left" type="button" class="nav-scroll-btn nav-scroll-left hidden" aria-label="Scroll tabs left" data-i18n-a onclick="scrollNav(-1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <nav id="main-nav" aria-label="Console sections" data-i18n-a>
+        <button class="active" onclick="switchTab('overview', this)" data-i18n>Overview</button>
+        <button onclick="switchTab('proxies', this)" data-i18n>Proxies</button>
+        <button onclick="switchTab('connections', this)" data-i18n>Connections</button>
+        <button onclick="switchTab('capture', this)" data-i18n>HTTP Capture</button>
+        <button onclick="switchTab('rules', this)" data-i18n>Rules</button>
+        <button onclick="switchTab('logs', this)" data-i18n>Logs</button>
+        <button onclick="switchTab('dns', this)" data-i18n>DNS</button>
+        <button onclick="switchTab('subscriptions', this)" data-i18n>Subscriptions</button>
+        <button onclick="switchTab('groups', this)" data-i18n>Proxy Groups</button>
+      </nav>
+      <button id="nav-scroll-right" type="button" class="nav-scroll-btn nav-scroll-right hidden" aria-label="Scroll tabs right" data-i18n-a onclick="scrollNav(1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+    </div>
   </div>
 </div>
 
@@ -1996,6 +2126,8 @@ function applyI18n() {
   else if (activeTab === 'groups' && document.getElementById('group-list')?.innerHTML) loadGroups();
   else if (activeTab === 'rules') renderRulesPage();
   else if (activeTab === 'dns' && lastDnsState) renderDnsResult(lastDnsState);
+  updateNavScrollHints();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateNavScrollHints);
 }
 
 async function applyLang(code, opts = {}) {
@@ -2057,6 +2189,57 @@ async function initI18n(hashLang) {
     if (initial !== 'en') await applyLang(initial, { persist: false });
     else if (sel) sel.value = 'en';
   } catch (_) {}
+}
+
+function toggleHeaderSettings(force) {
+  const panel = document.getElementById('header-actions');
+  const btn = document.getElementById('header-settings-btn');
+  if (!panel) return false;
+  const open = force === undefined ? !panel.classList.contains('open') : Boolean(force);
+  panel.classList.toggle('open', open);
+  if (btn) {
+    btn.classList.toggle('is-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  return open;
+}
+
+function updateNavScrollHints() {
+  const scroller = document.getElementById('nav-scroller');
+  const nav = document.getElementById('main-nav');
+  const leftBtn = document.getElementById('nav-scroll-left');
+  const rightBtn = document.getElementById('nav-scroll-right');
+  if (!nav) return { canLeft: false, canRight: false };
+  let canLeft = false, canRight = false;
+  if (typeof nav.getBoundingClientRect === 'function' && nav.firstElementChild && nav.lastElementChild) {
+    const nr = nav.getBoundingClientRect();
+    if (nr.width > 0) {
+      const fr = nav.firstElementChild.getBoundingClientRect();
+      const lr = nav.lastElementChild.getBoundingClientRect();
+      canLeft = Math.min(fr.left, lr.left) < nr.left - 1;
+      canRight = Math.max(fr.right, lr.right) > nr.right + 1;
+    }
+  } else {
+    const max = Math.max(0, (nav.scrollWidth || 0) - (nav.clientWidth || 0));
+    canLeft = (nav.scrollLeft || 0) > 1;
+    canRight = (nav.scrollLeft || 0) < max - 1;
+  }
+  if (scroller && scroller.classList) {
+    scroller.classList.toggle('can-left', canLeft);
+    scroller.classList.toggle('can-right', canRight);
+  }
+  setHidden(leftBtn, !canLeft);
+  setHidden(rightBtn, !canRight);
+  return { canLeft, canRight };
+}
+
+function scrollNav(dir) {
+  const nav = document.getElementById('main-nav');
+  if (!nav) return;
+  const step = Math.max(120, Math.round((nav.clientWidth || 240) * 0.65)) * dir;
+  if (typeof nav.scrollBy === 'function') nav.scrollBy({ left: step, behavior: 'smooth' });
+  else nav.scrollLeft = (nav.scrollLeft || 0) + step;
+  updateNavScrollHints();
 }
 
 function renderGroupType(type) {
@@ -3298,6 +3481,13 @@ secretInput.addEventListener('change', e => {
 });
 
 initI18n(hashLang);
+const mainNav = document.getElementById('main-nav');
+if (mainNav && typeof mainNav.addEventListener === 'function') {
+  mainNav.addEventListener('scroll', updateNavScrollHints, { passive: true });
+}
+window.addEventListener('resize', updateNavScrollHints);
+updateNavScrollHints();
+if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateNavScrollHints);
 updateRuleTargets();
 loadOverview();
 setInterval(async () => {

@@ -372,4 +372,38 @@ test.describe('browser zh-CN locale auto-detection', () => {
     await expect(page.locator('#conn-list td[data-label="目标"]')).toHaveCount(1);
     await expect(page.locator('#conn-list td[data-label="操作"] button')).toHaveText('关闭');
   });
+
+  test('mobile viewport folds header settings by default and stacks language and API secret on two rows', async ({ page, dashboard: d }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await d.open();
+    const toggle = page.locator('#header-settings-btn');
+    const panel = page.locator('#header-actions');
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel).toBeHidden();
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(panel).toBeVisible();
+    const langBox = await page.locator('#lang-select').boundingBox();
+    const secretBox = await page.locator('#api-secret').boundingBox();
+    const saveBox = await panel.locator('button.btn-success').boundingBox();
+    expect(langBox).not.toBeNull();
+    expect(secretBox).not.toBeNull();
+    expect(saveBox).not.toBeNull();
+    expect(secretBox.y).toBeGreaterThanOrEqual(langBox.y + langBox.height);
+    expect(Math.abs(secretBox.y - saveBox.y)).toBeLessThan(8);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel).toBeHidden();
+
+    // Floating nav scroll indicators appear for overflowing mobile tab bar.
+    const navLeft = page.locator('#nav-scroll-left');
+    const navRight = page.locator('#nav-scroll-right');
+    await expect(navLeft).toBeHidden();
+    await expect(navRight).toBeVisible();
+    await navRight.click();
+    await expect(navLeft).toBeVisible();
+  });
 });
