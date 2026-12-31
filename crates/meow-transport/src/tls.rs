@@ -14,6 +14,7 @@ pub fn mozilla_roots() -> &'static [boring::x509::X509] {
     boring_backend::boring_roots()
 }
 
+pub use boring_backend::ensure_ech_config_list_usable;
 use boring_backend::{BoringInner, LazyBoringInner};
 
 #[derive(Debug, Clone)]

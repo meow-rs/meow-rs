@@ -402,7 +402,18 @@ pub trait ProxySelection: Send + Sync {
     fn can_unfix(&self) -> bool;
 }
 
+/// User TCP evidence for a supervised automatic selection. The loop owns
+/// this callback and its interval budget, groups keep a weak reference.
+pub type SoftProbe = dyn Fn(&Arc<dyn Proxy>, u64, &crate::conn::OpenOutcome) + Send + Sync;
+
 pub trait Proxy: ProxyAdapter {
+    fn set_soft_probe(&self, _probe: std::sync::Weak<SoftProbe>) {}
+
+    /// The live automatic incumbent, without changing selection or pins.
+    fn automatic_member(&self) -> Option<Arc<dyn Proxy>> {
+        None
+    }
+
     fn alive(&self) -> bool;
     fn alive_for_url(&self, url: &str) -> bool;
     fn last_delay(&self) -> u16;
@@ -492,6 +503,11 @@ pub trait Proxy: ProxyAdapter {
     /// Leaf adapters return zero; automatic groups increment on every dial.
     fn usage_generation(&self) -> u64 {
         0
+    }
+
+    /// Whether real user traffic reached this group in the last interval.
+    fn used_within(&self, _interval: std::time::Duration) -> bool {
+        false
     }
 
     /// For automatic groups: which members cannot carry a `dialer-proxy`

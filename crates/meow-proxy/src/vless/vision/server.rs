@@ -644,7 +644,10 @@ impl ProxyConn for VisionServerConn {
             return None;
         }
         let (r, w) = meow_transport::try_split_stream(self.inner).ok()?;
-        Some((Box::new(r), Box::new(w)))
+        Some((
+            Box::new(r),
+            Box::new(crate::stream_conn::TransportWriteHalf(w)),
+        ))
     }
 }
 

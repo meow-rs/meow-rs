@@ -1141,7 +1141,7 @@ These have been tested against a real subscription and confirmed working:
 - Rule-based routing with DOMAIN, DOMAIN-SUFFIX, IP-CIDR, GEOIP rules
 - Shadowsocks AEAD proxies with selector group + url-test health check
 - Trojan with TLS + WebSocket transport
-- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade/XHTTP transports (XHTTP split modes over HTTP/2; HTTP/1.1-only and HTTP/3 unsupported, mixed `[h2, http/1.1]` narrowed to h2)
+- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade/XHTTP transports (XHTTP split modes over HTTP/2 or HTTP/3 with `xhttp-h3`, HTTP/1.1-only unsupported, mixed `[h2, http/1.1]` narrowed to h2)
 - VMess AEAD TCP/WebSocket outbound
 - Snell v3/v4/v5/v6 outbound with UDP-over-TCP
 - Hysteria2 TCP/UDP with Docker integration coverage

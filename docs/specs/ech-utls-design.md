@@ -81,9 +81,25 @@ pub enum EchOpts {
 ```
 
 DNS-sourced ECH (`ech-opts.enable = true` without `ech-opts.config`) is **implemented** at the
-config layer: `meow_config::ech_dns::preresolve_ech` queries the HTTPS (RR 65) record via
-`hickory-resolver` and writes the wire-format `ECHConfigList` back as base64, keeping the enum
+config layer. `meow_config::ech_dns` queries the HTTPS (RR 65) record via
+`meow-dns` and writes the wire-format `ECHConfigList` back as base64, keeping the enum
 single-variant so the `TlsConfig` schema stays stable.
+
+[Mihomo](https://github.com/MetaCubeX/mihomo/blob/Meta/adapter/outbound/ech.go#L29-L37)
+uses its proxy-server resolver for ECH. During startup and full reload the
+meow resolver graph is still under construction. Static proxies can use
+direct, IP-literal DoH entries from `dns.proxy-server-nameserver` when
+encrypted DNS is built in and enabled. Hostnames, fragments, proxy tags
+and effective H3 policies need additional bootstrap or routing decisions
+and are excluded. The node-policy matcher is unavailable at this stage.
+The earlier lookup path remains in use without an eligible endpoint and
+for callers without a profile, including provider updates.
+
+Under ADR-0002 Class A, after selecting the configured DoH pool we never
+retry via an unrelated resolver or plaintext UDP. Up to two servers are
+queried concurrently per unique name. Only a validated ECH result ends
+the search successfully. On failure the node retains its existing
+fail-closed dial behavior. Offline validation performs no lookups.
 
 ### YAML keys (mirror Go upstream)
 
