@@ -4,32 +4,56 @@
 //! split defaults (see the module docs in `mod.rs` for which and why;
 //! Linux global scope uses `policy_route.rs` instead). Routes are added
 //! with the blocking `route_manager` API at listener startup and removed on
-//! drop; a failed add is a warning, not a fatal error, because the device
-//! subnet's own on-link route frequently already covers the range (in which
-//! case some platforms report "route exists").
+//! drop. A pre-existing on-link route can cover the device subnet, so add
+//! failures normally warn. Split exclusion plans require all fragments.
 
 use ipnet::IpNet;
 use route_manager::{Route, RouteManager};
 use tracing::{debug, warn};
 
-pub(super) struct RouteGuard {
-    manager: RouteManager,
+pub(super) trait RouteOps {
+    fn add(&mut self, route: &Route) -> std::io::Result<()>;
+    fn delete(&mut self, route: &Route) -> std::io::Result<()>;
+}
+
+impl RouteOps for RouteManager {
+    fn add(&mut self, route: &Route) -> std::io::Result<()> {
+        RouteManager::add(self, route)
+    }
+    fn delete(&mut self, route: &Route) -> std::io::Result<()> {
+        RouteManager::delete(self, route)
+    }
+}
+
+pub(super) struct RouteGuard<M: RouteOps = RouteManager> {
+    manager: M,
     installed: Vec<Route>,
 }
 
 impl RouteGuard {
     /// Install one on-link route per net through interface `if_index`.
-    /// Individual failures are logged and skipped so a pre-existing
-    /// equivalent route does not abort listener startup.
-    pub(super) fn setup(if_index: u32, nets: &[IpNet]) -> std::io::Result<Self> {
-        let mut manager = RouteManager::new()?;
-        let mut installed = Vec::with_capacity(nets.len());
+    /// For a split exclusion plan, fail and roll back all owned routes on
+    /// the first error. A missing fragment could otherwise leak traffic.
+    pub(super) fn setup(if_index: u32, nets: &[IpNet], strict: bool) -> std::io::Result<Self> {
+        Self::install(RouteManager::new()?, if_index, nets, strict)
+    }
+}
+
+impl<M: RouteOps> RouteGuard<M> {
+    fn install(manager: M, if_index: u32, nets: &[IpNet], strict: bool) -> std::io::Result<Self> {
+        let mut guard = Self {
+            manager,
+            installed: Vec::with_capacity(nets.len()),
+        };
         for net in nets {
             let route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
-            match manager.add(&route) {
+            match guard.manager.add(&route) {
                 Ok(()) => {
                     debug!("tun auto-route: added {net} via if_index {if_index}");
-                    installed.push(route);
+                    guard.installed.push(route);
+                }
+                Err(e) if strict => {
+                    return Err(std::io::Error::other(format!("could not add {net}: {e}")))
                 }
                 Err(e) => warn!(
                     "tun auto-route: failed to add {net} via if_index {if_index}: {e} \
@@ -37,11 +61,11 @@ impl RouteGuard {
                 ),
             }
         }
-        Ok(Self { manager, installed })
+        Ok(guard)
     }
 }
 
-impl Drop for RouteGuard {
+impl<M: RouteOps> Drop for RouteGuard<M> {
     fn drop(&mut self) {
         for route in &self.installed {
             if let Err(e) = self.manager.delete(route) {
@@ -184,6 +208,43 @@ fn parse_default_interface(table: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_default_interface, pick_default_interface, DefaultCandidate};
+
+    #[test]
+    fn split_plan_rolls_back_only_its_own_routes_on_error() {
+        use super::{Route, RouteGuard, RouteOps};
+        use std::io;
+
+        struct Table<'a>(&'a mut Vec<(bool, u8)>);
+        impl RouteOps for Table<'_> {
+            fn add(&mut self, route: &Route) -> io::Result<()> {
+                self.0.push((true, route.prefix()));
+                if route.prefix() == 9 {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                Ok(())
+            }
+            fn delete(&mut self, route: &Route) -> io::Result<()> {
+                self.0.push((false, route.prefix()));
+                Ok(())
+            }
+        }
+
+        let nets = [
+            "1.0.0.0/8".parse().unwrap(),
+            "2.0.0.0/9".parse().unwrap(),
+            "3.0.0.0/10".parse().unwrap(),
+        ];
+        let mut events = Vec::new();
+        assert!(RouteGuard::install(Table(&mut events), 1, &nets, true).is_err());
+        assert_eq!(events, [(true, 8), (true, 9), (false, 8)]);
+        events.clear();
+        // Ordinary plans keep their existing best-effort behavior.
+        drop(RouteGuard::install(Table(&mut events), 1, &nets, false).unwrap());
+        assert_eq!(
+            events,
+            [(true, 8), (true, 9), (true, 10), (false, 8), (false, 10)]
+        );
+    }
 
     fn candidate(net: &str, if_name: &str, scoped: bool, metric: u32) -> DefaultCandidate {
         let net: ipnet::IpNet = net.parse().unwrap();

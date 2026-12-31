@@ -420,6 +420,12 @@ async fn handle_http_inner(
                                         .record_download(&dn, n as meow_common::atomic::Int);
                                 },
                             )
+                            .with_write_bytes_views(
+                                |_| None,
+                                |gate: &mut ShutdownGate<'_, Box<dyn meow_common::ProxyConn>>| {
+                                    gate.inner.write_bytes()
+                                },
+                            )
                             .with_idle_timeout(inner.tcp_idle_timeout())
                             .run(
                                 &mut *client,
@@ -844,6 +850,18 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ShutdownGate<'_, T> {
         source: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().inner).poll_write(cx, source)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

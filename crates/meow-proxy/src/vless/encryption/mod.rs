@@ -36,6 +36,8 @@ mod client;
 mod factory;
 
 pub use client::ClientInstance;
+#[cfg(feature = "vless-vision")]
+pub(in crate::vless) use client::EncryptedStream;
 pub use factory::parse_client_encryption;
 
 #[cfg(test)]

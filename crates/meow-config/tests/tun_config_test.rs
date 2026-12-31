@@ -712,7 +712,12 @@ async fn route_exclusions_are_validated_and_normalized() {
     let global =
         load_config_from_str("tun: {auto-route: true, route-exclude-address: [192.0.2.0/24]}")
             .await;
-    assert_eq!(global.is_ok(), cfg!(target_os = "linux"));
+    let supported = cfg!(any(target_os = "linux", target_os = "macos"));
+    assert_eq!(global.is_ok(), supported);
+    let named = load_config_from_str(
+        "listeners: [{name: test, type: tun, auto-route: global, route-exclude-address: ['2001:db8::/32']}]",
+    ).await;
+    assert_eq!(named.is_ok(), supported);
 }
 
 #[tokio::test]

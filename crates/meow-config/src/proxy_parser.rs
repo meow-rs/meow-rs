@@ -2780,8 +2780,62 @@ fn parse_vless(
     }
 
     let mut chain = TransportChain::empty();
+    let use_h3 = network == "xhttp" && alpn == ["h3"];
+    #[cfg(feature = "xhttp-h3")]
+    let mut h3 = None;
 
-    if tls {
+    if use_h3 {
+        if !tls || reality.is_some() {
+            return Err("vless: xhttp HTTP/3 requires TLS without REALITY".into());
+        }
+        #[cfg(not(feature = "xhttp-h3"))]
+        return Err(StaticProxyError::build_gap(
+            "vless: xhttp HTTP/3 requires the `xhttp-h3` Cargo feature",
+        ));
+        #[cfg(feature = "xhttp-h3")]
+        {
+            use meow_proxy::xhttp_h3::{XhttpH3Config, XhttpH3Layer};
+            // mihomo's QUIC dial uses ToStdConfig, without a uTLS profile.
+            if client_fingerprint.is_some() {
+                tracing::warn!(proxy = %name, "vless: xhttp HTTP/3 uses native QUIC TLS, ignoring client-fingerprint");
+            }
+            for key in [
+                "fingerprint",
+                "name-cert-verify",
+                "certificate",
+                "private-key",
+            ] {
+                if config
+                    .get(key)
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                {
+                    return Err(format!("vless: xhttp HTTP/3 cannot honor {key}").into());
+                }
+            }
+            let xhttp = parse_vless_xhttp_config(config, server, &servername, tls)?;
+            meow_transport::xhttp::validate_config(&xhttp).map_err(|e| format!("vless: {e}"))?;
+            let options = XhttpH3Config {
+                xhttp,
+                host: server.to_owned(),
+                port,
+                server_name: if servername.is_empty() {
+                    server.to_owned()
+                } else {
+                    servername.clone()
+                },
+                skip_cert_verify,
+                additional_roots: Vec::new(),
+                dialer: dialer.is_proxy().then(|| Arc::clone(dialer)),
+            };
+            let layer = if ech.required {
+                XhttpH3Layer::new_with_ech(options, ech.config)
+            } else {
+                XhttpH3Layer::new(options)
+            }
+            .map_err(|e| format!("vless: xhttp HTTP/3: {e}"))?;
+            h3 = Some(Box::new(layer));
+        }
+    } else if tls {
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let sni = if servername.is_empty() {
             server
@@ -2914,6 +2968,7 @@ fn parse_vless(
             };
             chain.push(Box::new(HttpUpgradeLayer::new(hu_cfg)));
         }
+        "xhttp" if use_h3 => {} // QUIC handles its own TLS handshake above.
         "xhttp" => {
             let xhttp_cfg = parse_vless_xhttp_config(config, server, &servername, tls)?;
             meow_transport::xhttp::validate_config(&xhttp_cfg)
@@ -2927,6 +2982,12 @@ fn parse_vless(
             );
         }
     }
+
+    #[cfg(feature = "xhttp-h3")]
+    let chain = match h3 {
+        Some(layer) => meow_proxy::vless_adapter::VlessTransport::XhttpH3(layer),
+        None => chain.into(),
+    };
 
     #[cfg_attr(not(feature = "vless-encryption"), allow(unused_mut))]
     let mut adapter = VlessAdapter::new(
@@ -3336,13 +3397,16 @@ pub fn check_mux_shape(
     Ok(())
 }
 
-/// XHTTP supports HTTP/2 only. Reject HTTP/3 and unknown protocols; a mixed
+/// Only the exact list `[h3]` selects QUIC. Reject mixed H3 lists. A mixed
 /// `[h2, http/1.1]` list is narrowed to `["h2"]` with a Class B warning so
 /// common exported configs still reach H2-capable servers.
 #[cfg(feature = "vless")]
 fn normalize_xhttp_alpn(alpn: Vec<String>) -> std::result::Result<Vec<String>, String> {
+    if alpn == ["h3"] {
+        return Ok(alpn);
+    }
     if alpn.iter().any(|proto| proto.eq_ignore_ascii_case("h3")) {
-        return Err("vless: xhttp over HTTP/3 is not supported; remove \"h3\" from alpn".into());
+        return Err("vless: xhttp HTTP/3 requires exactly alpn: [h3]".into());
     }
     let mut has_h2 = false;
     let mut has_http1 = false;
@@ -3354,16 +3418,16 @@ fn normalize_xhttp_alpn(alpn: Vec<String>) -> std::result::Result<Vec<String>, S
         } else {
             return Err(format!(
                 "vless: xhttp alpn contains unsupported protocol {proto:?}; \
-                 XHTTP supports HTTP/2 only (omit alpn or use [\"h2\"])"
+                 omit alpn or select [\"h2\"] or [\"h3\"]"
             ));
         }
     }
     if has_http1 && !has_h2 {
-        return Err("vless: xhttp over HTTP/1.1 is not supported; XHTTP requires HTTP/2".into());
+        return Err("vless: xhttp over HTTP/1.1 is not supported".into());
     }
     if has_http1 {
         tracing::warn!(
-            "vless: xhttp supports HTTP/2 only; narrowing mixed alpn to [\"h2\"] \
+            "vless: xhttp over TCP supports HTTP/2 only; narrowing mixed alpn to [\"h2\"] \
              (Class B divergence per ADR-0002)"
         );
         return Ok(vec!["h2".to_string()]);
@@ -3397,7 +3461,7 @@ fn parse_vless_xhttp_config(
     warn_unknown_xhttp_opts(xhttp_opts);
     if xhttp_opt(xhttp_opts, &["reuse-settings", "reuseSettings", "xmux"]).is_some() {
         tracing::warn!(
-            "vless: xhttp-opts.reuse-settings is ignored; all tunnels share one HTTP/2 connection \
+            "vless: xhttp-opts.reuse-settings is ignored; connection sharing uses the transport defaults \
              (Class B divergence per ADR-0002)"
         );
     }
@@ -3408,7 +3472,7 @@ fn parse_vless_xhttp_config(
     .is_some()
     {
         tracing::warn!(
-            "vless: xhttp-opts.max-receive-buffer-per-stream is ignored; using the fixed shared-h2 \
+            "vless: xhttp-opts.max-receive-buffer-per-stream is ignored; using the transport default \
              receive window (Class B divergence per ADR-0002)"
         );
     }
@@ -4078,14 +4142,20 @@ fn decode_mldsa65_public_key(s: &str) -> Option<Vec<u8>> {
     })
 }
 
-// Default ALPN per transport (xray REALITY rejects gRPC/h2 without h2; ws CDNs expect http/1.1).
+// WsLayer writes an HTTP/1.1 Upgrade request. If a CDN selects h2 from
+// a mixed list it expects a connection preface and never sees a valid GET.
 #[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
+    if network == "ws" {
+        if !alpn.is_empty() && alpn != ["http/1.1"] {
+            tracing::warn!("WebSocket Upgrade requires HTTP/1.1, overriding the configured ALPN");
+        }
+        return vec!["http/1.1".to_string()];
+    }
     if !alpn.is_empty() {
         return alpn;
     }
     match network {
-        "ws" => vec!["http/1.1".to_string()],
         "grpc" | "h2" | "xhttp" => vec!["h2".to_string()],
         _ => alpn,
     }

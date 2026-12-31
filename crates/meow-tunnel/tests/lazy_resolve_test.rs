@@ -115,6 +115,38 @@ async fn lazy_skips_dns_when_domain_rule_matches_first() {
 }
 
 #[tokio::test]
+async fn skipped_udp_lookup_cannot_make_a_no_resolve_rule_win_on_tcp() {
+    // A host entry makes an accidental lookup deterministic without a socket
+    // or a clock. If the UDP rule resolves early, the second rule wins.
+    let cfg: meow_config::raw::RawConfig = serde_saphyr::from_str(
+        r#"
+rules:
+  - AND,((NETWORK,udp),(IP-CIDR,203.0.113.0/24)),REJECT
+  - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+  - DOMAIN-SUFFIX,example.test,DIRECT
+"#,
+    )
+    .unwrap();
+    let parsed = meow_config::rebuild_from_raw(&cfg).unwrap();
+    assert_eq!(parsed.rules.len(), 3);
+    let tunnel = Tunnel::new(build_resolver_with_host(
+        "example.test",
+        "203.0.113.1".parse().unwrap(),
+    ));
+    tunnel.update_proxies(parsed.proxies, parsed.dialer_registry);
+    tunnel.update_rules(parsed.rules);
+    let mut md = Metadata {
+        network: Network::Tcp,
+        host: "example.test".into(),
+        dst_port: 443,
+        ..Default::default()
+    };
+    let target = tunnel.inner().resolve_proxy_lazy(&mut md).await.unwrap();
+    assert_eq!(target.rule_name, "DomainSuffix");
+    assert_eq!(md.dst_ip, None);
+}
+
+#[tokio::test]
 async fn lazy_falls_through_to_final_when_nothing_matches() {
     let real_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
     let resolver = build_resolver_with_host("example.test", real_ip);

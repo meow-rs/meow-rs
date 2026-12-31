@@ -8,7 +8,7 @@
 
 mod packet;
 mod request;
-mod split;
+pub(crate) mod split;
 
 use async_trait::async_trait;
 use rand::Rng as _;
@@ -18,8 +18,12 @@ use crate::h2_common::{
 };
 use crate::{Result, Stream, Transport, TransportError};
 
-use request::RequestFactory;
-use split::{FailureState, XhttpSplitStream};
+// The QUIC client lives in meow-proxy. Share the wire format, packet
+// scheduling and half-close logic without making this crate own UDP sockets.
+pub use packet::{packet_stream_external, XhttpPacketResponse, XhttpPacketSender};
+pub use request::RequestFactory;
+use split::XhttpSplitStream;
+pub use split::{split_stream, FailureState, XhttpDownlink};
 
 /// Upper bound for `x-padding-bytes` — the padding becomes a `String` of that
 /// length inside a Referer header on every connect, so an unbounded value is

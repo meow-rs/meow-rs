@@ -125,7 +125,11 @@ struct TrackedStream<'a, S> {
     accounting: Option<(&'a Statistics, &'a ConnCounters)>,
 }
 
-impl ProxyConn for TrackedStream<'_, Box<dyn ProxyConn>> {}
+impl ProxyConn for TrackedStream<'_, Box<dyn ProxyConn>> {
+    fn open_observation(&self) -> Option<&meow_common::conn::OpenObservation> {
+        self.stream.open_observation()
+    }
+}
 
 impl<S: AsyncRead + Unpin> AsyncRead for TrackedStream<'_, S> {
     fn poll_read(

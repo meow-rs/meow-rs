@@ -179,6 +179,14 @@ cargo test -p meow-transport --features xhttp --lib --test xhttp_test
 cargo test -p meow-config --lib xhttp
 cargo test -p meow-config --test vless_config_test xhttp
 
+# XHTTP over HTTP/3, including standalone feature builds and a disabled build.
+cargo clippy -p meow-proxy --no-default-features --features xhttp-h3 --lib -- -D warnings
+cargo check -p meow-config --no-default-features --features xhttp-h3 --lib
+cargo test -p meow-proxy --no-default-features --features xhttp-h3 --test xhttp_h3_test
+cargo test -p meow-proxy --no-default-features --features xhttp-h3 --lib -- xhttp_h3 http3_client packet_conn_socket
+cargo test -p meow-config --features xhttp-h3 --lib --test vless_config_test xhttp
+cargo test -p meow-config --no-default-features --features vless --test vless_config_test parse_vless_xhttp_h3_requires_feature
+
 # TrustTunnel is opt-in; its wire tests and parser/adapter integration need
 # explicit feature runs, including the disabled-feature parser contract.
 cargo test -p meow-proxy --no-default-features --features trusttunnel --lib trusttunnel

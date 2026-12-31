@@ -1023,15 +1023,20 @@ pub(super) async fn put_configs(
         return reload_rejected(StatusCode::BAD_REQUEST, &e);
     }
     if let Some(ps) = raw_config.proxies.as_mut() {
-        if let Err(e) =
-            meow_config::ech_dns::preresolve_ech(ps, raw_config.strict.unwrap_or(false)).await
+        let dns = raw_config.dns.as_ref();
+        if let Err(e) = meow_config::ech_dns::preresolve_ech_with_dns(
+            ps,
+            raw_config.strict.unwrap_or(false),
+            dns,
+        )
+        .await
         {
             if !force {
                 return reload_rejected(StatusCode::BAD_REQUEST, &format!("{e} (strict mode)"));
             }
             tracing::warn!("config reload: {e}; retrying ECH preresolve leniently under force");
             forced.push(e.to_string());
-            let _ = meow_config::ech_dns::preresolve_ech(ps, false).await;
+            let _ = meow_config::ech_dns::preresolve_ech_with_dns(ps, false, dns).await;
         }
         if let Some(base) = disk_parsed_base.as_mut() {
             base.proxies = Some(ps.clone());

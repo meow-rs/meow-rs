@@ -78,7 +78,8 @@ plugin binary the operator pruned.
 | `transport-ws` | `meow-transport` | WebSocket layer |
 | `transport-grpc` | `meow-transport` | gRPC/gun layer |
 | `transport-h2` | `meow-transport` | H2 + HTTP-upgrade layers |
-| `xhttp` | `meow-transport` | XHTTP (splithttp) transport: `stream-one` / `stream-up` / `packet-up` over HTTP/2 (HTTP/1.1-only and HTTP/3 are unsupported and rejected at config load; mixed `[h2, http/1.1]` narrows to `[h2]`) |
+| `xhttp` | `meow-transport` | XHTTP over HTTP/2 and the shared request builder, split stream and packet upload queue |
+| `xhttp-h3` | `meow-app`, `meow-config`, `meow-proxy` | VLESS XHTTP over HTTP/3 via quiche and BoringSSL. Included in `full`, excluded from `minimal`, opt-in for the libraries. |
 
 ### Inbound features
 

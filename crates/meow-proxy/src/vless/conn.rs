@@ -914,19 +914,37 @@ impl VlessConn {
         Poll::Ready(Ok(flushed))
     }
 
-    // Called only from the Vision wrapper (vless-vision feature).
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    // Vision uses the immediate record layer. Never recurse into an
+    // encrypted stream's underlying XHTTP, TLS or REALITY transport.
+    #[cfg(all(feature = "vless-vision", feature = "vless-encryption"))]
+    fn encrypted_stream(&mut self) -> Option<&mut super::encryption::EncryptedStream> {
+        (*self.inner).as_any_mut().downcast_mut()
+    }
+
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn supports_raw_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.supports_vision_direct();
+        }
         meow_transport::supports_raw_passthrough(&mut *self.inner)
     }
 
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.enable_vision_direct_read();
+        }
         meow_transport::enable_raw_read_passthrough(&mut *self.inner)
     }
 
-    #[cfg_attr(not(feature = "vless-vision"), allow(dead_code))]
+    #[cfg(feature = "vless-vision")]
     pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
+        #[cfg(feature = "vless-encryption")]
+        if let Some(stream) = self.encrypted_stream() {
+            return stream.enable_vision_direct_write();
+        }
         meow_transport::enable_raw_write_passthrough(&mut *self.inner)
     }
     /// True once both VLESS framing headers are completely done and the
@@ -955,119 +973,15 @@ impl AsyncRead for VlessConn {
         }
         let this = &mut *self;
         ready!(this.poll_flush_deferred_header(cx, false))?;
-        if this.response_pending {
-            if this.response_pos == 0 && buf.remaining() >= 2 {
-                let unfilled = buf.initialize_unfilled();
-                let mut sub = ReadBuf::new(unfilled);
-                match Pin::new(&mut *this.inner).poll_read(cx, &mut sub) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let n = sub.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "vless: server closed before response header",
-                            )));
-                        }
-                        if n == 1 {
-                            this.response_buf[0] = unfilled[0];
-                            this.response_pos = 1;
-                        } else {
-                            let version = unfilled[0];
-                            let addon_length = unfilled[1] as usize;
-                            if version != 0x00 {
-                                this.response_buf = [version, unfilled[1]];
-                                this.response_pos = 2;
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "vless: version mismatch: expected 0x00, got {version:#04x}"
-                                    ),
-                                )));
-                            }
-                            let header_total = 2 + addon_length;
-                            if n >= header_total {
-                                let payload_len = n - header_total;
-                                this.response_pending = false;
-                                tracing::debug!("VLESS: response header consumed lazily");
-                                if payload_len > 0 {
-                                    unfilled.copy_within(header_total..n, 0);
-                                    buf.advance(payload_len);
-                                    return Poll::Ready(Ok(()));
-                                }
-                                // Header arrived alone; read payload now rather than
-                                // returning a spurious 0-byte EOF to the caller.
-                                return Pin::new(&mut self.inner).poll_read(cx, buf);
-                            }
-                            // Partial addon bytes landed in this read; preserve
-                            // them and finish discarding in the incremental loop.
-                            this.response_buf = [version, unfilled[1]];
-                            this.response_addon = vec![0u8; addon_length];
-                            let have = n - 2;
-                            this.response_addon[..have].copy_from_slice(&unfilled[2..n]);
-                            this.response_pos = n;
-                        }
-                    }
-                }
-            }
-            while this.response_pos < 2 {
-                let pos = this.response_pos;
-                let mut tmp = ReadBuf::new(&mut this.response_buf[pos..]);
-                match Pin::new(&mut *this.inner).poll_read(cx, &mut tmp) {
-                    Poll::Ready(Ok(())) => {
-                        let n = tmp.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "vless: server closed before response header",
-                            )));
-                        }
-                        this.response_pos += n;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            let version = this.response_buf[0];
-            let addon_length = this.response_buf[1] as usize;
-            if version != 0x00 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("vless: version mismatch: expected 0x00, got {version:#04x}"),
-                )));
-            }
-            // Discard addon bytes if any — also cancel-safe: progress
-            // counts against the persistent response_pos, and the scratch
-            // buffer survives Pending.
-            if addon_length > 0 {
-                if this.response_addon.len() != addon_length {
-                    this.response_addon = vec![0u8; addon_length];
-                }
-                while this.response_pos - 2 < addon_length {
-                    let pos = this.response_pos - 2;
-                    let mut tmp = ReadBuf::new(&mut this.response_addon[pos..]);
-                    match Pin::new(&mut *this.inner).poll_read(cx, &mut tmp) {
-                        Poll::Ready(Ok(())) => {
-                            let n = tmp.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "vless: EOF during addon discard",
-                                )));
-                            }
-                            this.response_pos += n;
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            }
-            this.response_pending = false;
-            this.response_addon = Vec::new();
-            tracing::debug!("VLESS: response header consumed lazily");
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        poll_vless_response_read(
+            &mut *this.inner,
+            &mut this.response_pending,
+            &mut this.response_buf,
+            &mut this.response_pos,
+            &mut this.response_addon,
+            cx,
+            buf,
+        )
     }
 }
 
@@ -1152,23 +1066,226 @@ impl ProxyConn for VlessConn {
             .ok()
     }
 
+    fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+        meow_transport::supports_write_bytes(&*self.inner)
+            .then_some(self as &mut dyn meow_common::WriteBytes)
+    }
+
     fn can_split(&self) -> bool {
-        !self.response_pending
-            && self.header_pending.is_none()
-            && !self.header_needs_flush
-            && !self.header_write_pending
-            && !self.header_only_pending
-            && self.pending_payload.is_none()
-            && self.consumed_payload.is_none()
-            && meow_transport::can_split_stream(&*self.inner)
+        self.can_split_uplink_ready() && meow_transport::can_split_stream(&*self.inner)
     }
 
     fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
         if !self.can_split() {
             return None;
         }
+        let response_pending = self.response_pending;
+        let response_buf = self.response_buf;
+        let response_pos = self.response_pos;
+        let response_addon = self.response_addon;
         let (r, w) = meow_transport::try_split_stream(self.inner).ok()?;
-        Some((Box::new(r), Box::new(w)))
+        let read_half: Box<dyn meow_common::ConnReadHalf> = if response_pending {
+            Box::new(VlessReadHalf {
+                inner: r,
+                response_pending,
+                response_buf,
+                response_pos,
+                response_addon,
+            })
+        } else {
+            Box::new(r)
+        };
+        Some((
+            read_half,
+            Box::new(crate::stream_conn::TransportWriteHalf(w)),
+        ))
+    }
+}
+
+impl VlessConn {
+    fn can_split_uplink_ready(&self) -> bool {
+        self.header_pending.is_none()
+            && !self.header_needs_flush
+            && !self.header_write_pending
+            && !self.header_only_pending
+            && self.pending_payload.is_none()
+            && self.consumed_payload.is_none()
+    }
+}
+
+impl meow_common::WriteBytes for VlessConn {
+    fn poll_write_bytes(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        if !self.can_split_uplink_ready() {
+            let Some(len) = bytes.as_ref().map(BytesMut::len) else {
+                return Poll::Ready(Ok(()));
+            };
+            if len == 0 {
+                *bytes = None;
+                return Poll::Ready(Ok(()));
+            }
+            let n = {
+                let slice = &bytes.as_ref().expect("checked Some")[..];
+                ready!(self.as_mut().poll_write(cx, slice))?
+            };
+            if n == len {
+                *bytes = None;
+            } else {
+                let _ = bytes.as_mut().expect("checked Some").split_to(n);
+            }
+            return Poll::Ready(Ok(()));
+        }
+        meow_transport::poll_write_bytes(&mut *self.inner, cx, bytes)
+    }
+}
+
+fn poll_vless_response_read<R: AsyncRead + Unpin + ?Sized>(
+    inner: &mut R,
+    response_pending: &mut bool,
+    response_buf: &mut [u8; 2],
+    response_pos: &mut usize,
+    response_addon: &mut Vec<u8>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    if *response_pending {
+        if *response_pos == 0 && buf.remaining() >= 2 {
+            let unfilled = buf.initialize_unfilled();
+            let mut sub = ReadBuf::new(unfilled);
+            match Pin::new(&mut *inner).poll_read(cx, &mut sub) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = sub.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "vless: server closed before response header",
+                        )));
+                    }
+                    if n == 1 {
+                        response_buf[0] = unfilled[0];
+                        *response_pos = 1;
+                    } else {
+                        let version = unfilled[0];
+                        let addon_length = unfilled[1] as usize;
+                        if version != 0x00 {
+                            *response_buf = [version, unfilled[1]];
+                            *response_pos = 2;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "vless: version mismatch: expected 0x00, got {version:#04x}"
+                                ),
+                            )));
+                        }
+                        let header_total = 2 + addon_length;
+                        if n >= header_total {
+                            let payload_len = n - header_total;
+                            *response_pending = false;
+                            tracing::debug!("VLESS: response header consumed lazily");
+                            if payload_len > 0 {
+                                unfilled.copy_within(header_total..n, 0);
+                                buf.advance(payload_len);
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Pin::new(inner).poll_read(cx, buf);
+                        }
+                        *response_buf = [version, unfilled[1]];
+                        *response_addon = vec![0u8; addon_length];
+                        let have = n - 2;
+                        response_addon[..have].copy_from_slice(&unfilled[2..n]);
+                        *response_pos = n;
+                    }
+                }
+            }
+        }
+        while *response_pos < 2 {
+            let pos = *response_pos;
+            let mut tmp = ReadBuf::new(&mut response_buf[pos..]);
+            match Pin::new(&mut *inner).poll_read(cx, &mut tmp) {
+                Poll::Ready(Ok(())) => {
+                    let n = tmp.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "vless: server closed before response header",
+                        )));
+                    }
+                    *response_pos += n;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let version = response_buf[0];
+        let addon_length = response_buf[1] as usize;
+        if version != 0x00 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vless: version mismatch: expected 0x00, got {version:#04x}"),
+            )));
+        }
+        if addon_length > 0 {
+            if response_addon.len() != addon_length {
+                *response_addon = vec![0u8; addon_length];
+            }
+            while *response_pos - 2 < addon_length {
+                let pos = *response_pos - 2;
+                let mut tmp = ReadBuf::new(&mut response_addon[pos..]);
+                match Pin::new(&mut *inner).poll_read(cx, &mut tmp) {
+                    Poll::Ready(Ok(())) => {
+                        let n = tmp.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "vless: EOF during addon discard",
+                            )));
+                        }
+                        *response_pos += n;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+        *response_pending = false;
+        *response_addon = Vec::new();
+        tracing::debug!("VLESS: response header consumed lazily");
+    }
+    Pin::new(inner).poll_read(cx, buf)
+}
+
+struct VlessReadHalf {
+    inner: Box<dyn AsyncRead + Unpin + Send>,
+    response_pending: bool,
+    response_buf: [u8; 2],
+    response_pos: usize,
+    response_addon: Vec<u8>,
+}
+
+impl AsyncRead for VlessReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        poll_vless_response_read(
+            &mut *this.inner,
+            &mut this.response_pending,
+            &mut this.response_buf,
+            &mut this.response_pos,
+            &mut this.response_addon,
+            cx,
+            buf,
+        )
     }
 }
 
@@ -4861,5 +4978,145 @@ mod tests {
         unblocker.await.unwrap();
         assert_eq!(reply, b"ok");
         assert_eq!(state.lock().unwrap().wire, expected);
+    }
+
+    #[cfg(feature = "mux")]
+    #[tokio::test]
+    async fn vless_into_split_with_pending_response_consumes_addon_while_streaming_write_bytes() {
+        use meow_common::ProxyConn;
+        use meow_transport::h2_common::{
+            client_builder, H2Stream, RecvState, INITIAL_CONNECTION_WINDOW, INITIAL_MAX_FRAME_SIZE,
+            INITIAL_STREAM_WINDOW,
+        };
+
+        let (client_io, server_io) = duplex(1024 * 1024);
+        let addon = [0xAA, 0xBB, 0xCC];
+        let down_payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let down_expected = down_payload.clone();
+
+        let server = tokio::spawn(async move {
+            let mut srv = h2::server::Builder::new()
+                .max_frame_size(INITIAL_MAX_FRAME_SIZE)
+                .initial_window_size(INITIAL_STREAM_WINDOW)
+                .initial_connection_window_size(INITIAL_CONNECTION_WINDOW)
+                .handshake(server_io)
+                .await
+                .unwrap();
+            let (req, mut respond) = srv.accept().await.unwrap().unwrap();
+            let drv = tokio::spawn(async move { while srv.accept().await.is_some() {} });
+            let mut body = req.into_body();
+            let mut uploaded = Vec::new();
+            // Wait for the initial deferred VLESS request header + first 4 KiB chunk
+            // before sending the VLESS response header with a 3-byte addon.
+            let first = body.data().await.unwrap().unwrap();
+            body.flow_control().release_capacity(first.len()).unwrap();
+            uploaded.extend_from_slice(&first);
+
+            let mut send = respond
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    false,
+                )
+                .unwrap();
+            let mut resp_frame = Vec::with_capacity(2 + addon.len() + 4096);
+            resp_frame.push(0x00);
+            resp_frame.push(addon.len() as u8);
+            resp_frame.extend_from_slice(&addon);
+            resp_frame.extend_from_slice(&down_payload[..4096]);
+            send.send_data(bytes::Bytes::from(resp_frame), false)
+                .unwrap();
+            send.send_data(bytes::Bytes::copy_from_slice(&down_payload[4096..]), true)
+                .unwrap();
+
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                uploaded.extend_from_slice(&chunk);
+            }
+            drop(send);
+            let _ = drv.await;
+            uploaded
+        });
+
+        let (mut h2_client, cli_conn) = client_builder().handshake(client_io).await.unwrap();
+        let cli_driver = tokio::spawn(async move {
+            let _ = cli_conn.await;
+        });
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("https://example.com/vless")
+            .body(())
+            .unwrap();
+        let (response, send_stream) = h2_client.send_request(req, false).unwrap();
+        drop(h2_client);
+        let h2_stream =
+            H2Stream::new(send_stream, RecvState::new(response)).with_conn_driver(cli_driver);
+
+        let addr = VlessAddr::Domain("example.com".into());
+        let mut expected_header_buf = BytesMut::new();
+        encode_request(
+            &mut expected_header_buf,
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            443,
+            &addr,
+        );
+        let expected_header = expected_header_buf.to_vec();
+        let mut conn = Box::new(
+            VlessConn::new_deferred(Box::new(h2_stream), &TEST_UUID, None, Cmd::Tcp, 443, &addr)
+                .await
+                .unwrap(),
+        );
+        assert!(conn.write_bytes().is_some());
+        assert!(
+            !conn.can_split(),
+            "unflushed deferred header must block split"
+        );
+
+        // Pre-split WriteBytes flushes the deferred VLESS header + first 4 KiB chunk.
+        let first_up = vec![0x51u8; 4096];
+        let mut first_slab = Some(BytesMut::from(&first_up[..]));
+        std::future::poll_fn(|cx| {
+            Pin::new(conn.write_bytes().unwrap()).poll_write_bytes(cx, &mut first_slab)
+        })
+        .await
+        .unwrap();
+        assert!(first_slab.is_none());
+        conn.flush().await.unwrap();
+
+        // Response has NOT been read yet (`response_pending == true`), yet `can_split()`
+        // is now true so Phase-2 relay can split immediately without waiting on downlink.
+        assert!(conn.response_pending);
+        assert!(conn.can_split());
+        let (mut r_half, mut w_half) = ProxyConn::into_split(conn).expect("must split");
+        assert!(w_half.write_bytes().is_some());
+
+        let rest_up: Vec<u8> = (0..128 * 1024).map(|i| ((i * 7) % 253) as u8).collect();
+        let rest_up_expected = rest_up.clone();
+        let writer = tokio::spawn(async move {
+            for chunk in rest_up.chunks(64 * 1024) {
+                let mut slab = Some(BytesMut::from(chunk));
+                std::future::poll_fn(|cx| {
+                    Pin::new(w_half.write_bytes().unwrap()).poll_write_bytes(cx, &mut slab)
+                })
+                .await
+                .unwrap();
+                assert!(slab.is_none());
+            }
+            w_half.shutdown().await.unwrap();
+        });
+
+        let mut got_down = Vec::new();
+        r_half.read_to_end(&mut got_down).await.unwrap();
+        drop(r_half);
+        writer.await.unwrap();
+        assert_eq!(got_down, down_expected);
+
+        let got_up = server.await.unwrap();
+        let mut expected_wire = expected_header;
+        expected_wire.extend_from_slice(&first_up);
+        expected_wire.extend_from_slice(&rest_up_expected);
+        assert_eq!(got_up, expected_wire);
     }
 }

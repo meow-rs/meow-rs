@@ -514,12 +514,28 @@ impl Proxy for DialerProxyAdapter {
         self.inner.group_display()
     }
 
+    fn used_within(&self, interval: std::time::Duration) -> bool {
+        self.inner.used_within(interval)
+    }
+
     fn usage_generation(&self) -> u64 {
         self.inner.usage_generation()
     }
 
     fn chain_health(&self) -> Option<&Arc<meow_common::ChainHealth>> {
         self.inner.chain_health()
+    }
+
+    fn set_lazy_wake(&self, armed: bool) {
+        self.inner.set_lazy_wake(armed);
+    }
+
+    fn set_soft_probe(&self, probe: std::sync::Weak<meow_common::adapter::SoftProbe>) {
+        self.inner.set_soft_probe(probe);
+    }
+
+    fn automatic_member(&self) -> Option<Arc<dyn Proxy>> {
+        self.inner.automatic_member()
     }
 
     fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {

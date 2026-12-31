@@ -31,7 +31,14 @@ impl ProxyAdapter for SlowProxy {
     fn health(&self) -> &ProxyHealth {
         &self.health
     }
-    async fn dial_tcp(&self, _: &Metadata) -> Result<Box<dyn ProxyConn>> {
+    async fn dial_tcp(&self, meta: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        if self.kind == AdapterType::Trojan {
+            let stream = Pending::default();
+            if meta.host == "early.example" {
+                stream.0.publish(refusal());
+            }
+            return Ok(Box::new(Box::new(stream) as Box<dyn ProxyConn>));
+        }
         tokio::time::sleep(Duration::from_secs(10)).await;
         Err(MeowError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -173,4 +180,117 @@ async fn expired_direct_dials_remain_exempt() {
     let group = group_with_member("fallback", Arc::clone(&slow) as Arc<dyn Proxy>);
     futures::future::join_all((0..5).map(|_| time_out(group.as_ref(), false))).await;
     assert!(slow.alive());
+}
+
+use meow_common::conn::{OpenObservation, OpenOutcome};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[derive(Default)]
+struct Pending(OpenObservation);
+
+impl ProxyConn for Pending {
+    fn open_observation(&self) -> Option<&OpenObservation> {
+        Some(&self.0)
+    }
+}
+
+impl AsyncRead for Pending {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Pending {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+fn provisional() -> Arc<dyn Proxy> {
+    Arc::new(SlowProxy {
+        health: ProxyHealth::new(),
+        kind: AdapterType::Trojan,
+    })
+}
+
+fn refusal() -> OpenOutcome {
+    OpenOutcome::Failed(MeowError::Io(io::ErrorKind::ConnectionRefused.into()))
+}
+
+async fn pending(group: &dyn Proxy) -> Box<dyn ProxyConn> {
+    group.dial_tcp(&Metadata::default()).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn provisional_dials_wait_for_a_single_verdict() {
+    for kind in ["fallback", "urltest", "nested", "loadbalance"] {
+        let member = provisional();
+        let group = group_with_member(kind, Arc::clone(&member));
+        let late = pending(&*group).await;
+        for n in 1..=5 {
+            let conn = pending(&*group).await;
+            let open = conn.open_observation().unwrap();
+            open.publish(OpenOutcome::Failed(MeowError::Proxy(
+                "authentication failed".into(),
+            )));
+            open.publish(refusal());
+            assert_eq!(member.alive(), n < 5, "{kind} attempt {n}");
+        }
+        late.open_observation()
+            .unwrap()
+            .publish(OpenOutcome::Confirmed);
+        assert!(!member.alive());
+        assert!(member.delay_history().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn completed_before_registration_and_old_generation() {
+    for kind in ["fallback", "urltest", "nested", "loadbalance"] {
+        let member = provisional();
+        let group = group_with_member(kind, Arc::clone(&member));
+        let old = pending(&*group).await;
+        meow_common::reset_sessions_reachable([Arc::clone(&group)]);
+        old.open_observation().unwrap().publish(refusal());
+        assert!(member.alive());
+        let meta = Metadata {
+            host: "early.example".into(),
+            ..Default::default()
+        };
+        group.dial_tcp(&meta).await.unwrap();
+        assert!(!member.alive(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn replacement_and_repin_fence_late_results() {
+    let member = provisional();
+    let slot: meow_common::ProviderSlot =
+        Arc::new(parking_lot::RwLock::new(vec![Arc::clone(&member)]));
+    let group = UrlTestGroup::new_with_providers("auto", vec![], 0, vec![Arc::clone(&slot)]);
+    let old = pending(&group).await;
+    group.selection().unwrap().force_set(Some(member.name()));
+    group.selection().unwrap().force_set(None);
+    old.open_observation().unwrap().publish(refusal());
+    assert!(member.alive());
+    let old = pending(&group).await;
+    *slot.write() = vec![provisional()];
+    old.open_observation().unwrap().publish(refusal());
+    assert!(member.alive());
+    assert!(slot.read()[0].alive());
 }

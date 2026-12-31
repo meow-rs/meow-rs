@@ -55,8 +55,8 @@ pub struct VisionConn {
     write_direct_enabled: bool,
     write_terminated: bool,
     tls_non_appdata_writes: u8,
-    /// The transport can switch writes to raw (plain TLS or REALITY over
-    /// the socket).  Without it the uplink ends padding with END, which a
+    /// The immediate record layer (TLS, REALITY or VLESS Encryption) can
+    /// switch writes to DIRECT. Otherwise the uplink uses END, which a
     /// Vision server accepts, instead of DIRECT (issue #495).
     raw_write_capable: bool,
     /// First-packet markers: the construction timestamp plus one-shot
@@ -127,8 +127,8 @@ impl VisionConn {
         }
 
         if pending.command == COMMAND_PADDING_DIRECT {
-            // Flush the outer TLS writer before switching writes to raw TCP so
-            // no sealed ciphertext record remains pending across the boundary.
+            // Finish the last padded record before switching the write side
+            // of TLS, REALITY or VLESS Encryption to passthrough.
             std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
         }
 
@@ -390,8 +390,8 @@ impl AsyncRead for VisionConn {
                         if !this.enable_inner_raw_read_passthrough() {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::Unsupported,
-                                "vision: server sent DIRECT but this transport cannot switch \
-                                 reads to raw (Vision needs raw TCP with tls or REALITY)",
+                                "vision: server sent DIRECT but the current record layer \
+                                 cannot switch reads to passthrough",
                             )));
                         }
                         tracing::debug!("XTLS Vision direct passthrough enabled");
@@ -468,6 +468,7 @@ impl ProxyConn for VisionConn {
             && !self.write_padding
             && self.write_pending.is_none()
             && !self.write_terminated
+            && !self.inner.response_pending
             && self.inner.can_split()
     }
 
@@ -500,12 +501,15 @@ mod tests {
         b'i',
     ];
 
-    /// A Vision conn over an in-memory pipe, which (like ws, gRPC or VLESS
-    /// encryption) cannot switch to raw writes.
+    /// A bare in-memory pipe has no record layer that can switch to DIRECT.
     fn vision_over_pipe() -> (VisionConn, tokio::io::DuplexStream) {
         let (client, server) = duplex(64 * 1024);
+        (vision_over(Box::new(client)), server)
+    }
+
+    fn vision_over(inner: Box<dyn meow_transport::Stream>) -> VisionConn {
         let vless = VlessConn {
-            inner: Box::new(client),
+            inner,
             response_pending: true,
             response_buf: [0; 2],
             response_pos: 0,
@@ -520,10 +524,10 @@ mod tests {
             pending_payload_accepted: 0,
             consumed_payload: None,
         };
-        (VisionConn::new(vless, UUID), server)
+        VisionConn::new(vless, UUID)
     }
 
-    async fn read_frame(server: &mut tokio::io::DuplexStream, with_uuid: bool) -> (u8, Vec<u8>) {
+    async fn read_frame(server: &mut (impl AsyncRead + Unpin), with_uuid: bool) -> (u8, Vec<u8>) {
         if with_uuid {
             let mut uuid = [0u8; UUID_LEN];
             server.read_exact(&mut uuid).await.unwrap();
@@ -542,7 +546,7 @@ mod tests {
     /// ServerHello, which arms DIRECT for the next app-data write.
     async fn handshake_with_tls13_target(
         conn: &mut VisionConn,
-        server: &mut tokio::io::DuplexStream,
+        server: &mut (impl AsyncWrite + Unpin),
     ) {
         conn.write_all(&CLIENT_HELLO).await.unwrap();
         let hello = tls13_server_hello(0x1301);
@@ -558,6 +562,143 @@ mod tests {
         conn.read_exact(&mut got).await.unwrap();
         assert_eq!(got, hello);
         assert!(conn.write_direct_enabled);
+    }
+
+    #[cfg(feature = "vless-encryption")]
+    async fn encrypted_pair(mode: u32) -> (VisionConn, Box<dyn meow_transport::Stream>) {
+        use crate::vless::encryption::{
+            server::{ServerInstance, ServerKey},
+            ClientInstance,
+        };
+        use meow_transport::tls::server::{TlsServer, TlsServerConfig};
+        use meow_transport::tls::{TlsConfig, TlsLayer};
+        use meow_transport::Transport;
+        use sha2::{Digest, Sha256};
+
+        // A real outer TLS stream can itself switch to raw I/O. The peer
+        // keeps using TLS, so accidentally switching both layers breaks I/O.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls_server = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: cert.cert.pem().into_bytes(),
+            private_key_pem: cert.key_pair.serialize_pem().into_bytes(),
+            alpn: Vec::new(),
+        })
+        .unwrap();
+        let tls_client = TlsLayer::new(&TlsConfig {
+            cert_pin: Some(Sha256::digest(cert.cert.der()).into()),
+            ..TlsConfig::new("localhost")
+        })
+        .unwrap();
+        let (a, b) = duplex(64 * 1024);
+        let (a, b) = tokio::join!(
+            tls_client.connect(Box::new(a)),
+            tls_server.accept(Box::new(b))
+        );
+
+        let key = ServerKey::new_x25519();
+        let client = ClientInstance::init(vec![key.public_bytes()], mode, 0, "").unwrap();
+        let server = ServerInstance::init(vec![key], mode, 0, 0, "").unwrap();
+        let (c, s) = tokio::join!(client.handshake(a.unwrap()), server.handshake(b.unwrap()));
+        (vision_over(c.unwrap()), s.unwrap())
+    }
+
+    // The peer can switch reads before we have sent a DIRECT frame. The
+    // first read succeeds even on a broken implementation. It is the next
+    // read (after the frame's padding) that used to return Unsupported.
+    #[cfg(feature = "vless-encryption")]
+    #[tokio::test]
+    async fn vision_direct_over_encryption_can_start_on_the_downlink() {
+        let (mut conn, mut server) = encrypted_pair(0).await;
+        handshake_with_tls13_target(&mut conn, &mut server).await;
+        let mut last = build_padding_frame(COMMAND_PADDING_DIRECT, None, &APP_DATA, true);
+        last.extend_from_slice(b"tail");
+        server.write_all(&last).await.unwrap();
+        server.shutdown().await.unwrap();
+
+        let mut first = [0; APP_DATA.len()];
+        conn.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, APP_DATA);
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"tail");
+
+        // The uplink still owes the peer an encrypted Vision frame.
+        assert_eq!(
+            read_frame(&mut server, true).await.0,
+            COMMAND_PADDING_CONTINUE
+        );
+        conn.write_all(&APP_DATA).await.unwrap();
+        conn.flush().await.unwrap();
+        assert_eq!(
+            read_frame(&mut server, false).await,
+            (COMMAND_PADDING_DIRECT, APP_DATA.to_vec())
+        );
+    }
+
+    #[cfg(feature = "vless-encryption")]
+    #[tokio::test]
+    async fn vision_direct_over_encryption_hands_off_one_layer_in_each_direction() {
+        use crate::vless::encryption::EncryptedStream;
+        for (mode, buffered) in [(0, false), (1, true)] {
+            let (mut conn, mut server) = encrypted_pair(mode).await;
+            assert!(!conn.enable_inner_raw_read_passthrough());
+            assert!(!conn.enable_inner_raw_write_passthrough());
+            handshake_with_tls13_target(&mut conn, &mut server).await;
+            assert_eq!(
+                read_frame(&mut server, true).await,
+                (COMMAND_PADDING_CONTINUE, CLIENT_HELLO.to_vec())
+            );
+            conn.write_all(&APP_DATA).await.unwrap();
+            conn.flush().await.unwrap();
+            assert_eq!(
+                read_frame(&mut server, false).await,
+                (COMMAND_PADDING_DIRECT, APP_DATA.to_vec())
+            );
+
+            // The downlink is still encrypted after the uplink switched.
+            let mut last = build_padding_frame(COMMAND_PADDING_DIRECT, None, &APP_DATA, true);
+            if buffered {
+                last.extend_from_slice(b"tail");
+            }
+            server.write_all(&last).await.unwrap();
+            server.flush().await.unwrap();
+            let mut transport = <dyn meow_transport::Stream>::into_any(server)
+                .downcast::<EncryptedStream>()
+                .unwrap()
+                .into_test_transport();
+            transport.write_all(b"next").await.unwrap();
+            transport.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            let suffix: &[u8] = if buffered { b"tailnext" } else { b"next" };
+            assert_eq!(got, [APP_DATA.as_slice(), suffix].concat());
+
+            // A read half-close must not terminate the other direction.
+            conn.write_all(&APP_DATA).await.unwrap();
+            conn.shutdown().await.unwrap();
+            got.clear();
+            transport.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, APP_DATA);
+        }
+    }
+
+    #[cfg(feature = "vless-encryption")]
+    #[tokio::test]
+    async fn vision_direct_never_skips_the_random_mode_header_mask() {
+        let (mut conn, mut server) = encrypted_pair(2).await;
+        handshake_with_tls13_target(&mut conn, &mut server).await;
+        conn.write_all(&APP_DATA).await.unwrap();
+        conn.flush().await.unwrap();
+        assert_eq!(
+            read_frame(&mut server, true).await.0,
+            COMMAND_PADDING_CONTINUE
+        );
+        assert_eq!(read_frame(&mut server, false).await.0, COMMAND_PADDING_END);
+        let direct = build_padding_frame(COMMAND_PADDING_DIRECT, None, &APP_DATA, true);
+        server.write_all(&direct).await.unwrap();
+        server.shutdown().await.unwrap();
+        let err = conn.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[tokio::test]

@@ -1354,8 +1354,8 @@ fn parse_route_exclusions(
     }
     anyhow::ensure!(auto_route, "{key} requires auto-route");
     anyhow::ensure!(
-        scope != TunRouteMode::Global || cfg!(target_os = "linux"),
-        "{key}: global exclusions require Linux policy routing on this platform"
+        scope != TunRouteMode::Global || cfg!(any(target_os = "linux", target_os = "macos")),
+        "{key}: global exclusions require Linux policy routing or macOS split routes"
     );
     let nets = ipnet::IpNet::aggregate(&nets);
     for dev in std::iter::once(ipnet::IpNet::from(v4)).chain(v6.map(ipnet::IpNet::from)) {
@@ -8680,7 +8680,7 @@ async fn build_config_inner(
     let module_cache = surge_modules::prepare(&mut raw, cache_dir).await?;
     // Pre-resolve DNS-sourced ECH configs so sync `parse_proxy` can stay synchronous.
     if let Some(ps) = raw.proxies.as_mut() {
-        ech_dns::preresolve_ech(ps, raw.strict.unwrap_or(false))
+        ech_dns::preresolve_ech_with_dns(ps, raw.strict.unwrap_or(false), raw.dns.as_ref())
             .await
             .map_err(|e| anyhow::anyhow!("{e} (strict mode)"))?;
     }
