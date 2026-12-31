@@ -80,7 +80,7 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test api_test --test api_endpoint_test --test api_logs_ws_test \
   --test meow_cli_test --test raii_guard_test --test http_connection_close \
   --test config_persistence_test --test systemd_config_test \
-  --test launchd_config_test --test trojan_integration \
+  --test launchd_config_test --test mihomo_compat --test trojan_integration \
   --test vless_config_test --test vless_integration \
   --test v2ray_plugin_integration --test gost_plugin_integration \
   --test shadow_tls_test --test restls_e2e --test jls_e2e --test kcptun_e2e \

@@ -105,6 +105,11 @@ plugin binary the operator pruned.
 
 ### Convenience bundles (workspace root)
 
+For fixed-argument Unix launchers, `meow-app/mihomo-bundle` opts into
+[executable-name detection](../mihomo-api-compatibility.md#unix-launcher-mode).
+Neither `full` nor `minimal` enables it. The explicit `--mihomo-compat`
+flag works on Unix without this feature.
+
 | Bundle | Includes |
 |--------|---------|
 | `full` (default) | all features above |

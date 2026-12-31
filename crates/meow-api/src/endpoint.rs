@@ -3,9 +3,8 @@
 //! `external-controller-tls` (BoringSSL HTTPS), `external-controller-unix`
 //! (Unix-domain socket) and `external-controller-pipe` (Windows named pipe)
 //! each serve a clone of the API router over the one shared `AppState`.
-//! These listeners are best-effort: their bind/setup failures are logged
-//! and skipped by the caller — only the plain `external-controller` TCP
-//! bind is a startup-fatal contract.
+//! These listeners are normally best-effort. The daemon treats an explicit
+//! mihomo Unix controller as required, like the plain TCP controller.
 
 use anyhow::{Context, Result};
 use tracing::warn;
@@ -461,6 +460,40 @@ pub use tls::{bind_tls, TlsEndpoint};
 #[cfg(unix)]
 pub struct UnixEndpoint {
     listener: tokio::net::UnixListener,
+    owner_check: Option<SocketOwner>,
+}
+
+/// A launcher may transfer ownership from a service to a desktop user
+/// after bind. Recheck the owner of the original socket on every accept.
+#[cfg(unix)]
+struct SocketOwner {
+    path: std::path::PathBuf,
+    ident: (u64, u64),
+}
+
+#[cfg(unix)]
+impl SocketOwner {
+    async fn accepts(&self, peer_uid: Option<u32>) -> bool {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Some(uid) = peer_uid else {
+            return false;
+        };
+        tokio::fs::symlink_metadata(&self.path)
+            .await
+            .is_ok_and(|md| {
+                md.file_type().is_socket()
+                    && (md.dev(), md.ino()) == self.ident
+                    && md.mode() & 0o7777 == 0o600
+                    && md.uid() == uid
+            })
+    }
+}
+
+#[cfg(unix)]
+impl UnixEndpoint {
+    pub(super) fn verifies_owner(&self) -> bool {
+        self.owner_check.is_some()
+    }
 }
 
 #[cfg(unix)]
@@ -471,7 +504,16 @@ impl axum::serve::Listener for UnixEndpoint {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.listener.accept().await {
-                Ok(conn) => return conn,
+                Ok(conn) => {
+                    if let Some(owner) = &self.owner_check {
+                        let uid = conn.0.peer_cred().ok().map(|peer| peer.uid());
+                        if !owner.accepts(uid).await {
+                            warn!("external-controller-unix rejected an unverified peer");
+                            continue;
+                        }
+                    }
+                    return conn;
+                }
                 Err(e) => {
                     warn!("external-controller-unix accept error: {e}");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1485,6 +1527,22 @@ async fn bind_unix_staging(
     )
 }
 
+/// Bind an explicitly requested mihomo controller. Only peers with
+/// the current owner's UID can use this socket, even with a token.
+#[cfg(unix)]
+pub async fn bind_mihomo_unix(path: &str) -> Result<(UnixEndpoint, UnixSocketGuard)> {
+    anyhow::ensure!(
+        std::path::Path::new(path).is_absolute(),
+        "a mihomo Unix controller requires an absolute path"
+    );
+    let (mut endpoint, guard) = bind_unix(path).await?;
+    endpoint.owner_check = Some(SocketOwner {
+        path: guard.path().to_owned(),
+        ident: guard.ident,
+    });
+    Ok((endpoint, guard))
+}
+
 /// Bind `external-controller-unix` — meow's deliberately safer handling
 /// (issue #974): where upstream unlinks an existing path unconditionally,
 /// meow refuses a non-socket path, refuses another user's socket, and
@@ -1615,6 +1673,14 @@ pub async fn bind_unix(path: &str) -> Result<(UnixEndpoint, UnixSocketGuard)> {
             )
         });
     }
+    // Capture the identity before publication. A later path replacement
+    // must never determine the trusted owner or the cleanup guard.
+    let ident = std::fs::symlink_metadata(&tmp)
+        .map(|md| (md.dev(), md.ino()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("external-controller-unix: cannot stat {}", tmp.display()))?;
     // Publish atomically without replacing: EEXIST means someone else
     // won the path between our check and now — keep their file and let
     // this endpoint be skipped.
@@ -1627,18 +1693,11 @@ pub async fn bind_unix(path: &str) -> Result<(UnixEndpoint, UnixSocketGuard)> {
             )
         });
     }
-    // Record the bound socket's identity so the guard removes only the
-    // file this process created.
-    let ident = std::fs::metadata(&resolved)
-        .map(|md| (md.dev(), md.ino()))
-        .with_context(|| {
-            format!(
-                "external-controller-unix: cannot stat bound socket {}",
-                resolved.display()
-            )
-        })?;
     Ok((
-        UnixEndpoint { listener },
+        UnixEndpoint {
+            listener,
+            owner_check: None,
+        },
         UnixSocketGuard {
             path: Some(resolved),
             ident,
@@ -1749,6 +1808,32 @@ pub fn bind_pipe(name: &str) -> Result<PipeEndpoint> {
 mod tests {
     use super::reclaim_stale_socket;
     use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn mihomo_requires_a_known_uid_and_the_original_socket() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("control.sock");
+        let (endpoint, _guard) = super::bind_mihomo_unix(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let check = endpoint.owner_check.unwrap();
+        let uid = std::fs::symlink_metadata(&path).unwrap().uid();
+        assert!(check.accepts(Some(uid)).await);
+        assert!(!check.accepts(None).await);
+        assert!(!check.accepts(Some(uid ^ 1)).await);
+
+        let moved = dir.path().join("original");
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(!check.accepts(Some(uid)).await);
+        symlink(&moved, &path).unwrap();
+        assert!(!check.accepts(Some(uid)).await);
+        std::fs::remove_file(&path).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!check.accepts(Some(uid)).await);
+    }
 
     fn sock_ident(path: &std::path::Path) -> (u64, u64, i64, i64) {
         let md = std::fs::symlink_metadata(path).unwrap();

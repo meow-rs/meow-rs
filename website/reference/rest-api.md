@@ -32,6 +32,11 @@ external-controller-cors:
 
 - **REST auth:** `Authorization: Bearer <secret>`.
 - **WebSocket auth:** the bearer header *or* `?token=<secret>`.
+- **Unix launcher mode** — On the explicit socket selected by
+  `--mihomo-compat -ext-ctl-unix /absolute/path`, the owner of the original
+  `0600` socket can use common mihomo routes without sending a token.
+  Keep the socket in a trusted directory. TCP and YAML-only sockets
+  keep their ordinary authentication requirements.
 - **Browser access:** With a secret, an unset `external-controller-cors:` resolves
   allow-all defaults (`Access-Control-Allow-Origin: *`) in upstream's configured
   `cors.New` shape. Without a secret, use an IP
@@ -61,6 +66,7 @@ static files instead.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/proxies` | All proxies and groups (provider nodes are listed under `/providers/proxies`) |
+| `GET` | `/group` | Groups under `proxies`, as a name-keyed map by default or an array on the mihomo launcher socket |
 | `GET` | `/proxies/{name}` | One proxy/group (name, type, alive, history, udp, `provider-name`; groups add `all`, `now`, `hidden`, `icon`); also finds a provider node |
 | `PUT` | `/proxies/{name}` | Select a member in a group — body `{ "name": "member" }` → 204 |
 | `DELETE` | `/proxies/{name}` | Unfix a manually pinned member in a URLTest or Fallback group → 204 |

@@ -296,6 +296,16 @@ impl ApiServer {
         .await
     }
 
+    /// Only a concrete Unix endpoint can attest to peer ownership.
+    #[cfg(unix)]
+    pub async fn serve_unix_on(&self, listener: endpoint::UnixEndpoint) -> std::io::Result<()> {
+        if !listener.verifies_owner() {
+            return self.serve_on(listener).await;
+        }
+        let router = self.router().layer(axum::Extension(MihomoUnixPeer));
+        serve_erased(ErasedApiListener::without_peer_ip(listener), router, None).await
+    }
+
     /// Marks requests with `TlsTransport` so the no-secret origin guard sees `https` after TLS termination.
     #[cfg(feature = "api-tls")]
     pub async fn serve_tls_on<L>(&self, listener: L) -> std::io::Result<()>
@@ -414,6 +424,10 @@ impl axum::serve::Listener for ErasedApiListener {
         self.0.local_ip()
     }
 }
+
+/// Private to the owner-checked Unix listener. Never derived from HTTP input.
+#[derive(Clone, Copy)]
+struct MihomoUnixPeer;
 
 async fn serve_erased(
     listener: ErasedApiListener,
