@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "%d lines · %s"
+msgstr "%d строк · %s"
+
+msgid "%d of %d entries"
+msgstr "%d из %d записей"
+
+msgid "(meow restarts briefly)"
+msgstr "(meow ненадолго перезапустится)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "Секрет API. Оставьте пустым для доступа только с этого маршрутизатора или задайте пароль для устройств LAN."
+
+msgid "ARP client steering (advanced)"
+msgstr "ARP-перенаправление клиентов (расширенное)"
+
+msgid "Active"
+msgstr "Активно"
+
+msgid "Active connections"
+msgstr "Активные подключения"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "Добавьте прокси в «Конфигурации» (или импортируйте подписку в «Панели»), затем включите службу."
+
+msgid "Advanced"
+msgstr "Расширенные"
+
+msgid "All levels"
+msgstr "Все уровни"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "Весь трафик идёт напрямую в обход прокси."
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "Весь трафик идёт через прокси, выбранный в группе GLOBAL."
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "Проксировать также трафик IPv6 (TCP, а в режиме TPROXY и UDP). Оставьте выключенным, если fake-ip работает только с IPv4."
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "Обрабатывать все DNS-запросы устройств LAN через meow. Требуется для режима fake-ip."
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "Автоматически проксировать устройства LAN, использующие этот маршрутизатор как шлюз и DNS. Локальные и частные адреса всегда идут напрямую. Исключить отдельные устройства можно в «Клиентах». Изменения синхронизируются с YAML при сохранении."
+
+msgid "Available while meow is running."
+msgstr "Доступно, пока meow запущен."
+
+msgid "Basic"
+msgstr "Основные"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "Встроенная веб-панель REST API meow."
+
+msgid "Bypass"
+msgstr "Обход"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "В обход: %d; перенаправляется: %d."
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "В обход: %d; перенаправление отключено."
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "Не удалось восстановить YAML: конфигурация изменена в другом сеансе."
+
+msgid "Clients"
+msgstr "Клиенты"
+
+msgid "Collecting data…"
+msgstr "Сбор данных…"
+
+msgid "Command failed"
+msgstr "Ошибка выполнения команды"
+
+msgid "Configuration"
+msgstr "Конфигурация"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "Конфигурация изменилась во время проверки. Перезагрузите страницу и повторите попытку."
+
+msgid "Configuration file"
+msgstr "Файл конфигурации"
+
+msgid "Configuration saved and service restarted."
+msgstr "Конфигурация сохранена, служба перезапущена."
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "Конфигурация сохранена, но перезапуск не удался: %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "Конфигурация сохранена; служба остановлена."
+
+msgid "Configuration test failed"
+msgstr "Проверка конфигурации не пройдена"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "Проверка конфигурации не пройдена; настройки не сохранены."
+
+msgid "Configuration test passed"
+msgstr "Проверка конфигурации пройдена"
+
+msgid "Current speed"
+msgstr "Текущая скорость"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "Порт DNS"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "Устройства, подключённые через этот интерфейс, проксируются."
+
+msgid "Direct"
+msgstr "Прямой"
+
+msgid "Disabled"
+msgstr "Отключено"
+
+msgid "Download"
+msgstr "Скачать"
+
+msgid "Enable and start"
+msgstr "Включить и запустить"
+
+msgid "Enable meow"
+msgstr "Включить meow"
+
+msgid "Enable steering"
+msgstr "Включить перенаправление"
+
+msgid "Errors only"
+msgstr "Только ошибки"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "Дополнительные сети (CIDR, например 203.0.113.0/24), идущие напрямую помимо частных и зарезервированных диапазонов."
+
+msgid "Failed to apply: %s"
+msgstr "Не удалось применить: %s"
+
+msgid "Failed to enable: %s"
+msgstr "Не удалось включить: %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "Не удалось задать пароль панели: %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "Не удалось переключить режим: %s"
+
+msgid "Filter…"
+msgstr "Фильтр…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "Фиксированный путь службы. Редактируйте файл в «Конфигурации»."
+
+msgid "Generate password and enable panel"
+msgstr "Сгенерировать пароль и включить панель"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "Здесь хранятся базы GeoIP, кэши и загруженные наборы правил."
+
+msgid "Global"
+msgstr "Глобальный"
+
+msgid "Handle LAN DNS"
+msgstr "Перехватывать DNS LAN"
+
+msgid "Hostname"
+msgstr "Имя узла"
+
+msgid "IP address"
+msgstr "IP-адрес"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "Если вы не останавливали службу, возможно, не загрузилась конфигурация."
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "Не активно: ожидание meow (проверьте «Журнал», если состояние не меняется)"
+
+msgid "Invalid configuration"
+msgstr "Некорректная конфигурация"
+
+msgid "Invalid configuration, not saved"
+msgstr "Некорректная конфигурация, не сохранено"
+
+msgid "Invalid port: %s"
+msgstr "Недопустимый порт: %s"
+
+msgid "LAN interface"
+msgstr "Интерфейс LAN"
+
+msgid "Listener port"
+msgstr "Порт прослушивания"
+
+msgid "Log"
+msgstr "Журнал"
+
+msgid "Low-memory mode"
+msgstr "Режим экономии памяти"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "Для редактирования через LuCI требуются файл /etc/meow/config.yaml и рабочий каталог /etc/meow."
+
+msgid "MAC address"
+msgstr "MAC-адрес"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "Главный переключатель. Показывает столбец «Перенаправление» и соседей LAN без DHCP; при выключении клиенты не перенаправляются."
+
+msgid "NOT RUNNING"
+msgstr "НЕ ЗАПУЩЕНО"
+
+msgid "Neighbor"
+msgstr "Сосед"
+
+msgid "Never proxy these destinations"
+msgstr "Не проксировать эти сети"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "Нет DHCP-клиентов. Включите ARP-перенаправление ниже, чтобы показать других соседей LAN."
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "Клиенты LAN пока не обнаружены. Активные аренды DHCP и соседи по сети появятся здесь."
+
+msgid "No entries match the filter."
+msgstr "Нет записей, соответствующих фильтру."
+
+msgid "No log entries."
+msgstr "Записей журнала нет."
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "Пароль панели (API secret) не задан, поэтому доступ из LAN отключён. Задайте пароль, чтобы открыть панель из браузера — LuCI подставит его автоматически."
+
+msgid "Not running"
+msgstr "Не запущено"
+
+msgid "Off"
+msgstr "Выкл."
+
+msgid "Offline"
+msgstr "Не в сети"
+
+msgid "Open in a new tab"
+msgstr "Открыть в новой вкладке"
+
+msgid "Open panel"
+msgstr "Открыть панель"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "Откройте панель в новой вкладке. Автономная панель работает по HTTP и не может быть встроена в HTTPS-страницу."
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Panel"
+msgstr "Панель"
+
+msgid "Panel password"
+msgstr "Пароль панели"
+
+msgid "Panel port"
+msgstr "Порт панели"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "Порты панели, прозрачного прокси и DNS должны отличаться."
+
+msgid "Pause"
+msgstr "Пауза"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "Порт DNS-сервера meow (dns.listen в YAML)."
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "Порт встроенной веб-панели и REST API (external-controller в YAML)."
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "Входящий порт прозрачного прокси, создаваемый в конфигурации YAML."
+
+msgid "Proxy IPv6"
+msgstr "Проксировать IPv6"
+
+msgid "Proxy LAN devices"
+msgstr "Проксировать устройства LAN"
+
+msgid "Proxy mode"
+msgstr "Режим прокси"
+
+msgid "RUNNING"
+msgstr "ЗАПУЩЕНО"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "Быстрее освобождать неиспользуемую память после пиков трафика на маршрутизаторах со 128–256 МиБ ОЗУ (чуть выше нагрузка на ЦП). Работает только в сборках с mimalloc; официальные пакеты OpenWrt используют системный аллокатор."
+
+msgid "Reload list"
+msgstr "Обновить список"
+
+msgid "Restart"
+msgstr "Перезапустить"
+
+msgid "Resume"
+msgstr "Продолжить"
+
+msgid "Revert"
+msgstr "Сбросить"
+
+msgid "Rule"
+msgstr "По правилам"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "Прокси с маршрутизацией по правилам, совместимый с конфигурациями mihomo (Clash Meta). Управляйте прокси, подписками и подключениями в «Панели»."
+
+msgid "Rules load once meow is listening."
+msgstr "Правила загрузятся, как только meow откроет порт."
+
+msgid "Running"
+msgstr "Запущено"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Saved"
+msgstr "Сохранено"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "Пустая страница? Убедитесь, что meow запущен (вкладка «Обзор»), а межсетевой экран не блокирует порт %s."
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "Отметьте клиента для обхода прозрачного прокси — его трафик и DNS пойдут напрямую. Сопоставление идёт по MAC-адресу, поэтому настройка сохраняется при продлении DHCP."
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "Отмеченным в столбце «Перенаправление» клиентам отправляются ARP-объявления, направляющие их трафик через этот маршрутизатор без настройки самих устройств или основного маршрутизатора. Используйте только для собственных устройств в контролируемой сети. Снимите отметку, чтобы отключить перенаправление. Требуется включённый прозрачный прокси в «Настройках»."
+
+msgid "Service"
+msgstr "Служба"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "Настройки службы и прозрачного прокси. Сохранение обновляет YAML, а «Сохранить и применить» перезапускает meow. Прокси, правила и вышестоящий DNS редактируются в «Конфигурации»."
+
+msgid "Service did not start"
+msgstr "Служба не запустилась"
+
+msgid "Service restart failed"
+msgstr "Ошибка перезапуска службы"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Source"
+msgstr "Источник"
+
+msgid "Start"
+msgstr "Запустить"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "Запускать meow сейчас и при загрузке системы. «Сохранить и применить» перезапустит службу."
+
+msgid "Static"
+msgstr "Статический"
+
+msgid "Status"
+msgstr "Состояние"
+
+msgid "Steer"
+msgstr "Перенаправление"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "Записи meow из системного журнала (сначала старые, обновление каждые 5 с). Ошибки выделены красным, предупреждения — оранжевым."
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP и UDP (рекомендуется)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "Только TCP (для ядер без поддержки TPROXY)"
+
+msgid "TPROXY port"
+msgstr "Порт TPROXY"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "Панель доступна только с самого маршрутизатора."
+
+msgid "Total traffic"
+msgstr "Общий трафик"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "Трафик направляется по правилам (рекомендуется)."
+
+msgid "Traffic to proxy"
+msgstr "Проксируемый трафик"
+
+msgid "Transparent proxy"
+msgstr "Прозрачный прокси"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "Прозрачный прокси выключен в «Настройках», поэтому клиенты сейчас не проксируются."
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "Порт прозрачного прокси уже занят параметром %s"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "Порт прозрачного прокси уже занят входящим портом: %s"
+
+msgid "Unable to reach meow API"
+msgstr "Не удалось связаться с API meow"
+
+msgid "Unable to read log: %s"
+msgstr "Не удалось прочитать журнал: %s"
+
+msgid "Unable to save: %s"
+msgstr "Не удалось сохранить: %s"
+
+msgid "Unable to validate: %s"
+msgstr "Не удалось проверить: %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "Неизвестный режим прозрачного прокси."
+
+msgid "Unsaved changes"
+msgstr "Несохранённые изменения"
+
+msgid "Upload request failed"
+msgstr "Ошибка загрузки файла"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "Используйте печатные символы ASCII без пробелов в конце."
+
+msgid "Validate"
+msgstr "Проверить"
+
+msgid "View log"
+msgstr "Открыть журнал"
+
+msgid "Waiting"
+msgstr "Ожидание"
+
+msgid "Warnings and errors"
+msgstr "Предупреждения и ошибки"
+
+msgid "Web panel port"
+msgstr "Порт веб-панели"
+
+msgid "Working directory"
+msgstr "Рабочий каталог"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "Конфигурация YAML в %s (формат mihomo / Clash Meta). Перед сохранением применяются параметры «Настроек» и выполняется проверка; некорректная конфигурация не записывается. Tab — отступ, Ctrl/Cmd+S — сохранить."
+
+msgid "YAML root must be a mapping."
+msgstr "Корнем YAML должно быть отображение (mapping)."
+
+msgid "dns must be a YAML mapping."
+msgstr "Поле dns должно быть отображением YAML."
+
+msgid "enable in Settings"
+msgstr "включите в «Настройках»"
+
+msgid "listeners must be a YAML sequence."
+msgstr "Поле listeners должно быть списком YAML."
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "Клиенты meow"
+
+msgid "meow Configuration"
+msgstr "Конфигурация meow"
+
+msgid "meow Log"
+msgstr "Журнал meow"
+
+msgid "meow Panel"
+msgstr "Панель meow"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "meow не запустился. Проверьте вкладку «Журнал»."
+
+msgid "meow is not enabled."
+msgstr "meow не включён."
+
+msgid "meow is still running."
+msgstr "meow всё ещё работает."
+
+msgid "meow is stopped."
+msgstr "meow остановлен."
+
+msgid "meow restarted."
+msgstr "meow перезапущен."
+
+msgid "meow started."
+msgstr "meow запущен."
+
+msgid "meow stopped."
+msgstr "meow остановлен."
+
+msgid "or set one in Settings"
+msgstr "или задайте в «Настройках»"

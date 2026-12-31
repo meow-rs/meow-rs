@@ -271,7 +271,7 @@ nft add rule inet meow_probe pre meta l4proto udp tproxy to :7893
 nft delete table inet meow_probe
 ' || skip "Docker host kernel lacks nftables TPROXY support"
 
-for path in /usr/bin/meow /etc/init.d/meow /etc/config/meow /etc/meow/config.yaml /etc/rc.d/S95meow /www/luci-static/resources/view/meow/panel.js /www/luci-static/resources/view/meow/settings.js; do
+for path in /usr/bin/meow /etc/init.d/meow /etc/config/meow /etc/meow/config.yaml /etc/rc.d/S95meow /www/luci-static/resources/view/meow/panel.js /www/luci-static/resources/view/meow/settings.js /usr/lib/lua/luci/i18n/meow.zh-cn.lmo /usr/lib/lua/luci/i18n/meow.zh-tw.lmo /usr/lib/lua/luci/i18n/meow.ru.lmo /usr/lib/lua/luci/i18n/meow.fa.lmo /usr/lib/lua/luci/i18n/meow.ar.lmo /usr/lib/lua/luci/i18n/meow.vi.lmo /usr/lib/lua/luci/i18n/meow.tr.lmo /usr/lib/lua/luci/i18n/meow.my.lmo; do
     check "package installs $path" "INSTALLED" rexec "test -e $path && echo INSTALLED"
 done
 check "shipped config validates" "VALID" rexec '/usr/bin/meow -d /etc/meow -f /etc/meow/config.yaml -t && echo VALID'
@@ -311,6 +311,10 @@ echo "=== Assertions ==="
 check "procd service running"      "MEOW_UP"    bash -c "docker exec $ROUTER sh -c 'pidof meow >/dev/null && echo MEOW_UP'"
 check "REST API /version"          "version"    rexec '/usr/libexec/meow-api GET /version'
 check "built-in panel /ui"         "meow-rs"    rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui'
+check "built-in panel /ui/i18n/locales.json" "zh-CN" rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui/i18n/locales.json'
+check "built-in panel /ui/i18n/zh-CN.json" "路由模式" rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui/i18n/zh-CN.json'
+check "built-in panel /ui/i18n/zh-TW.json" "監聽連接埠" rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui/i18n/zh-TW.json'
+check "LuCI ucode resolves zh-cn/zh-tw/ru/fa/ar .lmo" "LMO_OK" docker exec "$ROUTER" ucode -e 'import { load_catalog, change_catalog, translate } from "luci.core"; load_catalog("zh-cn", "/usr/lib/lua/luci/i18n"); change_catalog("zh-cn"); if (translate("Overview") != "概览" || translate("Filter…") != "筛选…" || translate("%d lines · %s") != "%d 行 · %s") exit(1); load_catalog("zh-tw", "/usr/lib/lua/luci/i18n"); change_catalog("zh-tw"); if (translate("Overview") != "總覽" || translate("Filter…") != "篩選…") exit(1); load_catalog("ru", "/usr/lib/lua/luci/i18n"); change_catalog("ru"); if (translate("Overview") != "Обзор") exit(1); load_catalog("fa", "/usr/lib/lua/luci/i18n"); change_catalog("fa"); if (translate("Overview") != "نمای کلی") exit(1); load_catalog("ar", "/usr/lib/lua/luci/i18n"); change_catalog("ar"); if (translate("Overview") != "نظرة عامة") exit(1); print("LMO_OK\n");'
 check "LuCI Clients asset served"  "meow Clients" bash -c "docker exec $ROUTER cat /www/luci-static/resources/view/meow/clients.js"
 check "LuCI ACL grants arp exec"   "arp-hijack.sh clients" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"
 check "LuCI ACL grants host hints" "getHostHints" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"

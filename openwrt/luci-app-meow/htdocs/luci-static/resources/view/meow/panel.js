@@ -42,16 +42,16 @@ return view.extend({
 		return E('div', { 'class': 'alert-message notice' }, [
 			E('p', {}, [
 				E('strong', {}, _('The panel is only reachable from the router itself.')), ' ',
-				_('No panel password (API secret) is set, so meow keeps its web panel off the LAN. ' +
-				  'Set a password to open the panel from this browser; LuCI passes it to the panel automatically.')
+				_('No panel password (API secret) is set, so LAN access is disabled. ' +
+				  'Set one to open the panel from this browser; LuCI fills it in automatically.')
 			]),
 			E('p', {}, [
 				E('button', {
 					'class': 'cbi-button cbi-button-positive',
 					'click': ui.createHandlerFn(this, 'handleEnableLan')
-				}, _('Generate a password and enable the panel')),
+				}, _('Generate password and enable panel')),
 				' ',
-				E('a', { 'href': L.url('admin/services/meow/settings') }, _('or choose one in Settings')),
+				E('a', { 'href': L.url('admin/services/meow/settings') }, _('or set one in Settings')),
 				' ',
 				E('small', {}, _('(meow restarts briefly)'))
 			])
@@ -77,12 +77,12 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('meow Panel')),
 			E('div', { 'class': 'cbi-map-descr' }, meow.secret() ? [
-				_('Built-in web panel served by the meow REST API. '),
+				_('Built-in web panel served by the meow REST API.'), ' ',
 				E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener' },
 					_('Open in a new tab')),
 				' — ', plain,
 				E('br'),
-				E('small', {}, _('Blank frame? meow may be stopped (see Overview), or a firewall blocks port %s from your device.')
+				E('small', {}, _('Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall.')
 					.format(uci.get('meow', 'main', 'panel_port') || '9090'))
 			] : _('Built-in web panel served by the meow REST API.')),
 			body

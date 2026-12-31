@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1000' width='64' height='64'%3E%3Cstyle%3E.body%7Bfill:%23141513%7D@media(prefers-color-scheme:dark)%7B.body%7Bfill:%23FFFFFF%7D%7D%3C/style%3E%3Cpath class='body' d='M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z'/%3E%3Cg fill='%23FC8EAC'%3E%3Cellipse cx='554' cy='448' rx='64' ry='68'/%3E%3Cellipse cx='768' cy='453' rx='56' ry='65' transform='rotate(4 768 453)'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1055'%3E%3Cpath fill='%236B7CE0' d='M816.1 390.9C920.6 477.8 965 630.3 914.7 758 896.2 805 864.9 846.7 827 879.9 730.1 964.7 583.6 998.8 457.3 988.8 399.7 984.2 342.3 970.6 292.1 941.1 227.4 903.2 177 840.9 159.9 767.2 153.6 740.1 153.4 714.5 151.1 687.1 149.9 674.2 148.1 661.4 145.7 648.6 135.4 594.2 116.4 541.7 99.5 489.1 84.2 441.9 70.4 394.1 66 344.6 63.8 319.9 63.1 292.8 73.8 269.8 78.5 259.7 85.5 250.7 94 243.5 117.8 223.1 147.2 221.1 176.8 226.7 243.7 239.4 311.3 282.5 362.4 326.1 378.2 279.5 397 233.6 422.2 191.2 437.9 164.7 456.2 138.8 478 116.8 491.9 102.7 507.6 90.3 525.2 81.1 536.3 75.4 548.1 70.9 560.3 68.3 614 56.8 658.5 83.7 693.5 122.3 718.7 150.2 737.9 183 754.6 216.5 782.3 271.8 802.7 330.6 816.1 390.9Z'/%3E%3Cpath fill='%23F2D8B3' d='M760.8 484.7C781.6 506.6 799.2 531.9 811.2 559.7 821 582.5 826.9 606.8 828.6 631.6 829.8 651.3 828.3 671.2 823.8 690.5 820.6 704.2 816 717.6 810 730.4 801 749.4 789.1 767.1 774.7 782.6 717.1 844.8 620.6 875.7 538 882.1 517.5 883.7 497 884 476.6 883.1 414 880.3 347.6 862.7 303.3 815.6 270.9 781.1 261.5 742 258 696.1 255.6 665.7 257 634.9 263.8 605.2 278.5 541.4 317.3 483.4 370.3 445.1 398.3 424.8 430.2 410.1 463.5 401.3 569.8 373 684.8 405 760.8 484.7Z'/%3E%3Cellipse cx='440.2' cy='591.4' rx='48.5' ry='61.5' transform='rotate(-7.4 440.2 591.4)' fill='%23FA6E96'/%3E%3Cellipse cx='618.1' cy='568.3' rx='48.5' ry='61.5' transform='rotate(-7.4 618.1 568.3)' fill='%23FA6E96'/%3E%3C/svg%3E">
 <title>meow-rs</title>
 <style>
 :root {
@@ -164,18 +164,11 @@ header {
   display: block;
 }
 
-.brand-mark .cat-body {
-  fill: var(--text-primary);
-}
-
-.brand-mark .cat-eye {
-  fill: #FC8EAC;
-}
-
-@media (prefers-color-scheme: light) {
-  .brand-mark .cat-body {
-    fill: #141513;
-  }
+.brand-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
 }
 
 .brand h1 {
@@ -184,19 +177,57 @@ header {
   letter-spacing: -0.02em;
   color: var(--text-primary);
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .brand-sub {
   font-size: 12px;
   color: var(--text-muted);
   font-weight: 500;
-  margin-left: 2px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.header-settings-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.header-settings-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.header-settings-btn.is-open {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+.lang-select {
+  height: var(--control-h);
+  flex-shrink: 0;
+  max-width: 132px;
 }
 
 .secret-input {
@@ -210,9 +241,17 @@ header {
   padding: 8px 24px;
 }
 
-nav {
+.nav-scroller {
+  position: relative;
   max-width: 1192px;
   margin: 0 auto;
+}
+
+.nav-scroll-btn {
+  display: none;
+}
+
+nav {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -463,6 +502,10 @@ main {
   transform: translateX(14px);
 }
 
+[dir="rtl"] .tun-switch.is-on .tun-switch-thumb {
+  transform: translateX(-14px);
+}
+
 .stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
@@ -541,12 +584,16 @@ input:disabled, select:disabled {
 select {
   appearance: none;
   -webkit-appearance: none;
-  padding-right: 32px;
+  padding-inline-end: 32px;
   background-image: var(--chevron);
   background-repeat: no-repeat;
   background-position: right 10px center;
   background-size: 14px 14px;
   cursor: pointer;
+}
+
+[dir="rtl"] select {
+  background-position: left 10px center;
 }
 
 select option {
@@ -561,8 +608,13 @@ select.control-sm, input.control-sm {
 }
 
 select.control-sm {
-  padding: 0 28px 0 10px;
+  padding-block: 0;
+  padding-inline: 10px 28px;
   background-position: right 8px center;
+}
+
+[dir="rtl"] select.control-sm {
+  background-position: left 8px center;
 }
 
 input.control-sm {
@@ -780,7 +832,7 @@ table {
 }
 
 th, td {
-  text-align: left;
+  text-align: start;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   font-size: 13px;
@@ -1180,7 +1232,7 @@ tbody tr:hover {
 .toast {
   position: fixed;
   bottom: 20px;
-  right: 20px;
+  inset-inline-end: 20px;
   padding: 10px 16px;
   border-radius: var(--radius-md);
   font-size: 13px;
@@ -1232,21 +1284,106 @@ tbody tr:hover {
     z-index: 20;
     border-top: 1px solid var(--border);
     border-bottom: 1px solid var(--border);
-    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
+    padding: 0;
+  }
+
+  .header-settings-btn {
+    display: inline-flex;
   }
 
   .header-actions {
+    display: none;
     width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
   }
 
-  .secret-input {
-    flex: 1;
+  .header-actions.open {
+    display: flex;
+  }
+
+  .header-actions .lang-select {
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: none;
+  }
+
+  .header-actions .secret-input {
+    flex: 1 1 0;
     width: auto;
     min-width: 0;
   }
 
+  .nav-scroller::before,
+  .nav-scroller::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 18px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--ease);
+    z-index: 2;
+  }
+
+  .nav-scroller::before {
+    left: calc(22px + env(safe-area-inset-left));
+    background: linear-gradient(to right, var(--bg-surface), transparent);
+  }
+
+  .nav-scroller::after {
+    right: calc(22px + env(safe-area-inset-right));
+    background: linear-gradient(to left, var(--bg-surface), transparent);
+  }
+
+  .nav-scroller.can-left::before,
+  .nav-scroller.can-right::after {
+    opacity: 1;
+  }
+
+  .nav-scroll-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 3;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background var(--ease), color var(--ease);
+  }
+
+  .nav-scroll-btn:hover,
+  .nav-scroll-btn:active {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .nav-scroll-left {
+    left: 0;
+    padding-left: env(safe-area-inset-left);
+    width: calc(22px + env(safe-area-inset-left));
+    border-right: 1px solid var(--border);
+  }
+
+  .nav-scroll-right {
+    right: 0;
+    padding-right: env(safe-area-inset-right);
+    width: calc(22px + env(safe-area-inset-right));
+    border-left: 1px solid var(--border);
+  }
+
   nav {
     gap: 6px;
+    padding: 8px calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));
     -webkit-overflow-scrolling: touch;
     scroll-snap-type: x proximity;
   }
@@ -1297,7 +1434,8 @@ tbody tr:hover {
 
   .tun-switch {
     width: 100%;
-    padding: 0 12px 0 14px;
+    padding-block: 0;
+    padding-inline: 14px 12px;
   }
 
   .stat-box {
@@ -1412,7 +1550,7 @@ tbody tr:hover {
     padding: 0;
     border: none;
     font-size: 12.5px;
-    text-align: right;
+    text-align: end;
     word-break: break-word;
   }
 
@@ -1422,14 +1560,14 @@ tbody tr:hover {
     font-family: var(--font-sans);
     font-size: 11.5px;
     font-weight: 500;
-    text-align: left;
+    text-align: start;
     flex-shrink: 0;
   }
 
   table.responsive-cards td.cell-primary {
     order: -1;
     display: block;
-    text-align: left;
+    text-align: start;
     font-weight: 600;
     padding-bottom: 6px;
     border-bottom: 1px solid var(--border);
@@ -1492,7 +1630,7 @@ tbody tr:hover {
   }
 
   .rule-actions {
-    margin-left: auto;
+    margin-inline-start: auto;
     gap: 6px;
   }
 
@@ -1533,6 +1671,38 @@ tbody tr:hover {
     animation-duration: 0.01ms !important;
   }
 }
+
+[dir="rtl"] .mono,
+[dir="rtl"] .rule-text,
+[dir="rtl"] .log-row,
+[dir="rtl"] .stat-box .value,
+[dir="rtl"] #api-secret,
+[dir="rtl"] #sub-url,
+[dir="rtl"] #grp-url,
+[dir="rtl"] #rule-payload,
+[dir="rtl"] #dns-name,
+[dir="rtl"] #capture-host,
+[dir="rtl"] #capture-keyword {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+[dir="rtl"] td.mono,
+[dir="rtl"] .stat-box .value,
+[dir="rtl"] .rule-text {
+  text-align: right;
+}
+
+@media (max-width: 720px) {
+  [dir="rtl"] table.responsive-cards td.mono {
+    direction: rtl;
+    text-align: end;
+    unicode-bidi: plaintext;
+  }
+  [dir="rtl"] table.responsive-cards td.cell-primary {
+    text-align: start;
+  }
+}
 </style>
 </head>
 <body>
@@ -1542,36 +1712,49 @@ tbody tr:hover {
     <header>
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="64" height="64">
-            <path class="cat-body" d="M 214,812 C 224,690 258,576 300,450 C 338,336 424,112 458,112 C 488,112 516,153 536,208 Q 540,219 553,218 C 592,215 632,217 666,223 Q 677.3,225 689,215 C 743,169 808,128 862,106 C 884,97 890,112 884,134 C 872,178 854,232 834,280 Q 826,299.2 837,316 C 859,349.6 876,396 876,446 C 876,518 826,582 752,618 Q 733.5,627 740,648 C 753,690 770,776 773,836 C 774,856 790,862 790,882 C 790,900 774,910 742,910 L 285,910 A 198,198 0 0,1 87,712 A 275,275 0 0,1 128.8,566.3 A 31,31 0 0,1 181.4,599.1 A 213,213 0 0,0 149,712 A 136,136 0 0,0 203.2,820.6 Q 212.8,827.8 214,812 Z" />
-            <g class="cat-eye">
-              <ellipse cx="554" cy="448" rx="64" ry="68" />
-              <ellipse cx="768" cy="453" rx="56" ry="65" transform="rotate(4 768 453)" />
-            </g>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1055" width="30" height="30">
+            <path fill="#6B7CE0" d="M816.1 390.9C920.6 477.8 965 630.3 914.7 758 896.2 805 864.9 846.7 827 879.9 730.1 964.7 583.6 998.8 457.3 988.8 399.7 984.2 342.3 970.6 292.1 941.1 227.4 903.2 177 840.9 159.9 767.2 153.6 740.1 153.4 714.5 151.1 687.1 149.9 674.2 148.1 661.4 145.7 648.6 135.4 594.2 116.4 541.7 99.5 489.1 84.2 441.9 70.4 394.1 66 344.6 63.8 319.9 63.1 292.8 73.8 269.8 78.5 259.7 85.5 250.7 94 243.5 117.8 223.1 147.2 221.1 176.8 226.7 243.7 239.4 311.3 282.5 362.4 326.1 378.2 279.5 397 233.6 422.2 191.2 437.9 164.7 456.2 138.8 478 116.8 491.9 102.7 507.6 90.3 525.2 81.1 536.3 75.4 548.1 70.9 560.3 68.3 614 56.8 658.5 83.7 693.5 122.3 718.7 150.2 737.9 183 754.6 216.5 782.3 271.8 802.7 330.6 816.1 390.9Z"/>
+            <path fill="#F2D8B3" d="M760.8 484.7C781.6 506.6 799.2 531.9 811.2 559.7 821 582.5 826.9 606.8 828.6 631.6 829.8 651.3 828.3 671.2 823.8 690.5 820.6 704.2 816 717.6 810 730.4 801 749.4 789.1 767.1 774.7 782.6 717.1 844.8 620.6 875.7 538 882.1 517.5 883.7 497 884 476.6 883.1 414 880.3 347.6 862.7 303.3 815.6 270.9 781.1 261.5 742 258 696.1 255.6 665.7 257 634.9 263.8 605.2 278.5 541.4 317.3 483.4 370.3 445.1 398.3 424.8 430.2 410.1 463.5 401.3 569.8 373 684.8 405 760.8 484.7Z"/>
+            <ellipse cx="440.2" cy="591.4" rx="48.5" ry="61.5" transform="rotate(-7.4 440.2 591.4)" fill="#FA6E96"/>
+            <ellipse cx="618.1" cy="568.3" rx="48.5" ry="61.5" transform="rotate(-7.4 618.1 568.3)" fill="#FA6E96"/>
           </svg>
         </span>
-        <h1>meow-rs</h1>
-        <span class="brand-sub">Console</span>
+        <div class="brand-text">
+          <h1>meow-rs</h1>
+          <span class="brand-sub" data-i18n>Console</span>
+        </div>
       </div>
-      <div class="header-actions">
-        <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" class="secret-input" />
-        <button class="btn btn-success" onclick="saveConfig()" title="Save configuration to disk">Save</button>
+      <button id="header-settings-btn" type="button" class="header-settings-btn" aria-expanded="false" aria-controls="header-actions" aria-label="Settings" title="Settings" data-i18n-a data-i18n-t onclick="toggleHeaderSettings()">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2" fill="currentColor"/></svg>
+      </button>
+      <div id="header-actions" class="header-actions">
+        <select id="lang-select" class="lang-select hidden" aria-label="Language" data-i18n-a onchange="setLang(this.value)"></select>
+        <input type="password" id="api-secret" placeholder="API Secret" aria-label="API Secret" data-i18n-p data-i18n-a class="secret-input" />
+        <button class="btn btn-success" onclick="saveConfig()" title="Save configuration" data-i18n data-i18n-t>Save</button>
       </div>
     </header>
   </div>
 
   <div class="nav-wrap">
-    <nav aria-label="Console sections">
-      <button class="active" onclick="switchTab('overview', this)">Overview</button>
-      <button onclick="switchTab('proxies', this)">Proxies</button>
-      <button onclick="switchTab('connections', this)">Connections</button>
-      <button onclick="switchTab('capture', this)">HTTP Capture</button>
-      <button onclick="switchTab('rules', this)">Rules</button>
-      <button onclick="switchTab('logs', this)">Logs</button>
-      <button onclick="switchTab('dns', this)">DNS</button>
-      <button onclick="switchTab('subscriptions', this)">Subscriptions</button>
-      <button onclick="switchTab('groups', this)">Proxy Groups</button>
-    </nav>
+    <div id="nav-scroller" class="nav-scroller">
+      <button id="nav-scroll-left" type="button" class="nav-scroll-btn nav-scroll-left hidden" aria-label="Scroll tabs left" data-i18n-a onclick="scrollNav(-1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <nav id="main-nav" aria-label="Console sections" data-i18n-a>
+        <button class="active" onclick="switchTab('overview', this)" data-i18n>Overview</button>
+        <button onclick="switchTab('proxies', this)" data-i18n>Proxies</button>
+        <button onclick="switchTab('connections', this)" data-i18n>Connections</button>
+        <button onclick="switchTab('capture', this)" data-i18n>HTTP Capture</button>
+        <button onclick="switchTab('rules', this)" data-i18n>Rules</button>
+        <button onclick="switchTab('logs', this)" data-i18n>Logs</button>
+        <button onclick="switchTab('dns', this)" data-i18n>DNS</button>
+        <button onclick="switchTab('subscriptions', this)" data-i18n>Subscriptions</button>
+        <button onclick="switchTab('groups', this)" data-i18n>Proxy Groups</button>
+      </nav>
+      <button id="nav-scroll-right" type="button" class="nav-scroll-btn nav-scroll-right hidden" aria-label="Scroll tabs right" data-i18n-a onclick="scrollNav(1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+    </div>
   </div>
 </div>
 
@@ -1581,16 +1764,16 @@ tbody tr:hover {
     <div class="card">
       <div class="overview-controls">
         <div class="control-group">
-          <span class="control-label">Routing Mode</span>
-          <div class="mode-selector" id="mode-selector" role="group" aria-label="Routing mode">
-            <button onclick="setMode('rule')">Rule</button>
-            <button onclick="setMode('global')">Global</button>
-            <button onclick="setMode('direct')">Direct</button>
+          <span class="control-label" data-i18n>Routing Mode</span>
+          <div class="mode-selector" id="mode-selector" role="group" aria-label="Routing Mode" data-i18n-a>
+            <button data-mode="rule" onclick="setMode('rule')" data-i18n>Rule</button>
+            <button data-mode="global" onclick="setMode('global')" data-i18n>Global</button>
+            <button data-mode="direct" onclick="setMode('direct')" data-i18n>Direct</button>
           </div>
         </div>
         <div class="control-group">
-          <span class="control-label">TUN Interface</span>
-          <button id="tun-toggle" type="button" role="switch" aria-checked="false" aria-label="Toggle TUN interface" class="tun-switch" onclick="toggleTun()">
+          <span class="control-label" data-i18n>TUN Interface</span>
+          <button id="tun-toggle" type="button" role="switch" aria-checked="false" aria-label="Toggle TUN interface" data-i18n-a class="tun-switch" onclick="toggleTun()">
             <span class="tun-switch-state"><span class="tun-switch-dot" aria-hidden="true"></span><span id="tun-status">Disabled</span></span>
             <span class="tun-switch-track" aria-hidden="true"><span class="tun-switch-thumb"></span></span>
           </button>
@@ -1598,16 +1781,16 @@ tbody tr:hover {
       </div>
     </div>
     <div class="card">
-      <h2>Traffic &amp; Runtime</h2>
+      <h2 data-i18n>Traffic &amp; Status</h2>
       <div class="stats">
-        <div class="stat-box"><div class="value" id="stat-upload">0 B</div><div class="label">Upload</div></div>
-        <div class="stat-box"><div class="value" id="stat-download">0 B</div><div class="label">Download</div></div>
-        <div class="stat-box"><div class="value" id="stat-connections">0</div><div class="label">Connections</div></div>
-        <div class="stat-box"><div class="value" id="stat-memory">0 B</div><div class="label">Memory</div></div>
+        <div class="stat-box"><div class="value" id="stat-upload">0 B</div><div class="label" data-i18n>Upload</div></div>
+        <div class="stat-box"><div class="value" id="stat-download">0 B</div><div class="label" data-i18n>Download</div></div>
+        <div class="stat-box"><div class="value" id="stat-connections">0</div><div class="label" data-i18n>Connections</div></div>
+        <div class="stat-box"><div class="value" id="stat-memory">0 B</div><div class="label" data-i18n>Memory</div></div>
       </div>
     </div>
     <div class="card">
-      <h2>Active Listeners</h2>
+      <h2 data-i18n>Listeners</h2>
       <div class="stats" id="listeners-info"></div>
     </div>
   </section>
@@ -1615,39 +1798,39 @@ tbody tr:hover {
   <!-- Proxies Tab (selector switching) -->
   <section id="tab-proxies" class="tab-panel hidden">
     <div id="proxy-groups-selector" class="group-stack"></div>
-    <div id="proxy-selector-empty" class="empty">No proxy groups yet. Add a subscription or create a group first.</div>
+    <div id="proxy-selector-empty" class="empty" data-i18n>No proxy groups yet. Add a subscription or create a group first.</div>
   </section>
 
   <!-- Connections Tab -->
   <section id="tab-connections" class="tab-panel hidden">
     <div class="card">
       <div class="card-header">
-        <h2>Connections <span id="conn-count" class="count-pill">0</span></h2>
+        <h2><span data-i18n>Connections</span> <span id="conn-count" class="count-pill">0</span></h2>
         <div class="toolbar">
           <span id="conn-totals" class="muted mono"></span>
-          <button class="btn btn-muted btn-sm" onclick="loadConnections()">Refresh</button>
-          <button class="btn btn-danger btn-sm" onclick="closeAllConnections()">Close All</button>
+          <button class="btn btn-muted btn-sm" onclick="loadConnections()" data-i18n>Refresh</button>
+          <button class="btn btn-danger btn-sm" onclick="closeAllConnections()" data-i18n>Close All</button>
         </div>
       </div>
       <div class="search-box">
-        <input id="conn-search" placeholder="Filter by host, IP, rule, chain, process..." oninput="onConnSearchInput()" />
+        <input id="conn-search" placeholder="Filter by host, IP, rule, chain, or process…" data-i18n-p oninput="onConnSearchInput()" />
       </div>
       <div class="table-wrap">
         <table class="responsive-cards">
           <thead>
             <tr>
-              <th>Target</th>
-              <th>Network</th>
-              <th>Rule</th>
-              <th>Chain</th>
-              <th>Traffic</th>
-              <th>Action</th>
+              <th data-i18n>Target</th>
+              <th data-i18n>Network</th>
+              <th data-i18n>Rule</th>
+              <th data-i18n>Chain</th>
+              <th data-i18n>Traffic</th>
+              <th data-i18n>Action</th>
             </tr>
           </thead>
           <tbody id="conn-list"></tbody>
         </table>
       </div>
-      <div id="conn-empty" class="empty">No active connections</div>
+      <div id="conn-empty" class="empty" data-i18n>No active connections</div>
       <div id="conn-pagination" class="pager hidden"></div>
     </div>
   </section>
@@ -1656,31 +1839,31 @@ tbody tr:hover {
   <section id="tab-capture" class="tab-panel hidden">
     <div class="card">
       <div class="card-header">
-        <h2>HTTP Capture</h2>
+        <h2 data-i18n>HTTP Capture</h2>
         <div class="toolbar">
-          <select id="capture-session" aria-label="Capture session" onchange="loadCapture()">
-            <option value="">Current session</option>
+          <select id="capture-session" aria-label="Capture session" data-i18n-a onchange="loadCapture()">
+            <option value="" data-i18n>Current session</option>
           </select>
-          <button class="btn btn-muted btn-sm" onclick="loadCapture()">Refresh</button>
+          <button class="btn btn-muted btn-sm" onclick="loadCapture()" data-i18n>Refresh</button>
         </div>
       </div>
       <div id="capture-filters" class="form-row">
-        <input id="capture-host" aria-label="Exact host" placeholder="Exact host (optional)" maxlength="253" />
-        <input id="capture-keyword" aria-label="URL contains" placeholder="URL contains (optional)" maxlength="512" />
-        <button id="capture-start" class="btn btn-primary" disabled onclick="changeCapture('start')">Start</button>
+        <input id="capture-host" aria-label="Exact host" data-i18n-a placeholder="Exact host (optional)" data-i18n-p maxlength="253" />
+        <input id="capture-keyword" aria-label="URL contains" data-i18n-a placeholder="URL contains (optional)" data-i18n-p maxlength="512" />
+        <button id="capture-start" class="btn btn-primary" disabled onclick="changeCapture('start')" data-i18n>Start</button>
       </div>
       <div class="card-header capture-controls">
         <span class="muted" role="status" id="capture-status"></span>
         <div class="toolbar">
-          <button id="capture-stop" class="btn btn-primary btn-sm hidden" onclick="changeCapture('stop')">Stop</button>
-          <button id="capture-save" class="btn btn-muted btn-sm hidden" onclick="changeCapture('save')">Save session</button>
-          <button id="capture-export" class="btn btn-muted btn-sm hidden" onclick="exportCapture()">Export NDJSON</button>
+          <button id="capture-stop" class="btn btn-primary btn-sm hidden" onclick="changeCapture('stop')" data-i18n>Stop</button>
+          <button id="capture-save" class="btn btn-muted btn-sm hidden" onclick="changeCapture('save')" data-i18n>Save session</button>
+          <button id="capture-export" class="btn btn-muted btn-sm hidden" onclick="exportCapture()" data-i18n>Export NDJSON</button>
           <button id="capture-clear" class="btn btn-danger btn-sm hidden" onclick="changeCapture('clear')">Clear</button>
         </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Method</th><th>URL</th><th>Status</th><th>Duration</th><th></th></tr></thead>
+          <thead><tr><th data-i18n>Method</th><th data-i18n>URL</th><th data-i18n>Status</th><th data-i18n>Duration</th><th></th></tr></thead>
           <tbody id="capture-list"></tbody>
         </table>
       </div>
@@ -1691,59 +1874,59 @@ tbody tr:hover {
   <!-- Subscriptions Tab -->
   <section id="tab-subscriptions" class="tab-panel hidden">
     <div class="card">
-      <h2>Add Subscription</h2>
+      <h2 data-i18n>Add Subscription</h2>
       <div class="form-row">
-        <input id="sub-name" placeholder="Name" />
-        <input id="sub-url" placeholder="Subscription URL" class="grow-3" />
-        <input id="sub-interval" placeholder="Interval (sec)" type="number" class="shrink-num" />
-        <button class="btn btn-primary" onclick="addSubscription()">Add</button>
+        <input id="sub-name" placeholder="Name" data-i18n-p />
+        <input id="sub-url" placeholder="Subscription URL" data-i18n-p class="grow-3" />
+        <input id="sub-interval" placeholder="Interval (sec)" data-i18n-p type="number" class="shrink-num" />
+        <button class="btn btn-primary" onclick="addSubscription()" data-i18n>Add</button>
       </div>
     </div>
     <div class="card">
-      <h2>Subscriptions</h2>
+      <h2 data-i18n>Subscriptions</h2>
       <div class="table-wrap">
         <table class="responsive-cards">
-          <thead><tr><th>Name</th><th>URL</th><th>Proxies</th><th>Groups</th><th>Rules</th><th>Last Updated</th><th>Actions</th></tr></thead>
+          <thead><tr><th data-i18n>Name</th><th data-i18n>URL</th><th data-i18n>Proxies</th><th data-i18n>Groups</th><th data-i18n>Rules</th><th data-i18n>Last Updated</th><th data-i18n>Actions</th></tr></thead>
           <tbody id="sub-list"></tbody>
         </table>
       </div>
-      <div id="sub-empty" class="empty">No subscriptions configured</div>
+      <div id="sub-empty" class="empty" data-i18n>No subscriptions</div>
     </div>
   </section>
 
   <!-- Proxy Groups Tab (CRUD) -->
   <section id="tab-groups" class="tab-panel hidden">
     <div class="card">
-      <h2>Create Group</h2>
+      <h2 data-i18n>Create Group</h2>
       <div class="form-row">
-        <input id="grp-name" placeholder="Group name" />
+        <input id="grp-name" placeholder="Group name" data-i18n-p />
         <select id="grp-type">
-          <option value="select">Selector</option>
-          <option value="url-test">URL Test</option>
-          <option value="fallback">Fallback</option>
+          <option value="select" data-i18n>Selector</option>
+          <option value="url-test" data-i18n>URL Test</option>
+          <option value="fallback" data-i18n>Fallback</option>
         </select>
-        <input id="grp-url" placeholder="Test URL (optional)" class="grow-2" />
-        <input id="grp-interval" placeholder="Interval" type="number" class="shrink-num" />
-        <input id="grp-tolerance" placeholder="Tolerance" type="number" class="shrink-num" />
+        <input id="grp-url" placeholder="Test URL (optional)" data-i18n-p class="grow-2" />
+        <input id="grp-interval" placeholder="Interval" data-i18n-p type="number" class="shrink-num" />
+        <input id="grp-tolerance" placeholder="Tolerance" data-i18n-p type="number" class="shrink-num" />
       </div>
       <div class="form-row">
-        <select id="grp-proxies" multiple class="select-multi" aria-label="Group member proxies"></select>
+        <select id="grp-proxies" multiple class="select-multi" aria-label="Member proxies" data-i18n-a></select>
       </div>
       <div class="form-row">
-        <button class="btn btn-primary" onclick="createGroup()">Create Group</button>
+        <button class="btn btn-primary" onclick="createGroup()" data-i18n>Create Group</button>
       </div>
     </div>
     <div class="card">
-      <h2>Proxy Groups</h2>
+      <h2 data-i18n>Proxy Groups</h2>
       <div id="group-list"></div>
-      <div id="group-empty" class="empty">No proxy groups configured</div>
+      <div id="group-empty" class="empty" data-i18n>No proxy groups</div>
     </div>
   </section>
 
   <!-- Rules Tab -->
   <section id="tab-rules" class="tab-panel hidden">
     <div class="card">
-      <h2>Add Rule</h2>
+      <h2 data-i18n>Add Rule</h2>
       <div class="form-row">
         <select id="rule-type" onchange="onRuleTypeChange()">
           <option value="DOMAIN">DOMAIN</option>
@@ -1761,28 +1944,28 @@ tbody tr:hover {
           <option value="RULE-SET">RULE-SET</option>
           <option value="MATCH">MATCH</option>
         </select>
-        <input id="rule-payload" placeholder="Payload (e.g., google.com)" class="grow-2" onkeydown="if(event.key==='Enter')addRule()" />
+        <input id="rule-payload" placeholder="Payload (e.g. google.com)" data-i18n-p class="grow-2" onkeydown="if(event.key==='Enter')addRule()" />
         <select id="rule-target"></select>
         <select id="rule-position" onchange="onRulePositionChange()">
-          <option value="before-match" selected>Before MATCH</option>
-          <option value="top">Top (#0)</option>
-          <option value="bottom">Bottom</option>
+          <option value="before-match" selected data-i18n>Before MATCH</option>
+          <option value="top" data-i18n>Top (#0)</option>
+          <option value="bottom" data-i18n>Bottom</option>
         </select>
-        <button class="btn btn-primary" onclick="addRule()">Add Rule</button>
+        <button class="btn btn-primary" onclick="addRule()" data-i18n>Add Rule</button>
       </div>
     </div>
     <div class="card">
       <div class="card-header">
-        <h2>Rules <span id="rules-count" class="count-pill">0</span></h2>
+        <h2><span data-i18n>Rules</span> <span id="rules-count" class="count-pill">0</span></h2>
         <div class="toolbar">
-          <button class="btn btn-muted btn-sm" onclick="loadRules()">Refresh</button>
+          <button class="btn btn-muted btn-sm" onclick="loadRules()" data-i18n>Refresh</button>
         </div>
       </div>
       <div class="search-box">
-        <input id="rules-search" placeholder="Filter rules by type, payload, or target..." oninput="onRulesSearchInput()" />
+        <input id="rules-search" placeholder="Filter rules by type, payload, or target…" data-i18n-p oninput="onRulesSearchInput()" />
       </div>
       <div id="rules-list" class="rules-frame"></div>
-      <div id="rules-empty" class="empty">No rules configured</div>
+      <div id="rules-empty" class="empty" data-i18n>No rules</div>
       <div id="rules-pagination" class="pager hidden"></div>
     </div>
   </section>
@@ -1791,23 +1974,23 @@ tbody tr:hover {
   <section id="tab-logs" class="tab-panel hidden">
     <div class="card">
       <div class="card-header">
-        <h2>Logs <span id="log-status" class="badge badge-off badge-dot">Disconnected</span></h2>
+        <h2><span data-i18n>Logs</span> <span id="log-status" class="badge badge-off badge-dot">Disconnected</span></h2>
         <div class="toolbar">
-          <select id="log-level" class="control-sm" onchange="onLogLevelChange()" aria-label="Log level">
+          <select id="log-level" class="control-sm" onchange="onLogLevelChange()" aria-label="Log level" data-i18n-a>
             <option value="debug">debug</option>
             <option value="info" selected>info</option>
             <option value="warning">warning</option>
             <option value="error">error</option>
           </select>
           <button id="log-pause-btn" class="btn btn-muted btn-sm" onclick="toggleLogPause()">Pause</button>
-          <button class="btn btn-danger btn-sm" onclick="clearLogs()">Clear</button>
+          <button class="btn btn-danger btn-sm" onclick="clearLogs()" data-i18n>Clear</button>
         </div>
       </div>
       <div class="search-box">
-        <input id="log-search" placeholder="Filter log messages or levels..." oninput="renderLogs()" />
+        <input id="log-search" placeholder="Filter by message or level…" data-i18n-p oninput="renderLogs()" />
       </div>
       <div id="log-list" class="log-box"></div>
-      <div id="log-empty" class="empty">Waiting for log entries...</div>
+      <div id="log-empty" class="empty" data-i18n>Waiting for logs…</div>
     </div>
   </section>
 
@@ -1815,15 +1998,15 @@ tbody tr:hover {
   <section id="tab-dns" class="tab-panel hidden">
     <div class="card">
       <div class="card-header">
-        <h2>DNS Query</h2>
+        <h2 data-i18n>DNS Query</h2>
         <div class="toolbar">
-          <button class="btn btn-muted btn-sm" onclick="flushDnsCache()">Flush DNS Cache</button>
-          <button class="btn btn-muted btn-sm" onclick="flushFakeIpCache()">Flush FakeIP Cache</button>
+          <button class="btn btn-muted btn-sm" onclick="flushDnsCache()" data-i18n>Flush DNS Cache</button>
+          <button class="btn btn-muted btn-sm" onclick="flushFakeIpCache()" data-i18n>Flush FakeIP Cache</button>
         </div>
       </div>
       <div class="form-row">
-        <input id="dns-name" placeholder="Domain (e.g., example.com)" class="grow-3" onkeydown="if(event.key==='Enter')queryDns()" />
-        <select id="dns-type" class="shrink-type" aria-label="DNS record type">
+        <input id="dns-name" placeholder="Domain (e.g. example.com)" data-i18n-p class="grow-3" onkeydown="if(event.key==='Enter')queryDns()" />
+        <select id="dns-type" class="shrink-type" aria-label="DNS record type" data-i18n-a>
           <option value="A" selected>A</option>
           <option value="AAAA">AAAA</option>
           <option value="CNAME">CNAME</option>
@@ -1833,7 +2016,7 @@ tbody tr:hover {
           <option value="SRV">SRV</option>
           <option value="NS">NS</option>
         </select>
-        <button id="dns-query-btn" class="btn btn-primary" onclick="queryDns()">Query</button>
+        <button id="dns-query-btn" class="btn btn-primary" onclick="queryDns()" data-i18n>Query</button>
       </div>
       <div id="dns-result" class="dns-result-wrap"></div>
     </div>
@@ -1854,6 +2037,214 @@ const ICON_DOWN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
 const ICON_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
 
 let activeTab = 'overview';
+
+// ── Internationalization (i18n) ──────────────────────────────────
+
+let availableLocales = [{ code: 'en', label: 'English', dir: 'ltr' }];
+let currentLang = 'en';
+let activeDict = null;
+const localeCache = {};
+let langGeneration = 0;
+
+function t(key, vars) {
+  const raw = (activeDict && Object.prototype.hasOwnProperty.call(activeDict, key)) ? activeDict[key] : key;
+  if (!vars) return raw;
+  return String(raw).replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => (
+    Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : '{' + k + '}'
+  ));
+}
+
+function normalizeLang(raw, list = availableLocales) {
+  if (!raw) return null;
+  const norm = String(raw).trim().toLowerCase().replace(/_/g, '-');
+  if (!norm) return null;
+  const byLower = new Map(list.map(l => [l.code.toLowerCase(), l.code]));
+  if (byLower.has(norm)) return byLower.get(norm);
+  if (norm === 'zh' || norm === 'zh-cn' || norm === 'zh-sg' || norm === 'zh-hans' || norm.startsWith('zh-hans-')) {
+    return byLower.get('zh-cn') || null;
+  }
+  if (norm.startsWith('zh-')) return byLower.get('zh-tw') || byLower.get('zh-cn') || null;
+  return byLower.get(norm.split('-')[0]) || null;
+}
+
+function resolveInitialLang(hashLang) {
+  const candidates = [localStorage.getItem('meow-lang'), hashLang];
+  if (typeof navigator !== 'undefined' && navigator) {
+    if (Array.isArray(navigator.languages) && navigator.languages.length) candidates.push(...navigator.languages);
+    else if (navigator.language) candidates.push(navigator.language);
+  }
+  for (const c of candidates) {
+    const matched = normalizeLang(c);
+    if (matched) return matched;
+  }
+  return 'en';
+}
+
+function applyI18n() {
+  const entry = availableLocales.find(l => l.code === currentLang);
+  if (document.documentElement) {
+    document.documentElement.lang = currentLang;
+    document.documentElement.dir = entry && entry.dir === 'rtl' ? 'rtl' : 'ltr';
+  }
+  const sel = document.getElementById('lang-select');
+  if (sel) sel.value = currentLang;
+  const bind = (selector, prop, read, write) => {
+    document.querySelectorAll(selector).forEach(el => {
+      if (!el || !el.dataset) return;
+      const k = el.dataset[prop] || (el.dataset[prop] = read(el));
+      if (k) write(el, t(k));
+    });
+  };
+  bind('[data-i18n]', 'i18n', el => el.textContent.trim(), (el, v) => { el.textContent = v; });
+  bind('[data-i18n-p]', 'i18nP', el => el.placeholder || '', (el, v) => { el.placeholder = v; });
+  bind('[data-i18n-t]', 'i18nT', el => el.title || '', (el, v) => { el.title = v; });
+  bind('[data-i18n-a]', 'i18nA', el => (el.getAttribute && el.getAttribute('aria-label')) || '',
+    (el, v) => { if (typeof el.setAttribute === 'function') el.setAttribute('aria-label', v); });
+  renderTunControl(currentTunEnabled);
+  if (lastOverviewCfg) renderOverviewListeners(lastOverviewCfg, currentTunEnabled);
+  setLogStatus(lastLogStatusKey, lastLogStatusClass);
+  const pauseBtn = document.getElementById('log-pause-btn');
+  if (pauseBtn) pauseBtn.textContent = logsPaused ? t('Resume') : t('Pause');
+  if (activeTab === 'proxies' && document.getElementById('proxy-groups-selector')?.innerHTML) loadProxySelector();
+  else if (activeTab === 'connections') { renderConnTotals(); renderConnectionsPage(); }
+  else if (activeTab === 'capture') {
+    const sel = captureEl('session');
+    if (sel && sel.options) {
+      for (const opt of sel.options) {
+        if (opt.value === '') opt.textContent = t('Current session');
+        else if (opt.dataset && opt.dataset.ts) {
+          opt.textContent = t('{time} · {count} requests', {
+            time: new Date(Number(opt.dataset.ts)).toLocaleString(currentLang),
+            count: opt.dataset.count,
+          });
+        }
+      }
+    }
+    renderCapture(captureView, lastCaptureErrorKey ? t(lastCaptureErrorKey) : lastCaptureError, lastCaptureErrorKey);
+    if (lastCaptureDetailRecord) renderCaptureDetail(lastCaptureDetailRecord);
+  } else if (activeTab === 'subscriptions' && document.getElementById('sub-list')?.innerHTML) loadSubscriptions();
+  else if (activeTab === 'groups' && document.getElementById('group-list')?.innerHTML) loadGroups();
+  else if (activeTab === 'rules') renderRulesPage();
+  else if (activeTab === 'dns' && lastDnsState) renderDnsResult(lastDnsState);
+  updateNavScrollHints();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateNavScrollHints);
+}
+
+async function applyLang(code, opts = {}) {
+  const target = normalizeLang(code) || 'en';
+  const gen = ++langGeneration;
+  if (opts.persist) localStorage.setItem('meow-lang', target);
+  if (target === 'en' || localeCache[target]) {
+    currentLang = target;
+    activeDict = target === 'en' ? null : localeCache[target];
+    applyI18n();
+    return;
+  }
+  try {
+    const res = await fetch(API + '/ui/i18n/' + encodeURIComponent(target) + '.json');
+    if (gen !== langGeneration) return;
+    if (!res.ok) throw new Error();
+    const dict = await res.json();
+    if (gen !== langGeneration) return;
+    if (dict && typeof dict === 'object' && !Array.isArray(dict)) {
+      localeCache[target] = dict;
+      currentLang = target;
+      activeDict = dict;
+      applyI18n();
+      return;
+    }
+  } catch (_) {}
+  if (gen === langGeneration) {
+    currentLang = 'en';
+    activeDict = null;
+    applyI18n();
+  }
+}
+
+function setLang(code) { return applyLang(code, { persist: true }); }
+
+async function initI18n(hashLang) {
+  try {
+    const res = await fetch(API + '/ui/i18n/locales.json');
+    if (!res.ok) return;
+    const ct = res.headers && typeof res.headers.get === 'function' ? (res.headers.get('content-type') || '') : 'json';
+    if (ct && !ct.includes('json')) return;
+    const list = await res.json();
+    if (!Array.isArray(list)) return;
+    const valid = list.filter(l => l && typeof l.code === 'string' && typeof l.label === 'string');
+    if (!valid.length) return;
+    availableLocales = valid;
+    const sel = document.getElementById('lang-select');
+    if (sel) {
+      sel.innerHTML = '';
+      for (const l of availableLocales) {
+        const opt = document.createElement('option');
+        opt.value = l.code;
+        opt.textContent = l.label;
+        sel.appendChild(opt);
+      }
+      setHidden(sel, availableLocales.length <= 1);
+    }
+    const initial = resolveInitialLang(hashLang);
+    if (initial !== 'en') await applyLang(initial, { persist: false });
+    else if (sel) sel.value = 'en';
+  } catch (_) {}
+}
+
+function toggleHeaderSettings(force) {
+  const panel = document.getElementById('header-actions');
+  const btn = document.getElementById('header-settings-btn');
+  if (!panel) return false;
+  const open = force === undefined ? !panel.classList.contains('open') : Boolean(force);
+  panel.classList.toggle('open', open);
+  if (btn) {
+    btn.classList.toggle('is-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  return open;
+}
+
+function updateNavScrollHints() {
+  const scroller = document.getElementById('nav-scroller');
+  const nav = document.getElementById('main-nav');
+  const leftBtn = document.getElementById('nav-scroll-left');
+  const rightBtn = document.getElementById('nav-scroll-right');
+  if (!nav) return { canLeft: false, canRight: false };
+  let canLeft = false, canRight = false;
+  if (typeof nav.getBoundingClientRect === 'function' && nav.firstElementChild && nav.lastElementChild) {
+    const nr = nav.getBoundingClientRect();
+    if (nr.width > 0) {
+      const fr = nav.firstElementChild.getBoundingClientRect();
+      const lr = nav.lastElementChild.getBoundingClientRect();
+      canLeft = Math.min(fr.left, lr.left) < nr.left - 1;
+      canRight = Math.max(fr.right, lr.right) > nr.right + 1;
+    }
+  } else {
+    const max = Math.max(0, (nav.scrollWidth || 0) - (nav.clientWidth || 0));
+    canLeft = (nav.scrollLeft || 0) > 1;
+    canRight = (nav.scrollLeft || 0) < max - 1;
+  }
+  if (scroller && scroller.classList) {
+    scroller.classList.toggle('can-left', canLeft);
+    scroller.classList.toggle('can-right', canRight);
+  }
+  setHidden(leftBtn, !canLeft);
+  setHidden(rightBtn, !canRight);
+  return { canLeft, canRight };
+}
+
+function scrollNav(dir) {
+  const nav = document.getElementById('main-nav');
+  if (!nav) return;
+  const step = Math.max(120, Math.round((nav.clientWidth || 240) * 0.65)) * dir;
+  if (typeof nav.scrollBy === 'function') nav.scrollBy({ left: step, behavior: 'smooth' });
+  else nav.scrollLeft = (nav.scrollLeft || 0) + step;
+  updateNavScrollHints();
+}
+
+function renderGroupType(type) {
+  return type === 'select' ? t('Selector') : type === 'url-test' ? t('URL Test') : type === 'fallback' ? t('Fallback') : type;
+}
 
 function setHidden(el, hidden) {
   if (!el || !el.classList) return;
@@ -1910,7 +2301,7 @@ function formatBytes(b) {
 
 function formatTime(ts) {
   if (!ts) return '-';
-  return new Date(ts * 1000).toLocaleString();
+  return new Date(ts * 1000).toLocaleString(currentLang);
 }
 
 async function api(path, opts) {
@@ -1940,19 +2331,25 @@ function esc(s) {
 
 const captureEl = name => document.getElementById('capture-' + name);
 let captureView = null;
+let lastCaptureError = null;
+let lastCaptureErrorKey = null;
+let lastCaptureDetailRecord = null;
 let captureGeneration = 0;
 let captureDetailId = 0;
 let captureBusy = false;
 
 function clearCaptureDetail() {
   captureDetailId++;
+  lastCaptureDetailRecord = null;
   captureEl('detail').replaceChildren();
   setHidden(captureEl('detail'), true);
 }
 
-function renderCapture(view, error) {
+function renderCapture(view, error, errorKey = null) {
   if (!view || view.id !== captureView?.id) clearCaptureDetail();
   captureView = view;
+  lastCaptureError = error || null;
+  lastCaptureErrorKey = errorKey || null;
   const saved = !!captureEl('session').value;
   const running = view && !view.stopped;
   setHidden(captureEl('filters'), saved || running);
@@ -1962,20 +2359,21 @@ function renderCapture(view, error) {
   setHidden(captureEl('clear'), !view || running);
   setHidden(captureEl('export'), !view?.entries.length || running);
   captureEl('export').disabled = false;
-  captureEl('clear').textContent = saved ? 'Delete session' : 'Clear';
-  let status = 'Ready · 3 minutes or 100 requests · URLs and body previews may contain secrets';
+  captureEl('clear').textContent = saved ? t('Delete session') : t('Clear');
+  let status = t('Ready · Up to 3 min or 100 requests · URLs and bodies may contain secrets');
   if (view) {
-    const state = running ? 'Recording' : 'Stopped (' + view.stopped + ')';
-    status = [state, view.options.host, view.options.keyword, view.entries.length + ' requests',
+    const state = running ? t('Recording') : t('Stopped ({reason})', { reason: view.stopped });
+    status = [state, view.options.host, view.options.keyword,
+      t('{count} requests', { count: view.entries.length }),
       formatBytes(view.bytes)].filter(Boolean).join(' · ');
   }
   captureEl('status').textContent = error || status;
   captureEl('list').innerHTML = (view?.entries || []).map(entry =>
     '<tr><td>' + esc(entry.method) + '</td><td class="cell-url mono" title="' + esc(entry.url) + '">' +
     esc(entry.url) + '</td><td>' + esc(entry.status ?? '—') + '</td><td>' +
-    (entry.complete ? esc(entry.elapsed_ms) + ' ms' : 'Incomplete') +
+    (entry.complete ? esc(entry.elapsed_ms) + ' ms' : esc(t('Incomplete'))) +
     '</td><td><button class="btn btn-muted btn-sm" onclick="showCapture(' +
-    Number(entry.index) + ')">Inspect</button></td></tr>').join('');
+    Number(entry.index) + ')">' + esc(t('Inspect')) + '</button></td></tr>').join('');
 }
 
 async function loadCapture(poll = false) {
@@ -1985,14 +2383,20 @@ async function loadCapture(poll = false) {
   captureBusy = true;
   try {
     if (!poll) {
-      renderCapture(null, 'Loading…');
+      renderCapture(null, t('Loading…'), 'Loading…');
       const saved = select.value;
       try {
         const sessions = await api('/capture/saved');
         if (generation !== captureGeneration) return;
-        select.replaceChildren(new Option('Current session', ''));
+        select.replaceChildren(new Option(t('Current session'), ''));
         for (const s of sessions) {
-          select.add(new Option(new Date(s.started_ms).toLocaleString() + ' · ' + s.count + ' requests', s.id));
+          const opt = new Option(
+            t('{time} · {count} requests', { time: new Date(s.started_ms).toLocaleString(currentLang), count: s.count }),
+            s.id
+          );
+          opt.dataset.ts = String(s.started_ms);
+          opt.dataset.count = String(s.count);
+          select.add(opt);
         }
         // Another controller may have deleted the selection or evicted it
         // with a newer save. Resolve the view and its actions together.
@@ -2000,14 +2404,17 @@ async function loadCapture(poll = false) {
       } catch (e) {
         if (generation !== captureGeneration) return;
         if (saved) throw e;
-        toast('Failed to load saved sessions: ' + e.message, 'error');
+        toast(t('Failed to load saved sessions: {error}', { error: e.message }), 'error');
       }
     }
     const path = select.value ? '/capture/saved/' + encodeURIComponent(select.value) : '/capture';
     const view = await api(path);
     if (generation === captureGeneration) renderCapture(view);
   } catch (e) {
-    if (generation === captureGeneration) renderCapture(null, e.message || 'HTTP Capture unavailable in this build');
+    if (generation === captureGeneration) {
+      const msg = e.message || t('HTTP Capture unavailable in this build');
+      renderCapture(null, msg, e.message ? null : 'HTTP Capture unavailable in this build');
+    }
   } finally {
     if (generation === captureGeneration) captureBusy = false;
   }
@@ -2016,7 +2423,7 @@ async function loadCapture(poll = false) {
 function resetCapture() {
   captureGeneration++;
   captureBusy = false;
-  captureEl('session').replaceChildren(new Option('Current session', ''));
+  captureEl('session').replaceChildren(new Option(t('Current session'), ''));
   captureEl('host').value = '';
   captureEl('keyword').value = '';
   renderCapture(null);
@@ -2027,13 +2434,13 @@ async function changeCapture(action) {
   const options = { method: 'POST' };
   let path = '/capture';
   if (action === 'start') {
-    if (captureView && !confirm('Replace the current in-memory session?')) return;
+    if (captureView && !confirm(t('Replace the current session?'))) return;
     options.body = JSON.stringify({ host: captureEl('host').value.trim(), keyword: captureEl('keyword').value });
   } else {
     if (!captureView) return;
     path = capturePath();
     if (action === 'clear') {
-      if (!confirm(saved ? 'Delete this saved session?' : 'Clear the in-memory session?')) return;
+      if (!confirm(saved ? t('Delete this saved session?') : t('Clear the current session?'))) return;
       options.method = 'DELETE';
     } else path += '/' + action;
   }
@@ -2043,7 +2450,7 @@ async function changeCapture(action) {
     await api(path, options);
     if (generation !== captureGeneration) return;
     if (action === 'clear') captureEl('session').value = '';
-    if (action === 'save') toast('Session saved', 'success');
+    if (action === 'save') toast(t('Session saved'), 'success');
   } catch (e) {
     if (generation === captureGeneration) toast(e.message, 'error');
   } finally {
@@ -2090,34 +2497,41 @@ function captureBody(data) {
   return 'Base64\n' + data;
 }
 
+function renderCaptureDetail(record) {
+  const detail = captureEl('detail');
+  if (!detail) return;
+  detail.replaceChildren();
+  const title = document.createElement('h2');
+  title.textContent = record.method + ' ' + record.url;
+  detail.append(title);
+  if (record.request_id) detail.append(t('Request ID') + ' · ' + record.request_id);
+  for (const [key, label, extra] of [
+    ['request', t('Request')], ['upstream_request', t('Upstream request'), record.upstream_url],
+    ['origin_response', t('Origin response'), record.origin_status], ['response', t('Response'), record.status]
+  ]) {
+    const message = record[key];
+    if (!message) continue;
+    const heading = document.createElement('h3');
+    heading.textContent = [label, extra, formatBytes(message.bytes), message.truncated && t('Truncated'),
+      !message.complete && t('Incomplete')].filter(Boolean).join(' · ');
+    const pre = document.createElement('pre');
+    pre.className = 'mono';
+    pre.textContent = message.headers.map(([k, v]) => k + ': ' + v).join('\n') +
+      '\n\n' + captureBody(message.body_base64);
+    detail.append(heading, pre);
+  }
+  setHidden(detail, false);
+}
+
 async function showCapture(index) {
   clearCaptureDetail();
   const token = captureDetailId;
   try {
     const record = await api(capturePath() + '/' + index);
     if (token !== captureDetailId) return;
-    const detail = captureEl('detail');
-    const title = document.createElement('h2');
-    title.textContent = record.method + ' ' + record.url;
-    detail.append(title);
-    if (record.request_id) detail.append('Request ID · ' + record.request_id);
-    for (const [key, label, extra] of [
-      ['request', 'Request'], ['upstream_request', 'Upstream request', record.upstream_url],
-      ['origin_response', 'Origin response', record.origin_status], ['response', 'Response', record.status]
-    ]) {
-      const message = record[key];
-      if (!message) continue;
-      const heading = document.createElement('h3');
-      heading.textContent = [label, extra, formatBytes(message.bytes), message.truncated && 'Truncated',
-        !message.complete && 'Incomplete'].filter(Boolean).join(' · ');
-      const pre = document.createElement('pre');
-      pre.className = 'mono';
-      pre.textContent = message.headers.map(([k, v]) => k + ': ' + v).join('\n') +
-        '\n\n' + captureBody(message.body_base64);
-      detail.append(heading, pre);
-    }
-    setHidden(detail, false);
-    detail.scrollIntoView({ block: 'start' });
+    lastCaptureDetailRecord = record;
+    renderCaptureDetail(record);
+    captureEl('detail').scrollIntoView({ block: 'start' });
   } catch (e) {
     if (token === captureDetailId) toast(e.message, 'error');
   }
@@ -2126,6 +2540,7 @@ async function showCapture(index) {
 // ── Overview ─────────────────────────────────────────────────────
 
 let currentTunEnabled = false;
+let lastOverviewCfg = null;
 
 function readTunEnabled(cfg) {
   if (!cfg) return false;
@@ -2138,23 +2553,38 @@ function renderTunControl(enabled) {
   currentTunEnabled = enabled;
   const status = document.getElementById('tun-status');
   const btn = document.getElementById('tun-toggle');
-  if (status) {
-    status.textContent = enabled ? 'Enabled' : 'Disabled';
-  }
+  if (status) status.textContent = enabled ? t('Enabled') : t('Disabled');
   if (btn) {
     btn.className = 'tun-switch' + (enabled ? ' is-on' : '');
-    if (typeof btn.setAttribute === 'function') {
-      btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
-    }
-    btn.title = enabled ? 'Disable TUN' : 'Enable TUN';
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    btn.title = enabled ? t('Disable TUN') : t('Enable TUN');
   }
+}
+
+function renderOverviewListeners(cfg, tunEnabled) {
+  const li = document.getElementById('listeners-info');
+  if (!li || !cfg) return;
+  const ports = [];
+  if (cfg['mixed-port']) ports.push({ label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port'] });
+  if (cfg['socks-port']) ports.push({ label: 'SOCKS', value: cfg['socks-port'] });
+  if (cfg['port']) ports.push({ label: 'HTTP', value: cfg['port'] });
+  if (cfg['redir-port']) ports.push({ label: 'Redir', value: cfg['redir-port'] });
+  if (cfg['tproxy-port']) ports.push({ label: 'TProxy', value: cfg['tproxy-port'] });
+  if (cfg['external-controller']) ports.push({ label: 'API', value: cfg['external-controller'] });
+  if (tunEnabled) ports.push({ label: 'TUN', value: t('Enabled') });
+  if (ports.length === 0) ports.push({ label: t('Listeners'), value: t('None') });
+  li.innerHTML = ports.map(p =>
+    `<div class="stat-box listener-tile"><div class="value">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`
+  ).join('');
 }
 
 async function loadOverview() {
   try {
     const [cfg, conns] = await Promise.all([api('/configs'), api('/connections')]);
+    lastOverviewCfg = cfg;
     document.querySelectorAll('#mode-selector button').forEach(b => {
-      b.classList.toggle('active', b.textContent.toLowerCase() === cfg.mode);
+      const m = (b.dataset && b.dataset.mode) || b.textContent.toLowerCase();
+      b.classList.toggle('active', m === cfg.mode);
     });
     const list = (conns && Array.isArray(conns.connections)) ? conns.connections : [];
     document.getElementById('stat-connections').textContent = list.length;
@@ -2163,28 +2593,15 @@ async function loadOverview() {
 
     const tunEnabled = readTunEnabled(cfg);
     renderTunControl(tunEnabled);
-
-    const li = document.getElementById('listeners-info');
-    const ports = [];
-    if (cfg['mixed-port']) ports.push({ label: 'Mixed (HTTP+SOCKS)', value: cfg['mixed-port'] });
-    if (cfg['socks-port']) ports.push({ label: 'SOCKS', value: cfg['socks-port'] });
-    if (cfg['port']) ports.push({ label: 'HTTP', value: cfg['port'] });
-    if (cfg['redir-port']) ports.push({ label: 'Redir', value: cfg['redir-port'] });
-    if (cfg['tproxy-port']) ports.push({ label: 'TProxy', value: cfg['tproxy-port'] });
-    if (cfg['external-controller']) ports.push({ label: 'API', value: cfg['external-controller'] });
-    if (tunEnabled) ports.push({ label: 'TUN', value: 'enabled' });
-    if (ports.length === 0) ports.push({ label: 'Listeners', value: 'none' });
-    li.innerHTML = ports.map(p =>
-      `<div class="stat-box listener-tile"><div class="value">${esc(String(p.value))}</div><div class="label">${esc(p.label)}</div></div>`
-    ).join('');
-  } catch (e) { toast('Failed to load overview: ' + e.message, 'error'); }
+    renderOverviewListeners(cfg, tunEnabled);
+  } catch (e) { toast(t('Failed to load overview: {error}', { error: e.message }), 'error'); }
 }
 
 async function setMode(mode) {
   try {
     await api('/configs', { method: 'PATCH', body: JSON.stringify({ mode }) });
     loadOverview();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function toggleTun() {
@@ -2193,9 +2610,9 @@ async function toggleTun() {
   if (btn) btn.disabled = true;
   try {
     await api('/configs', { method: 'PATCH', body: JSON.stringify({ tun: { enable: next } }) });
-    toast(next ? 'TUN enabled' : 'TUN disabled', 'success');
+    toast(next ? t('TUN enabled') : t('TUN disabled'), 'success');
   } catch (e) {
-    toast('TUN toggle failed: ' + e.message, 'error');
+    toast(t('TUN toggle failed: {error}', { error: e.message }), 'error');
   } finally {
     if (btn) btn.disabled = false;
     await loadOverview();
@@ -2218,8 +2635,8 @@ async function loadProxySelector() {
       const badgeClass = g.type === 'select' ? 'select' : g.type === 'url-test' ? 'url-test' : 'fallback';
       const isSelector = g.type === 'select';
 
-      let header = `<div class="group-header"><div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(g.type)}</span></div>`;
-      if (isSelector && g.now) header += `<span class="group-now">current: ${esc(g.now)}</span>`;
+      let header = `<div class="group-header"><div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(renderGroupType(g.type))}</span></div>`;
+      if (isSelector && g.now) header += `<span class="group-now">${esc(t('current: {name}', { name: g.now }))}</span>`;
       header += '</div>';
 
       let grid = '<div class="proxy-grid">';
@@ -2239,7 +2656,7 @@ async function loadProxySelector() {
       });
       container.appendChild(card);
     }
-  } catch (e) { toast('Failed to load proxies: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed to load proxies: {error}', { error: e.message }), 'error'); }
 }
 
 async function selectInGroup(group, proxy, el) {
@@ -2249,14 +2666,15 @@ async function selectInGroup(group, proxy, el) {
     card.querySelectorAll('.proxy-item').forEach(i => i.classList.remove('selected'));
     el.classList.add('selected');
     const currentSpan = card.querySelector('.group-now');
-    if (currentSpan) currentSpan.textContent = 'current: ' + proxy;
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+    if (currentSpan) currentSpan.textContent = t('current: {name}', { name: proxy });
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Connections Tab ──────────────────────────────────────────────
 
 let currentConnections = [];
 let filteredConnections = [];
+let lastConnTotals = null;
 let connPage = 1;
 let connSearchTimer = null;
 
@@ -2268,6 +2686,13 @@ function formatConnTarget(meta) {
     return `[${host}]${port}`;
   }
   return host + port;
+}
+
+function renderConnTotals() {
+  const totalsEl = document.getElementById('conn-totals');
+  if (totalsEl && lastConnTotals) {
+    totalsEl.textContent = `↑ ${formatBytes(lastConnTotals.up)} · ↓ ${formatBytes(lastConnTotals.down)} · ${t('Mem {size}', { size: formatBytes(lastConnTotals.mem) })}`;
+  }
 }
 
 async function loadConnections(opts = {}) {
@@ -2294,13 +2719,15 @@ async function loadConnections(opts = {}) {
     });
     const countEl = document.getElementById('conn-count');
     if (countEl) countEl.textContent = currentConnections.length;
-    const totalsEl = document.getElementById('conn-totals');
-    if (totalsEl) {
-      totalsEl.textContent = `↑ ${formatBytes((data && data.uploadTotal) || 0)} · ↓ ${formatBytes((data && data.downloadTotal) || 0)} · Mem ${formatBytes((data && data.memory) || 0)}`;
-    }
+    lastConnTotals = {
+      up: (data && data.uploadTotal) || 0,
+      down: (data && data.downloadTotal) || 0,
+      mem: (data && data.memory) || 0,
+    };
+    renderConnTotals();
     applyConnFilter(false);
   } catch (e) {
-    if (!opts.silent) toast('Failed to load connections: ' + e.message, 'error');
+    if (!opts.silent) toast(t('Failed to load connections: {error}', { error: e.message }), 'error');
   }
 }
 
@@ -2328,17 +2755,27 @@ function renderConnectionsPage() {
   const start = (connPage - 1) * PAGE_SIZE;
   const slice = filteredConnections.slice(start, start + PAGE_SIZE);
 
+  const lTarget = esc(t('Target'));
+  const lNetwork = esc(t('Network'));
+  const lRule = esc(t('Rule'));
+  const lChain = esc(t('Chain'));
+  const lTraffic = esc(t('Traffic'));
+  const lAction = esc(t('Action'));
+  const lClose = esc(t('Close'));
+
   tbody.innerHTML = slice.map(c => {
     const sub = c.proc ? `<div class="subline">${esc(c.proc)}</div>` : '';
     const traffic = `↑ ${formatBytes(c.raw.upload)} / ↓ ${formatBytes(c.raw.download)}`;
-    return `<tr><td class="mono cell-primary" data-label="Target">${esc(c.target)}${sub}</td><td class="muted" data-label="Network">${esc(c.net)}</td><td class="mono" data-label="Rule">${esc(c.rule)}</td><td data-label="Chain">${esc(c.chains)}</td><td class="mono" data-label="Traffic">${esc(traffic)}</td><td class="cell-action-row" data-label="Action"><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">Close</button></td></tr>`;
+    return `<tr><td class="mono cell-primary" data-label="${lTarget}">${esc(c.target)}${sub}</td><td class="muted" data-label="${lNetwork}">${esc(c.net)}</td><td class="mono" data-label="${lRule}">${esc(c.rule)}</td><td data-label="${lChain}">${esc(c.chains)}</td><td class="mono" data-label="${lTraffic}">${esc(traffic)}</td><td class="cell-action-row" data-label="${lAction}"><button class="btn btn-danger btn-sm" data-close-conn="${esc(c.id)}">${lClose}</button></td></tr>`;
   }).join('');
 
   setHidden(empty, total > 0);
   if (pager) {
     if (total > PAGE_SIZE) {
       setHidden(pager, false);
-      pager.innerHTML = `<span>Showing ${start + 1}-${start + slice.length} of ${total}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-conn-page="${connPage - 1}"${connPage <= 1 ? ' disabled' : ''}>Prev</button><span class="pager-label">Page ${connPage} / ${totalPages}</span><button class="btn btn-muted btn-sm" data-conn-page="${connPage + 1}"${connPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+      const countText = t('Showing {start}-{end} of {total}', { start: start + 1, end: start + slice.length, total });
+      const pageLabel = t('Page {page} / {totalPages}', { page: connPage, totalPages });
+      pager.innerHTML = `<span>${esc(countText)}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-conn-page="${connPage - 1}"${connPage <= 1 ? ' disabled' : ''}>${esc(t('Prev'))}</button><span class="pager-label">${esc(pageLabel)}</span><button class="btn btn-muted btn-sm" data-conn-page="${connPage + 1}"${connPage >= totalPages ? ' disabled' : ''}>${esc(t('Next'))}</button></div>`;
     } else {
       setHidden(pager, true);
       pager.innerHTML = '';
@@ -2350,18 +2787,18 @@ async function closeConnection(id) {
   if (!id) return;
   try {
     await api(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    toast('Connection closed', 'success');
+    toast(t('Connection closed'), 'success');
     await loadConnections();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function closeAllConnections() {
-  if (typeof confirm === 'function' && !confirm('Close all active connections?')) return;
+  if (typeof confirm === 'function' && !confirm(t('Close all active connections?'))) return;
   try {
     await api('/connections', { method: 'DELETE' });
-    toast('All connections closed', 'success');
+    toast(t('All connections closed'), 'success');
     await loadConnections();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Subscriptions ────────────────────────────────────────────────
@@ -2373,46 +2810,53 @@ async function loadSubscriptions() {
     const empty = document.getElementById('sub-empty');
     tbody.innerHTML = '';
     setHidden(empty, subs.length > 0);
+    const lName = esc(t('Name')), lUrl = esc(t('URL')), lProxies = esc(t('Proxies'));
+    const lGroups = esc(t('Groups')), lRules = esc(t('Rules')), lUpdated = esc(t('Last Updated'));
+    const lActions = esc(t('Actions')), lRefresh = esc(t('Refresh')), lDelete = esc(t('Delete'));
     for (const s of subs) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td class="cell-primary" data-label="Name">${esc(s.name)}</td><td class="cell-url mono" data-label="URL" title="${esc(s.url)}">${esc(s.url)}</td><td class="cell-num" data-label="Proxies">${s.proxy_count}</td><td class="cell-num" data-label="Groups">${s.group_count}</td><td class="cell-num" data-label="Rules">${s.rule_count}</td><td class="muted" data-label="Updated">${formatTime(s.last_updated)}</td><td class="cell-action-row" data-label="Actions"><span class="cell-actions"><button class="btn btn-muted btn-sm" data-action="refresh">Refresh</button><button class="btn btn-danger btn-sm" data-action="delete">Delete</button></span></td>`;
+      tr.innerHTML = `<td class="cell-primary" data-label="${lName}">${esc(s.name)}</td><td class="cell-url mono" data-label="${lUrl}" title="${esc(s.url)}">${esc(s.url)}</td><td class="cell-num" data-label="${lProxies}">${s.proxy_count}</td><td class="cell-num" data-label="${lGroups}">${s.group_count}</td><td class="cell-num" data-label="${lRules}">${s.rule_count}</td><td class="muted" data-label="${lUpdated}">${formatTime(s.last_updated)}</td><td class="cell-action-row" data-label="${lActions}"><span class="cell-actions"><button class="btn btn-muted btn-sm" data-action="refresh">${lRefresh}</button><button class="btn btn-danger btn-sm" data-action="delete">${lDelete}</button></span></td>`;
       tr.querySelector('[data-action="refresh"]').addEventListener('click', () => refreshSub(s.name));
       tr.querySelector('[data-action="delete"]').addEventListener('click', () => deleteSub(s.name));
       tbody.appendChild(tr);
     }
-  } catch (e) { toast('Failed to load subscriptions: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed to load subscriptions: {error}', { error: e.message }), 'error'); }
 }
 
 async function addSubscription() {
   const name = document.getElementById('sub-name').value.trim();
   const url = document.getElementById('sub-url').value.trim();
   const interval = parseInt(document.getElementById('sub-interval').value) || undefined;
-  if (!name || !url) return toast('Name and URL required', 'error');
+  if (!name || !url) return toast(t('Name and URL required'), 'error');
   try {
     const r = await api('/api/subscriptions', { method: 'POST', body: JSON.stringify({ name, url, interval }) });
-    toast(`Added: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, 'success');
+    toast(t('Added: {proxies} proxies, {groups} groups, {rules} rules', {
+      proxies: r.proxy_count, groups: r.group_count, rules: r.rule_count
+    }), 'success');
     document.getElementById('sub-name').value = '';
     document.getElementById('sub-url').value = '';
     document.getElementById('sub-interval').value = '';
     loadSubscriptions();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function refreshSub(name) {
   try {
     const r = await api(`/api/subscriptions/${encodeURIComponent(name)}/refresh`, { method: 'POST' });
-    toast(`Refreshed: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, 'success');
+    toast(t('Refreshed: {proxies} proxies, {groups} groups, {rules} rules', {
+      proxies: r.proxy_count, groups: r.group_count, rules: r.rule_count
+    }), 'success');
     loadSubscriptions();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function deleteSub(name) {
-  if (!confirm(`Delete subscription "${name}"? This removes the nodes, groups, and rules it contributed.`)) return;
+  if (!confirm(t('Delete subscription "{name}"? Its proxies, groups, and rules will also be removed.', { name }))) return;
   try {
     await api(`/api/subscriptions/${encodeURIComponent(name)}`, { method: 'DELETE' });
-    toast('Subscription deleted', 'success');
+    toast(t('Subscription deleted'), 'success');
     loadSubscriptions();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Proxy Groups (CRUD) ─────────────────────────────────────────
@@ -2434,16 +2878,18 @@ async function loadGroups() {
     const empty = document.getElementById('group-empty');
     container.innerHTML = '';
     setHidden(empty, groups.length > 0);
+    const lDelete = esc(t('Delete'));
     for (const g of groups) {
       const div = document.createElement('div');
       div.className = 'group-crud-row';
       const badgeClass = g.type === 'select' ? 'select' : g.type === 'url-test' ? 'url-test' : 'fallback';
-      div.innerHTML = `<div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(g.type)}</span><span class="muted cell-num">${g.proxies.length} members</span></div><button class="btn btn-danger btn-sm" data-delete-group="${esc(g.name)}">Delete</button>`;
+      const members = esc(t('{count} members', { count: g.proxies.length }));
+      div.innerHTML = `<div class="group-title"><strong>${esc(g.name)}</strong><span class="badge badge-${badgeClass}">${esc(renderGroupType(g.type))}</span><span class="muted cell-num">${members}</span></div><button class="btn btn-danger btn-sm" data-delete-group="${esc(g.name)}">${lDelete}</button>`;
       div.querySelector('[data-delete-group]').addEventListener('click', () => deleteGroup(g.name));
       container.appendChild(div);
     }
     updateRuleTargets();
-  } catch (e) { toast('Failed to load groups: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed to load groups: {error}', { error: e.message }), 'error'); }
 }
 
 async function createGroup() {
@@ -2454,23 +2900,23 @@ async function createGroup() {
   const tolerance = parseInt(document.getElementById('grp-tolerance').value) || undefined;
   const sel = document.getElementById('grp-proxies');
   const proxies = Array.from(sel.selectedOptions).map(o => o.value);
-  if (!name) return toast('Name required', 'error');
-  if (proxies.length === 0) return toast('Select at least one proxy', 'error');
+  if (!name) return toast(t('Name required'), 'error');
+  if (proxies.length === 0) return toast(t('Select at least one proxy'), 'error');
   try {
     await api('/api/proxy-groups', { method: 'POST', body: JSON.stringify({ name, type, proxies, url, interval, tolerance }) });
-    toast('Group created', 'success');
+    toast(t('Group created'), 'success');
     document.getElementById('grp-name').value = '';
     loadGroups();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function deleteGroup(name) {
-  if (!confirm(`Delete group "${name}"?`)) return;
+  if (!confirm(t('Delete group "{name}"?', { name }))) return;
   try {
     await api(`/api/proxy-groups/${encodeURIComponent(name)}`, { method: 'DELETE' });
-    toast('Group deleted', 'success');
+    toast(t('Group deleted'), 'success');
     loadGroups();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Rules (paginated window + before-match insertion) ────────────
@@ -2538,7 +2984,7 @@ async function loadRules() {
       allProxyNames = Object.keys((proxies && proxies.proxies) || {}).sort();
       updateRuleTargets();
     }
-  } catch (e) { toast('Failed to load rules: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed to load rules: {error}', { error: e.message }), 'error'); }
 }
 
 function onRulesSearchInput() {
@@ -2580,14 +3026,21 @@ function renderRulesPage() {
   const slice = filteredRules.slice(start, start + PAGE_SIZE);
   const lastIdx = totalRules - 1;
 
+  const lTop = esc(t('Top'));
+  const lMoveTop = esc(t('Move to top'));
+  const lMoveUp = esc(t('Move up'));
+  const lMoveDown = esc(t('Move down'));
+  const lDelete = esc(t('Delete'));
+  const lDeleteRule = esc(t('Delete rule'));
+
   container.innerHTML = slice.map(r => {
     const metaParts = [];
-    if (r.hits > 0) metaParts.push(`${r.hits} hits`);
-    if (r.disabled) metaParts.push('disabled');
+    if (r.hits > 0) metaParts.push(t('{count} hits', { count: r.hits }));
+    if (r.disabled) metaParts.push(t('disabled'));
     const meta = metaParts.length ? `<span class="rule-meta">${esc(metaParts.join(' · '))}</span>` : '';
     const disTop = r.index <= 0 ? ' disabled' : '';
     const disDown = r.index >= lastIdx ? ' disabled' : '';
-    return `<div class="rule-row${r.disabled ? ' disabled' : ''}" draggable="true" data-idx="${r.index}"><span class="grip">${ICON_GRIP}</span><span class="rule-idx">#${r.index}</span><span class="rule-text" title="${esc(r.text)}">${esc(r.text)}</span>${meta}<span class="rule-actions"><button class="btn btn-muted btn-sm" data-rule-action="top" data-idx="${r.index}" title="Move to top"${disTop}>Top</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="up" data-idx="${r.index}" title="Move up" aria-label="Move up"${disTop}>${ICON_UP}</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="down" data-idx="${r.index}" title="Move down" aria-label="Move down"${disDown}>${ICON_DOWN}</button><button class="btn btn-danger btn-sm btn-icon" data-rule-action="delete" data-idx="${r.index}" title="Delete" aria-label="Delete rule">${ICON_CLOSE}</button></span></div>`;
+    return `<div class="rule-row${r.disabled ? ' disabled' : ''}" draggable="true" data-idx="${r.index}"><span class="grip">${ICON_GRIP}</span><span class="rule-idx">#${r.index}</span><span class="rule-text" title="${esc(r.text)}">${esc(r.text)}</span>${meta}<span class="rule-actions"><button class="btn btn-muted btn-sm" data-rule-action="top" data-idx="${r.index}" title="${lMoveTop}"${disTop}>${lTop}</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="up" data-idx="${r.index}" title="${lMoveUp}" aria-label="${lMoveUp}"${disTop}>${ICON_UP}</button><button class="btn btn-muted btn-sm btn-icon" data-rule-action="down" data-idx="${r.index}" title="${lMoveDown}" aria-label="${lMoveDown}"${disDown}>${ICON_DOWN}</button><button class="btn btn-danger btn-sm btn-icon" data-rule-action="delete" data-idx="${r.index}" title="${lDelete}" aria-label="${lDeleteRule}">${ICON_CLOSE}</button></span></div>`;
   }).join('');
 
   setHidden(empty, total > 0);
@@ -2595,9 +3048,10 @@ function renderRulesPage() {
     if (total > PAGE_SIZE) {
       setHidden(pager, false);
       const countText = total === totalRules
-        ? `Showing ${start + 1}-${start + slice.length} of ${total}`
-        : `Showing ${start + 1}-${start + slice.length} of ${total} (filtered from ${totalRules})`;
-      pager.innerHTML = `<span>${esc(countText)}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage - 1}"${rulesPage <= 1 ? ' disabled' : ''}>Prev</button><span class="pager-label">Page ${rulesPage} / ${totalPages}</span><input id="rules-page-jump" type="number" min="1" max="${totalPages}" value="${rulesPage}" aria-label="Jump to page" /><button class="btn btn-muted btn-sm" data-rules-jump="1">Go</button><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage + 1}"${rulesPage >= totalPages ? ' disabled' : ''}>Next</button></div>`;
+        ? t('Showing {start}-{end} of {total}', { start: start + 1, end: start + slice.length, total })
+        : t('Showing {start}-{end} of {total} (filtered from {totalRules})', { start: start + 1, end: start + slice.length, total, totalRules });
+      const pageLabel = t('Page {page} / {totalPages}', { page: rulesPage, totalPages });
+      pager.innerHTML = `<span>${esc(countText)}</span><div class="pager-controls"><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage - 1}"${rulesPage <= 1 ? ' disabled' : ''}>${esc(t('Prev'))}</button><span class="pager-label">${esc(pageLabel)}</span><input id="rules-page-jump" type="number" min="1" max="${totalPages}" value="${rulesPage}" aria-label="${esc(t('Jump to page'))}" /><button class="btn btn-muted btn-sm" data-rules-jump="1">${esc(t('Go'))}</button><button class="btn btn-muted btn-sm" data-rules-page="${rulesPage + 1}"${rulesPage >= totalPages ? ' disabled' : ''}>${esc(t('Next'))}</button></div>`;
     } else {
       setHidden(pager, true);
       pager.innerHTML = '';
@@ -2611,12 +3065,12 @@ async function addRule() {
   const target = document.getElementById('rule-target').value;
   const posEl = document.getElementById('rule-position');
   const position = (posEl && posEl.value) || (type === 'MATCH' ? 'bottom' : 'before-match');
-  if (!target) return toast('Target required', 'error');
+  if (!target) return toast(t('Target required'), 'error');
   let ruleStr;
   if (type === 'MATCH') {
     ruleStr = `MATCH,${target}`;
   } else {
-    if (!payload) return toast('Payload required', 'error');
+    if (!payload) return toast(t('Payload required'), 'error');
     ruleStr = `${type},${payload},${target}`;
   }
   try {
@@ -2624,20 +3078,20 @@ async function addRule() {
       method: 'POST',
       body: JSON.stringify({ rule: ruleStr, position }),
     });
-    const where = position === 'top' ? 'at top' : position === 'before-match' ? 'before MATCH' : 'at bottom';
-    toast(`Rule added (${where})`, 'success');
+    const where = position === 'top' ? t('at top') : position === 'before-match' ? t('before MATCH') : t('at bottom');
+    toast(t('Rule added ({where})', { where }), 'success');
     document.getElementById('rule-payload').value = '';
     if (position === 'top') rulesPage = 1;
     await loadRules();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function deleteRule(idx) {
   try {
     await api(`/rules/${idx}`, { method: 'DELETE' });
-    toast('Rule deleted', 'success');
+    toast(t('Rule deleted'), 'success');
     await loadRules();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function reorderRule(from, to) {
@@ -2645,7 +3099,7 @@ async function reorderRule(from, to) {
   try {
     await api('/rules/reorder', { method: 'POST', body: JSON.stringify({ from, to }) });
     await loadRules();
-  } catch (e) { toast('Failed: ' + e.message, 'error'); }
+  } catch (e) { toast(t('Failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Logs Tab (live WebSocket stream) ─────────────────────────────
@@ -2655,11 +3109,15 @@ let logsConnected = false;
 let logsReconnect = null;
 let logEntries = [];
 let logsPaused = false;
+let lastLogStatusKey = 'Disconnected';
+let lastLogStatusClass = 'badge-off';
 
-function setLogStatus(text, badgeClass) {
+function setLogStatus(statusKey, badgeClass) {
+  lastLogStatusKey = statusKey;
+  lastLogStatusClass = badgeClass;
   const el = document.getElementById('log-status');
   if (!el) return;
-  el.textContent = text;
+  el.textContent = t(statusKey);
   el.className = 'badge badge-dot ' + badgeClass;
 }
 
@@ -2697,7 +3155,7 @@ function connectLogs() {
   if (secret) url.searchParams.set('token', secret);
   const socket = new WebSocket(url);
   logsSocket = socket;
-  setLogStatus('Connecting...', 'badge-off');
+  setLogStatus('Connecting…', 'badge-off');
   socket.onopen = () => {
     if (socket !== logsSocket) return;
     logsConnected = true;
@@ -2758,7 +3216,7 @@ function onLogLevelChange() {
 function toggleLogPause() {
   logsPaused = !logsPaused;
   const btn = document.getElementById('log-pause-btn');
-  if (btn) btn.textContent = logsPaused ? 'Resume' : 'Pause';
+  if (btn) btn.textContent = logsPaused ? t('Resume') : t('Pause');
   if (logsConnected) {
     setLogStatus(logsPaused ? 'Paused' : 'Live', logsPaused ? 'badge-warn' : 'badge-on');
   }
@@ -2771,39 +3229,56 @@ function clearLogs() {
 
 // ── DNS Diagnostics Tab ──────────────────────────────────────────
 
+let lastDnsState = null;
+
+function renderDnsResult(state) {
+  const out = document.getElementById('dns-result');
+  if (!out || !state) return;
+  if (state.error) {
+    out.innerHTML = `<div class="dns-error">${esc(state.error)}</div>`;
+    return;
+  }
+  const { name, qtype, res } = state;
+  const statusText = DNS_RCODES[res.Status] || `RCODE ${res.Status}`;
+  const sections = [
+    [t('Answer'), res.Answer || []],
+    [t('Authority'), res.Authority || []],
+    [t('Additional'), res.Additional || []],
+  ];
+  const lSection = esc(t('Section'));
+  const lName = esc(t('Name'));
+  const lType = esc(t('Type'));
+  const lTtl = esc(t('TTL'));
+  const lData = esc(t('Data'));
+  const rows = [];
+  for (const [sec, items] of sections) {
+    for (const r of items) {
+      const typeLabel = DNS_TYPES[r.type] || String(r.type);
+      rows.push(`<tr><td data-label="${lSection}">${esc(sec)}</td><td class="mono cell-primary" data-label="${lName}">${esc(r.name)}</td><td data-label="${lType}">${esc(typeLabel)}</td><td class="mono" data-label="${lTtl}">${esc(r.TTL)}</td><td class="mono" data-label="${lData}">${esc(r.data)}</td></tr>`);
+    }
+  }
+  const table = rows.length
+    ? `<div class="table-wrap"><table class="responsive-cards"><thead><tr><th>${lSection}</th><th>${lName}</th><th>${lType}</th><th>${lTtl}</th><th>${lData}</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+    : `<div class="empty">${esc(t('No records found'))}</div>`;
+  out.innerHTML = `<div class="dns-summary">${esc(t('Status'))}: <strong>${esc(statusText)}</strong> · ${esc(t('Query'))}: <span class="mono">${esc(name)} (${esc(qtype)})</span></div>${table}`;
+}
+
 async function queryDns() {
   const nameEl = document.getElementById('dns-name');
   const typeEl = document.getElementById('dns-type');
-  const out = document.getElementById('dns-result');
   const btn = document.getElementById('dns-query-btn');
   const name = ((nameEl && nameEl.value) || '').trim();
   const qtype = (typeEl && typeEl.value) || 'A';
-  if (!name) return toast('Domain name required', 'error');
+  if (!name) return toast(t('Domain required'), 'error');
   if (btn) btn.disabled = true;
   try {
     const res = await api(`/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(qtype)}`);
-    const statusText = DNS_RCODES[res.Status] || `RCODE ${res.Status}`;
-    const sections = [
-      ['Answer', res.Answer || []],
-      ['Authority', res.Authority || []],
-      ['Additional', res.Additional || []],
-    ];
-    const rows = [];
-    for (const [sec, items] of sections) {
-      for (const r of items) {
-        const typeLabel = DNS_TYPES[r.type] || String(r.type);
-        rows.push(`<tr><td data-label="Section">${esc(sec)}</td><td class="mono cell-primary" data-label="Name">${esc(r.name)}</td><td data-label="Type">${esc(typeLabel)}</td><td class="mono" data-label="TTL">${esc(r.TTL)}</td><td class="mono" data-label="Data">${esc(r.data)}</td></tr>`);
-      }
-    }
-    const table = rows.length
-      ? `<div class="table-wrap"><table class="responsive-cards"><thead><tr><th>Section</th><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
-      : '<div class="empty">No records returned</div>';
-    if (out) {
-      out.innerHTML = `<div class="dns-summary">Status: <strong>${esc(statusText)}</strong> · Query: <span class="mono">${esc(name)} (${esc(qtype)})</span></div>${table}`;
-    }
+    lastDnsState = { name, qtype, res };
+    renderDnsResult(lastDnsState);
   } catch (e) {
-    if (out) out.innerHTML = `<div class="dns-error">${esc(e.message)}</div>`;
-    toast('DNS query failed: ' + e.message, 'error');
+    lastDnsState = { error: e.message };
+    renderDnsResult(lastDnsState);
+    toast(t('DNS query failed: {error}', { error: e.message }), 'error');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2812,15 +3287,15 @@ async function queryDns() {
 async function flushDnsCache() {
   try {
     await api('/cache/dns/flush', { method: 'POST' });
-    toast('DNS cache flushed', 'success');
-  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
+    toast(t('DNS cache flushed'), 'success');
+  } catch (e) { toast(t('Flush failed: {error}', { error: e.message }), 'error'); }
 }
 
 async function flushFakeIpCache() {
   try {
     await api('/cache/fakeip/flush', { method: 'POST' });
-    toast('FakeIP cache flushed', 'success');
-  } catch (e) { toast('Flush failed: ' + e.message, 'error'); }
+    toast(t('FakeIP cache flushed'), 'success');
+  } catch (e) { toast(t('Flush failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Save Config ──────────────────────────────────────────────────
@@ -2828,8 +3303,8 @@ async function flushFakeIpCache() {
 async function saveConfig() {
   try {
     await api('/api/config/save', { method: 'POST' });
-    toast('Config saved to disk', 'success');
-  } catch (e) { toast('Save failed: ' + e.message, 'error'); }
+    toast(t('Configuration saved'), 'success');
+  } catch (e) { toast(t('Save failed: {error}', { error: e.message }), 'error'); }
 }
 
 // ── Event Delegation (Rules & Connections) ───────────────────────
@@ -2960,6 +3435,9 @@ window.addEventListener('storage', event => {
     resetCapture();
     loadCapture();
   }
+  if (event.key === 'meow-lang' || event.key === null) {
+    applyLang(event.newValue || resolveInitialLang(hashLang), { persist: false });
+  }
 });
 window.addEventListener('pageshow', () => {
   if (activeTab === 'capture') loadCapture();
@@ -2969,11 +3447,17 @@ window.addEventListener('pageshow', () => {
 
 // ── Init ─────────────────────────────────────────────────────────
 
-// Accept the API secret from an embedding page (e.g. LuCI) via `#token=`.
-// The fragment is never sent to the server; strip it once stored.
-const hashToken = new URLSearchParams(location.hash.slice(1)).get('token');
+// Accept the API secret and optional LuCI language hint from an embedding page
+// via `#token=` / `#lang=`. The fragment is never sent to the server; strip it
+// once consumed. Only `#token` is persisted; `#lang` stays session-scoped so
+// changing LuCI's language later propagates automatically.
+const hashParams = location.hash ? new URLSearchParams(location.hash.slice(1)) : null;
+const hashToken = hashParams ? hashParams.get('token') : null;
+const hashLang = hashParams ? hashParams.get('lang') : null;
 if (hashToken !== null) {
   localStorage.setItem('meow-secret', hashToken);
+}
+if (hashToken !== null || hashLang !== null) {
   history.replaceState(null, '', location.pathname + location.search);
 }
 
@@ -2996,6 +3480,14 @@ secretInput.addEventListener('change', e => {
   else if (activeTab === 'groups') loadGroups();
 });
 
+initI18n(hashLang);
+const mainNav = document.getElementById('main-nav');
+if (mainNav && typeof mainNav.addEventListener === 'function') {
+  mainNav.addEventListener('scroll', updateNavScrollHints, { passive: true });
+}
+window.addEventListener('resize', updateNavScrollHints);
+updateNavScrollHints();
+if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateNavScrollHints);
 updateRuleTargets();
 loadOverview();
 setInterval(async () => {

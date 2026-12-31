@@ -114,6 +114,22 @@ else
     fail "configuration editor regression tests"
 fi
 
+# --- 8. LuCI .po -> .lmo compiler self-test and 1:1 catalog parity ---
+if command -v python3 >/dev/null 2>&1; then
+    if python3 "$ROOT/openwrt/tools/po2lmo.py" --self-test; then
+        pass "po2lmo.py self-test (OpenWrt sfh_hash + LMO binary format)"
+    else
+        fail "po2lmo.py self-test"
+    fi
+    if python3 "$ROOT/openwrt/tools/po2lmo.py" --check "$APP"; then
+        pass "LuCI PO catalogs match JS and menu.d 1:1"
+    else
+        fail "LuCI PO catalog parity check"
+    fi
+else
+    fail "python3 not found (needed for po2lmo.py)"
+fi
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] && [ "$PASS" -gt 0 ] && { echo "=== All luci-app-meow static tests passed ==="; exit 0; }

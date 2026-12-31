@@ -25,9 +25,8 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('meow', _('meow'),
-			_('Service and transparent-proxy settings. Saving also updates the YAML ' +
-			  'configuration to match; Save & Apply restarts meow. Proxies, rules and ' +
-			  'upstream DNS are edited in the Configuration tab.'));
+			_('Service and transparent proxy settings. Saving syncs the YAML config, ' +
+			  'and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration.'));
 
 		var save = m.save;
 		m.save = function(callback, silent) {
@@ -68,8 +67,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('basic', form.Value, 'secret', _('Panel password'),
-			_('The API secret. Leave empty to allow the panel only from this router; ' +
-			  'set it to open the panel from other LAN devices.'));
+			_('API secret. Leave empty to restrict access to this router, or set one to allow LAN devices.'));
 		o.password = true;
 		o.validate = function(sectionId, value) {
 			if (!value || (!/[^\x20-\x7e]/.test(value) && !value.endsWith(' ')))
@@ -78,7 +76,7 @@ return view.extend({
 		};
 
 		o = s.taboption('advanced', form.Value, 'config_file', _('Configuration file'),
-			_('Fixed path used by the managed service; edit it in the Configuration tab.'));
+			_('Fixed path used by the service. Edit the file in Configuration.'));
 		o.default = '/etc/meow/config.yaml';
 		o.readonly = true;
 		o.rmempty = false;
@@ -90,14 +88,13 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('advanced', form.Flag, 'low_memory', _('Low-memory mode'),
-			_('Reclaim unused allocator pages eagerly after traffic bursts (128–256 MiB RAM routers; trades CPU for lower post-burst memory). Only affects builds linked with mimalloc — the shipped OpenWrt packages use the system allocator.'));
+			_('Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator.'));
 		o.rmempty = false;
 
 		s = m.section(form.NamedSection, 'tproxy', 'transparent', _('Transparent proxy'),
-			_('Proxy LAN devices without configuring each of them: devices that use this ' +
-			  'router as their gateway (and DNS) are proxied automatically. Local and ' +
-			  'private destinations are never proxied. Individual devices can be excluded ' +
-			  'in the Clients tab. The YAML configuration is updated to match on save.'));
+			_('Automatically proxy LAN devices using this router as their gateway and DNS. ' +
+			  'Local and private addresses always go direct. Exclude specific devices ' +
+			  'in Clients. Changes sync to the YAML config on save.'));
 		s.addremove = false;
 		s.tab('basic', _('Basic'));
 		s.tab('advanced', _('Advanced'));
@@ -115,7 +112,7 @@ return view.extend({
 						: res.code === 0
 							? E('span', { 'style': 'color: #2e7d32; font-weight: bold;' }, _('Active'))
 							: E('span', { 'style': 'color: #ef6c00; font-weight: bold;' },
-								_('Not active — waiting for meow (check the Log tab if this persists)')));
+								_('Inactive: waiting for meow (check Log if this persists)')));
 				});
 			});
 			return node;
@@ -154,11 +151,11 @@ return view.extend({
 		o.depends('dns_hijack', '1');
 
 		o = s.taboption('advanced', form.Flag, 'ipv6', _('Proxy IPv6'),
-			_('Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Leave off with IPv4-only fake-ip.'));
+			_('Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only.'));
 		o.rmempty = false;
 
 		o = s.taboption('advanced', form.DynamicList, 'bypass', _('Never proxy these destinations'),
-			_('Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, on top of private and reserved ranges.'));
+			_('Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges.'));
 		o.datatype = 'cidr';
 
 		return m.render();

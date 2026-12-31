@@ -77,6 +77,13 @@ apk add --allow-untrusted ./meow_<ver>-r1_<arch>.apk
 apk add --allow-untrusted ./luci-app-meow_<ver>-r1_all.apk
 ```
 
+`luci-app-meow` bundles compiled `.lmo` translations (`zh-cn`, `zh-tw`, `ru`, `fa`, `ar`,
+`vi`, `tr`, `my`, alongside default English) directly under
+`/usr/lib/lua/luci/i18n/` — no separate `luci-i18n-meow-*` package is required.
+When your OpenWrt LuCI interface is set to one of those languages (for example
+with `luci-i18n-base-zh-cn` installed), both the LuCI views and the embedded
+Panel tab switch automatically.
+
 Upgrades work the same way (`apk add --allow-untrusted ./newer.apk`). Edited
 `/etc/config/meow` and `/etc/meow/config.yaml` are kept; the packaged copy is
 written next to them as `*.apk-new`. `apk del meow` leaves the config files in

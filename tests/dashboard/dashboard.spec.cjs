@@ -2,6 +2,18 @@ const { test: base, expect } = require('@playwright/test');
 const fs = require('node:fs');
 const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '../../crates/meow-api/static/index.html'), 'utf8');
+const i18nDir = path.join(__dirname, '../../crates/meow-api/static/i18n');
+const localesJson = [
+  { code: 'en', label: 'English', dir: 'ltr' },
+  { code: 'zh-CN', label: '简体中文', dir: 'ltr' },
+  { code: 'zh-TW', label: '繁體中文', dir: 'ltr' },
+  { code: 'ru', label: 'Русский', dir: 'ltr' },
+  { code: 'fa', label: 'فارسی', dir: 'rtl' },
+  { code: 'ar', label: 'العربية', dir: 'rtl' },
+  { code: 'vi', label: 'Tiếng Việt', dir: 'ltr' },
+  { code: 'tr', label: 'Türkçe', dir: 'ltr' },
+  { code: 'my', label: 'မြန်မာ', dir: 'ltr' },
+];
 const origin = 'http://dashboard.test';
 
 // Load the actual shipped HTML in Chromium. All controller traffic is isolated
@@ -24,6 +36,17 @@ const test = base.extend({
       const url = new URL(request.url());
       if (url.origin !== origin) throw new Error(`Unexpected external request: ${url.origin}`);
       if (url.pathname === '/ui') return route.fulfill({ contentType: 'text/html', body: html });
+      if (url.pathname === '/ui/i18n/locales.json') {
+        return route.fulfill({ contentType: 'application/json; charset=utf-8', body: JSON.stringify(localesJson) });
+      }
+      if (url.pathname.startsWith('/ui/i18n/') && url.pathname.endsWith('.json')) {
+        const fname = path.basename(url.pathname);
+        const full = path.join(i18nDir, fname);
+        if (fs.existsSync(full)) {
+          return route.fulfill({ contentType: 'application/json; charset=utf-8', body: fs.readFileSync(full, 'utf8') });
+        }
+        return route.fulfill({ status: 404 });
+      }
       const method = request.method();
       const body = request.postDataJSON();
       const endpoint = url.pathname;
@@ -303,8 +326,84 @@ test('failed mutations preserve form values and save reports success and failure
   await expect(page.locator('#toast')).toContainText('Failed: Controller request rejected');
   await expect(page.locator('#sub-name')).toHaveValue('Retry me');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(page.locator('#toast')).toHaveText('Config saved to disk');
+  await expect(page.locator('#toast')).toHaveText('Configuration saved');
   d.failures.set('/api/config/save', 500);
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Save failed: Controller request rejected');
+});
+
+test('i18n honors #lang=zh-cn from LuCI without persisting, switches live to fa (RTL) and back to en', async ({ page, dashboard: d }) => {
+  await page.goto(`${origin}/ui#lang=zh-cn`);
+  await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'ltr');
+  await expect(page.locator('#lang-select')).toBeVisible();
+  await expect(page.locator('#lang-select')).toHaveValue('zh-CN');
+  await expect(page.locator('#mode-selector .active')).toHaveText('规则');
+  await expect(page.locator('nav button.active')).toHaveText('概览');
+  expect(await page.evaluate(() => localStorage.getItem('meow-lang'))).toBeNull();
+  expect(new URL(page.url()).hash).toBe('');
+
+  // Switch interactively to Persian (RTL) -> persists across reload.
+  await page.locator('#lang-select').selectOption('fa');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'fa');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  await expect(page.locator('#mode-selector .active')).toHaveText('قوانین');
+  expect(await page.evaluate(() => localStorage.getItem('meow-lang'))).toBe('fa');
+
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('lang', 'fa');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+
+  // Switch back to English -> restores LTR and original labels.
+  await page.locator('#lang-select').selectOption('en');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'ltr');
+  await expect(page.locator('#mode-selector .active')).toHaveText('Rule');
+});
+
+test.describe('browser zh-CN locale auto-detection', () => {
+  test.use({ locale: 'zh-CN' });
+
+  test('auto-selects zh-CN from navigator.language and localizes mobile data-label attributes', async ({ page, dashboard: d }) => {
+    await d.open();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+    await expect(page.locator('#mode-selector .active')).toHaveText('规则');
+    await page.locator('nav').getByRole('button', { name: '连接', exact: true }).click();
+    await expect(page.locator('#conn-list td[data-label="目标"]')).toHaveCount(1);
+    await expect(page.locator('#conn-list td[data-label="操作"] button')).toHaveText('关闭');
+  });
+
+  test('mobile viewport folds header settings by default and stacks language and API secret on two rows', async ({ page, dashboard: d }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await d.open();
+    const toggle = page.locator('#header-settings-btn');
+    const panel = page.locator('#header-actions');
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel).toBeHidden();
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(panel).toBeVisible();
+    const langBox = await page.locator('#lang-select').boundingBox();
+    const secretBox = await page.locator('#api-secret').boundingBox();
+    const saveBox = await panel.locator('button.btn-success').boundingBox();
+    expect(langBox).not.toBeNull();
+    expect(secretBox).not.toBeNull();
+    expect(saveBox).not.toBeNull();
+    expect(secretBox.y).toBeGreaterThanOrEqual(langBox.y + langBox.height);
+    expect(Math.abs(secretBox.y - saveBox.y)).toBeLessThan(8);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel).toBeHidden();
+
+    // Floating nav scroll indicators appear for overflowing mobile tab bar.
+    const navLeft = page.locator('#nav-scroll-left');
+    const navRight = page.locator('#nav-scroll-right');
+    await expect(navLeft).toBeHidden();
+    await expect(navRight).toBeVisible();
+    await navRight.click();
+    await expect(navLeft).toBeVisible();
+  });
 });

@@ -76,9 +76,16 @@ for needle in "name: meow" "version: $VERSION" "arch: $OW_ARCH" "license: MIT" "
     if dump_has "$MEOW_DUMP" "$needle"; then ok "meow metadata has '$needle'"; else bad "meow metadata has '$needle'"; fi
 done
 for needle in "name: luci-app-meow" "arch: noarch" "- luci-base" "- meow" "- curl" \
-              "name: luci-app-meow.list" "post-install:" "post-deinstall:"; do
+              "name: luci-app-meow.list" "post-install:" "post-deinstall:" \
+              "name: meow.zh-cn.lmo" "name: meow.zh-tw.lmo" "name: meow.ru.lmo" "name: meow.fa.lmo" \
+              "name: meow.ar.lmo" "name: meow.vi.lmo" "name: meow.tr.lmo" "name: meow.my.lmo"; do
     if dump_has "$LUCI_DUMP" "$needle"; then ok "luci metadata has '$needle'"; else bad "luci metadata has '$needle'"; fi
 done
+if ! dump_has "$LUCI_DUMP" "luci-i18n-"; then
+    ok "luci-app-meow does not mutate uci-defaults luci.languages"
+else
+    bad "luci-app-meow unexpectedly shipped luci-i18n-* uci-defaults"
+fi
 if dump_has "$MEOW_DUMP" "user: root" && ! grep -E '(user|group): ' <<<"$MEOW_DUMP" | grep -qvE ': root$'; then
     ok "meow payload is owned by root:root"
 else
@@ -126,6 +133,8 @@ else
     check "gateway helper scripts installed" dx 'test -x /usr/share/meow/gateway.sh && test -x /usr/share/meow/arp-hijack.sh'
     check "default config installed" dx 'test -f /etc/meow/config.yaml && test -f /etc/config/meow'
     check "luci files installed" dx 'test -x /usr/libexec/meow-api && test -f /www/luci-static/resources/view/meow/overview.js'
+    check "luci i18n .lmo catalogs installed" dx 'for l in zh-cn zh-tw ru fa ar vi tr my; do test -f "/usr/lib/lua/luci/i18n/meow.$l.lmo" || exit 1; done'
+    check "luci-base ucode loads meow.zh-cn.lmo and meow.zh-tw.lmo" docker exec "$CNAME" ucode -e 'import { load_catalog, change_catalog, translate } from "luci.core"; load_catalog("zh-cn", "/usr/lib/lua/luci/i18n"); change_catalog("zh-cn"); if (translate("Overview") != "概览" || translate("Filter…") != "筛选…" || translate("%d lines · %s") != "%d 行 · %s") exit(1); load_catalog("zh-tw", "/usr/lib/lua/luci/i18n"); change_catalog("zh-tw"); exit(translate("Overview") == "總覽" && translate("Filter…") == "篩選…" ? 0 : 1);'
     # shellcheck disable=SC2016  # runs in the container's shell, not here
     check "post-install ran uci-defaults (consumed, uci sections created)" \
         dx '! test -e /etc/uci-defaults/80_meow && uci -q get meow.tproxy && uci -q get meow.arp && test -n "$(uci -q get meow.main.secret)"'

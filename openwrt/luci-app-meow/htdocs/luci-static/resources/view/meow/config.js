@@ -183,9 +183,9 @@ return view.extend({
 		var node = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('meow Configuration')),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				_('Raw YAML configuration at %s (mihomo / Clash Meta format). ' +
-				  'Settings from the Settings tab are applied and the result is validated before saving; ' +
-				  'an invalid configuration is never written. Tab indents, Ctrl/Cmd+S saves.').format(data.path)
+				_('YAML config at %s (mihomo / Clash Meta format). ' +
+				  'Options from Settings are merged and validated before saving; ' +
+				  'invalid configs are never written. Tab indents; Ctrl/Cmd+S saves.').format(data.path)
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('textarea', {

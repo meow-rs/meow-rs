@@ -891,6 +891,123 @@ async fn ui_wildcard_serves_same_html() {
     }
 }
 
+#[cfg(feature = "ui-i18n")]
+#[tokio::test]
+async fn ui_i18n_serves_all_locales_and_rejects_unknown_paths() {
+    let state = test_state_default();
+    let app = create_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/i18n/locales.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json; charset=utf-8"
+    );
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-cache");
+    let locales: Vec<serde_json::Value> = serde_json::from_str(&body_string(resp).await).unwrap();
+    let codes: Vec<&str> = locales
+        .iter()
+        .map(|l| l["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["en", "zh-CN", "zh-TW", "ru", "fa", "ar", "vi", "tr", "my"]
+    );
+    for entry in &locales {
+        let code = entry["code"].as_str().unwrap();
+        let expected_dir = if matches!(code, "fa" | "ar") {
+            "rtl"
+        } else {
+            "ltr"
+        };
+        assert_eq!(entry["dir"].as_str().unwrap(), expected_dir, "code={code}");
+    }
+
+    for code in ["zh-CN", "zh-TW", "ru", "fa", "ar", "vi", "tr", "my"] {
+        let path = format!("/ui/i18n/{code}.json");
+        let resp = app
+            .clone()
+            .oneshot(Request::get(&path).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let dict: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&body_string(resp).await).unwrap();
+        assert!(!dict.is_empty(), "empty catalog for {code}");
+    }
+
+    for bad in [
+        "/ui/i18n/unknown.json",
+        "/ui/i18n/en.json",
+        "/ui/i18n/..%2Findex.html",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(bad).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={bad}");
+    }
+
+    // When `external-ui` points at a missing directory, the built-in UI
+    // fallback must also serve `/ui/i18n/*` JSON rather than HTML.
+    let missing = tempfile::tempdir().unwrap().path().join("does-not-exist");
+    let fallback_app = create_router(test_state_with_external_ui(missing, None, None));
+    let resp = fallback_app
+        .clone()
+        .oneshot(
+            Request::get("/ui/i18n/zh-CN.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dict: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(dict["Overview"], "概览");
+    let resp = fallback_app
+        .oneshot(
+            Request::get("/ui/i18n/nope.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(not(feature = "ui-i18n"))]
+#[tokio::test]
+async fn ui_i18n_omitted_without_feature() {
+    let app = create_router(test_state_default());
+    let resp = app
+        .oneshot(
+            Request::get("/ui/i18n/locales.json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Without `ui-i18n`, `/ui/i18n/*` falls through to the built-in HTML SPA
+    // route (no JSON Content-Type), so `initI18n()` keeps the switcher hidden.
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+}
+
 fn test_state_with_external_ui(
     root: std::path::PathBuf,
     default_subdir: Option<&str>,

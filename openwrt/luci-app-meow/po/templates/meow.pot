@@ -1,0 +1,503 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "%d lines · %s"
+msgstr ""
+
+msgid "%d of %d entries"
+msgstr ""
+
+msgid "(meow restarts briefly)"
+msgstr ""
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr ""
+
+msgid "ARP client steering (advanced)"
+msgstr ""
+
+msgid "Active"
+msgstr ""
+
+msgid "Active connections"
+msgstr ""
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr ""
+
+msgid "Advanced"
+msgstr ""
+
+msgid "All levels"
+msgstr ""
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr ""
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr ""
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr ""
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr ""
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr ""
+
+msgid "Available while meow is running."
+msgstr ""
+
+msgid "Basic"
+msgstr ""
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr ""
+
+msgid "Bypass"
+msgstr ""
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr ""
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr ""
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr ""
+
+msgid "Clients"
+msgstr ""
+
+msgid "Collecting data…"
+msgstr ""
+
+msgid "Command failed"
+msgstr ""
+
+msgid "Configuration"
+msgstr ""
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr ""
+
+msgid "Configuration file"
+msgstr ""
+
+msgid "Configuration saved and service restarted."
+msgstr ""
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr ""
+
+msgid "Configuration saved; service remains stopped."
+msgstr ""
+
+msgid "Configuration test failed"
+msgstr ""
+
+msgid "Configuration test failed; settings were not saved."
+msgstr ""
+
+msgid "Configuration test passed"
+msgstr ""
+
+msgid "Current speed"
+msgstr ""
+
+msgid "DHCP"
+msgstr ""
+
+msgid "DNS port"
+msgstr ""
+
+msgid "Devices connected through this interface are proxied."
+msgstr ""
+
+msgid "Direct"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "Download"
+msgstr ""
+
+msgid "Enable and start"
+msgstr ""
+
+msgid "Enable meow"
+msgstr ""
+
+msgid "Enable steering"
+msgstr ""
+
+msgid "Errors only"
+msgstr ""
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr ""
+
+msgid "Failed to apply: %s"
+msgstr ""
+
+msgid "Failed to enable: %s"
+msgstr ""
+
+msgid "Failed to set the panel password: %s"
+msgstr ""
+
+msgid "Failed to switch mode: %s"
+msgstr ""
+
+msgid "Filter…"
+msgstr ""
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr ""
+
+msgid "Generate password and enable panel"
+msgstr ""
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr ""
+
+msgid "Global"
+msgstr ""
+
+msgid "Handle LAN DNS"
+msgstr ""
+
+msgid "Hostname"
+msgstr ""
+
+msgid "IP address"
+msgstr ""
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr ""
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr ""
+
+msgid "Invalid configuration"
+msgstr ""
+
+msgid "Invalid configuration, not saved"
+msgstr ""
+
+msgid "Invalid port: %s"
+msgstr ""
+
+msgid "LAN interface"
+msgstr ""
+
+msgid "Listener port"
+msgstr ""
+
+msgid "Log"
+msgstr ""
+
+msgid "Low-memory mode"
+msgstr ""
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr ""
+
+msgid "MAC address"
+msgstr ""
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr ""
+
+msgid "NOT RUNNING"
+msgstr ""
+
+msgid "Neighbor"
+msgstr ""
+
+msgid "Never proxy these destinations"
+msgstr ""
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr ""
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr ""
+
+msgid "No entries match the filter."
+msgstr ""
+
+msgid "No log entries."
+msgstr ""
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr ""
+
+msgid "Not running"
+msgstr ""
+
+msgid "Off"
+msgstr ""
+
+msgid "Offline"
+msgstr ""
+
+msgid "Open in a new tab"
+msgstr ""
+
+msgid "Open panel"
+msgstr ""
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr ""
+
+msgid "Overview"
+msgstr ""
+
+msgid "Panel"
+msgstr ""
+
+msgid "Panel password"
+msgstr ""
+
+msgid "Panel port"
+msgstr ""
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr ""
+
+msgid "Pause"
+msgstr ""
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr ""
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr ""
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr ""
+
+msgid "Proxy IPv6"
+msgstr ""
+
+msgid "Proxy LAN devices"
+msgstr ""
+
+msgid "Proxy mode"
+msgstr ""
+
+msgid "RUNNING"
+msgstr ""
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr ""
+
+msgid "Reload list"
+msgstr ""
+
+msgid "Restart"
+msgstr ""
+
+msgid "Resume"
+msgstr ""
+
+msgid "Revert"
+msgstr ""
+
+msgid "Rule"
+msgstr ""
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr ""
+
+msgid "Rules load once meow is listening."
+msgstr ""
+
+msgid "Running"
+msgstr ""
+
+msgid "Save"
+msgstr ""
+
+msgid "Saved"
+msgstr ""
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr ""
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr ""
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr ""
+
+msgid "Service"
+msgstr ""
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr ""
+
+msgid "Service did not start"
+msgstr ""
+
+msgid "Service restart failed"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Source"
+msgstr ""
+
+msgid "Start"
+msgstr ""
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr ""
+
+msgid "Static"
+msgstr ""
+
+msgid "Status"
+msgstr ""
+
+msgid "Steer"
+msgstr ""
+
+msgid "Stop"
+msgstr ""
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr ""
+
+msgid "TCP and UDP (recommended)"
+msgstr ""
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr ""
+
+msgid "TPROXY port"
+msgstr ""
+
+msgid "The panel is only reachable from the router itself."
+msgstr ""
+
+msgid "Total traffic"
+msgstr ""
+
+msgid "Traffic follows your rules (recommended)."
+msgstr ""
+
+msgid "Traffic to proxy"
+msgstr ""
+
+msgid "Transparent proxy"
+msgstr ""
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr ""
+
+msgid "Transparent proxy port is already used by %s"
+msgstr ""
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr ""
+
+msgid "Unable to reach meow API"
+msgstr ""
+
+msgid "Unable to read log: %s"
+msgstr ""
+
+msgid "Unable to save: %s"
+msgstr ""
+
+msgid "Unable to validate: %s"
+msgstr ""
+
+msgid "Unknown transparent proxy mode."
+msgstr ""
+
+msgid "Unsaved changes"
+msgstr ""
+
+msgid "Upload request failed"
+msgstr ""
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr ""
+
+msgid "Validate"
+msgstr ""
+
+msgid "View log"
+msgstr ""
+
+msgid "Waiting"
+msgstr ""
+
+msgid "Warnings and errors"
+msgstr ""
+
+msgid "Web panel port"
+msgstr ""
+
+msgid "Working directory"
+msgstr ""
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr ""
+
+msgid "YAML root must be a mapping."
+msgstr ""
+
+msgid "dns must be a YAML mapping."
+msgstr ""
+
+msgid "enable in Settings"
+msgstr ""
+
+msgid "listeners must be a YAML sequence."
+msgstr ""
+
+msgid "meow"
+msgstr ""
+
+msgid "meow Clients"
+msgstr ""
+
+msgid "meow Configuration"
+msgstr ""
+
+msgid "meow Log"
+msgstr ""
+
+msgid "meow Panel"
+msgstr ""
+
+msgid "meow did not start. Check the Log tab."
+msgstr ""
+
+msgid "meow is not enabled."
+msgstr ""
+
+msgid "meow is still running."
+msgstr ""
+
+msgid "meow is stopped."
+msgstr ""
+
+msgid "meow restarted."
+msgstr ""
+
+msgid "meow started."
+msgstr ""
+
+msgid "meow stopped."
+msgstr ""
+
+msgid "or set one in Settings"
+msgstr ""

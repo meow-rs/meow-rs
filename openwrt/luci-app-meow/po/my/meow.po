@@ -1,0 +1,506 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: my\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "%d lines · %s"
+msgstr "စာကြောင်း %d · %s"
+
+msgid "%d of %d entries"
+msgstr "%d / %d မှတ်တမ်း"
+
+msgid "(meow restarts briefly)"
+msgstr "(meow ခေတ္တ ပြန်စတင်ပါမည်)"
+
+msgid "API secret. Leave empty to restrict access to this router, or set one to allow LAN devices."
+msgstr "API လျှို့ဝှက်ကုဒ်။ ဤရောက်တာမှသာ ဝင်ခွင့်ပြုရန် အလွတ်ထားပါ၊ LAN စက်များ ဝင်ခွင့်ပြုရန် စကားဝှက် သတ်မှတ်ပါ။"
+
+msgid "ARP client steering (advanced)"
+msgstr "ARP ကလိုင်းယင့် လမ်းကြောင်းလွှဲခြင်း (အဆင့်မြင့်)"
+
+msgid "Active"
+msgstr "အလုပ်လုပ်နေသည်"
+
+msgid "Active connections"
+msgstr "လက်ရှိ ချိတ်ဆက်မှုများ"
+
+msgid "Add proxies in Configuration (or import a subscription in Panel), then enable the service."
+msgstr "ပြင်ဆင်ချက်တွင် ပရောက်စီများ ထည့်ပါ (သို့မဟုတ် ပန်နယ်တွင် စာရင်းသွင်းမှု ထည့်ပါ)၊ ထို့နောက် ဝန်ဆောင်မှုကို ဖွင့်ပါ။"
+
+msgid "Advanced"
+msgstr "အဆင့်မြင့်"
+
+msgid "All levels"
+msgstr "အဆင့်အားလုံး"
+
+msgid "All traffic goes direct, bypassing proxies."
+msgstr "Traffic အားလုံး ပရောက်စီမဖြတ်ဘဲ တိုက်ရိုက်သွားမည်။"
+
+msgid "All traffic goes through the proxy selected in the GLOBAL group."
+msgstr "Traffic အားလုံး GLOBAL အုပ်စုတွင် ရွေးထားသော ပရောက်စီမှတစ်ဆင့် သွားမည်။"
+
+msgid "Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Keep off if fake-ip is IPv4-only."
+msgstr "IPv6 traffic ကိုပါ ပရောက်စီလုပ်မည် (TCP နှင့် TPROXY မုဒ်တွင် UDP)။ fake-ip သည် IPv4 သီးသန့်ဖြစ်ပါက ပိတ်ထားပါ။"
+
+msgid "Answer every DNS query from LAN devices with meow. Required for fake-ip mode."
+msgstr "LAN စက်များမှ DNS တောင်းဆိုမှုအားလုံးကို meow ဖြင့် ဖြေကြားမည် (fake-ip မုဒ်အတွက် လိုအပ်သည်)။"
+
+msgid "Automatically proxy LAN devices using this router as their gateway and DNS. Local and private addresses always go direct. Exclude specific devices in Clients. Changes sync to the YAML config on save."
+msgstr "ဤရောက်တာကို ဂိတ်ဝေးနှင့် DNS အဖြစ်သုံးသော LAN စက်များကို အလိုအလျောက် ပရောက်စီလုပ်မည်။ ပြည်တွင်းနှင့် သီးသန့်လိပ်စာများ အမြဲတိုက်ရိုက်သွားမည်။ သီးခြားစက်များကို ကလိုင်းယင့်များတွင် ချန်လှပ်နိုင်ပြီး သိမ်းချိန်တွင် YAML နှင့် အလိုအလျောက် ချိန်ညှိမည်။"
+
+msgid "Available while meow is running."
+msgstr "meow အလုပ်လုပ်နေချိန်တွင် အသုံးပြုနိုင်သည်။"
+
+msgid "Basic"
+msgstr "အခြေခံ"
+
+msgid "Built-in web panel served by the meow REST API."
+msgstr "meow REST API မှ ပံ့ပိုးသော ထည့်သွင်းပါဝင်သည့် ဝဘ်ပန်နယ်။"
+
+msgid "Bypass"
+msgstr "ကျော်ဖြတ်"
+
+msgid "Bypassing %d client(s); steering %d."
+msgstr "ကျော်ဖြတ်ထားသူ %d ခု၊ လမ်းကြောင်းလွှဲထားသူ %d ခု။"
+
+msgid "Bypassing %d client(s); steering disabled."
+msgstr "ကျော်ဖြတ်ထားသူ %d ခု၊ လမ်းကြောင်းလွှဲခြင်း ပိတ်ထားသည်။"
+
+msgid "Cannot restore YAML: configuration was changed by another session."
+msgstr "YAML ပြန်မယူနိုင်ပါ- အခြားစက်ရှင်တစ်ခုမှ ပြင်ဆင်ချက်ကို ပြောင်းထားသည်။"
+
+msgid "Clients"
+msgstr "ကလိုင်းယင့်များ"
+
+msgid "Collecting data…"
+msgstr "ဒေတာ ရယူနေသည်…"
+
+msgid "Command failed"
+msgstr "ညွှန်ကြားချက် မအောင်မြင်ပါ"
+
+msgid "Configuration"
+msgstr "ပြင်ဆင်ချက်"
+
+msgid "Configuration changed during validation. Reload and try again."
+msgstr "စစ်ဆေးနေစဉ် ပြင်ဆင်ချက် ပြောင်းသွားသည်။ ပြန်ဖွင့်ပြီး ထပ်စမ်းပါ။"
+
+msgid "Configuration file"
+msgstr "ပြင်ဆင်ချက် ဖိုင်"
+
+msgid "Configuration saved and service restarted."
+msgstr "ပြင်ဆင်ချက် သိမ်းပြီး ဝန်ဆောင်မှု ပြန်စတင်ပြီးပါပြီ။"
+
+msgid "Configuration saved, but restart failed: %s"
+msgstr "ပြင်ဆင်ချက် သိမ်းပြီးသော်လည်း ပြန်စတင်မှု မအောင်မြင်ပါ- %s"
+
+msgid "Configuration saved; service remains stopped."
+msgstr "ပြင်ဆင်ချက် သိမ်းပြီးပါပြီ၊ ဝန်ဆောင်မှု ရပ်ထားဆဲဖြစ်သည်။"
+
+msgid "Configuration test failed"
+msgstr "ပြင်ဆင်ချက် စစ်ဆေးမှု မအောင်မြင်ပါ"
+
+msgid "Configuration test failed; settings were not saved."
+msgstr "ပြင်ဆင်ချက် စစ်ဆေးမှု မအောင်မြင်ပါ၊ ဆက်တင်များ မသိမ်းခဲ့ပါ။"
+
+msgid "Configuration test passed"
+msgstr "ပြင်ဆင်ချက် စစ်ဆေးမှု အောင်မြင်သည်"
+
+msgid "Current speed"
+msgstr "လက်ရှိ အမြန်နှုန်း"
+
+msgid "DHCP"
+msgstr "DHCP"
+
+msgid "DNS port"
+msgstr "DNS ပို့တ်"
+
+msgid "Devices connected through this interface are proxied."
+msgstr "ဤအင်တာဖေ့စ်မှ ချိတ်ဆက်ထားသော စက်များကို ပရောက်စီလုပ်မည်။"
+
+msgid "Direct"
+msgstr "တိုက်ရိုက်"
+
+msgid "Disabled"
+msgstr "ပိတ်ထားသည်"
+
+msgid "Download"
+msgstr "ဒေါင်းလုဒ်"
+
+msgid "Enable and start"
+msgstr "ဖွင့်ပြီး စတင်ရန်"
+
+msgid "Enable meow"
+msgstr "meow ဖွင့်ရန်"
+
+msgid "Enable steering"
+msgstr "လမ်းကြောင်းလွှဲခြင်း ဖွင့်ရန်"
+
+msgid "Errors only"
+msgstr "အမှားများသာ"
+
+msgid "Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, in addition to private and reserved ranges."
+msgstr "သီးသန့်နှင့် သတ်မှတ်လိပ်စာများအပြင် အမြဲတိုက်ရိုက်သွားမည့် အပိုကွန်ရက်များ (CIDR၊ ဥပမာ 203.0.113.0/24)။"
+
+msgid "Failed to apply: %s"
+msgstr "အသုံးပြုမရပါ- %s"
+
+msgid "Failed to enable: %s"
+msgstr "ဖွင့်မရပါ- %s"
+
+msgid "Failed to set the panel password: %s"
+msgstr "ပန်နယ် စကားဝှက် သတ်မှတ်မရပါ- %s"
+
+msgid "Failed to switch mode: %s"
+msgstr "မုဒ် ပြောင်းမရပါ- %s"
+
+msgid "Filter…"
+msgstr "စစ်ထုတ်ရန်…"
+
+msgid "Fixed path used by the service. Edit the file in Configuration."
+msgstr "ဝန်ဆောင်မှုအသုံးပြုသည့် ပုံသေလမ်းကြောင်း။ ဖိုင်ကို ပြင်ဆင်ချက်တွင် တည်းဖြတ်ပါ။"
+
+msgid "Generate password and enable panel"
+msgstr "စကားဝှက် ဖန်တီးပြီး ပန်နယ်ဖွင့်ရန်"
+
+msgid "GeoIP databases, caches and downloaded rule sets are kept here."
+msgstr "GeoIP ဒေတာဘေ့စ်၊ ကက်ရှ်နှင့် ဒေါင်းလုဒ်လုပ်ထားသော စည်းမျဉ်းအစုများကို ဤနေရာတွင် သိမ်းထားသည်။"
+
+msgid "Global"
+msgstr "Global"
+
+msgid "Handle LAN DNS"
+msgstr "LAN DNS ကိုင်တွယ်ရန်"
+
+msgid "Hostname"
+msgstr "Host အမည်"
+
+msgid "IP address"
+msgstr "IP လိပ်စာ"
+
+msgid "If you did not stop it, the configuration may have failed to load."
+msgstr "သင်ကိုယ်တိုင် မရပ်ခဲ့ပါက ပြင်ဆင်ချက် တင်မရခြင်း ဖြစ်နိုင်သည်။"
+
+msgid "Inactive: waiting for meow (check Log if this persists)"
+msgstr "အလုပ်မလုပ်သေးပါ- meow ကို စောင့်နေသည် (ဆက်ဖြစ်နေပါက မှတ်တမ်းကို စစ်ပါ)"
+
+msgid "Invalid configuration"
+msgstr "ပြင်ဆင်ချက် မမှန်ကန်ပါ"
+
+msgid "Invalid configuration, not saved"
+msgstr "ပြင်ဆင်ချက် မမှန်ကန်ပါ၊ မသိမ်းခဲ့ပါ"
+
+msgid "Invalid port: %s"
+msgstr "ပို့တ် မမှန်ကန်ပါ- %s"
+
+msgid "LAN interface"
+msgstr "LAN အင်တာဖေ့စ်"
+
+msgid "Listener port"
+msgstr "နားထောင်ပို့တ်"
+
+msgid "Log"
+msgstr "မှတ်တမ်း"
+
+msgid "Low-memory mode"
+msgstr "မှတ်ဉာဏ်နည်း မုဒ်"
+
+msgid "LuCI edits require /etc/meow/config.yaml and working directory /etc/meow."
+msgstr "LuCI မှ တည်းဖြတ်ရန် /etc/meow/config.yaml နှင့် အလုပ်လုပ်ဖိုင်တွဲ /etc/meow လိုအပ်သည်။"
+
+msgid "MAC address"
+msgstr "MAC လိပ်စာ"
+
+msgid "Master switch. Shows the Steer column and non-DHCP LAN neighbors; when off, no client is steered."
+msgstr "ပင်မခလုတ်။ လမ်းကြောင်းလွှဲ ကော်လံနှင့် DHCP မဟုတ်သော LAN စက်များကို ပြမည်၊ ပိတ်ထားပါက မည်သည့်စက်ကိုမျှ လမ်းကြောင်းမလွှဲပါ။"
+
+msgid "NOT RUNNING"
+msgstr "အလုပ်မလုပ်ပါ"
+
+msgid "Neighbor"
+msgstr "LAN စက်"
+
+msgid "Never proxy these destinations"
+msgstr "အမြဲတိုက်ရိုက်သွားမည့် လိပ်စာများ"
+
+msgid "No DHCP clients. Enable ARP steering below to list other LAN neighbors."
+msgstr "DHCP ကလိုင်းယင့် မရှိပါ။ အခြား LAN စက်များကို ကြည့်ရန် အောက်ပါ ARP လမ်းကြောင်းလွှဲခြင်းကို ဖွင့်ပါ။"
+
+msgid "No LAN clients found yet. Active DHCP leases and network neighbors will appear here."
+msgstr "LAN ကလိုင်းယင့် မတွေ့သေးပါ။ အသုံးပြုနေသော DHCP ငှားရမ်းမှုများနှင့် ကွန်ရက်တွင်းစက်များ ဤနေရာတွင် ပေါ်လာမည်။"
+
+msgid "No entries match the filter."
+msgstr "စစ်ထုတ်ချက်နှင့် ကိုက်ညီသော မှတ်တမ်း မရှိပါ။"
+
+msgid "No log entries."
+msgstr "မှတ်တမ်း မရှိပါ။"
+
+msgid "No panel password (API secret) is set, so LAN access is disabled. Set one to open the panel from this browser; LuCI fills it in automatically."
+msgstr "ပန်နယ် စကားဝှက် (API secret) မသတ်မှတ်ထားသဖြင့် LAN ဝင်ခွင့် ပိတ်ထားသည်။ ဤဘရောက်ဆာမှ ဖွင့်ရန် စကားဝှက် သတ်မှတ်ပါ၊ LuCI က အလိုအလျောက် ဖြည့်ပေးမည်။"
+
+msgid "Not running"
+msgstr "အလုပ်မလုပ်ပါ"
+
+msgid "Off"
+msgstr "ပိတ်"
+
+msgid "Offline"
+msgstr "အော့ဖ်လိုင်း"
+
+msgid "Open in a new tab"
+msgstr "တက်ဘ်အသစ်တွင် ဖွင့်ရန်"
+
+msgid "Open panel"
+msgstr "ပန်နယ် ဖွင့်ရန်"
+
+msgid "Open the panel in a new tab. The standalone panel uses HTTP and cannot be embedded in an HTTPS page."
+msgstr "ပန်နယ်ကို တက်ဘ်အသစ်တွင် ဖွင့်ပါ။ သီးခြားပန်နယ်သည် HTTP သုံးသဖြင့် HTTPS စာမျက်နှာအတွင်း မထည့်နိုင်ပါ။"
+
+msgid "Overview"
+msgstr "အကျဉ်းချုပ်"
+
+msgid "Panel"
+msgstr "ပန်နယ်"
+
+msgid "Panel password"
+msgstr "ပန်နယ် စကားဝှက်"
+
+msgid "Panel port"
+msgstr "ပန်နယ် ပို့တ်"
+
+msgid "Panel, transparent proxy and DNS ports must be different."
+msgstr "ပန်နယ်၊ Transparent Proxy နှင့် DNS ပို့တ်များ မတူညီရပါမည်။"
+
+msgid "Pause"
+msgstr "ခေတ္တရပ်ရန်"
+
+msgid "Port meow's DNS server listens on (dns.listen in the YAML)."
+msgstr "meow ၏ DNS ဆာဗာ နားထောင်ပို့တ် (YAML ထဲရှိ dns.listen)။"
+
+msgid "Port of the built-in web panel and REST API (external-controller in the YAML)."
+msgstr "ထည့်သွင်းပါဝင်သည့် ဝဘ်ပန်နယ်နှင့် REST API ပို့တ် (YAML ထဲရှိ external-controller)။"
+
+msgid "Port of the transparent-proxy listener created in the YAML configuration."
+msgstr "YAML ပြင်ဆင်ချက်ရှိ Transparent Proxy နားထောင်ပို့တ်။"
+
+msgid "Proxy IPv6"
+msgstr "IPv6 ပရောက်စီလုပ်ရန်"
+
+msgid "Proxy LAN devices"
+msgstr "LAN စက်များ ပရောက်စီလုပ်ရန်"
+
+msgid "Proxy mode"
+msgstr "ပရောက်စီ မုဒ်"
+
+msgid "RUNNING"
+msgstr "အလုပ်လုပ်နေသည်"
+
+msgid "Release unused memory faster after traffic spikes on low-RAM routers (128–256 MiB). Uses slightly more CPU. Only applies to mimalloc builds; official OpenWrt packages use the system allocator."
+msgstr "RAM နည်း ရောက်တာများ (128–256 MiB) တွင် traffic များပြီးနောက် မသုံးသော မှတ်ဉာဏ်ကို ပိုမြန်စွာ ပြန်လွှတ်မည် (CPU အနည်းငယ် ပိုသုံးသည်)။ mimalloc ဗားရှင်းများတွင်သာ အကျုံးဝင်ပြီး တရားဝင် OpenWrt ပက်ကေ့ချ်များသည် စနစ်အယ်လိုကေတာကို သုံးသည်။"
+
+msgid "Reload list"
+msgstr "စာရင်း ပြန်တင်ရန်"
+
+msgid "Restart"
+msgstr "ပြန်စတင်ရန်"
+
+msgid "Resume"
+msgstr "ဆက်လုပ်ရန်"
+
+msgid "Revert"
+msgstr "မူလအတိုင်းပြန်ထားရန်"
+
+msgid "Rule"
+msgstr "စည်းမျဉ်း"
+
+msgid "Rule-based proxy compatible with mihomo (Clash Meta) configs. Manage proxies, subscriptions, and connections in Panel."
+msgstr "mihomo (Clash Meta) ပြင်ဆင်ချက်နှင့် ကိုက်ညီသော စည်းမျဉ်းအခြေခံ ပရောက်စီ။ ပန်နယ်တွင် ပရောက်စီ၊ စာရင်းသွင်းမှုနှင့် ချိတ်ဆက်မှုများကို စီမံနိုင်သည်။"
+
+msgid "Rules load once meow is listening."
+msgstr "meow စတင်နားထောင်သည်နှင့် စည်းမျဉ်းများ တင်လာမည်။"
+
+msgid "Running"
+msgstr "အလုပ်လုပ်နေသည်"
+
+msgid "Save"
+msgstr "သိမ်းရန်"
+
+msgid "Saved"
+msgstr "သိမ်းပြီး"
+
+msgid "Seeing a blank page? Make sure meow is running (see Overview) and port %s is not blocked by a firewall."
+msgstr "စာမျက်နှာ အလွတ်ဖြစ်နေပါသလား။ meow အလုပ်လုပ်နေကြောင်း (အကျဉ်းချုပ်) နှင့် firewall က ပို့တ် %s ကို မပိတ်ထားကြောင်း စစ်ဆေးပါ။"
+
+msgid "Select a client to bypass the transparent proxy so its traffic and DNS go direct. Matched by MAC address, so settings persist across DHCP renewals."
+msgstr "Transparent Proxy ကို ကျော်ဖြတ်ရန် ကလိုင်းယင့်ကို ရွေးပါ၊ ၎င်း၏ traffic နှင့် DNS တိုက်ရိုက်ထွက်မည်။ MAC လိပ်စာဖြင့် မှတ်ထားသဖြင့် DHCP အသစ်ရလျှင်လည်း ဆက်တင် မပျောက်ပါ။"
+
+msgid "Selected clients in the Steer column receive ARP announcements routing them through this router, letting meow proxy them without changing client or main-router settings. Only use this on networks and devices you control. Uncheck a client to release it. Requires Transparent proxy to be enabled in Settings."
+msgstr "လမ်းကြောင်းလွှဲ ကော်လံတွင် ရွေးထားသော စက်များထံ ARP ကြေညာချက်ပို့၍ ဤရောက်တာမှ ဖြတ်သန်းစေပြီး စက် သို့မဟုတ် ပင်မရောက်တာ မပြင်ဘဲ meow ဖြင့် ပရောက်စီလုပ်ပေးသည်။ သင်ထိန်းချုပ်ထားသော ကွန်ရက်နှင့် စက်များတွင်သာ သုံးပါ။ ပြန်လွှတ်ရန် အမှန်ခြစ် ဖြုတ်ပါ။ ဆက်တင်များတွင် Transparent Proxy ဖွင့်ထားရန် လိုအပ်သည်။"
+
+msgid "Service"
+msgstr "ဝန်ဆောင်မှု"
+
+msgid "Service and transparent proxy settings. Saving syncs the YAML config, and Save & Apply restarts meow. Edit proxies, rules, and upstream DNS in Configuration."
+msgstr "ဝန်ဆောင်မှုနှင့် Transparent Proxy ဆက်တင်များ။ သိမ်းလျှင် YAML ကို ချိန်ညှိပြီး သိမ်း၍ အသုံးပြုရန် နှိပ်လျှင် meow ပြန်စတင်မည်။ ပရောက်စီ၊ စည်းမျဉ်းနှင့် Upstream DNS ကို ပြင်ဆင်ချက်တွင် တည်းဖြတ်ပါ။"
+
+msgid "Service did not start"
+msgstr "ဝန်ဆောင်မှု စတင်မရပါ"
+
+msgid "Service restart failed"
+msgstr "ဝန်ဆောင်မှု ပြန်စတင်မရပါ"
+
+msgid "Settings"
+msgstr "ဆက်တင်များ"
+
+msgid "Source"
+msgstr "ရင်းမြစ်"
+
+msgid "Start"
+msgstr "စတင်ရန်"
+
+msgid "Start meow now and at every boot. Save & Apply restarts it."
+msgstr "meow ကို ယခုနှင့် စက်ဖွင့်တိုင်း စတင်မည်။ သိမ်း၍ အသုံးပြုရန် နှိပ်ပါက ပြန်စတင်မည်။"
+
+msgid "Static"
+msgstr "ပုံသေ"
+
+msgid "Status"
+msgstr "အခြေအနေ"
+
+msgid "Steer"
+msgstr "လမ်းကြောင်းလွှဲ"
+
+msgid "Stop"
+msgstr "ရပ်ရန်"
+
+msgid "System log entries for meow (oldest first, refreshed every 5s). Errors are red; warnings are orange."
+msgstr "စနစ်မှတ်တမ်းမှ meow မှတ်တမ်းများ (အဟောင်းဆုံးမှ စ၍ ၅ စက္ကန့်တိုင်း ပြန်တင်သည်)။ အမှား အနီ၊ သတိပေးချက် လိမ္မော်ရောင်။"
+
+msgid "TCP and UDP (recommended)"
+msgstr "TCP နှင့် UDP (အကြံပြုသည်)"
+
+msgid "TCP only (for kernels without TPROXY support)"
+msgstr "TCP သီးသန့် (TPROXY မပါသော kernel များအတွက်)"
+
+msgid "TPROXY port"
+msgstr "TPROXY ပို့တ်"
+
+msgid "The panel is only reachable from the router itself."
+msgstr "ပန်နယ်ကို ရောက်တာကိုယ်တိုင်မှသာ ဝင်ရောက်နိုင်သည်။"
+
+msgid "Total traffic"
+msgstr "စုစုပေါင်း Traffic"
+
+msgid "Traffic follows your rules (recommended)."
+msgstr "Traffic သည် သင့်စည်းမျဉ်းများအတိုင်း သွားမည် (အကြံပြုသည်)။"
+
+msgid "Traffic to proxy"
+msgstr "ပရောက်စီလုပ်မည့် Traffic"
+
+msgid "Transparent proxy"
+msgstr "Transparent Proxy"
+
+msgid "Transparent proxy is off in Settings, so no clients are currently proxied."
+msgstr "ဆက်တင်များတွင် Transparent Proxy ပိတ်ထားသဖြင့် လောလောဆယ် မည်သည့်ကလိုင်းယင့်ကိုမျှ ပရောက်စီ မလုပ်ပါ။"
+
+msgid "Transparent proxy port is already used by %s"
+msgstr "Transparent Proxy ပို့တ်ကို %s မှ သုံးနေပြီ"
+
+msgid "Transparent proxy port is already used by listener: %s"
+msgstr "Transparent Proxy ပို့တ်ကို listener %s မှ သုံးနေပြီ"
+
+msgid "Unable to reach meow API"
+msgstr "meow API သို့ ချိတ်ဆက်မရပါ"
+
+msgid "Unable to read log: %s"
+msgstr "မှတ်တမ်း ဖတ်မရပါ- %s"
+
+msgid "Unable to save: %s"
+msgstr "သိမ်းဆည်းမရပါ- %s"
+
+msgid "Unable to validate: %s"
+msgstr "စစ်ဆေးမရပါ- %s"
+
+msgid "Unknown transparent proxy mode."
+msgstr "မသိသော Transparent Proxy မုဒ်။"
+
+msgid "Unsaved changes"
+msgstr "မသိမ်းရသေးသော ပြောင်းလဲမှုများ"
+
+msgid "Upload request failed"
+msgstr "အပ်လုဒ် တောင်းဆိုမှု မအောင်မြင်ပါ"
+
+msgid "Use printable ASCII characters without trailing spaces."
+msgstr "အဆုံးတွင် နေရာလွတ်မပါသော ASCII စာလုံးများသာ သုံးပါ။"
+
+msgid "Validate"
+msgstr "စစ်ဆေးရန်"
+
+msgid "View log"
+msgstr "မှတ်တမ်း ကြည့်ရန်"
+
+msgid "Waiting"
+msgstr "စောင့်နေသည်"
+
+msgid "Warnings and errors"
+msgstr "သတိပေးချက်နှင့် အမှားများ"
+
+msgid "Web panel port"
+msgstr "ဝဘ်ပန်နယ် ပို့တ်"
+
+msgid "Working directory"
+msgstr "အလုပ်လုပ်ဖိုင်တွဲ"
+
+msgid "YAML config at %s (mihomo / Clash Meta format). Options from Settings are merged and validated before saving; invalid configs are never written. Tab indents; Ctrl/Cmd+S saves."
+msgstr "%s ရှိ YAML ပြင်ဆင်ချက် (mihomo / Clash Meta ပုံစံ)။ မသိမ်းမီ ဆက်တင်များမှ ရွေးချယ်ချက်များကို ပေါင်းစပ်စစ်ဆေးမည်၊ မမှန်ကန်သော ပြင်ဆင်ချက်ကို မရေးသွင်းပါ။ Tab ဖြင့် အတွင်းရွှေ့၊ Ctrl/Cmd+S ဖြင့် သိမ်းပါ။"
+
+msgid "YAML root must be a mapping."
+msgstr "YAML root သည် mapping ဖြစ်ရမည်။"
+
+msgid "dns must be a YAML mapping."
+msgstr "dns သည် YAML mapping ဖြစ်ရမည်။"
+
+msgid "enable in Settings"
+msgstr "ဆက်တင်များတွင် ဖွင့်ပါ"
+
+msgid "listeners must be a YAML sequence."
+msgstr "listeners သည် YAML စာရင်းဖြစ်ရမည်။"
+
+msgid "meow"
+msgstr "meow"
+
+msgid "meow Clients"
+msgstr "meow ကလိုင်းယင့်များ"
+
+msgid "meow Configuration"
+msgstr "meow ပြင်ဆင်ချက်"
+
+msgid "meow Log"
+msgstr "meow မှတ်တမ်း"
+
+msgid "meow Panel"
+msgstr "meow ပန်နယ်"
+
+msgid "meow did not start. Check the Log tab."
+msgstr "meow စတင်မရပါ။ မှတ်တမ်း တက်ဘ်ကို စစ်ဆေးပါ။"
+
+msgid "meow is not enabled."
+msgstr "meow ကို မဖွင့်ထားပါ။"
+
+msgid "meow is still running."
+msgstr "meow အလုပ်လုပ်နေဆဲဖြစ်သည်။"
+
+msgid "meow is stopped."
+msgstr "meow ရပ်ထားသည်။"
+
+msgid "meow restarted."
+msgstr "meow ပြန်စတင်ပြီးပါပြီ။"
+
+msgid "meow started."
+msgstr "meow စတင်ပြီးပါပြီ။"
+
+msgid "meow stopped."
+msgstr "meow ရပ်ပြီးပါပြီ။"
+
+msgid "or set one in Settings"
+msgstr "သို့မဟုတ် ဆက်တင်များတွင် သတ်မှတ်ပါ"

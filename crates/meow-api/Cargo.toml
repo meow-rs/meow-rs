@@ -10,7 +10,11 @@ homepage.workspace = true
 
 [features]
 http-capture = ["meow-common/http-capture", "meow-tunnel/http-capture"]
-default = ["api-tls"]
+default = ["api-tls", "ui-i18n"]
+# Built-in `/ui` non-English translation catalogs (`zh-CN`, `ru`, `fa`, `ar`,
+# `vi`, `tr`, `my`). Default-on and included in meow-app `full`; omitted from
+# `minimal` to stay within the ADR-0007 8.5 MiB binary-size cap.
+ui-i18n = []
 # The `external-controller-tls` HTTPS endpoint: BoringSSL acceptor +
 # handshake driver plus axum's `http2` so ALPN-negotiated `h2` actually
 # serves (issue #974). Default-on; meow-app's `minimal` bundle leaves it
