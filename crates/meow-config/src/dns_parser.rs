@@ -19,6 +19,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
+static MIHOMO_PROXY_TAGS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Opt in at process startup, before validation or loading any profiles.
+/// A subscription or an API reload cannot change the fragment dialect.
+pub fn enable_mihomo_proxy_tags() {
+    MIHOMO_PROXY_TAGS.get_or_init(|| ());
+}
+
 /// Upstream Go mihomo default for v4 fake-IP CIDR. Used when
 /// `enhanced-mode: fake-ip` is set but `fake-ip-range` is omitted.
 pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
@@ -108,14 +116,21 @@ async fn parse_dns_with_system_hosts(
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
     let prefer_h3 = dns.prefer_h3.unwrap_or(false);
-    let main_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
-    let fallback_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.fallback.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
+    let rewrite = |url: &mut String| {
+        if MIHOMO_PROXY_TAGS.get().is_some() {
+            apply_mihomo_proxy_tag(url, |name| proxy_registry.contains_key(name))?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    // Rewrite only the normal DNS pools, before the capability checks,
+    // bootstrap planning and respect-rules tagging see the entries.
+    let parse_pool = |pool: &[String]| {
+        let mut urls = prefer_h3_list(pool, prefer_h3);
+        urls.iter_mut().try_for_each(rewrite)?;
+        parse_nameserver_entries(&urls)
+    };
+    let main_urls = parse_pool(dns.nameserver.as_deref().unwrap_or_default())?;
+    let fallback_urls = parse_pool(dns.fallback.as_deref().unwrap_or_default())?;
     let default_ns_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.default_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
@@ -124,20 +139,25 @@ async fn parse_dns_with_system_hosts(
         dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
-    let direct_ns_urls = parse_nameserver_entries(&prefer_h3_list(
-        dns.direct_nameserver.as_deref().unwrap_or(&[]),
-        prefer_h3,
-    ))?;
+    let direct_ns_urls = parse_pool(dns.direct_nameserver.as_deref().unwrap_or_default())?;
 
     // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
     // URL strings until the policy builder parses them. Computed *before* the
     // capability guard below: a policy-only config (`prefer-h3` with every DoH
     // upstream under `nameserver-policy`) is exactly the case the raw strings
     // would miss.
-    let effective_policy = dns
+    let mut effective_policy = dns
         .nameserver_policy
         .as_ref()
         .map(|map| prefer_h3_policy_map(map, prefer_h3));
+    if let Some(policy) = &mut effective_policy {
+        for value in policy.values_mut() {
+            match value {
+                crate::raw::RawNspValue::One(url) => rewrite(url)?,
+                crate::raw::RawNspValue::Many(urls) => urls.iter_mut().try_for_each(rewrite)?,
+            }
+        }
+    }
     // The global `prefer-h3` does NOT apply to the node policy: proxy
     // hostname resolution is latency-sensitive and a silent H3→H2 fallback
     // would just time out. An explicit `?h3=` entry still works and
@@ -1278,6 +1298,50 @@ fn reject_proxied_quic_hostname(entry: &NameServerEntry) -> Result<(), anyhow::E
     )
 }
 
+/// Translate an exact, known fragment into the existing parameter grammar.
+/// Unknown fragments stay SNI. The on-disk YAML and raw reload snapshot
+/// keep the original URL, so a reload consults the new proxy registry.
+fn apply_mihomo_proxy_tag(url: &mut String, known: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    let Some((base, tag)) = url.trim().split_once('#') else {
+        return Ok(());
+    };
+    if !["https://", "tls://", "quic://"]
+        .iter()
+        .any(|p| base.starts_with(p))
+        || tag.is_empty()
+        || !known(tag)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        tag.trim() == tag && !tag.contains(['&', '?', '#', '=']),
+        "ambiguous mihomo DNS proxy fragment, use an explicit ?proxy= parameter"
+    );
+    anyhow::ensure!(
+        !base
+            .split('?')
+            .skip(1)
+            .flat_map(|s| s.split('&'))
+            .any(|kv| {
+                kv.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("proxy"))
+            }),
+        "duplicate DNS proxy tag: choose either ?proxy= or a mihomo #fragment"
+    );
+    let separator = parameter_separator(base);
+    // The query parser decodes percent escapes once. The registry key is
+    // already literal, including any embedded percent sequence.
+    *url = format!("{base}{separator}proxy={}", tag.replace('%', "%25"));
+    Ok(())
+}
+
+fn parameter_separator(head: &str) -> char {
+    match head.rfind('?') {
+        Some(idx) if head[idx + 1..].split('&').any(is_param_key_segment) => '&',
+        _ => '?',
+    }
+}
+
 /// Append `?h3=prefer` to one nameserver URL when `prefer_h3` is on.
 ///
 /// Only `https://` entries are touched, and only when the entry does not
@@ -1299,10 +1363,7 @@ pub(crate) fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
         None => (trimmed, ""),
     };
     // Extend an existing parameter section, or open one.
-    let separator = match head.rfind('?') {
-        Some(idx) if head[idx + 1..].split('&').any(is_param_key_segment) => '&',
-        _ => '?',
-    };
+    let separator = parameter_separator(head);
     format!("{head}{separator}h3=prefer{fragment}")
 }
 
@@ -2450,6 +2511,50 @@ fn reject_host_alias_cycles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dns-encrypted")]
+    #[test]
+    fn mihomo_proxy_fragments_preserve_tls_identity_and_literal_names() {
+        for base in [
+            "https://resolver.example/dns-query",
+            "https://192.0.2.1/dns-query?key=value",
+            "tls://resolver.example",
+        ] {
+            let mut url = format!("{base}#DNS %41 组");
+            apply_mihomo_proxy_tag(&mut url, |name| name == "DNS %41 组").unwrap();
+            let parsed = NameServerEntry::parse(&url).unwrap();
+            assert_eq!(parsed.proxy.as_deref(), Some("DNS %41 组"));
+            assert_eq!(parsed.url, NameServerEntry::parse(base).unwrap().url);
+        }
+        let mut url = prefer_h3_url("https://192.0.2.2/dns-query#edge", true);
+        apply_mihomo_proxy_tag(&mut url, |name| name == "edge").unwrap();
+        assert_eq!(url, "https://192.0.2.2/dns-query?h3=prefer&proxy=edge");
+        let mut quic = String::from("quic://192.0.2.3#edge");
+        apply_mihomo_proxy_tag(&mut quic, |name| name == "edge").unwrap();
+        assert_eq!(quic, "quic://192.0.2.3?proxy=edge");
+    }
+
+    #[test]
+    fn mihomo_proxy_fragments_do_not_guess_or_override_explicit_tags() {
+        for original in [
+            "udp://192.0.2.1#edge",
+            "tls://192.0.2.1#Edge",
+            "https://192.0.2.1/dns-query#resolver.example",
+            "https://192.0.2.1/dns-query?proxy=edge#resolver.example",
+            "https://edge/dns-query",
+        ] {
+            let mut url = original.to_string();
+            apply_mihomo_proxy_tag(&mut url, |name| name == "edge").unwrap();
+            assert_eq!(url, original);
+        }
+        for invalid in [
+            "https://192.0.2.1/dns-query?proxy=first#second",
+            "tls://192.0.2.1#first&h3=true",
+            "quic://192.0.2.1#first?proxy=other",
+        ] {
+            assert!(apply_mihomo_proxy_tag(&mut invalid.to_string(), |_| true).is_err());
+        }
+    }
 
     /// `dns.prefer-h3` adds the parameter only to `https://` entries, and an
     /// entry that already decided keeps its own answer.
