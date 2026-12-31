@@ -229,6 +229,10 @@ exactly as upstream (upstream itself flattens `nodelay` to a bool).
 | `network` | string | | `tcp` | `tcp` or `ws` |
 | `ws-opts` | map | | — | WebSocket options (`network: ws` only) |
 
+For Trojan, VLESS and VMess over TLS with `network: ws`, meow offers only
+`http/1.1` in ALPN. The WebSocket transport sends an HTTP/1.1 Upgrade request.
+A conflicting `alpn` list such as `[h2, http/1.1]` is overridden with a warning.
+
 For `network: ws`, `ws-opts` supports `path` (default `/`), a string-valued
 `headers` map, `max-early-data` (default `0`, capped at 2048), and
 `early-data-header-name` (default `Sec-WebSocket-Protocol`). The HTTP `Host`
