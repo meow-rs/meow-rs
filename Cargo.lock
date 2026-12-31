@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "meow-anytls"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "bytes",
  "libc",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "meow-api"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "meow-app"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "meow-bench"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "meow-cli"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "meow-common"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "meow-config"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "meow-dns"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "async-trait",
  "boring",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "meow-http"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "meow-listener"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "meow-lwip"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "bindgen",
  "bytes",
@@ -2687,14 +2687,14 @@ dependencies = [
 
 [[package]]
 name = "meow-module"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "meow-proxy"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2760,11 +2760,11 @@ dependencies = [
 
 [[package]]
 name = "meow-quickjs"
-version = "0.34.1"
+version = "0.34.2"
 
 [[package]]
 name = "meow-rules"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "criterion",
  "ipnet",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "meow-transport"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm 0.10.3",
@@ -2835,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "meow-trie"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "criterion",
  "proptest",
@@ -2843,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "meow-tunnel"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "meow-wgstack"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "meow-wireguard"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "aead 0.5.2",
  "blake2",

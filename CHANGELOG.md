@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.34.2] - 2026-12-31
+
 ### Added
 
 - **9-language UI localization** (#1232) — Added English, Simplified Chinese (`zh-CN`), Traditional Chinese (`zh-TW`), Russian (`ru`), Persian (`fa`, RTL), Arabic (`ar`, RTL), Vietnamese (`vi`), Turkish (`tr`), and Burmese (`my`) translations for both the built-in `/ui` console (`ui-i18n` feature, included in `full` and excluded from `minimal`) and OpenWrt `luci-app-meow` (compiled `.lmo` catalogs bundled directly in `.ipk` and `.apk`, with LuCI `#lang=` handoff to `/ui`).
