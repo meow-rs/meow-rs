@@ -137,6 +137,23 @@ mod unit_tests {
             &raw_fakeip_filter
         ));
 
+        // `fake-ip-filter-mode: rule` with `RULE-SET` also holds provider Arcs
+        // and must force a rebuild, and reordering rules must read as a change.
+        let raw_fakeip_rule: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fake-ip-filter-mode: rule\n  fake-ip-filter:\n    - 'DOMAIN,api.example.com,fake-ip'\n    - 'RULE-SET,ads,real-ip'\n    - 'MATCH,fake-ip'\nrule-providers:\n  ads:\n    type: inline\n    behavior: domain\n    payload: [ads.example]\n",
+        )
+        .unwrap();
+        assert!(!dns_uses_proxy_refs(&raw_fakeip_rule));
+        assert!(dns_uses_runtime_refs(&raw_fakeip_rule));
+        let raw_fakeip_rule_reordered: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fake-ip-filter-mode: rule\n  fake-ip-filter:\n    - 'RULE-SET,ads,real-ip'\n    - 'DOMAIN,api.example.com,fake-ip'\n    - 'MATCH,fake-ip'\nrule-providers:\n  ads:\n    type: inline\n    behavior: domain\n    payload: [ads.example]\n",
+        )
+        .unwrap();
+        assert!(!dns_inputs_equal(
+            &raw_fakeip_rule,
+            &raw_fakeip_rule_reordered
+        ));
+
         let raw_plain: RawConfig =
             serde_saphyr::from_str("dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n")
                 .unwrap();

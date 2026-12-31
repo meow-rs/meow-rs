@@ -291,7 +291,7 @@ proxies:
     skip-cert-verify: false
     flow: ""                    # "" (plain) | xtls-rprx-vision (network: tcp only)
     encryption: ""              # "" / none, or mlkem768x25519plus.native.0rtt.<key>
-    network: ws                 # tcp | ws | grpc | h2 | httpupgrade
+    network: ws                 # tcp | ws | grpc | h2 | httpupgrade | xhttp
     ws-opts:
       path: /vless
       headers:
@@ -777,7 +777,7 @@ dns:
     - "+.local"
     - "+.lan"
     - "example.corp"                  # plain entry = exact match only
-  fake-ip-filter-mode: blacklist      # default; whitelist also accepted
+  fake-ip-filter-mode: blacklist      # default; whitelist and rule also accepted
   store-fake-ip: true                 # optional: persist mappings across restart
 ```
 
@@ -791,7 +791,10 @@ dns:
   exactly one label, `.` for any-depth subdomains excluding the apex.
   `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
   e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
-  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
+  `classical`). `fake-ip-filter-mode: rule` evaluates ordered domain rules
+  (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
+  `DOMAIN-WILDCARD`, `GEOSITE`, `RULE-SET`, and `MATCH`) top-to-bottom with
+  `fake-ip` / `real-ip` actions, defaulting to `fake-ip` when no rule matches.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in
@@ -1138,7 +1141,7 @@ These have been tested against a real subscription and confirmed working:
 - Rule-based routing with DOMAIN, DOMAIN-SUFFIX, IP-CIDR, GEOIP rules
 - Shadowsocks AEAD proxies with selector group + url-test health check
 - Trojan with TLS + WebSocket transport
-- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade transports
+- VLESS with TLS/WebSocket/gRPC/H2/HTTPUpgrade/XHTTP transports (XHTTP split modes over HTTP/2; HTTP/1.1-only and HTTP/3 unsupported, mixed `[h2, http/1.1]` narrowed to h2)
 - VMess AEAD TCP/WebSocket outbound
 - Snell v3/v4/v5/v6 outbound with UDP-over-TCP
 - Hysteria2 TCP/UDP with Docker integration coverage

@@ -428,6 +428,7 @@ impl VlessListener {
         listener: TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound = listener.local_addr()?;
+        let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound);
         self.note_bound_endpoint(&listener, bound);
         let _endpoint_registration =
             EndpointRegistration::new(Arc::clone(&self.bound_endpoints), canonical_endpoint(bound));

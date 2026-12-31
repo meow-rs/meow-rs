@@ -212,6 +212,20 @@ jobs:
           retry rustup toolchain install "$tc" --profile minimal --no-self-update
           retry rustup target add --toolchain "$tc" "${{ matrix.target }}"
 
+      # Strip runner workspace and Cargo registry prefixes from panic paths
+      # in shipped binaries (and align with test.yml's `size` gate). Set
+      # before rust-cache so cache keys hash the exact RUSTFLAGS. rustc
+      # evaluates `--remap-path-prefix` last-match-wins, so the broader
+      # `registry/src` fallback precedes crates.io's deterministic sparse-index
+      # directory hash.
+      - name: Configure reproducible path remapping
+        if: runner.os != 'Windows' && matrix.toolchain == ''
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          remap="--remap-path-prefix=${cargo_home}/registry/src= --remap-path-prefix=${cargo_home}/registry/src/index.crates.io-1949cf8c6b5b557f= --remap-path-prefix=${PWD}=."
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }${remap}" >> "$GITHUB_ENV"
+
       # The key carries the cargo-zigbuild pin below: boring-sys's CMake
       # cache records the zigbuild wrapper paths, which are versioned, so a
       # cache built by another zigbuild points CMAKE_ASM_COMPILER at a
@@ -220,16 +234,25 @@ jobs:
       # sets reach the dep C objects cached under target/ but appear in no
       # dep build fingerprint, so a flags-only edit would otherwise restore
       # a warm cache of objects compiled with the old flags.
+      # Keep cache-on-failure: false: alpha.yml uses cancel-in-progress: true,
+      # and Swatinem/rust-cache's post-if (`success() || env.CACHE_ON_FAILURE ==
+      # 'true'`) also runs on cancelled jobs. Saving a mid-build target/ freezes
+      # partial or torn artifacts under the immutable exact cache key and breaks
+      # subsequent release/alpha builds with E0786 until cache eviction.
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-          key: release-${{ matrix.target }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          cache-on-failure: false
+          key: release-${{ matrix.target }}-zig-0.17.1-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
+      # Zig 0.17.1+ recognizes rustc 1.101's `-mfix-cortex-a53-843419` linker
+      # flag on aarch64 Linux (Zig 0.13.0 rejects it as an unknown Clang
+      # option), keeping the Cortex-A53 erratum mitigation active while
+      # preserving the cargo-zigbuild 0.23.2 pin below.
       - name: Install cargo-zigbuild and zig
         if: runner.os == 'Linux' && matrix.toolchain == ''
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       # Pinned: from 0.23.3 on, every 32-bit ARM link also compiles an
       # `aeabi_unaligned.c` shim (unaligned-access helpers that only
@@ -254,10 +277,11 @@ jobs:
         env:
           TOOLCHAIN_IMAGE: ${{ matrix.toolchain }}
           BUILD_SCRIPT: ${{ matrix.toolchain_script }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           if [ -z "$BUILD_SCRIPT" ]; then
-            echo "::error::matrix leg ${{ matrix.target }} sets toolchain: but no toolchain_script:"
+            echo "::error::matrix leg ${TARGET} sets toolchain: but no toolchain_script:"
             exit 1
           fi
           pulled=0
@@ -275,11 +299,43 @@ jobs:
             echo "::error::could not pull toolchain image $TOOLCHAIN_IMAGE"
             exit 1
           fi
+          # Name the container and run it in the background with `wait` so
+          # SIGINT/SIGTERM from job cancellation triggers the trap immediately
+          # instead of leaving an orphaned container writing into `$PWD/target`
+          # during post-job steps. `--init` puts tini at PID 1 inside the
+          # container so signals and child reaping work reliably.
+          container_name="meow-toolchain-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${TARGET}"
+          docker_pid=""
+          cleanup_container() {
+            trap '' INT TERM
+            trap - EXIT
+            docker rm -f "$container_name" >/dev/null 2>&1 || true
+            if [ -n "$docker_pid" ]; then
+              kill -TERM "$docker_pid" >/dev/null 2>&1 || true
+              for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$docker_pid" 2>/dev/null || break
+                sleep 0.1
+              done
+              kill -KILL "$docker_pid" >/dev/null 2>&1 || true
+              wait "$docker_pid" >/dev/null 2>&1 || true
+              docker rm -f "$container_name" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_container EXIT
+          trap 'cleanup_container; exit 130' INT
+          trap 'cleanup_container; exit 143' TERM
+
           # -e forwards the job env: without it MEOW_VERSION_SUFFIX is empty
           # inside the container and alpha builds would report a bare
           # version (CI stays green, nobody notices).
-          docker run --rm --pull=never -e MEOW_VERSION_SUFFIX -v "$PWD:/src" -w /src \
-            "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT"
+          docker run --rm --init --name "$container_name" --pull=never \
+            -e MEOW_VERSION_SUFFIX -v "$PWD:/src" -w /src \
+            "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT" &
+          docker_pid=$!
+          rc=0
+          wait "$docker_pid" || rc=$?
+          docker_pid=""
+          exit "$rc"
 
       - name: Build release binary
         if: matrix.toolchain == ''
@@ -287,7 +343,14 @@ jobs:
         run: |
           # Default features = full (meow-app/Cargo.toml); TLS is BoringSSL.
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo zigbuild --release --locked --target ${{ matrix.target }} --bin meow
+            # Pin glibc 2.28 on *-linux-gnu* targets: Zig 0.17 bumped its
+            # unversioned defaults to 2.31 (x86_64/aarch64) and 2.34 (armv7),
+            # which would drop RHEL 8 / Debian 10-11 / Ubuntu 20.04.
+            zig_target="${{ matrix.target }}"
+            case "$zig_target" in
+              *-linux-gnu*) zig_target="${zig_target}.2.28" ;;
+            esac
+            cargo zigbuild --release --locked --target "$zig_target" --bin meow
           else
             cargo build --release --locked --target ${{ matrix.target }} --bin meow
           fi
@@ -300,10 +363,49 @@ jobs:
           # building it beside `--bin meow` would unify meow's features
           # into its dependencies.
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo zigbuild --release --locked --target ${{ matrix.target }} -p meow-cli
+            zig_target="${{ matrix.target }}"
+            case "$zig_target" in
+              *-linux-gnu*) zig_target="${zig_target}.2.28" ;;
+            esac
+            cargo zigbuild --release --locked --target "$zig_target" -p meow-cli
           else
             cargo build --release --locked --target ${{ matrix.target }} -p meow-cli
           fi
+
+      - name: Verify glibc ABI floor
+        if: runner.os == 'Linux' && contains(matrix.target, '-linux-gnu')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bins=("target/${{ matrix.target }}/release/meow")
+          if [ "${{ matrix.desktop }}" = "true" ]; then
+            bins+=("target/${{ matrix.target }}/release/meow-cli")
+          fi
+          for bin in "${bins[@]}"; do
+            bad=$(readelf -V "$bin" | awk '
+              /Name:[ \t]+GLIBC_[0-9]+\.[0-9]+/ {
+                seen++
+                ver = $0
+                sub(/.*GLIBC_/, "", ver)
+                sub(/[^0-9.].*/, "", ver)
+                split(ver, p, ".")
+                if (p[1] + 0 > 2 || (p[1] + 0 == 2 && p[2] + 0 > 28)) {
+                  bad["GLIBC_" ver] = 1
+                }
+              }
+              END {
+                if (seen == 0) {
+                  print "no GLIBC version entries found in readelf -V output" > "/dev/stderr"
+                  exit 2
+                }
+                for (v in bad) print v
+              }
+            ')
+            if [ -n "$bad" ]; then
+              echo "::error::$bin requires glibc newer than 2.28: $(printf '%s' "$bad" | tr '\n' ' ')"
+              exit 1
+            fi
+          done
 
       - name: Build OpenWrt release binary (system allocator)
         # OpenWrt routers run on 64-512 MB RAM; the system musl allocator keeps

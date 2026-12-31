@@ -40,7 +40,7 @@ In scope:
    outer transport enforce encryption.
 3. `flow: xtls-rprx-vision` — XTLS-Vision TLS-splice mode. Bundled
    in M1.B-2 (architect 2026-04-18). See §XTLS-Vision.
-4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade` via
+4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade | xhttp` via
    the `meow-transport` chain (`vless::transport::build_chain` in
    `vless.rs`).
 5. UDP-over-TCP: bare VLESS `cmd: 0x02` for non-vision flows
@@ -96,7 +96,7 @@ proxies:
     server: example.com
     port: 443
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
-    network: ws              # tcp | ws | grpc | h2 | httpupgrade
+    network: ws              # tcp | ws | grpc | h2 | httpupgrade | xhttp
     tls: true
     flow: ""                 # "" (none) | xtls-rprx-vision
     udp: true                # enable UDP-over-TCP relay
@@ -116,6 +116,15 @@ proxies:
     h2-opts:
       host: [example.com]
       path: /
+    # xhttp-opts:           # network: xhttp
+    #   path: /x
+    #   host: example.com
+    #   mode: auto          # auto | stream-one | stream-up | packet-up
+    #   headers: {}
+    #   x-padding-bytes: 100-1000
+    #   sc-max-each-post-bytes: 1000000
+    #   sc-min-posts-interval-ms: 30
+    #   no-grpc-header: false
     # reality-opts: — deferred; parser rejects these fields with a
     #   "Reality transport is not yet implemented; tracked as post-M1"
     #   hard error if present, so config files don't silently ignore them.
@@ -129,7 +138,7 @@ Field reference:
 | `flow` | string | no | `""` | XTLS flow. `""` = plain VLESS. `"xtls-rprx-vision"` = Vision splice mode (see §XTLS-Vision). Any other value is a hard parse error. |
 | `encryption` | string | no | `"none"` | Forward-compat field. `""` or `"none"` accepted silently; any other value is a hard parse error. |
 | `udp` | bool | no | `false` | Enable UDP-over-TCP relay. |
-| `network` | enum | no | `tcp` | Outer transport — same semantics as VMess. |
+| `network` | enum | no | `tcp` | Outer transport — `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` · `xhttp`. XHTTP supports `stream-one`, `stream-up`, `packet-up`, and `auto` over HTTP/2 only (`alpn` must be omitted or `h2` (duplicate `h2` entries normalize to `["h2"]`); HTTP/1.1-only and HTTP/3 are rejected, while mixed `[h2, http/1.1]` is narrowed to `["h2"]` with a warning); VLESS share links with `type=xhttp` / `type=splithttp` decode `extra` JSON into `xhttp-opts` (with top-level `path`, `host`, and `mode` query keys overriding `extra`); see `xhttp-opts`. |
 | `tls` | bool | no | `false` | Wrap in TLS. Without TLS or a TLS-enforcing transport, traffic is unauthenticated plaintext; we warn once at load. |
 | `flow: xtls-rprx-vision` | — | — | — | Requires `network: tcp` and `tls: true` (plain TLS or REALITY); any other network or no TLS is a hard error. With VLESS `encryption` the rule is `tls: true` or `network: grpc`/`h2`. See §Vision gating rules. |
 
@@ -145,6 +154,12 @@ Field reference:
 | 5 | `encryption: <non-none>` — upstream hard-errors too | — | Both hard-error; this is a match, not a divergence. |
 | 6 | `mux: { enabled: true }` — upstream runs Mux.Cool | B | Not implemented; warn-once and ignore. User gets same destination, just no muxing. |
 | 7 | `flow: xtls-rprx-vision` + `udp: true` — upstream clients route vision UDP over a CommandMux session, not a bare `Cmd::Udp` request | B | Matched (see §Vision UDP below): with `mux` compiled in `dial_udp` opens a per-association Mux.Cool session — `cmd=0x03` + the `xtls-rprx-vision` addon + a `network=0x02` substream — the only shape strict servers (sing-box ≥1.12, `request.Flow == account.Flow` on every command) accept. A domain UDP target cannot ride Mux.Cool and falls back to the bare request with one warn per adapter; without `mux` the capability is off (`support_udp() == false`). |
+| 8 | XHTTP over HTTP/1.1-only or HTTP/3 — upstream Xray/mihomo support both | A | This implementation supports HTTP/2 (TLS or h2c) only; `[http/1.1]`-only and H3 configurations hard-error at parse time instead of silently downgrading. |
+| 9 | Recognized unimplemented XHTTP wire options (`download-settings`, non-path session/seq placement, non-body uplink-data, non-POST uplink method, `x-padding-obfs-mode`, remaining padding method/key/header/placement overrides, non-empty session/seq/uplink-data keys including `sessionIDKey`, `h2-params`, non-zero `uplink-chunk-size`, YAML/nested `extra`, non-default session-id shape) in YAML `xhttp-opts` or share-link `extra` JSON — upstream accepts them | A | Ignoring them would silently send a different wire layout or route downlinks to the wrong endpoint; hard parse error names the option. |
+| 10 | XHTTP unknown/case-variant ALPN tokens (e.g. `H3`, `http/2`) — upstream passes them through | A | Reject unknown tokens and any `h3` spelling (case-insensitive) so TLS cannot negotiate a protocol the HTTP/2-only client would mis-frame. |
+| 11 | XHTTP mixed `alpn: [h2, http/1.1]` — upstream selects per negotiated protocol | B | Narrow to `["h2"]` with a warning until the HTTP/1.1 follow-up lands, so common exported configs still load on H2-capable servers. |
+| 12 | XHTTP `reuse-settings` (XMUX) / `max-receive-buffer-per-stream` — upstream accepts | B | Fixed shared HTTP/2 connection is used instead; warn-ignore (same destination, less tuning). |
+| 13 | XHTTP `x-padding-bytes` range ending at 0 (`0`, `0-0`, `[0,0]`, `{from:0,to:0}`) — Xray normalizes to `100-1000`, mihomo leaves it literal | B | Follow Xray's normalization so common exported configs send valid padding instead of an empty `x_padding`; empty/whitespace range strings fall back to defaults like mihomo. |
 
 ## Wire format
 

@@ -12,9 +12,8 @@
 //! - `Skipper` uses our `DomainTrie` (which already supports `+.suffix`,
 //!   `*.suffix`, exact match) for plain patterns, plus matcher closures for
 //!   mihomo's `rule-set:` / `geosite:` domain-set imports.
-//! - The full "rules-mode" skipper (`fake-ip-filter-mode: rule` with
-//!   `UseFakeIP` / `UseRealIP` ordered rules) is not implemented — the
-//!   BlackList/WhiteList paths (with domain-set imports) are supported.
+//! - `fake-ip-filter` supports `blacklist`, `whitelist`, and ordered `rule`
+//!   modes (`fake-ip-filter-mode`) with `fake-ip` / `real-ip` verdicts.
 //!
 //! Invariants preserved from upstream:
 //! - `.0` (network), `.1` (gateway), `.2`, `.3` reserved; first allocatable
@@ -1126,12 +1125,29 @@ fn contained_in_range(ip: IpAddr, first: IpAddr, last: IpAddr) -> bool {
 // ----------------------------------------------------------------------------
 
 /// Filter mode: BlackList (default) bypasses fake-ip when the host matches;
-/// WhiteList bypasses when it does NOT match.
+/// WhiteList bypasses when it does NOT match; Rule evaluates ordered rules
+/// top-to-bottom and applies the first matching action (`fake-ip` / `real-ip`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkipperMode {
     #[default]
     BlackList,
     WhiteList,
+    Rule,
+}
+
+/// Verdict applied when a rule in `fake-ip-filter-mode: rule` matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipperAction {
+    /// Synthesize a fake IP (`fake-ip`).
+    FakeIp,
+    /// Bypass fake-IP synthesis and resolve normally (`real-ip`).
+    RealIp,
+}
+
+/// One ordered rule in `fake-ip-filter-mode: rule`.
+pub struct SkipperRule {
+    pub matcher: DomainMatcher,
+    pub action: SkipperAction,
 }
 
 /// Predicate for one `rule-set:` / `geosite:` entry in `fake-ip-filter`.
@@ -1146,11 +1162,13 @@ pub struct Skipper {
     /// Domain-set matchers (`rule-set:` / `geosite:`) evaluated alongside
     /// the trie; any match counts as a filter match.
     matchers: Vec<DomainMatcher>,
+    /// Ordered rules evaluated top-to-bottom in `SkipperMode::Rule`.
+    rules: Vec<SkipperRule>,
     mode: SkipperMode,
     /// `+.*` covers any single-label apex and all its subdomains.
     match_all: bool,
-    /// True if no patterns were configured. WhiteList with an empty trie is
-    /// a foot-gun (would bypass everything) — we treat empty WhiteList as
+    /// True if no patterns/rules were configured. WhiteList with an empty trie
+    /// is a foot-gun (would bypass everything) — we treat empty WhiteList as
     /// "skip nothing" and emit a warn at construction time.
     empty: bool,
 }
@@ -1158,6 +1176,22 @@ pub struct Skipper {
 impl Skipper {
     pub fn new(patterns: &[String], mode: SkipperMode) -> Self {
         Self::with_matchers(patterns, mode, Vec::new())
+    }
+
+    /// Build a rule-mode skipper (`fake-ip-filter-mode: rule`). Rules are
+    /// evaluated top-to-bottom and the first match decides `FakeIp` vs
+    /// `RealIp`; an unmatched host defaults to `FakeIp` (returns `false`,
+    /// matching upstream mihomo `component/fakeip/skipper.go`).
+    pub fn from_rules(rules: Vec<SkipperRule>) -> Self {
+        let empty = rules.is_empty();
+        Self {
+            trie: DomainTrie::new(),
+            matchers: Vec::new(),
+            rules,
+            mode: SkipperMode::Rule,
+            match_all: false,
+            empty,
+        }
     }
 
     /// Build a skipper from plain domain patterns plus already-compiled
@@ -1207,6 +1241,7 @@ impl Skipper {
         Self {
             trie,
             matchers,
+            rules: Vec::new(),
             mode,
             match_all,
             empty,
@@ -1216,13 +1251,29 @@ impl Skipper {
     /// True if `host` should bypass fake-IP and go to a real resolver.
     pub fn should_skip(&self, host: &str) -> bool {
         if self.empty {
-            // Empty filter ⇒ never skip (BlackList semantics by default).
+            // Empty filter ⇒ never skip (BlackList / unmatched Rule default).
+            return false;
+        }
+        // Normalize surrounding whitespace and trailing DNS root dots once so
+        // every matcher arm observes the same canonical domain spelling.
+        let host = host.trim().trim_end_matches('.');
+        if self.mode == SkipperMode::Rule {
+            let normalized: std::borrow::Cow<'_, str> =
+                if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(host.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(host)
+                };
+            for rule in &self.rules {
+                if (rule.matcher)(&normalized) {
+                    return rule.action == SkipperAction::RealIp;
+                }
+            }
             return false;
         }
         // An empty or root-only name is never a filter hit: `match_all` and
         // `DomainTrie::search` already exclude it, but a `NOT` or
         // `DOMAIN-REGEX,.*` matcher would read the raw input as a match.
-        let host = host.trim().trim_end_matches('.');
         if host.is_empty() {
             return matches!(self.mode, SkipperMode::WhiteList);
         }
@@ -1232,6 +1283,7 @@ impl Skipper {
         match self.mode {
             SkipperMode::BlackList => matched,
             SkipperMode::WhiteList => !matched,
+            SkipperMode::Rule => unreachable!(),
         }
     }
 }
@@ -1567,6 +1619,31 @@ mod tests {
             Skipper::with_matchers(&[], SkipperMode::WhiteList, vec![matcher("keep.example")]);
         assert!(!white_only.should_skip("keep.example"));
         assert!(white_only.should_skip("other.example"));
+    }
+
+    #[test]
+    fn skipper_rule_mode_evaluates_top_to_bottom_and_defaults_to_fake_ip() {
+        let skipper = Skipper::from_rules(vec![
+            SkipperRule {
+                matcher: Arc::new(|h: &str| h == "api.example.com"),
+                action: SkipperAction::FakeIp,
+            },
+            SkipperRule {
+                matcher: Arc::new(|h: &str| h == "example.com" || h.ends_with(".example.com")),
+                action: SkipperAction::RealIp,
+            },
+        ]);
+        // First match wins, case-insensitive + trailing-dot normalized.
+        assert!(!skipper.should_skip("api.example.com"));
+        assert!(!skipper.should_skip("API.EXAMPLE.COM."));
+        assert!(skipper.should_skip("www.example.com"));
+        assert!(skipper.should_skip("example.com."));
+        // Unmatched hosts default to fake-ip (do not skip), matching mihomo.
+        assert!(!skipper.should_skip("other.org"));
+
+        // Empty rule list defaults to fake-ip.
+        let empty = Skipper::from_rules(Vec::new());
+        assert!(!empty.should_skip("example.com"));
     }
 
     #[test]

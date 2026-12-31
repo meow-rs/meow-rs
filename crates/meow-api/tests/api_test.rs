@@ -1401,7 +1401,6 @@ async fn state_with_file_providers(config: &str, providers: &[(&str, &str)]) -> 
 }
 
 /// A provider file of SOCKS5 nodes named `names`, all pointing at `server`.
-/// (`type: direct` would not do: a direct node always calls itself `DIRECT`.)
 fn socks5_nodes(names: &[&str], server: std::net::SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::from("proxies:\n");
@@ -1520,6 +1519,90 @@ async fn provider_members_carry_provider_name() {
     assert_eq!(node["provider-name"], "airport");
     let (_, home) = get_json(&state, "/proxies/home").await;
     assert_eq!(home["provider-name"], "");
+}
+
+/// Issue #1277: `/proxies` (`proxies.GLOBAL.all`) and `/proxies/GLOBAL` (`all`)
+/// expose auto-created GLOBAL members in YAML declaration order (matching
+/// `/api/proxy-groups` and upstream mihomo's `proxyList`), while keeping the
+/// non-first `MATCH` target as `now` and honoring selection updates. Explicit
+/// user-declared `GLOBAL` groups remain untouched.
+#[tokio::test]
+async fn auto_global_api_preserves_yaml_declaration_order_and_match_default() {
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+mode: rule
+proxy-groups:
+  - { name: Zebra, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Alpha, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Middle, type: select, proxies: [DIRECT, REJECT] }
+rules:
+  - MATCH,Middle
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+
+    let (status, groups_json) = get_json(&state, "/api/proxy-groups").await;
+    assert_eq!(status, StatusCode::OK);
+    let declared_groups: Vec<&str> = groups_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(declared_groups, vec!["Zebra", "Alpha", "Middle"]);
+
+    let (status, proxies_json) = get_json(&state, "/proxies").await;
+    assert_eq!(status, StatusCode::OK);
+    let global_in_map = &proxies_json["proxies"]["GLOBAL"];
+    let (status, global_single) = get_json(&state, "/proxies/GLOBAL").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let expected_all = serde_json::json!(["DIRECT", "REJECT", "Zebra", "Alpha", "Middle"]);
+    assert_eq!(global_in_map["all"], expected_all);
+    assert_eq!(global_single["all"], expected_all);
+    assert_eq!(global_in_map["now"], "Middle");
+    assert_eq!(global_single["now"], "Middle");
+
+    // Switching GLOBAL updates `now` without disturbing `all` order.
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/proxies/GLOBAL")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "name": "Alpha" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let (_, global_after) = get_json(&state, "/proxies/GLOBAL").await;
+    assert_eq!(global_after["all"], expected_all);
+    assert_eq!(global_after["now"], "Alpha");
+
+    // An explicitly configured GLOBAL group keeps its own member list and default.
+    let explicit_raw = meow_config::parse_raw_yaml(
+        r#"
+mode: rule
+proxy-groups:
+  - { name: Zebra, type: select, proxies: [DIRECT, REJECT] }
+  - { name: Alpha, type: select, proxies: [DIRECT, REJECT] }
+  - { name: GLOBAL, type: select, proxies: [Alpha, DIRECT] }
+rules:
+  - MATCH,Zebra
+"#,
+    )
+    .unwrap();
+    let explicit_state = test_state(explicit_raw);
+    let (_, explicit_global) = get_json(&explicit_state, "/proxies/GLOBAL").await;
+    assert_eq!(
+        explicit_global["all"],
+        serde_json::json!(["Alpha", "DIRECT"])
+    );
+    assert_eq!(explicit_global["now"], "Alpha");
 }
 
 /// `GET /proxies/{name}/delay` used to 404 for a provider node, so a client
@@ -5020,8 +5103,7 @@ async fn add_subscription_merges_with_local_config() {
     // The issue's hand-written config: a local helper proxy plus a rule
     // table referencing it.
     let mut raw = test_raw_config();
-    // `http` keeps its configured name — a `direct` node's `name()` is
-    // hardcoded "DIRECT" and would collide with the builtin.
+    // Use an HTTP outbound to mirror the hand-written config.
     let mut selfhop = std::collections::HashMap::new();
     selfhop.insert(
         "name".to_string(),
@@ -5430,6 +5512,72 @@ async fn put_proxy_selector_switch() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn named_direct_proxies_can_be_selected_via_api() {
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+proxies:
+  - {name: uplink-a, type: direct}
+  - {name: uplink-b, type: direct}
+proxy-groups:
+  - {name: Uplink, type: select, proxies: [uplink-a, uplink-b]}
+rules: ["MATCH,Uplink"]
+"#,
+    )
+    .unwrap();
+    let state = test_state(raw);
+    let expected_members = serde_json::json!(["uplink-a", "uplink-b"]);
+    let (status, json) = get_json(&state, "/proxies").await;
+    assert_eq!(status, StatusCode::OK);
+    let proxies = &json["proxies"];
+    for (name, kind) in [
+        ("DIRECT", "Direct"),
+        ("COMPATIBLE", "Compatible"),
+        ("uplink-a", "Direct"),
+        ("uplink-b", "Direct"),
+    ] {
+        assert_eq!(proxies[name]["name"], name);
+        assert_eq!(proxies[name]["type"], kind);
+    }
+    assert_eq!(proxies["Uplink"]["all"], expected_members);
+    assert_eq!(proxies["Uplink"]["now"], "uplink-a");
+
+    let (status, group) = get_json(&state, "/proxies/Uplink").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(group["all"], expected_members);
+    assert_eq!(group["now"], "uplink-a");
+
+    for name in ["uplink-b", "uplink-a", "DIRECT"] {
+        let response = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::put("/proxies/Uplink")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({"name": name}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let selected = if name == "DIRECT" {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = body_json(response).await;
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("proxy not exist"));
+            "uplink-a"
+        } else {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            name
+        };
+        let (status, group) = get_json(&state, "/proxies/Uplink").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(group["all"], expected_members);
+        assert_eq!(group["now"], selected);
+    }
 }
 
 /// mihomo ignores the body's Content-Type; dashboards send selections as

@@ -1020,6 +1020,113 @@ impl RealityWriteState {
         }
     }
 
+    fn poll_write_vectored<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if !self.write_frame.is_empty() {
+            ready!(self.drain_pending_write(inner, cx))?;
+        }
+        if self.write_raw_passthrough {
+            return Pin::new(inner).poll_write_vectored(cx, bufs);
+        }
+
+        let mut non_empty = 0usize;
+        let mut first_slice: &[u8] = &[];
+        let mut total = 0usize;
+        for b in bufs {
+            if !b.is_empty() {
+                if non_empty == 0 {
+                    first_slice = b;
+                }
+                non_empty += 1;
+                total = total.saturating_add(b.len());
+            }
+        }
+        if non_empty == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        if non_empty == 1 {
+            return self.poll_write(inner, cx, first_slice);
+        }
+
+        let chunk_len = total.min(MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(MAX_RECORD_PLAINTEXT);
+        self.write_frame
+            .reserve(chunk_len + records * RECORD_OVERHEAD);
+
+        let mut stage = [0u8; MAX_RECORD_PLAINTEXT];
+        let mut stage_len = 0usize;
+        let mut remaining = chunk_len;
+        let mut sealed = 0usize;
+        let mut seal_err = None;
+
+        'outer: for b in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take_total = b.len().min(remaining);
+            let mut slice = &b[..take_total];
+            remaining -= take_total;
+
+            while !slice.is_empty() {
+                if stage_len == 0 && slice.len() >= MAX_RECORD_PLAINTEXT {
+                    if let Err(e) = self.write_key.seal_into(
+                        &mut self.write_frame,
+                        TLS_RECORD_APPLICATION_DATA,
+                        &slice[..MAX_RECORD_PLAINTEXT],
+                    ) {
+                        seal_err = Some(e);
+                        break 'outer;
+                    }
+                    sealed += MAX_RECORD_PLAINTEXT;
+                    slice = &slice[MAX_RECORD_PLAINTEXT..];
+                } else {
+                    let copy_n = (MAX_RECORD_PLAINTEXT - stage_len).min(slice.len());
+                    stage[stage_len..stage_len + copy_n].copy_from_slice(&slice[..copy_n]);
+                    stage_len += copy_n;
+                    slice = &slice[copy_n..];
+                    if stage_len == MAX_RECORD_PLAINTEXT {
+                        if let Err(e) = self.write_key.seal_into(
+                            &mut self.write_frame,
+                            TLS_RECORD_APPLICATION_DATA,
+                            &stage,
+                        ) {
+                            stage_len = 0;
+                            seal_err = Some(e);
+                            break 'outer;
+                        }
+                        sealed += MAX_RECORD_PLAINTEXT;
+                        stage_len = 0;
+                    }
+                }
+            }
+        }
+
+        if stage_len > 0 && seal_err.is_none() {
+            match self.write_key.seal_into(
+                &mut self.write_frame,
+                TLS_RECORD_APPLICATION_DATA,
+                &stage[..stage_len],
+            ) {
+                Ok(()) => sealed += stage_len,
+                Err(e) => seal_err = Some(e),
+            }
+        }
+        if sealed == 0 {
+            return Poll::Ready(Err(transport_io_error(
+                seal_err.expect("non-empty vectored write sealed zero bytes without error"),
+            )));
+        }
+        debug_assert_eq!(self.write_pos, 0, "drained frame restarts at zero");
+        match self.drain_pending_write(inner, cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(sealed)),
+        }
+    }
+
     fn poll_flush<W: AsyncWrite + Unpin>(
         &mut self,
         inner: &mut W,
@@ -1130,6 +1237,19 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RealityTlsWriteHalf<W> {
         this.state.poll_write(&mut this.inner, cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.state.poll_write_vectored(&mut this.inner, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        !self.state.write_raw_passthrough || self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         this.state.poll_flush(&mut this.inner, cx)
@@ -1140,6 +1260,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RealityTlsWriteHalf<W> {
         this.state.poll_shutdown(&mut this.inner, cx)
     }
 }
+
+impl<W: AsyncWrite + Unpin + Send> crate::SplitStreamWrite for RealityTlsWriteHalf<W> {}
 
 impl AsyncRead for RealityTlsStream {
     fn poll_read(
@@ -1160,6 +1282,19 @@ impl AsyncWrite for RealityTlsStream {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         this.write.poll_write(&mut this.inner, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.write.poll_write_vectored(&mut this.inner, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        !self.write.write_raw_passthrough || self.inner.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -2062,9 +2197,9 @@ const RECORD_TAG_LEN: usize = 16;
 const RECORD_OVERHEAD: usize = 5 + 1 + RECORD_TAG_LEN;
 /// Largest plaintext sealed into one record (the TLS maximum, 2^14).
 const MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
-/// Most plaintext one `poll_write` seals: a bulk relay write (32 KiB) goes
-/// out as one transport write instead of one per record.
-const MAX_WRITE_BATCH: usize = 4 * MAX_RECORD_PLAINTEXT;
+/// Five full TLS records (`80 KiB`) so a 64 KiB bulk write plus transport
+/// framing seals and flushes in one batch without a trailing runt syscall.
+const MAX_WRITE_BATCH: usize = 5 * MAX_RECORD_PLAINTEXT;
 
 /// One direction's TLS 1.3 record protection.  The AEAD is BoringSSL's: every
 /// byte relayed over REALITY passes through here, and generic Rust cipher
@@ -5080,5 +5215,151 @@ mod tests {
         w.await.unwrap();
         echo.await.unwrap();
         assert_eq!(back, msg);
+    }
+
+    #[tokio::test]
+    async fn reality_vectored_writes_coalesce_across_slices_on_stream_and_split_write_half() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct WriteRecorder {
+            inner: tokio::io::DuplexStream,
+            writes: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl AsyncRead for WriteRecorder {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for WriteRecorder {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+                self.writes.lock().unwrap().push(n);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let key = [0x42u8; 16];
+        let iv = [0x24u8; 12];
+        let mut cli = RealityTlsStream::new(
+            Box::new(WriteRecorder {
+                inner: c_raw,
+                writes: Arc::clone(&writes),
+            }),
+            RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv),
+            RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv),
+        );
+        let mut srv = RealityTlsStream::new(
+            Box::new(s_raw),
+            RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv),
+            RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv),
+        );
+        assert!(srv.enable_bulk_read());
+        assert!(AsyncWrite::is_write_vectored(&cli));
+
+        let hdr1 = vec![0x10u8; 256];
+        let body1 = vec![0x20u8; 16_137];
+        let hdr2 = vec![0x30u8; 256];
+        let body2 = vec![0x40u8; 16_137];
+        let slices1 = [
+            io::IoSlice::new(&hdr1),
+            io::IoSlice::new(&body1),
+            io::IoSlice::new(&hdr2),
+            io::IoSlice::new(&body2),
+        ];
+        let n1 = std::future::poll_fn(|cx| Pin::new(&mut cli).poll_write_vectored(cx, &slices1))
+            .await
+            .unwrap();
+        assert_eq!(n1, 32_786);
+        assert_eq!(*writes.lock().unwrap(), vec![32_786 + 3 * RECORD_OVERHEAD]);
+        writes.lock().unwrap().clear();
+
+        let RealityTlsStream {
+            inner: cli_inner,
+            read: _cli_read,
+            write: cli_write_state,
+        } = cli;
+        let mut cli_w = RealityTlsWriteHalf {
+            inner: cli_inner,
+            state: cli_write_state,
+        };
+        assert!(AsyncWrite::is_write_vectored(&cli_w));
+
+        let hdr3 = vec![0x50u8; 256];
+        let body3 = vec![0x60u8; 65_289];
+        let slices2 = [io::IoSlice::new(&hdr3), io::IoSlice::new(&body3)];
+        let n2 = std::future::poll_fn(|cx| Pin::new(&mut cli_w).poll_write_vectored(cx, &slices2))
+            .await
+            .unwrap();
+        assert_eq!(n2, 65_545);
+        assert_eq!(*writes.lock().unwrap(), vec![65_545 + 5 * RECORD_OVERHEAD]);
+        cli_w.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        srv.read_to_end(&mut got).await.unwrap();
+        let mut expected = Vec::with_capacity(32_786 + 65_545);
+        expected.extend_from_slice(&hdr1);
+        expected.extend_from_slice(&body1);
+        expected.extend_from_slice(&hdr2);
+        expected.extend_from_slice(&body2);
+        expected.extend_from_slice(&hdr3);
+        expected.extend_from_slice(&body3);
+        assert_eq!(got, expected);
+
+        // Partial-batch preservation when a mid-batch seal hits sequence exhaustion:
+        // record 0 (`seq == u64::MAX - 1`) must flush and report `Ok(16_384)` rather
+        // than dropping an already-consumed nonce.
+        let (c_lim, mut s_lim) = tokio::io::duplex(64 * 1024);
+        let mut w_key = RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv);
+        w_key.seq = u64::MAX - 1;
+        let mut r_key = RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv);
+        r_key.seq = u64::MAX - 1;
+        let mut lim_stream = RealityTlsStream::new(
+            Box::new(c_lim),
+            RecordKey::from_key_iv(CipherSuite::Aes128GcmSha256, &key, &iv),
+            w_key,
+        );
+        const REC_MAX: usize = 16 * 1024;
+        let part_a = vec![0x77u8; REC_MAX];
+        let part_b = vec![0x88u8; REC_MAX];
+        let lim_slices = [io::IoSlice::new(&part_a), io::IoSlice::new(&part_b)];
+        let sealed_n = std::future::poll_fn(|cx| {
+            Pin::new(&mut lim_stream).poll_write_vectored(cx, &lim_slices)
+        })
+        .await
+        .unwrap();
+        assert_eq!(sealed_n, REC_MAX);
+        let mut wire = vec![0u8; REC_MAX + RECORD_OVERHEAD];
+        s_lim.read_exact(&mut wire).await.unwrap();
+        let hdr: [u8; 5] = wire[..5].try_into().unwrap();
+        let (ct, plain) = r_key.open(&hdr, &wire[5..]).unwrap();
+        assert_eq!(ct, TLS_RECORD_APPLICATION_DATA);
+        assert_eq!(plain, part_a);
+
+        let err = lim_stream.write(&part_b).await.unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "got {err}");
     }
 }

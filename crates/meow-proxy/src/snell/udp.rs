@@ -520,7 +520,7 @@ mod tests {
             let mut buf = vec![0u8; payload_len + 64];
             macro_rules! run {
                 ($peer:expr) => {{
-                    let mut peer_write = Box::pin($peer.write_all(&resp));
+                    let mut peer_write = std::pin::pin!($peer.write_all(&resp));
                     assert!(
                         peer_write.as_mut().poll(&mut cx).is_pending(),
                         "v{}: peer write must park on the tiny pipe",
@@ -541,7 +541,7 @@ mod tests {
                         if !write_done {
                             write_done = peer_write.as_mut().poll(&mut cx).is_ready();
                         }
-                        let mut read_fut = Box::pin(conn.read_packet(&mut buf));
+                        let mut read_fut = std::pin::pin!(conn.read_packet(&mut buf));
                         if let Poll::Ready(result) = read_fut.as_mut().poll(&mut cx) {
                             got = Some(result.expect("resumed read"));
                             break;

@@ -212,9 +212,9 @@ pub struct TunnelInner {
     reject: Arc<meow_proxy::RejectAdapter>,
     pub nat_table: NatTable,
     pub stats: Arc<Statistics>,
-    /// Cold-reload admission boundary. TCP setup captures this generation
+    /// TCP admission boundary. TCP setup captures this generation
     /// before routing, then checks it under a read lock through registration.
-    /// Reload holds the write lock through cancellation and route publication.
+    /// Retirement holds the write lock through cancellation and any route swap.
     /// Neither side holds this lock across an await or during relay.
     pub(crate) tcp_generation: RwLock<u64>,
     /// Cached: true if any rule needs the dst_ip resolved (GeoIP / IP-CIDR).
@@ -2209,6 +2209,27 @@ impl Tunnel {
         info!("Tunnel mode set to {}", mode);
     }
 
+    /// Set the mode and retire existing flows, even if the mode is unchanged.
+    /// Unlike [`Self::set_mode`], also invalidate TCP decisions awaiting
+    /// registration. Returns (tracked closures including headless TCP,
+    /// remaining UDP sessions signalled or drained).
+    ///
+    /// Lock order: TCP generation first, then mode, statistics and UDP flush
+    /// in turn. As in cold reload, release statistics shards before taking
+    /// the NAT or route lock. NAT teardown can itself re-enter statistics.
+    pub fn set_mode_and_retire_flows(&self, mode: TunnelMode) -> (usize, usize) {
+        let _generation = self.advance_tcp_generation();
+        self.set_mode(mode);
+        let tracked = self.statistics().close_all_connections_counted();
+        (tracked, self.close_all_udp_sessions())
+    }
+
+    fn advance_tcp_generation(&self) -> parking_lot::RwLockWriteGuard<'_, u64> {
+        let mut generation = self.inner.tcp_generation.write();
+        *generation = generation.checked_add(1).expect("TCP generation exhausted");
+        generation
+    }
+
     pub fn mode(&self) -> TunnelMode {
         *self.inner.mode.read()
     }
@@ -2486,8 +2507,7 @@ impl Tunnel {
             https,
             Some(&self.route_snapshot()),
         ));
-        let mut generation = self.inner.tcp_generation.write();
-        *generation = generation.checked_add(1).expect("TCP generation exhausted");
+        let generation = self.advance_tcp_generation();
         let closed = self
             .inner
             .stats
@@ -2573,6 +2593,7 @@ impl Tunnel {
         meow_dns::reset_pooled_connections();
         let tcp = match tcp {
             TrackedTcp::Cancel => {
+                let _generation = self.advance_tcp_generation();
                 self.inner
                     .stats
                     .close_connections_counted_where(|leaf| match leaf {

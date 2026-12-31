@@ -275,3 +275,284 @@ async fn valid_obs_text_is_preserved_and_body_line_feeds_are_not_header_errors()
     assert!(response.starts_with(b"HTTP/1.1 204 No Content\r\n"));
     handle.await.unwrap();
 }
+
+#[cfg(feature = "listener-mixed")]
+async fn wait_listener_registered(tunnel: &meow_tunnel::Tunnel, addr: SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tunnel.direct_policy_cell().is_local_tcp_listener(addr) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listener did not register its bound endpoint in time");
+}
+
+#[cfg(feature = "listener-mixed")]
+async fn send_http_request(addr: SocketAddr, request: &str) -> String {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+        .await
+        .expect("listener did not answer promptly (possible self-dial deadlock)")
+        .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// Issue #1282 end-to-end: a live `MixedListener` with a tight connection cap
+/// (`max_connections = 4`) must reject every self-targeted shape — direct
+/// non-proxy origin-form probes, absolute-form self-dials (by IP, `localhost`,
+/// or a DNS/`hosts:` hostname), origin-form WebSocket Upgrades naming the
+/// listener (including via hostname), and cross-listener dials — with `400 Bad
+/// Request` without recursing or saturating its capacity. Subsequent legitimate
+/// requests must still succeed immediately.
+#[cfg(feature = "listener-mixed")]
+#[tokio::test]
+async fn live_mixed_listener_refuses_self_dials_including_hostnames_upgrades_and_cross_listener() {
+    let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+    hosts.insert("router.lan", vec!["127.0.0.1".parse().unwrap()].into());
+    hosts.insert("localhost", vec!["127.0.0.1".parse().unwrap()].into());
+    let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Normal,
+        hosts,
+        true,
+        true,
+    ));
+    let tunnel = meow_tunnel::Tunnel::new(resolver);
+    tunnel.set_mode(meow_common::TunnelMode::Direct);
+
+    let sock_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let listener_a = meow_listener::MixedListener::new(tunnel.clone(), addr_a, "http".into())
+        .with_max_connections(4);
+    let task_a = tokio::spawn(async move {
+        let _ = listener_a.run_on(sock_a).await;
+    });
+
+    let sock_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+    let listener_b = meow_listener::MixedListener::new(tunnel.clone(), addr_b, "mixed".into())
+        .with_max_connections(4);
+    let task_b = tokio::spawn(async move {
+        let _ = listener_b.run_on(sock_b).await;
+    });
+
+    wait_listener_registered(&tunnel, addr_a).await;
+    wait_listener_registered(&tunnel, addr_b).await;
+
+    let port_a = addr_a.port();
+    let port_b = addr_b.port();
+    let self_targeted_requests = [
+        // Direct non-proxy probes (rejected at origin-form gate, mihomo parity).
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\n\r\n"),
+        format!("GET / HTTP/1.1\r\nHost: localhost:{port_a}\r\n\r\n"),
+        format!("GET / HTTP/1.1\r\nHost: router.lan:{port_a}\r\n\r\n"),
+        // Absolute-form self-dials (rejected by DirectAdapter bound-listener guard).
+        format!("GET http://127.0.0.1:{port_a}/ HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\n\r\n"),
+        format!("GET http://localhost:{port_a}/ HTTP/1.1\r\nHost: localhost:{port_a}\r\n\r\n"),
+        format!("GET http://0.0.0.0:{port_a}/ HTTP/1.1\r\nHost: 0.0.0.0:{port_a}\r\n\r\n"),
+        format!("GET http://router.lan:{port_a}/ HTTP/1.1\r\nHost: router.lan:{port_a}\r\n\r\n"),
+        // Origin-form Upgrade self-dials (both literal IP and DNS hostname).
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+        ),
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: router.lan:{port_a}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+        ),
+        // Cross-listener self-dial (listener A targeting listener B in the same tunnel).
+        format!("GET http://127.0.0.1:{port_b}/ HTTP/1.1\r\nHost: 127.0.0.1:{port_b}\r\n\r\n"),
+        format!("GET http://router.lan:{port_b}/ HTTP/1.1\r\nHost: router.lan:{port_b}\r\n\r\n"),
+    ];
+
+    for request in &self_targeted_requests {
+        let resp = send_http_request(addr_a, request).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "self-targeted request {request:?} got unexpected response: {resp:?}"
+        );
+    }
+
+    // HTTP CONNECT targeting the listener itself must close without recursing
+    // or wedging the 4-slot semaphore.
+    for _ in 0..6 {
+        let mut client = TcpStream::connect(addr_a).await.unwrap();
+        let req =
+            format!("CONNECT router.lan:{port_a} HTTP/1.1\r\nHost: router.lan:{port_a}\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("CONNECT self-dial did not close promptly")
+            .unwrap();
+        assert!(
+            resp.starts_with(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+            "unexpected CONNECT response: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    // SOCKS5 CONNECT targeting the listener itself (both literal IP and DNS
+    // hostname) must close cleanly without saturating the 4-slot semaphore.
+    for _ in 0..6 {
+        let mut client = TcpStream::connect(addr_a).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        let host = b"router.lan";
+        let mut req = vec![5, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&port_a.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .expect("SOCKS5 self-dial reply timed out")
+            .unwrap();
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut tail))
+            .await
+            .expect("SOCKS5 self-dial did not close promptly")
+            .unwrap();
+    }
+
+    // A legitimate request to a real backend must still succeed immediately,
+    // proving the listener's 4 permits were never saturated.
+    let backend = common::spawn_http_ok_server().await;
+    let ok = send_http_request(
+        addr_a,
+        &format!(
+            "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            backend.port(),
+            backend.port()
+        ),
+    )
+    .await;
+    assert!(
+        ok.starts_with("HTTP/1.1 200 OK\r\n"),
+        "listener failed to proxy a real backend after self-dial probes: {ok:?}"
+    );
+
+    task_a.abort();
+    task_b.abort();
+}
+
+/// A self-dial guard in `DirectAdapter` must never false-positive when a rule
+/// intentionally routes `127.0.0.1:<listener_port>` through a non-DIRECT
+/// upstream proxy (e.g. accessing that port on a remote host).
+#[cfg(feature = "listener-mixed")]
+#[tokio::test]
+async fn remote_proxied_request_sharing_listener_port_is_still_forwarded() {
+    let (upstream, accepts) = common::spawn_counting_http_upstream().await;
+    let yaml = format!(
+        "proxies:\n  - name: proxy\n    type: http\n    server: 127.0.0.1\n    port: {}\n\
+         rules:\n  - MATCH,proxy\n",
+        upstream.port()
+    );
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let res = meow_config::rebuild_from_raw(&raw).unwrap();
+    let tunnel = direct_tunnel();
+    tunnel.set_mode(meow_common::TunnelMode::Rule);
+    tunnel.update_proxies(res.proxies, res.dialer_registry);
+    tunnel.update_rules(res.rules);
+
+    let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let tunnel_ref = tunnel.clone();
+    let listener = meow_listener::MixedListener::new(tunnel, addr, "http".into());
+    let task = tokio::spawn(async move {
+        let _ = listener.run_on(sock).await;
+    });
+    wait_listener_registered(&tunnel_ref, addr).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port(),
+        addr.port()
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 39];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200 Connection established\r\n\r\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "remote-proxied CONNECT sharing the listener's port must still reach the upstream proxy"
+    );
+
+    drop(client);
+    task.abort();
+}
+
+/// The bound-listener guard must not refuse a different service that shares
+/// the port number on another local address — including via `localhost`.
+/// Linux only: other platforms do not configure all of `127.0.0.0/8` on loopback.
+#[cfg(all(feature = "listener-mixed", target_os = "linux"))]
+#[tokio::test]
+async fn same_port_on_another_local_address_is_still_proxied_including_localhost() {
+    let sock = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let port = addr.port();
+    let backend = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let backend_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let mut len = 0;
+                while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf[len..]).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    len += n;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+
+    let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+    hosts.insert("localhost", vec!["127.0.0.1".parse().unwrap()].into());
+    let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Normal,
+        hosts,
+        true,
+        true,
+    ));
+    let tunnel = meow_tunnel::Tunnel::new(resolver);
+    tunnel.set_mode(meow_common::TunnelMode::Direct);
+
+    let tunnel_ref = tunnel.clone();
+    let listener = meow_listener::MixedListener::new(tunnel, addr, "http".into());
+    let task = tokio::spawn(async move {
+        let _ = listener.run_on(sock).await;
+    });
+    wait_listener_registered(&tunnel_ref, addr).await;
+
+    for host in ["127.0.0.1", "localhost"] {
+        let resp = send_http_request(
+            addr,
+            &format!("GET http://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "backend on 127.0.0.1:{port} via {host} must stay reachable: {resp:?}"
+        );
+    }
+
+    task.abort();
+    backend_task.await.unwrap();
+}

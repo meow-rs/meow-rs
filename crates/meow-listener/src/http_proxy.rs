@@ -232,34 +232,10 @@ async fn handle_http_inner(
         route_inbound_tcp_owned(inner, stream, metadata, &leftover).await;
     } else {
         // Plain HTTP proxy (GET/POST/etc via proxy)
-        let url = target;
-        let (host, port) = parse_url_host_port(url);
-        // An origin-form request target carries no authority: RFC 9112
-        // §3.2.2 names the Host header the effective destination. Restore
-        // it before the hostname gate so `GET /` + `Host: example.com` —
-        // the shape every browser sends a plain-HTTP proxy — reaches the
-        // gate instead of dying on the empty authority (the #734 gate
-        // predates this case and refused every such request with 400).
-        // The `/` guard keeps the fallback to genuine origin-form targets:
-        // `?x`, `*` and other non-authority targets keep their 400.
-        let (host, port) = if host.is_empty() && url.starts_with('/') {
-            // `parse_host_port` hands a port-0 authority (`Host: x:0`)
-            // back with an empty host, so it dies on the hostname gate
-            // like any other bad Host value.
-            match host_header(&request) {
-                Some(authority) => parse_host_port(authority, 80),
-                None => (host, port),
-            }
-        } else {
-            (host, port)
-        };
-        // A duplicated `Host` field makes the effective authority
-        // ambiguous (RFC 9110 §5.4 permits refusing it outright). The
-        // origin-form path refused it indirectly — `host_header` yields
-        // None for a dup, leaving an empty host for the hostname gate —
-        // but an absolute-form request carries its authority in the
-        // target, so the ambiguous pair was forwarded to the origin
-        // verbatim. Both forms now reject the same way here (issue #869).
+        // A duplicated `Host` field makes the effective authority ambiguous
+        // (RFC 9110 §5.4 permits refusing it outright), regardless of whether
+        // the request target is absolute-form or an origin-form Upgrade
+        // handshake (issue #869).
         if request
             .headers
             .iter()
@@ -270,6 +246,28 @@ async fn handle_http_inner(
             write_bad_request(&mut stream).await?;
             return Err("duplicate Host header".into());
         }
+        // Align with upstream mihomo (`listener/http/proxy.go` + `upgrade.go`)
+        // and RFC 9112 §3.2.2: ordinary forward-proxy requests must carry an
+        // absolute-form target with an explicit HTTP/WS scheme and host, so a
+        // direct non-proxy HTTP request sent to the proxy port (e.g. `GET /`
+        // with `Host: 127.0.0.1:7890` from a health-check probe) is refused
+        // with `400 Bad Request` before routing instead of recursively
+        // self-dialing (issue #1282). Validated HTTP Upgrade requests
+        // (`Connection: upgrade` + `Upgrade: <proto>`) still accept
+        // origin-form targets via `Host:`, matching mihomo's `isUpgradeRequest`
+        // precedence.
+        let url = target;
+        let (host, port) = if let Some((host, port)) = parse_url_host_port(url) {
+            (host, port)
+        } else if request.upgrade_requested && url.starts_with('/') {
+            match host_header(&request) {
+                Some(authority) => parse_host_port(authority, 80),
+                None => ("", 0),
+            }
+        } else {
+            write_bad_request(&mut stream).await?;
+            return Err(format!("request target {url:?} is not absolute-form").into());
+        };
         if !meow_common::is_valid_host(host) {
             write_bad_request(&mut stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
@@ -422,6 +420,12 @@ async fn handle_http_inner(
                                         .record_download(&dn, n as meow_common::atomic::Int);
                                 },
                             )
+                            .with_write_bytes_views(
+                                |_| None,
+                                |gate: &mut ShutdownGate<'_, Box<dyn meow_common::ProxyConn>>| {
+                                    gate.inner.write_bytes()
+                                },
+                            )
                             .with_idle_timeout(inner.tcp_idle_timeout())
                             .run(
                                 &mut *client,
@@ -449,6 +453,16 @@ async fn handle_http_inner(
                                 }
                             }
                         }
+                    }
+                    Err(e) if e.is_local_self_dial() => {
+                        debug!(
+                            "{} {} refused self-dial using {}: {}",
+                            metadata.conn_type,
+                            metadata.remote_address(),
+                            DialVia::new(proxy.as_ref(), pick, &metadata),
+                            e
+                        );
+                        write_bad_request(&mut stream).await?;
                     }
                     Err(e) => {
                         warn!(
@@ -836,6 +850,18 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ShutdownGate<'_, T> {
         source: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().inner).poll_write(cx, source)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -2050,23 +2076,24 @@ fn host_header<'a>(request: &'a RequestHead<'_>) -> Option<&'a str> {
 }
 
 /// Strip an ASCII case-insensitive HTTP/WS scheme prefix, returning
-/// `(rest, default_port)`.
-fn strip_url_scheme(url: &str) -> (&str, u16) {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return (url, 80);
-    };
+/// `Some((rest, default_port))` only when an explicit supported scheme is
+/// present.
+fn strip_explicit_url_scheme(url: &str) -> Option<(&str, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
     if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
-        (rest, 443)
+        Some((rest, 443))
     } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
-        (rest, 80)
+        Some((rest, 80))
     } else {
-        (url, 80)
+        None
     }
 }
 
-/// Parse host and port from an absolute HTTP or WebSocket URL.
-fn parse_url_host_port(url: &str) -> (&str, u16) {
-    let (without_scheme, default_port) = strip_url_scheme(url);
+/// Parse host and port from an absolute HTTP or WebSocket URL. Returns `None`
+/// when `url` lacks an explicit `http`/`https`/`ws`/`wss` scheme (such as
+/// origin-form `/path`, asterisk `*`, or a schemeless host/path).
+fn parse_url_host_port(url: &str) -> Option<(&str, u16)> {
+    let (without_scheme, default_port) = strip_explicit_url_scheme(url)?;
     // Take the authority part: RFC 3986 ends it at the first `/`, `?` or
     // `#`, so `http://evil.com?x` names `evil.com` exactly as the origin
     // and any upstream read it (issue #734).
@@ -2074,14 +2101,15 @@ fn parse_url_host_port(url: &str) -> (&str, u16) {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(without_scheme);
-    parse_host_port(authority, default_port)
+    Some(parse_host_port(authority, default_port))
 }
 
 /// Extract the origin-form request-target (`path[?query]`) from an absolute
-/// HTTP or WebSocket URL, stripping any `#fragment` and normalizing
-/// query-only targets (`http://example.com?q=/admin` -> `/?q=/admin`).
+/// HTTP or WebSocket URL (or preserve an already origin-form Upgrade path),
+/// stripping any `#fragment` and normalizing query-only targets
+/// (`http://example.com?q=/admin` -> `/?q=/admin`).
 fn extract_path_from_url(url: &str) -> std::borrow::Cow<'_, str> {
-    let (without_scheme, _) = strip_url_scheme(url);
+    let without_scheme = strip_explicit_url_scheme(url).map_or(url, |(rest, _)| rest);
     let without_fragment = without_scheme
         .split_once('#')
         .map_or(without_scheme, |(before, _)| before);
@@ -2599,16 +2627,29 @@ mod tests {
     fn url_helpers_handle_case_insensitive_schemes_fragments_and_query_only_paths() {
         assert_eq!(
             parse_url_host_port("HTTP://EXAMPLE.COM/path"),
-            ("EXAMPLE.COM", 80)
+            Some(("EXAMPLE.COM", 80))
         );
         assert_eq!(
             parse_url_host_port("HTTPS://example.com/path"),
-            ("example.com", 443)
+            Some(("example.com", 443))
+        );
+        assert_eq!(
+            parse_url_host_port("WS://example.com/chat"),
+            Some(("example.com", 80))
+        );
+        assert_eq!(
+            parse_url_host_port("WSS://example.com/chat"),
+            Some(("example.com", 443))
         );
         assert_eq!(
             parse_url_host_port("HTTP://example.com?q=/admin#frag"),
-            ("example.com", 80)
+            Some(("example.com", 80))
         );
+        assert_eq!(parse_url_host_port("/"), None);
+        assert_eq!(parse_url_host_port("/path?q=1"), None);
+        assert_eq!(parse_url_host_port("example.com/path"), None);
+        assert_eq!(parse_url_host_port("ftp://example.com/path"), None);
+        assert_eq!(parse_url_host_port("*"), None);
         assert_eq!(
             extract_path_from_url("HTTP://example.com/a/b?x=1#frag"),
             "/a/b?x=1"
@@ -2622,5 +2663,6 @@ mod tests {
             "/?q=/admin"
         );
         assert_eq!(extract_path_from_url("HTTP://example.com#frag"), "/");
+        assert_eq!(extract_path_from_url("/chat?q=1#frag"), "/chat?q=1");
     }
 }

@@ -576,7 +576,7 @@ fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
         return Err("vless link pqv requires security=reality".into());
     }
     apply_tls_common(&mut map, &params, false, "servername")?;
-    apply_transport(&mut map, &params);
+    apply_transport(&mut map, &params)?;
     Ok(map)
 }
 
@@ -613,7 +613,7 @@ fn parse_trojan(rest: &str) -> Result<HashMap<String, Value>, String> {
     insert_str(&mut map, "password", &password);
     insert_bool(&mut map, "udp", true);
     apply_tls_common(&mut map, &params, false, "sni")?;
-    apply_transport(&mut map, &params);
+    apply_transport(&mut map, &params)?;
     Ok(map)
 }
 
@@ -669,9 +669,14 @@ fn apply_tls_common(
     Ok(())
 }
 
-fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, String>) {
-    let network = params.get("type").map_or("", String::as_str);
-    let normalized = match network {
+fn apply_transport(
+    map: &mut HashMap<String, Value>,
+    params: &HashMap<String, String>,
+) -> Result<(), String> {
+    let network = params
+        .get("type")
+        .map_or_else(String::new, |raw| raw.trim().to_ascii_lowercase());
+    let normalized = match network.as_str() {
         "http" => "h2",
         "splithttp" => "xhttp",
         other => other,
@@ -726,7 +731,44 @@ fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, St
             map.insert("http-upgrade-opts".to_string(), Value::Object(hu));
         }
         "xhttp" => {
-            let mut xhttp = Map::new();
+            let mut xhttp = match params
+                .get("extra")
+                .map(|raw| raw.trim())
+                .filter(|raw| !raw.is_empty())
+            {
+                Some(raw) => {
+                    let parsed = serde_json::from_str::<Value>(raw).or_else(|e| {
+                        if raw.contains('+') {
+                            serde_json::from_str::<Value>(&raw.replace('+', " ")).map_err(|_| e)
+                        } else {
+                            Err(e)
+                        }
+                    });
+                    match parsed {
+                        Ok(Value::Object(mut extra)) => {
+                            // Go struct exports emit `""` for unset path/host; drop empty
+                            // strings so `/` and SNI/server fallbacks still apply when the
+                            // top-level query omits them, while keeping non-string/invalid
+                            // values for `parse_vless_xhttp_config` to reject.
+                            for key in ["path", "host"] {
+                                if extra
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(str::is_empty)
+                                {
+                                    extra.remove(key);
+                                }
+                            }
+                            extra
+                        }
+                        Ok(_) => return Err("xhttp link 'extra' must be a JSON object".to_string()),
+                        Err(e) => {
+                            return Err(format!("xhttp link has invalid JSON in 'extra': {e}"))
+                        }
+                    }
+                }
+                None => Map::new(),
+            };
             if !path.is_empty() {
                 xhttp.insert("path".to_string(), Value::String(path));
             }
@@ -740,6 +782,7 @@ fn apply_transport(map: &mut HashMap<String, Value>, params: &HashMap<String, St
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn parse_hysteria2(rest: &str) -> Result<HashMap<String, Value>, String> {
@@ -1564,5 +1607,205 @@ mod tests {
         )
         .unwrap_err();
         assert!(v1.contains("version 2"), "{v1}");
+    }
+
+    #[test]
+    fn xhttp_share_link_decodes_extra_json_and_preserves_query_precedence() {
+        let encode_json = |value: Value| -> String {
+            serde_json::to_string(&value)
+                .expect("serialize json")
+                .bytes()
+                .map(|b| format!("%{b:02X}"))
+                .collect()
+        };
+        let parse_xh = |query: &str| {
+            parse_vless(&format!(
+                "22222222-3333-4444-5555-666666666666@1.2.3.4:443?{query}"
+            ))
+        };
+        let extra = encode_json(serde_json::json!({
+            "path": "/from-extra",
+            "host": "cdn.example.com",
+            "mode": "stream-up",
+            "noGRPCHeader": true,
+            "xPaddingBytes": "120-240",
+            "scMaxEachPostBytes": 65536,
+            "scMinPostsIntervalMs": 15,
+            "headers": {"X-Test": "1"}
+        }));
+        let from_extra =
+            parse_xh(&format!("security=tls&type=xhttp&extra={extra}#Extra")).expect("from extra");
+        let opts = from_extra
+            .get("xhttp-opts")
+            .and_then(Value::as_object)
+            .expect("xhttp-opts");
+        assert_eq!(
+            opts.get("path").and_then(Value::as_str),
+            Some("/from-extra")
+        );
+        assert_eq!(
+            opts.get("host").and_then(Value::as_str),
+            Some("cdn.example.com")
+        );
+        assert_eq!(opts.get("mode").and_then(Value::as_str), Some("stream-up"));
+        assert_eq!(
+            opts.get("noGRPCHeader").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            opts.get("scMaxEachPostBytes").and_then(Value::as_u64),
+            Some(65536)
+        );
+
+        let overridden = parse_xh(&format!(
+            "security=tls&type=splithttp&path=%2Foverride&host=example.com&mode=packet-up&extra={extra}#Override"
+        ))
+        .expect("overridden");
+        let opts = overridden
+            .get("xhttp-opts")
+            .and_then(Value::as_object)
+            .expect("xhttp-opts");
+        assert_eq!(opts.get("path").and_then(Value::as_str), Some("/override"));
+        assert_eq!(
+            opts.get("host").and_then(Value::as_str),
+            Some("example.com")
+        );
+        assert_eq!(opts.get("mode").and_then(Value::as_str), Some("packet-up"));
+
+        let zero_extra = encode_json(serde_json::json!({"path": "", "host": ""}));
+        let zero_node = parse_xh(&format!(
+            "security=tls&sni=cdn.example.com&type=xhttp&extra={zero_extra}#Zero"
+        ))
+        .expect("zero extra");
+        let zero_opts = zero_node
+            .get("xhttp-opts")
+            .and_then(Value::as_object)
+            .expect("xhttp-opts");
+        assert!(!zero_opts.contains_key("path"));
+        assert!(!zero_opts.contains_key("host"));
+
+        let bad_type_extra = encode_json(serde_json::json!({"path": 123, "host": false}));
+        let bad_type_node = parse_xh(&format!(
+            "security=tls&type=xhttp&extra={bad_type_extra}#BadTypes"
+        ))
+        .expect("bad type extra");
+        let bad_type_opts = bad_type_node
+            .get("xhttp-opts")
+            .and_then(Value::as_object)
+            .expect("xhttp-opts");
+        assert_eq!(bad_type_opts.get("path"), Some(&Value::from(123)));
+        assert_eq!(bad_type_opts.get("host"), Some(&Value::from(false)));
+
+        let plus_encoded = parse_xh(
+            "security=tls&type=SplitHTTP&extra=%7B+%22mode%22%3A+%22packet-up%22+%7D#Plus",
+        )
+        .expect("QueryEscape/urlencode '+' whitespace in extra JSON must decode");
+        assert_eq!(string(&plus_encoded, "network"), "xhttp");
+        assert_eq!(
+            plus_encoded
+                .get("xhttp-opts")
+                .and_then(|v| v.get("mode"))
+                .and_then(Value::as_str),
+            Some("packet-up")
+        );
+
+        let literal_plus = parse_xh(
+            "security=tls&type=XHTTP&extra=%7B%22headers%22%3A%7B%22X-Plus%22%3A%22a%2Bb%22%7D%7D#LitPlus",
+        )
+        .expect("literal '+' inside valid JSON string must stay intact");
+        assert_eq!(
+            literal_plus
+                .get("xhttp-opts")
+                .and_then(|v| v.get("headers"))
+                .and_then(|v| v.get("X-Plus"))
+                .and_then(Value::as_str),
+            Some("a+b")
+        );
+
+        for bad_extra in ["%7Bbad", "123", "%5B1%5D", "%22str%22", "null"] {
+            assert!(
+                parse_xh(&format!(
+                    "security=tls&type=xhttp&extra={bad_extra}#BadExtra"
+                ))
+                .is_err(),
+                "malformed/non-object extra {bad_extra} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(feature = "vless")]
+    #[test]
+    fn xhttp_share_link_extra_builds_valid_adapter_and_fails_closed_on_unsupported_wire_opts() {
+        let encode_json = |value: Value| -> String {
+            serde_json::to_string(&value)
+                .expect("serialize json")
+                .bytes()
+                .map(|b| format!("%{b:02X}"))
+                .collect()
+        };
+        let parse_xh = |query: &str| {
+            parse_vless(&format!(
+                "22222222-3333-4444-5555-666666666666@1.2.3.4:443?{query}"
+            ))
+            .expect("share link parses")
+        };
+
+        let valid_extra = encode_json(serde_json::json!({
+            "path": "",
+            "host": "",
+            "mode": "packet-up",
+            "noGRPCHeader": true,
+            "xPaddingBytes": {"from": 100, "to": 200},
+            "scMaxEachPostBytes": 32768,
+            "scMinPostsIntervalMs": 10,
+            "headers": {"X-Edge": "ok"},
+            "xmux": {"maxConcurrency": "16-32"},
+            "sessionIDTable": "",
+            "sessionIDLength": 0,
+            "uplinkChunkSize": 0
+        }));
+        let valid_node = parse_xh(&format!(
+            "security=tls&sni=cdn.example.com&type=xhttp&extra={valid_extra}#ValidExtra"
+        ));
+        let parsed = crate::proxy_parser::parse_proxy(&valid_node, false)
+            .expect("valid xhttp share-link extra must build a VlessAdapter");
+        assert_eq!(parsed.name(), "ValidExtra");
+
+        for (label, unsupported) in [
+            (
+                "downloadSettings",
+                serde_json::json!({"downloadSettings": {"address": "127.0.0.1", "port": 1}}),
+            ),
+            (
+                "sessionPlacement=cookie",
+                serde_json::json!({"sessionPlacement": "cookie"}),
+            ),
+            (
+                "uplinkHTTPMethod=GET",
+                serde_json::json!({"uplinkHTTPMethod": "GET"}),
+            ),
+            (
+                "sessionIDTable=hex",
+                serde_json::json!({"sessionIDTable": "hex"}),
+            ),
+            (
+                "sessionIDLength=16",
+                serde_json::json!({"sessionIDLength": 16}),
+            ),
+            ("nested extra", serde_json::json!({"extra": {}})),
+            ("non-string path", serde_json::json!({"path": 123})),
+        ] {
+            let encoded = encode_json(unsupported);
+            let node = parse_xh(&format!(
+                "security=tls&sni=cdn.example.com&type=xhttp&extra={encoded}#Bad"
+            ));
+            let err = crate::proxy_parser::parse_proxy(&node, false)
+                .err()
+                .unwrap_or_else(|| panic!("{label} in share-link extra must fail closed"));
+            assert!(
+                err.contains("not implemented") || err.contains("must be a string"),
+                "{label}: unexpected error {err:?}"
+            );
+        }
     }
 }

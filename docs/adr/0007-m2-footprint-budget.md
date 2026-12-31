@@ -686,6 +686,35 @@ a future bundle trim — the never-landed proxy-provider gating is the
 largest documented candidate — should recover it through §6's reduction
 path rather than leave the headroom parked.
 
+## Addendum (2026-12-29): host build-path stripping and `test.yml`/`build.yml` parity
+
+On 2026-12-29 (`7e159012`), Alpha's `build.yml` minimal leg tripped the
+8.5 MiB hard cap (`8,913,440 B > 8,912,896 B`) even though `test.yml`'s
+`size` job passed on the exact same commit (`8,909,408 B`). The two jobs
+differed in `CARGO_TARGET_DIR` (`target/minimal` vs `target`) and
+`MEOW_VERSION_SUFFIX` (`-alpha+<sha7>` vs empty); `boring-sys` compiles
+BoringSSL out of `$OUT_DIR/boringssl/` and `OPENSSL_PUT_ERROR` embeds
+`__FILE__`, so `/minimal` in `OUT_DIR` pushed `.relro_padding` across a
+4 KiB boundary (`+4,096 B` on three consecutive commits).
+
+Rather than raise the cap, two mechanism-level changes fix both the
+drift and the underlying path bloat (exact A/B numbers in
+`docs/benchmarks/binary-size.md`):
+
+- `.cargo/config.toml` appends `-Wno-builtin-macro-redefined
+  -D__FILE__=__FILE_NAME__` to the musl `CFLAGS_<triple>`/`CXXFLAGS_<triple>`
+  entries, replacing full `$OUT_DIR` paths in C/C++ deps with bare source
+  basenames (**−20,480 B** on `aarch64-musl` minimal, invariant to
+  `CARGO_TARGET_DIR`).
+- `build.yml` (POSIX host legs) and `test.yml`'s `size` job share the
+  same `--remap-path-prefix` `RUSTFLAGS` (configured before `rust-cache`)
+  stripping `$CARGO_HOME/registry/src` and `$PWD` (**−36,992 B** more,
+  **−57,472 B** combined on `rustc 1.100.1`), and `test.yml`'s `size` job
+  mirrors `build.yml` / `alpha.yml`'s `CARGO_TARGET_DIR: target/minimal`
+  and alpha-length `MEOW_VERSION_SUFFIX`.
+
+The 8.5 MiB hard cap is unchanged.
+
 ## References
 
 - `docs/roadmap.md` §M2 items 3 + 5 — pinned by this ADR.

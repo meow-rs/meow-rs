@@ -4029,7 +4029,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(40));
             }));
         });
-        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let mut future = std::pin::pin!(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
 
@@ -4048,7 +4048,7 @@ mod tests {
         let verdict = ExitVerdict::default();
         let mut gen_rx = adapter.session_gen.subscribe();
         let deadline = StdInstant::now() + Duration::from_millis(10);
-        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let mut future = std::pin::pin!(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(future.as_mut().poll(&mut cx).is_pending());
@@ -4118,7 +4118,7 @@ mod tests {
         let verdict = ExitVerdict::default();
         let mut gen_rx = adapter.session_gen.subscribe();
         let deadline = StdInstant::now() + Duration::from_millis(10);
-        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let mut future = std::pin::pin!(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(future.as_mut().poll(&mut cx).is_pending());

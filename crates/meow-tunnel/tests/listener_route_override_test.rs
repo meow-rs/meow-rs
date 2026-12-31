@@ -37,14 +37,10 @@ fn tunnel_with(yaml: &str) -> Tunnel {
     tunnel_with_resolver(yaml, test_resolver())
 }
 
-/// The adapter a resolution picked IS the registry entry for `name` —
-/// `type: direct` nodes all report `adapter.name() == "DIRECT"`, so
-/// identity goes through `Arc` identity on the route snapshot, not the
-/// display name.
+/// Check both the adapter's reported name and its registry identity.
 fn assert_resolved_to(t: &meow_tunnel::tunnel::ResolvedTarget, name: &str) {
-    if matches!(name, "DIRECT" | "REJECT") {
-        assert_eq!(t.adapter.name(), name);
-    } else {
+    assert_eq!(t.adapter.name(), name);
+    if !matches!(name, "DIRECT" | "REJECT") {
         let entry = t
             .route
             .proxies
