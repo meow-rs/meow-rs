@@ -1354,8 +1354,8 @@ fn parse_route_exclusions(
     }
     anyhow::ensure!(auto_route, "{key} requires auto-route");
     anyhow::ensure!(
-        scope != TunRouteMode::Global || cfg!(target_os = "linux"),
-        "{key}: global exclusions require Linux policy routing on this platform"
+        scope != TunRouteMode::Global || cfg!(any(target_os = "linux", target_os = "macos")),
+        "{key}: global exclusions require Linux policy routing or macOS split routes"
     );
     let nets = ipnet::IpNet::aggregate(&nets);
     for dev in std::iter::once(ipnet::IpNet::from(v4)).chain(v6.map(ipnet::IpNet::from)) {

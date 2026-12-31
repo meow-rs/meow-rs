@@ -45,11 +45,10 @@
 //! (`policy_route.rs`): the replies on connections the host accepted from
 //! another network keep the physical route, and traffic the host forwards
 //! keeps the main table, where the fake-IP range is routed into the
-//! device. Excluded destinations skip the policy rules. Without policy
-//! routing, global scope rejects exclusions and otherwise installs
-//! split default routes in the main table: `0.0.0.0/1` + `128.0.0.0/1`
-//! (on macOS an equivalent set that avoids the all-zero destination),
-//! plus `::/1` + `8000::/1`.
+//! device. Excluded destinations skip the policy rules. macOS subtracts
+//! excluded CIDRs from its split defaults, preserving the all-zero keys
+//! for the physical interface. Windows uses split defaults in the main
+//! table and rejects global exclusions.
 //!
 //! **Fake-IP** captures only the fake-IP range, loop-free by construction:
 //!
@@ -506,11 +505,13 @@ impl TunListener {
         let cfg = &self.cfg;
         if !cfg.route_exclude_address.is_empty()
             && (!cfg.auto_route
-                || (cfg.route_scope == TunRouteScope::Global && !cfg!(target_os = "linux")))
+                || (cfg.route_scope == TunRouteScope::Global
+                    && !cfg!(any(target_os = "linux", target_os = "macos"))))
         {
             return Err(io::Error::other(
-                "route-exclude-address requires fake-IP auto-routing or Linux global policy routing",
-            ).into());
+                "route-exclude-address requires fake-IP auto-routing or Linux/macOS global routing",
+            )
+            .into());
         }
         // Fake-IP gateway/range geometry is setup-time state: a reload
         // that changes `dns.fake-ip-range*` hands the candidate resolver
@@ -827,6 +828,12 @@ impl TunListener {
             // survives untouched and restore-on-drop is trivial. The
             // device's own /30 and the fake-IP range (if any) are inside
             // the /1s already.
+            #[cfg(target_os = "macos")]
+            (true, TunRouteScope::Global) => without_exclusions(
+                global_route_nets(cfg.inet6_address.is_some()),
+                &cfg.route_exclude_address,
+            )?,
+            #[cfg(not(target_os = "macos"))]
             (true, TunRouteScope::Global) => global_route_nets(cfg.inet6_address.is_some()),
             (true, TunRouteScope::FakeIp) => {
                 if fake_ip_nets.is_empty() {
@@ -848,8 +855,13 @@ impl TunListener {
             None
         } else {
             let t_route = Instant::now();
-            match tokio::task::spawn_blocking(move || RouteGuard::setup(if_index, &route_nets))
-                .await
+            let strict = cfg!(target_os = "macos")
+                && cfg.route_scope == TunRouteScope::Global
+                && !cfg.route_exclude_address.is_empty();
+            match tokio::task::spawn_blocking(move || {
+                RouteGuard::setup(if_index, &route_nets, strict)
+            })
+            .await
             {
                 Ok(Ok(g)) => {
                     let route_ms = t_route.elapsed().as_secs_f64() * 1000.0;
@@ -1525,6 +1537,41 @@ fn global_route_nets(ipv6: bool) -> Vec<ipnet::IpNet> {
     global_route_nets_for(ipv6, cfg!(target_os = "macos"))
 }
 
+/// Split only the existing macOS routes. Adding a broad default and then
+/// installing bypass routes would compete with routes owned by other VPNs.
+#[cfg(any(target_os = "macos", test))]
+fn without_exclusions(
+    mut pending: Vec<ipnet::IpNet>,
+    excluded: &[ipnet::IpNet],
+) -> io::Result<Vec<ipnet::IpNet>> {
+    if excluded.is_empty() {
+        return Ok(pending);
+    }
+    // Aggregation gives disjoint CIDRs, so both endpoints are monotone.
+    let mut skips = ipnet::IpNet::aggregate(&excluded.to_vec());
+    skips.sort_unstable_by_key(ipnet::IpNet::network);
+    let mut routes = Vec::new();
+    while let Some(net) = pending.pop() {
+        let first = skips.partition_point(|skip| skip.broadcast() < net.network());
+        if let Some(skip) = skips.get(first) {
+            if skip.contains(&net) {
+                continue;
+            }
+            if net.contains(skip) {
+                // Proper containment means that a longer prefix always exists.
+                pending.extend(
+                    net.subnets(net.prefix_len() + 1)
+                        .map_err(io::Error::other)?,
+                );
+                continue;
+            }
+        }
+        routes.push(net);
+    }
+    routes.reverse();
+    Ok(routes)
+}
+
 /// Pure selection behind [`global_route_nets`], split out so both shapes
 /// are unit-tested on every host.
 ///
@@ -2100,6 +2147,62 @@ mod tests {
                     i + 2
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exclusions_preserve_the_rest_of_the_macos_split_defaults() {
+        use ipnet::IpNet;
+        use std::net::IpAddr;
+        let base = global_route_nets_for(true, true);
+        let excluded: Vec<IpNet> = [
+            "100.64.0.0/10",
+            "100.99.0.0/16",
+            "192.0.2.255/32",
+            "2001:db8::/32",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+            "1.0.0.0/8",
+            "0.0.0.0/8",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let routes = super::without_exclusions(base.clone(), &excluded).unwrap();
+        assert_eq!(super::without_exclusions(base.clone(), &[]).unwrap(), base);
+        for net in &routes {
+            assert!(base.iter().any(|parent| parent.contains(net)));
+            assert!(!net.network().is_unspecified());
+            assert!(excluded
+                .iter()
+                .all(|e| !e.contains(net) && !net.contains(e)));
+        }
+        for ip in [
+            "0.0.0.1",
+            "1.0.0.1",
+            "2.0.0.0",
+            "100.63.255.255",
+            "100.64.0.0",
+            "100.127.255.255",
+            "100.128.0.0",
+            "192.0.2.254",
+            "192.0.2.255",
+            "192.0.3.0",
+            "198.18.0.1",
+            "255.255.255.255",
+            "::1",
+            "2001:db7::1",
+            "2001:db8::",
+            "2001:db9::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+        ] {
+            let addr = ip.parse::<IpAddr>().unwrap();
+            let expected = base.iter().any(|n| n.contains(&addr))
+                && !excluded.iter().any(|n| n.contains(&addr));
+            assert_eq!(
+                routes.iter().filter(|n| n.contains(&addr)).count(),
+                usize::from(expected),
+                "{ip}"
+            );
         }
     }
 
