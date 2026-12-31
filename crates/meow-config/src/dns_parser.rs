@@ -1284,7 +1284,7 @@ fn reject_proxied_quic_hostname(entry: &NameServerEntry) -> Result<(), anyhow::E
 /// already carry an `h3=` decision of its own — the same "global flag, local
 /// override" rule mihomo applies, expressed **before** parsing so
 /// `nameserver-policy` values (still strings at that point) get it too.
-fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
+pub(crate) fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
     if !prefer_h3 {
         return raw.to_string();
     }
