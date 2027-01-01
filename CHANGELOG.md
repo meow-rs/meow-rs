@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Custom-named `type: reject` and `type: reject-drop` proxies** — `proxies:` now accepts entries with `type: reject` and `type: reject-drop` (matching mihomo mainline) while keeping their configured names for use in `proxy-groups` and `rules`.
+
 ## [0.34.2] - 2026-12-31
 
 ### Added

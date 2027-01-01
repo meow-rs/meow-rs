@@ -1628,6 +1628,19 @@ fn parse_direct_without_dns_ok() {
 }
 
 #[test]
+fn parse_reject_and_reject_drop_preserve_configured_name() {
+    let cfg_reject = direct_config("name: ⛔️ 禁止·拒绝连接\ntype: reject\n");
+    let reject = parse_proxy(&cfg_reject).expect("type: reject should parse");
+    assert_eq!(reject.name(), "⛔️ 禁止·拒绝连接");
+    assert_eq!(reject.adapter_type(), meow_common::AdapterType::Reject);
+
+    let cfg_drop = direct_config("name: 丢弃\ntype: reject-drop\n");
+    let drop = parse_proxy(&cfg_drop).expect("type: reject-drop should parse");
+    assert_eq!(drop.name(), "丢弃");
+    assert_eq!(drop.adapter_type(), meow_common::AdapterType::RejectDrop);
+}
+
+#[test]
 fn parse_direct_with_single_dns_string() {
     let cfg = direct_config("name: lan\ntype: direct\ndns: 192.168.1.1\n");
     assert!(parse_proxy(&cfg).is_ok());

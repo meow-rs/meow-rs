@@ -711,6 +711,12 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         let adapter = parse_dns_node(name, config, dns_cell)?;
         return Ok(Arc::new(WrappedProxy::new(Box::new(adapter))));
     }
+    // Dispatch before parse_node_dialer_opts: reject / reject-drop open no sockets.
+    if matches!(proxy_type, "reject" | "reject-drop") {
+        reject_unthreaded_dialer(name, proxy_type, dialer)?;
+        let adapter = meow_proxy::RejectAdapter::named(name, proxy_type == "reject-drop");
+        return Ok(Arc::new(WrappedProxy::new(Box::new(adapter))));
+    }
     let node_opts = parse_node_dialer_opts(config, name)?;
     let _ = global_client_fingerprint;
 
