@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Linux dual-stack transparent (TPROXY) UDP DNS** — `dns.listen` on Linux now explicitly sets `IPV6_V6ONLY = 0` for `[::]` bindings, best-effort enables `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `*_RECVORIGDSTADDR` when permitted (falling back silently on unprivileged environments), and replies to `TPROXY`-steered DNS datagrams (`orig_dst.port() != local_port`) using a short-lived transparent UDP socket bound to the original destination address and port.
+
 ## [0.34.2] - 2026-12-31
 
 ### Added
