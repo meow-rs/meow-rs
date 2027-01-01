@@ -576,12 +576,17 @@ mod platform {
                         let exe = exe_link
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let (name, exe) = super::resolve_android_app_identity(
-                            &name,
-                            &exe,
-                            fs::read(entry.path().join("cmdline")).ok().as_deref(),
-                        )
-                        .unwrap_or((name, exe));
+                        let (name, exe) = if super::is_android_app_process(&name, &exe) {
+                            let mut cmdline = Vec::with_capacity(128);
+                            let cmdline = fs::File::open(entry.path().join("cmdline"))
+                                .and_then(|f| f.take(512).read_to_end(&mut cmdline))
+                                .ok()
+                                .map(|_| cmdline);
+                            super::resolve_android_app_identity(&name, &exe, cmdline.as_deref())
+                                .unwrap_or((name, exe))
+                        } else {
+                            (name, exe)
+                        };
                         return Some((pid, name, exe));
                     }
                 }
@@ -591,24 +596,43 @@ mod platform {
     }
 }
 
+/// Return `true` when `/proc/<pid>` refers to Android's zygote launcher
+/// (`app_process`, `app_process32`, `app_process64`), including
+/// `/system/bin/app_process*` paths carrying a ` (deleted)` suffix after an
+/// OTA or overlayfs update.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_android_app_process(name: &str, exe: &str) -> bool {
+    matches!(name, "app_process" | "app_process32" | "app_process64")
+        || exe.starts_with("/system/bin/app_process")
+}
+
 /// On Android, every app process is forked from zygote so `/proc/<pid>/exe`
 /// resolves to `/system/bin/app_process64` (or `app_process32`). Extract the
-/// main Android package name from `/proc/<pid>/cmdline` (NUL-delimited argv[0],
-/// stripping any `:process` suffix such as `:push`).
+/// main Android package name from `/proc/<pid>/cmdline`:
+///
+/// - Applies to `target_os = "linux"` builds (e.g. `aarch64-unknown-linux-musl`
+///   binaries running under Root/KSU on Android); native `target_os = "android"`
+///   continues to use [`enable_inbound_process_info`] instead of `/proc` scans.
+/// - Takes the NUL-delimited `argv[0]`, truncates at the first whitespace or
+///   control character (so arguments such as `--arg` are never included), and
+///   deliberately strips any `:process` suffix (such as `:push` or `:remote`)
+///   so `PROCESS-NAME` rules match the Android app's package name.
 #[cfg(any(target_os = "linux", test))]
 fn resolve_android_app_identity(
     name: &str,
     exe: &str,
     cmdline_bytes: Option<&[u8]>,
 ) -> Option<(String, String)> {
-    let is_app_process = matches!(name, "app_process" | "app_process32" | "app_process64")
-        || exe.starts_with("/system/bin/app_process");
-    if !is_app_process {
+    if !is_android_app_process(name, exe) {
         return None;
     }
     let bytes = cmdline_bytes?;
     let argv0 = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
     let raw = std::str::from_utf8(argv0).ok()?.trim();
+    let raw = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .next()
+        .unwrap_or(raw);
     if raw.is_empty() || raw.starts_with('/') {
         return None;
     }
@@ -1147,6 +1171,34 @@ mod tests {
     }
 
     #[test]
+    fn is_android_app_process_matches_zygote_and_excludes_others() {
+        assert!(is_android_app_process("app_process", ""));
+        assert!(is_android_app_process(
+            "app_process32",
+            "/system/bin/app_process32"
+        ));
+        assert!(is_android_app_process(
+            "app_process64",
+            "/system/bin/app_process64"
+        ));
+        assert!(is_android_app_process(
+            "app_process64 (deleted)",
+            "/system/bin/app_process64 (deleted)"
+        ));
+        assert!(is_android_app_process(
+            "custom_comm",
+            "/system/bin/app_process64"
+        ));
+
+        assert!(!is_android_app_process("curl", "/usr/bin/curl"));
+        assert!(!is_android_app_process(
+            "app_process_helper",
+            "/usr/bin/app_process_helper"
+        ));
+        assert!(!is_android_app_process("", ""));
+    }
+
+    #[test]
     fn android_app_process_resolves_package_from_cmdline() {
         assert_eq!(
             resolve_android_app_identity(
@@ -1166,6 +1218,48 @@ mod tests {
                 "com.ss.android.ugc.aweme".to_string(),
                 "com.ss.android.ugc.aweme".to_string()
             ))
+        );
+        // OTA / overlayfs updates leave `/proc/<pid>/exe` with ` (deleted)`.
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64 (deleted)",
+                "/system/bin/app_process64 (deleted)",
+                Some(b"com.example.ota:remote\0"),
+            ),
+            Some(("com.example.ota".to_string(), "com.example.ota".to_string()))
+        );
+        // Whitespace and control characters in argv[0] truncate before suffix stripping.
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"com.example.app --arg\0"),
+            ),
+            Some(("com.example.app".to_string(), "com.example.app".to_string()))
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"com.example.app:push --arg\0"),
+            ),
+            Some(("com.example.app".to_string(), "com.example.app".to_string()))
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"com.example.app\t--arg\x07\0"),
+            ),
+            Some(("com.example.app".to_string(), "com.example.app".to_string()))
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"com.example.app:remote\x1fextra\0"),
+            ),
+            Some(("com.example.app".to_string(), "com.example.app".to_string()))
         );
         assert_eq!(
             resolve_android_app_identity("app_process64", "/system/bin/app_process64", Some(b"")),

@@ -10,7 +10,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
-- **Android package-name resolution in Linux process lookup** — When `/proc/<pid>/exe` resolves to Android's zygote binary (`/system/bin/app_process*`), process lookup now reads the NUL-delimited `argv[0]` from `/proc/<pid>/cmdline` (stripping `:process` suffixes) so `PROCESS-NAME` rules and `/connections` identify the actual Android app package name.
+- **Android package-name resolution in Linux process lookup** — In `target_os = "linux"` builds (such as `aarch64-unknown-linux-musl` binaries running under Root/KSU on Android; native `target_os = "android"` continues to use `enable_inbound_process_info()`), when `/proc/<pid>/exe` resolves to Android's zygote binary (`/system/bin/app_process*`), process lookup performs a bounded (512-byte) read of `/proc/<pid>/cmdline`, truncates `argv[0]` at NUL/whitespace/control characters, and deliberately strips `:process` suffixes (such as `:push` or `:remote`) so `PROCESS-NAME` rules and `/connections` identify the actual Android app package name.
 
 ## [0.34.2] - 2026-12-31
 
