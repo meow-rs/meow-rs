@@ -576,6 +576,12 @@ mod platform {
                         let exe = exe_link
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_default();
+                        let (name, exe) = super::resolve_android_app_identity(
+                            &name,
+                            &exe,
+                            fs::read(entry.path().join("cmdline")).ok().as_deref(),
+                        )
+                        .unwrap_or((name, exe));
                         return Some((pid, name, exe));
                     }
                 }
@@ -583,6 +589,34 @@ mod platform {
         }
         None
     }
+}
+
+/// On Android, every app process is forked from zygote so `/proc/<pid>/exe`
+/// resolves to `/system/bin/app_process64` (or `app_process32`). Extract the
+/// main Android package name from `/proc/<pid>/cmdline` (NUL-delimited argv[0],
+/// stripping any `:process` suffix such as `:push`).
+#[cfg(any(target_os = "linux", test))]
+fn resolve_android_app_identity(
+    name: &str,
+    exe: &str,
+    cmdline_bytes: Option<&[u8]>,
+) -> Option<(String, String)> {
+    let is_app_process = matches!(name, "app_process" | "app_process32" | "app_process64")
+        || exe.starts_with("/system/bin/app_process");
+    if !is_app_process {
+        return None;
+    }
+    let bytes = cmdline_bytes?;
+    let argv0 = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    let raw = std::str::from_utf8(argv0).ok()?.trim();
+    if raw.is_empty() || raw.starts_with('/') {
+        return None;
+    }
+    let pkg = raw.split(':').next().unwrap_or(raw).trim();
+    if pkg.is_empty() || matches!(pkg, "app_process" | "app_process32" | "app_process64") {
+        return None;
+    }
+    Some((pkg.to_string(), pkg.to_string()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1110,6 +1144,53 @@ mod tests {
         // Port 1 is reserved and should not be bound by any test-run process.
         let fake = "127.0.0.1:1".parse().unwrap();
         assert!(find_process(Network::Tcp, fake).is_none());
+    }
+
+    #[test]
+    fn android_app_process_resolves_package_from_cmdline() {
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"com.xingin.xhs\0\0\0"),
+            ),
+            Some(("com.xingin.xhs".to_string(), "com.xingin.xhs".to_string()))
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process32",
+                "/system/bin/app_process32",
+                Some(b"com.ss.android.ugc.aweme:push\0"),
+            ),
+            Some((
+                "com.ss.android.ugc.aweme".to_string(),
+                "com.ss.android.ugc.aweme".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_android_app_identity("app_process64", "/system/bin/app_process64", Some(b"")),
+            None
+        );
+        assert_eq!(
+            resolve_android_app_identity("app_process64", "/system/bin/app_process64", None),
+            None
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "app_process64",
+                "/system/bin/app_process64",
+                Some(b"/system/bin/app_process64\0/system/bin\0"),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_android_app_identity(
+                "curl",
+                "/usr/bin/curl",
+                Some(b"curl\0https://example.com\0"),
+            ),
+            None
+        );
     }
 
     /// The blocking-pool wrapper must return exactly what the synchronous
