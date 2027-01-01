@@ -10,7 +10,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
-- **Custom-named `type: reject` and `type: reject-drop` proxies** — `proxies:` now accepts entries with `type: reject` and `type: reject-drop` (matching mihomo mainline) while keeping their configured names for use in `proxy-groups` and `rules`.
+- **Custom-named `type: reject` and `type: reject-drop` proxies** — `proxies:` now accepts entries with `type: reject` (matching upstream `MetaCubeX/mihomo`) and `type: reject-drop` (meow-rs extension; upstream `adapter/parser.go` accepts only `type: reject`) while keeping their configured names for use in `proxy-groups` and `rules`. Ignored transport/dialer keys emit warnings, unknown endpoint keys warn, empty names are rejected, and auto-created `GLOBAL` excludes them from its default pick.
 
 ## [0.34.2] - 2026-12-31
 

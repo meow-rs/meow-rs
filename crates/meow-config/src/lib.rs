@@ -2418,10 +2418,10 @@ fn collect_dialer_edges(
         if BUILTIN_ADAPTER_NAMES.contains(&name) {
             continue;
         }
-        // `rematch` and `dns` leaves never dial; skip their edges so they aren't wrapped or bound to sentinels.
+        // `rematch`, `dns`, and `reject`/`reject-drop` leaves never dial; skip their edges so they aren't wrapped or bound to sentinels.
         if matches!(
             raw_proxy.get("type").and_then(|v| v.as_str()),
-            Some("rematch") | Some("dns")
+            Some("rematch") | Some("dns") | Some("reject") | Some("reject-drop")
         ) {
             continue;
         }
@@ -2750,9 +2750,15 @@ fn is_usable_global_target(name: &str, proxies: &HashMap<SmolStr, Arc<dyn Proxy>
     !BUILTIN_GLOBAL_POLICIES
         .iter()
         .any(|policy| name.eq_ignore_ascii_case(policy))
-        // `Rematch`/`Dns` stay in `GLOBAL` members but cannot be its default pick.
+        // `Rematch`/`Dns`/`Reject`/`RejectDrop` stay out of `GLOBAL`'s default pick.
         && proxies.get(name).is_some_and(|p| {
-            !matches!(p.adapter_type(), AdapterType::Rematch | AdapterType::Dns)
+            !matches!(
+                p.adapter_type(),
+                AdapterType::Rematch
+                    | AdapterType::Dns
+                    | AdapterType::Reject
+                    | AdapterType::RejectDrop
+            )
         })
 }
 

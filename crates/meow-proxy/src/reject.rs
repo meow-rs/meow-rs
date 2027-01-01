@@ -53,7 +53,6 @@ impl RejectAdapter {
         let name = match adapter_type {
             AdapterType::Pass => SmolStr::new_static("PASS"),
             AdapterType::PassRule => SmolStr::new_static("PASS-RULE"),
-            AdapterType::RejectDrop => SmolStr::new_static("REJECT-DROP"),
             _ => SmolStr::new_static("REJECT"),
         };
         Self {

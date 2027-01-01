@@ -1292,18 +1292,23 @@ impl ProxyProvider {
         crate::validation::warn_unknown_node_keys(raw_map, Some(&self.name));
         let direct: Arc<dyn meow_proxy::dialer::TcpDialer> =
             Arc::new(meow_proxy::dialer::DirectDialer);
-        if raw_map.get("type").and_then(|v| v.as_str()) == Some("dns") {
-            // Warn on provider/override `dialer-proxy` here since `parse_dns_node` only sees node keys.
+        let node_type = raw_map.get("type").and_then(|v| v.as_str());
+        if matches!(
+            node_type,
+            Some("dns") | Some("reject") | Some("reject-drop")
+        ) {
+            // Warn on provider/override `dialer-proxy` here since leaf parsing only sees node keys.
             let enforced = self
                 .override_dialer
                 .as_deref()
                 .or(self.provider_dialer.as_deref())
                 .filter(|dialer| !dialer.is_empty());
             if let Some(dialer) = enforced {
+                let kind = node_type.unwrap_or("?");
                 warn!(
                     provider = %self.name,
                     proxy = raw_name,
-                    "dns node ignores `dialer-proxy` '{dialer}' — \
+                    "{kind} node ignores `dialer-proxy` '{dialer}' — \
                      the leaf owns no transport to chain"
                 );
             }
@@ -1320,14 +1325,14 @@ impl ProxyProvider {
         let node_dialer = match raw_map.get("dialer-proxy") {
             Some(value) => match value.as_str() {
                 Some(s) if !s.trim().is_empty() => Some(s.trim()),
-                // Treat `""`/`null` (and whitespace on `rematch`/`dns`) as unset; reject other whitespace to avoid silent direct dial.
+                // Treat `""`/`null` (and whitespace on `rematch`/`dns`/`reject`/`reject-drop`) as unset; reject other whitespace to avoid silent direct dial.
                 Some("") => None,
                 None if value.is_null() => None,
                 Some(s)
                     if s.trim().is_empty()
                         && matches!(
                             raw_map.get("type").and_then(|v| v.as_str()),
-                            Some("rematch") | Some("dns")
+                            Some("rematch") | Some("dns") | Some("reject") | Some("reject-drop")
                         ) =>
                 {
                     None
@@ -1367,9 +1372,12 @@ impl ProxyProvider {
                 self.direct_policy.as_ref(),
             );
         }
-        // Parse `rematch`/`dns` bare rather than wrapping in `DialerProxyAdapter`, which hides rematch actions.
+        // Parse `rematch`/`dns`/`reject`/`reject-drop` bare rather than wrapping in `DialerProxyAdapter`, which hides rematch actions or chains non-dialing leaves.
         let node_type = raw_map.get("type").and_then(|v| v.as_str());
-        if matches!(node_type, Some("rematch") | Some("dns")) {
+        if matches!(
+            node_type,
+            Some("rematch") | Some("dns") | Some("reject") | Some("reject-drop")
+        ) {
             warn!(
                 provider = %self.name,
                 proxy = raw_name,
@@ -3765,6 +3773,83 @@ header:
             !warns.contains("ignores `dialer-proxy`"),
             "an empty override must not warn as an enforced front: {warns}"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_reject_nodes_ignore_dialer_override_and_warn() {
+        crate::test_support::install_global_discard_subscriber();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("nodes.yaml"),
+            "proxies:\n\
+             \x20 - {name: plain-reject, type: reject}\n\
+             \x20 - {name: chained-reject, type: reject, dialer-proxy: node-front}\n\
+             \x20 - {name: malformed-reject, type: reject, dialer-proxy: [a, b]}\n\
+             \x20 - {name: chained-drop, type: reject-drop, dialer-proxy: node-front}\n",
+        )
+        .unwrap();
+        let mut raw = raw_file_provider("nodes.yaml");
+        raw.dialer_proxy = Some("front".to_string());
+        raw.override_ = Some(HashMap::from([(
+            "dialer-proxy".to_string(),
+            serde_json::Value::String("enforced".to_string()),
+        )]));
+        let p = ProxyProvider::new(
+            "test",
+            &raw,
+            Some(dir.path()),
+            true,
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        let cap = crate::test_support::WarnCapture::start();
+        p.refresh().await.unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("reject node ignores `dialer-proxy` 'enforced'"),
+            "override dialer-proxy must warn on reject: {warns}"
+        );
+        assert!(
+            warns.contains("reject-drop node ignores `dialer-proxy` 'enforced'"),
+            "override dialer-proxy must warn on reject-drop: {warns}"
+        );
+        assert!(
+            warns.contains("`dialer-proxy` is ignored on type: reject"),
+            "node-level dialer-proxy must warn on reject: {warns}"
+        );
+        assert!(
+            warns.contains("`dialer-proxy` is ignored on type: reject-drop"),
+            "node-level dialer-proxy must warn on reject-drop: {warns}"
+        );
+
+        let members = p.proxies();
+        let mut names: Vec<String> = members.iter().map(|n| n.name().to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "chained-drop",
+                "chained-reject",
+                "malformed-reject",
+                "plain-reject"
+            ]
+        );
+        for member in &members {
+            let expected = if member.name() == "chained-drop" {
+                meow_common::AdapterType::RejectDrop
+            } else {
+                meow_common::AdapterType::Reject
+            };
+            assert_eq!(member.adapter_type(), expected);
+            assert!(
+                !member
+                    .as_any()
+                    .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
+                "{} must not be wrapped in DialerProxyAdapter",
+                member.name()
+            );
+        }
     }
 
     #[tokio::test]

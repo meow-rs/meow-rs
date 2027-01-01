@@ -1641,6 +1641,65 @@ fn parse_reject_and_reject_drop_preserve_configured_name() {
 }
 
 #[test]
+fn parse_reject_and_reject_drop_reject_empty_name() {
+    for proxy_type in ["reject", "reject-drop"] {
+        let cfg = direct_config(&format!("name: ''\ntype: {proxy_type}\n"));
+        let err = parse_proxy(&cfg)
+            .err()
+            .expect("empty name on reject/reject-drop must fail");
+        assert!(
+            err.contains(&format!("{proxy_type} node requires a `name`")),
+            "unexpected error for {proxy_type}: {err}"
+        );
+    }
+}
+
+#[test]
+fn parse_reject_and_reject_drop_ignore_dialer_and_transport_keys() {
+    crate::test_support::install_global_discard_subscriber();
+    for (proxy_type, expected_type) in [
+        ("reject", meow_common::AdapterType::Reject),
+        ("reject-drop", meow_common::AdapterType::RejectDrop),
+    ] {
+        let cfg = direct_config(&format!(
+            "name: blk\ntype: {proxy_type}\ndialer-proxy: [a, b]\nrouting-mark: 1\n\
+             interface-name: eth0\nip-version: ipv4\ntfo: true\nmptcp: true\n"
+        ));
+        let cap = crate::test_support::WarnCapture::start();
+        let proxy = parse_proxy(&cfg).expect("ignored transport keys must not fail parse");
+        let warns = cap.take();
+        assert_eq!(proxy.adapter_type(), expected_type);
+        for key in [
+            "dialer-proxy",
+            "routing-mark",
+            "interface-name",
+            "ip-version",
+            "tfo",
+            "mptcp",
+        ] {
+            assert!(
+                warns.contains(&format!("`{key}` is ignored on type: {proxy_type}")),
+                "expected ignore warning for '{key}' on {proxy_type}, got: {warns}"
+            );
+        }
+    }
+}
+
+#[test]
+fn static_placeholder_adapter_type_maps_reject_and_reject_drop() {
+    let reject = direct_config("name: r\ntype: reject\n");
+    assert_eq!(
+        static_placeholder_adapter_type(&reject),
+        meow_common::AdapterType::Reject
+    );
+    let drop = direct_config("name: d\ntype: reject-drop\n");
+    assert_eq!(
+        static_placeholder_adapter_type(&drop),
+        meow_common::AdapterType::RejectDrop
+    );
+}
+
+#[test]
 fn parse_direct_with_single_dns_string() {
     let cfg = direct_config("name: lan\ntype: direct\ndns: 192.168.1.1\n");
     assert!(parse_proxy(&cfg).is_ok());
