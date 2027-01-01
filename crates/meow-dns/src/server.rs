@@ -2232,6 +2232,11 @@ fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
 /// the saturation drops so `dropped_queries` stays a truthful
 /// "no response was sent" signal. Called from the serve loop or from a
 /// `spawn_blocking` worker carrying a deferred answer hook.
+///
+/// Tradeoff: in Linux TPROXY mode, `try_send` creates, binds, connects, and
+/// sends on a short-lived transparent reply socket inline here to avoid
+/// spawning a task on the local fast path; a `WouldBlock` drops the reply
+/// and lets the stub resolver retry rather than awaiting writability.
 fn send_local_answer(
     socket: &UdpSocket,
     response: &[u8],

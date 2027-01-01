@@ -1,18 +1,20 @@
 //! Per-query addressing for wildcard Linux DNS sockets.
 //!
 //! - For ordinary queries and iptables NAT `REDIRECT` packets (where the
-//!   destination port equals the listening port), replies use `sendmsg` with
-//!   `IP_PKTINFO` / `IPV6_PKTINFO` so conntrack can restore the original
-//!   resolver address and port.
-//! - For `TPROXY` packets (e.g., IPv6 UDP/53 steered via `ip6tables -t mangle
-//!   -j TPROXY --on-port 1053` on kernels without `ip6tables nat`), the
-//!   original destination port differs from the listening port. When the
-//!   process has `CAP_NET_ADMIN`/`CAP_NET_RAW`, we enable `IP_TRANSPARENT` /
-//!   `IPV6_TRANSPARENT` + `*_RECVORIGDSTADDR` (falling back silently on
-//!   unprivileged environments) and send each TPROXY reply from a short-lived
-//!   transparent UDP socket bound to `orig_dst` and connected to `peer`, so
-//!   both source IP and source port (`:53`) match the client's query without
-//!   creating long-lived tunnel sessions.
+//!   post-NAT destination is local and matches the listening port), replies use
+//!   `sendmsg` with `IP_PKTINFO` / `IPV6_PKTINFO` so conntrack can restore the
+//!   original resolver address and port.
+//! - For `TPROXY` packets (e.g., UDP/53 steered via `ip6tables`/`iptables -t
+//!   mangle -j TPROXY --on-port 1053`, or `--on-port 53` targeting a non-local
+//!   resolver when `dns.listen` is `[::]:53`), when the process has
+//!   `CAP_NET_ADMIN`/`CAP_NET_RAW`, we enable `IP_TRANSPARENT` /
+//!   `IPV6_TRANSPARENT` + `*_RECVORIGDSTADDR` after `bind()` (falling back
+//!   silently on unprivileged environments) and send each TPROXY reply from a
+//!   short-lived transparent UDP socket bound to `orig_dst`, marked with the
+//!   global `routing-mark` if set, and connected to `peer`, so both source IP
+//!   and source port match the client's query without creating long-lived
+//!   tunnel sessions. Same-port queries try `PKTINFO` first and fall back to
+//!   the transparent path on `EINVAL` / `EADDRNOTAVAIL`.
 use std::io;
 use std::mem::{self, size_of, size_of_val};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -32,8 +34,23 @@ pub(super) enum Reply {
         peer: libc::sockaddr_storage,
         len: libc::socklen_t,
         local: Local,
+        /// Populated in transparent mode when `orig_dst.port() == local_port`
+        /// and `orig_dst` may be non-local (e.g. `TPROXY --on-port 53`).
+        transparent_fallback: Option<(SocketAddr, SocketAddr)>,
     },
     Transparent {
+        orig_dst: SocketAddr,
+        peer: SocketAddr,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransparentRoute {
+    Direct {
+        orig_dst: SocketAddr,
+        peer: SocketAddr,
+    },
+    Fallback {
         orig_dst: SocketAddr,
         peer: SocketAddr,
     },
@@ -90,7 +107,7 @@ fn with_sockaddr<R>(
             let sa = libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: v6.port().to_be(),
-                sin6_flowinfo: v6.flowinfo(),
+                sin6_flowinfo: v6.flowinfo().to_be(),
                 sin6_addr: libc::in6_addr {
                     s6_addr: v6.ip().octets(),
                 },
@@ -104,11 +121,10 @@ fn with_sockaddr<R>(
     }
 }
 
-/// Bind a DNS UDP listen socket on Linux:
-/// - Explicitly sets `IPV6_V6ONLY = 0` for `[::]` so dual-stack works even if
-///   `net.ipv6.bindv6only=1`.
-/// - Best-effort enables `IP_TRANSPARENT` / `IPV6_TRANSPARENT` prior to
-///   `bind()` so `TPROXY --on-port <dns_port>` can deliver packets directly.
+/// Bind a DNS UDP listen socket on Linux with explicit `IPV6_V6ONLY = 0` for
+/// `[::]` so dual-stack works even if `net.ipv6.bindv6only=1`.
+/// `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `*_RECVORIGDSTADDR` are applied
+/// once after `bind()` in [`enable`].
 pub(super) async fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let domain = match addr {
         SocketAddr::V4(_) => libc::AF_INET,
@@ -134,32 +150,6 @@ pub(super) async fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
                 set_sockopt_int(owned.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)
             {
                 debug!("DNS UDP socket IPV6_V6ONLY=0 ignored on {addr}: {e}");
-            }
-        }
-    }
-
-    // Best-effort transparent flag before bind; unprivileged processes simply
-    // fall back to ordinary non-transparent listening.
-    match addr {
-        SocketAddr::V4(_) => {
-            if let Err(e) =
-                set_sockopt_int(owned.as_raw_fd(), libc::SOL_IP, libc::IP_TRANSPARENT, 1)
-            {
-                debug!("DNS UDP IP_TRANSPARENT unavailable on {addr}: {e}");
-            }
-        }
-        SocketAddr::V6(v6) => {
-            if let Err(e) =
-                set_sockopt_int(owned.as_raw_fd(), libc::SOL_IPV6, libc::IPV6_TRANSPARENT, 1)
-            {
-                debug!("DNS UDP IPV6_TRANSPARENT unavailable on {addr}: {e}");
-            }
-            if v6.ip().is_unspecified() {
-                if let Err(e) =
-                    set_sockopt_int(owned.as_raw_fd(), libc::SOL_IP, libc::IP_TRANSPARENT, 1)
-                {
-                    debug!("DNS dual-stack UDP IP_TRANSPARENT unavailable on {addr}: {e}");
-                }
             }
         }
     }
@@ -216,7 +206,7 @@ pub(super) async fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `owned` is a bound SOCK_STREAM socket.
-    if unsafe { libc::listen(owned.as_raw_fd(), 128) } != 0 {
+    if unsafe { libc::listen(owned.as_raw_fd(), 1024) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
@@ -236,12 +226,16 @@ pub(super) fn enable(socket: &UdpSocket) -> io::Result<RecvContext> {
 
     // Best-effort TPROXY support on the DNS listen socket: requires
     // CAP_NET_ADMIN / CAP_NET_RAW; unprivileged environments silently stay on
-    // the standard PKTINFO path.
+    // the standard PKTINFO path. Only probe SOL_IP on IPv4 or dual-stack
+    // wildcard sockets so e.g. `[::1]:1053` is never falsely marked transparent
+    // solely because SOL_IP succeeded.
     let mut transparent = false;
-    let v4_tproxy = set_sockopt_int(fd, libc::SOL_IP, libc::IP_TRANSPARENT, 1).is_ok()
-        && set_sockopt_int(fd, libc::SOL_IP, libc::IP_RECVORIGDSTADDR, 1).is_ok();
-    if v4_tproxy {
-        transparent = true;
+    if local_addr.is_ipv4() || local_addr.ip().is_unspecified() {
+        let v4_tproxy = set_sockopt_int(fd, libc::SOL_IP, libc::IP_TRANSPARENT, 1).is_ok()
+            && set_sockopt_int(fd, libc::SOL_IP, libc::IP_RECVORIGDSTADDR, 1).is_ok();
+        if v4_tproxy {
+            transparent = true;
+        }
     }
     if local_addr.is_ipv6() {
         let v6_tproxy = set_sockopt_int(fd, libc::SOL_IPV6, libc::IPV6_TRANSPARENT, 1).is_ok()
@@ -307,7 +301,7 @@ fn sockaddr_storage_to_addr(
             Some(SocketAddr::V6(SocketAddrV6::new(
                 ip,
                 u16::from_be(sa.sin6_port),
-                sa.sin6_flowinfo,
+                u32::from_be(sa.sin6_flowinfo),
                 sa.sin6_scope_id,
             )))
         }
@@ -349,6 +343,32 @@ fn normalize_transparent_pair(
         return None;
     }
     Some((orig, peer))
+}
+
+fn classify_transparent_reply(
+    local_port: u16,
+    orig_dst: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    v6_ifindex: u32,
+) -> Option<TransparentRoute> {
+    let (norm_dst, norm_peer) = normalize_transparent_pair(orig_dst?, peer?, v6_ifindex)?;
+    if norm_dst.port() != local_port {
+        Some(TransparentRoute::Direct {
+            orig_dst: norm_dst,
+            peer: norm_peer,
+        })
+    } else if !norm_dst.ip().is_loopback() && !norm_dst.ip().is_unspecified() {
+        Some(TransparentRoute::Fallback {
+            orig_dst: norm_dst,
+            peer: norm_peer,
+        })
+    } else {
+        None
+    }
+}
+
+fn should_fallback_transparent(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EADDRNOTAVAIL))
 }
 
 fn receive(socket: &UdpSocket, ctx: &RecvContext, buf: &mut [u8]) -> io::Result<(usize, Reply)> {
@@ -446,7 +466,7 @@ fn receive(socket: &UdpSocket, ctx: &RecvContext, buf: &mut [u8]) -> io::Result<
                         orig_dst = Some(SocketAddr::V6(SocketAddrV6::new(
                             ip,
                             u16::from_be(sa.sin6_port),
-                            sa.sin6_flowinfo,
+                            u32::from_be(sa.sin6_flowinfo),
                             sa.sin6_scope_id,
                         )));
                     }
@@ -456,25 +476,25 @@ fn receive(socket: &UdpSocket, ctx: &RecvContext, buf: &mut [u8]) -> io::Result<
             c = libc::CMSG_NXTHDR(&msg, c);
         }
 
-        // TPROXY packet detection: destination port differs from our listen
-        // port (e.g., original UDP/53 steered to 1053 via ip6tables TPROXY).
-        if ctx.transparent {
-            if let Some(dst) = orig_dst.filter(|d| d.port() != ctx.local_port) {
-                if let Some(peer_addr) = sockaddr_storage_to_addr(&peer, msg.msg_namelen) {
-                    if let Some((norm_dst, norm_peer)) =
-                        normalize_transparent_pair(dst, peer_addr, v6_ifindex)
-                    {
-                        return Ok((
-                            n as usize,
-                            Reply::Transparent {
-                                orig_dst: norm_dst,
-                                peer: norm_peer,
-                            },
-                        ));
-                    }
+        // TPROXY packet detection:
+        // - If destination port differs from our listen port, reply directly
+        //   via a transparent socket bound to `orig_dst`.
+        // - If destination port matches (e.g. `dns.listen: "[::]:53"` with
+        //   `TPROXY --on-port 53`), stay on the fast PKTINFO path for local
+        //   and NAT REDIRECT queries, but retain the pair so EINVAL /
+        //   EADDRNOTAVAIL from a non-local `orig_dst` falls back cleanly.
+        let transparent_fallback = if ctx.transparent {
+            let peer_addr = sockaddr_storage_to_addr(&peer, msg.msg_namelen);
+            match classify_transparent_reply(ctx.local_port, orig_dst, peer_addr, v6_ifindex) {
+                Some(TransparentRoute::Direct { orig_dst, peer }) => {
+                    return Ok((n as usize, Reply::Transparent { orig_dst, peer }));
                 }
+                Some(TransparentRoute::Fallback { orig_dst, peer }) => Some((orig_dst, peer)),
+                None => None,
             }
-        }
+        } else {
+            None
+        };
 
         let local = local
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing UDP packet info"))?;
@@ -484,16 +504,16 @@ fn receive(socket: &UdpSocket, ctx: &RecvContext, buf: &mut [u8]) -> io::Result<
                 peer,
                 len: msg.msg_namelen,
                 local,
+                transparent_fallback,
             },
         ))
     }
 }
 
-fn send_transparent_once(
+fn create_transparent_reply_socket(
     orig_dst: SocketAddr,
     peer: SocketAddr,
-    bytes: &[u8],
-) -> io::Result<usize> {
+) -> io::Result<std::net::UdpSocket> {
     let domain = match orig_dst {
         SocketAddr::V4(_) => libc::AF_INET,
         SocketAddr::V6(_) => libc::AF_INET6,
@@ -514,6 +534,21 @@ fn send_transparent_once(
 
     set_sockopt_int(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
     set_sockopt_int(owned.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    // Apply the global routing-mark so TPROXY replies share the same policy
+    // routing exemptions as other marked sockets (OHOS sets target_os = "linux"
+    // but omits SO_MARK).
+    #[cfg(not(target_env = "ohos"))]
+    {
+        let mark = meow_common::routing_mark();
+        if mark != 0 {
+            meow_common::set_listener_socket_mark(owned.as_raw_fd(), mark).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("DNS transparent reply SO_MARK({mark}): {e}"),
+                )
+            })?;
+        }
+    }
     match orig_dst {
         SocketAddr::V4(_) => {
             set_sockopt_int(owned.as_raw_fd(), libc::SOL_IP, libc::IP_TRANSPARENT, 1)?;
@@ -547,45 +582,88 @@ fn send_transparent_once(
         ));
     }
 
-    // SAFETY: `owned` is connected and `bytes` is a valid readable slice.
-    let n = unsafe {
-        libc::send(
-            owned.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
+    Ok(std::net::UdpSocket::from(owned))
+}
+
+fn try_send_transparent(orig_dst: SocketAddr, peer: SocketAddr, bytes: &[u8]) -> io::Result<usize> {
+    let sock = create_transparent_reply_socket(orig_dst, peer)?;
+    loop {
+        match sock.send(bytes) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
+async fn send_transparent_async(
+    orig_dst: SocketAddr,
+    peer: SocketAddr,
+    bytes: &[u8],
+) -> io::Result<usize> {
+    let std_sock = create_transparent_reply_socket(orig_dst, peer)?;
+    let sock = UdpSocket::from_std(std_sock)?;
+    loop {
+        match sock.try_send(bytes) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                sock.writable().await?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
     }
 }
 
 impl Reply {
     pub(super) fn try_send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Reply::PktInfo { .. } => {
-                socket.try_io(Interest::WRITABLE, || self.send_pktinfo_once(socket, bytes))
+            Reply::PktInfo {
+                transparent_fallback,
+                ..
+            } => {
+                match socket.try_io(Interest::WRITABLE, || self.send_pktinfo_once(socket, bytes)) {
+                    Err(e) if should_fallback_transparent(&e) => {
+                        if let Some((orig_dst, peer)) = transparent_fallback {
+                            try_send_transparent(*orig_dst, *peer, bytes)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    res => res,
+                }
             }
-            Reply::Transparent { orig_dst, peer } => send_transparent_once(*orig_dst, *peer, bytes),
+            Reply::Transparent { orig_dst, peer } => try_send_transparent(*orig_dst, *peer, bytes),
         }
     }
 
     pub(super) async fn send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Reply::PktInfo { .. } => {
-                socket
-                    .async_io(Interest::WRITABLE, || self.send_pktinfo_once(socket, bytes))
-                    .await
+            Reply::PktInfo {
+                transparent_fallback,
+                ..
+            } => match socket
+                .async_io(Interest::WRITABLE, || self.send_pktinfo_once(socket, bytes))
+                .await
+            {
+                Err(e) if should_fallback_transparent(&e) => {
+                    if let Some((orig_dst, peer)) = transparent_fallback {
+                        send_transparent_async(*orig_dst, *peer, bytes).await
+                    } else {
+                        Err(e)
+                    }
+                }
+                res => res,
+            },
+            Reply::Transparent { orig_dst, peer } => {
+                send_transparent_async(*orig_dst, *peer, bytes).await
             }
-            Reply::Transparent { orig_dst, peer } => send_transparent_once(*orig_dst, *peer, bytes),
         }
     }
 
     fn send_pktinfo_once(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
-        let Reply::PktInfo { peer, len, local } = self else {
+        let Reply::PktInfo {
+            peer, len, local, ..
+        } = self
+        else {
             unreachable!("send_pktinfo_once only called for Reply::PktInfo");
         };
         let mut iov = libc::iovec {
@@ -624,11 +702,16 @@ impl Reply {
             };
             (*c).cmsg_len = libc::CMSG_LEN(size as _) as _;
             msg.msg_controllen = libc::CMSG_SPACE(size as _) as _;
-            let n = libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT);
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+            loop {
+                let n = libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT);
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(n as usize);
             }
         }
     }
@@ -701,5 +784,137 @@ mod tests {
         ));
         let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 54321));
         assert!(normalize_transparent_pair(orig, peer, 0).is_none());
+    }
+
+    #[test]
+    fn classify_direct_when_port_differs() {
+        let orig = SocketAddr::V6(SocketAddrV6::new(
+            "2001:4860:4860::8888".parse().unwrap(),
+            53,
+            0,
+            0,
+        ));
+        let peer = SocketAddr::V6(SocketAddrV6::new(
+            "2408:8462::10".parse().unwrap(),
+            55555,
+            0,
+            0,
+        ));
+        assert_eq!(
+            classify_transparent_reply(1053, Some(orig), Some(peer), 0),
+            Some(TransparentRoute::Direct {
+                orig_dst: orig,
+                peer,
+            })
+        );
+    }
+
+    #[test]
+    fn classify_fallback_when_same_port_non_local() {
+        let orig_v6 = SocketAddr::V6(SocketAddrV6::new(
+            "2001:4860:4860::8888".parse().unwrap(),
+            53,
+            0,
+            0,
+        ));
+        let peer_v6 = SocketAddr::V6(SocketAddrV6::new(
+            "2408:8462::10".parse().unwrap(),
+            55555,
+            0,
+            0,
+        ));
+        assert_eq!(
+            classify_transparent_reply(53, Some(orig_v6), Some(peer_v6), 0),
+            Some(TransparentRoute::Fallback {
+                orig_dst: orig_v6,
+                peer: peer_v6,
+            })
+        );
+
+        let mapped_orig = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped(),
+            53,
+            0,
+            0,
+        ));
+        let mapped_peer = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(192, 168, 1, 2).to_ipv6_mapped(),
+            54321,
+            0,
+            0,
+        ));
+        assert_eq!(
+            classify_transparent_reply(53, Some(mapped_orig), Some(mapped_peer), 0),
+            Some(TransparentRoute::Fallback {
+                orig_dst: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53)),
+                peer: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 54321)),
+            })
+        );
+    }
+
+    #[test]
+    fn classify_none_when_same_port_loopback_or_unspecified() {
+        let peer_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 54321));
+        for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let orig = SocketAddr::V4(SocketAddrV4::new(ip, 53));
+            assert_eq!(
+                classify_transparent_reply(53, Some(orig), Some(peer_v4), 0),
+                None
+            );
+        }
+
+        let peer_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 54321, 0, 0));
+        for ip in [Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED] {
+            let orig = SocketAddr::V6(SocketAddrV6::new(ip, 53, 0, 0));
+            assert_eq!(
+                classify_transparent_reply(53, Some(orig), Some(peer_v6), 0),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn should_fallback_only_on_einval_or_eaddrnotavail() {
+        assert!(should_fallback_transparent(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+        assert!(should_fallback_transparent(&io::Error::from_raw_os_error(
+            libc::EADDRNOTAVAIL
+        )));
+        assert!(!should_fallback_transparent(&io::Error::from_raw_os_error(
+            libc::EAGAIN
+        )));
+        assert!(!should_fallback_transparent(&io::Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+        assert!(!should_fallback_transparent(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+    }
+
+    #[test]
+    fn sin6_flowinfo_round_trips_in_network_byte_order() {
+        let flowinfo = 0x000a_bcde_u32;
+        let orig = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            53,
+            flowinfo,
+            3,
+        ));
+        let (storage, len) = with_sockaddr(orig, |sa, len| {
+            // SAFETY: `sa` points to a valid `sockaddr_in6` of size `len`.
+            let sa6 = unsafe { sa.cast::<libc::sockaddr_in6>().read_unaligned() };
+            assert_eq!(sa6.sin6_flowinfo, flowinfo.to_be());
+            let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sa.cast::<u8>(),
+                    (&mut storage as *mut libc::sockaddr_storage).cast::<u8>(),
+                    len as usize,
+                );
+            }
+            (storage, len)
+        });
+        assert_eq!(sockaddr_storage_to_addr(&storage, len), Some(orig));
     }
 }
