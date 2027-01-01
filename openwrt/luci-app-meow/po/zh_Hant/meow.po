@@ -115,8 +115,8 @@ msgstr "DHCP"
 msgid "DNS port"
 msgstr "DNS 連接埠"
 
-msgid "Devices connected through this interface are proxied."
-msgstr "透過此介面連線的裝置會走透明代理。"
+msgid "Devices connected through the selected interfaces are proxied. Select one or more."
+msgstr "透過所選介面連線的裝置會走透明代理，可多選。"
 
 msgid "Direct"
 msgstr "直連"
@@ -193,8 +193,8 @@ msgstr "組態無效，未儲存"
 msgid "Invalid port: %s"
 msgstr "連接埠無效：%s"
 
-msgid "LAN interface"
-msgstr "LAN 介面"
+msgid "Inbound interfaces"
+msgstr "入站介面"
 
 msgid "Listener port"
 msgstr "監聽連接埠"

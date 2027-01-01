@@ -112,7 +112,7 @@ msgstr ""
 msgid "DNS port"
 msgstr ""
 
-msgid "Devices connected through this interface are proxied."
+msgid "Devices connected through the selected interfaces are proxied. Select one or more."
 msgstr ""
 
 msgid "Direct"
@@ -190,7 +190,7 @@ msgstr ""
 msgid "Invalid port: %s"
 msgstr ""
 
-msgid "LAN interface"
+msgid "Inbound interfaces"
 msgstr ""
 
 msgid "Listener port"

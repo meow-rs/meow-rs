@@ -115,8 +115,8 @@ msgstr "DHCP"
 msgid "DNS port"
 msgstr "DNS portu"
 
-msgid "Devices connected through this interface are proxied."
-msgstr "Bu arayüzden bağlanan cihazların trafiği proxy üzerinden geçer."
+msgid "Devices connected through the selected interfaces are proxied. Select one or more."
+msgstr "Seçilen arayüzlerden bağlanan cihazların trafiği proxy üzerinden geçer. Bir veya daha fazla seçin."
 
 msgid "Direct"
 msgstr "Doğrudan"
@@ -193,8 +193,8 @@ msgstr "Geçersiz yapılandırma, kaydedilmedi"
 msgid "Invalid port: %s"
 msgstr "Geçersiz port: %s"
 
-msgid "LAN interface"
-msgstr "LAN arayüzü"
+msgid "Inbound interfaces"
+msgstr "Gelen arayüzler"
 
 msgid "Listener port"
 msgstr "Dinleme portu"

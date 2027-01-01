@@ -31,9 +31,21 @@ FWMARK=0x2333
 ROUTING_MARK=0x2537
 ROUTE_TABLE=233
 
+append_interface() {
+	interfaces="${interfaces:+$interfaces }$1"
+}
+
 load_config() {
 	config_load meow
-	config_get interface tproxy interface lan
+	interfaces=''
+	config_list_foreach tproxy interface append_interface
+	if [ -z "$interfaces" ]; then
+		config_get interface tproxy interface lan
+		interfaces="$interface"
+	fi
+	config_list_foreach tproxy extra_interface append_interface
+	config_get extra_interface tproxy extra_interface ''
+	[ -n "$extra_interface" ] && interfaces="$interfaces $extra_interface"
 	config_get mode tproxy mode tproxy
 	config_get tproxy_port tproxy tproxy_port 7893
 	config_get_bool dns_hijack tproxy dns_hijack 1
@@ -52,7 +64,10 @@ validate_config() {
         case "$port" in ''|*[!0-9]*) return 1 ;; esac
         [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
     done
-    case "$interface" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    [ -n "$interfaces" ] || return 1
+    for iface in $interfaces; do
+        case "$iface" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    done
     if [ -n "$fake_ip_range6" ]; then
         case "$fake_ip_range6" in
             *[!0-9a-fA-F:/]*) return 1 ;;
@@ -78,7 +93,11 @@ port_listening() {
 }
 
 gen_rules() {
-	local device="$1" extra4="" extra6="" macs="" cidr mac
+	local devices="$1" extra4="" extra6="" macs="" cidr mac dev iface
+	local iif_guard=''
+	for dev in $devices; do
+		iif_guard="${iif_guard:+$iif_guard }iifname != \"$dev\""
+	done
 
 	for cidr in $bypass; do
 		case "$cidr" in
@@ -120,7 +139,7 @@ gen_rules() {
 
 		chain dstnat {
 			type nat hook prerouting priority dstnat - 5; policy accept;
-			iifname != "$device" return
+			$iif_guard return
 			meta mark $ROUTING_MARK return
 			ether saddr @bypass_src return
 	NFT
@@ -154,7 +173,7 @@ gen_rules() {
 
 		chain mangle_tproxy {
 			type filter hook prerouting priority mangle; policy accept;
-			iifname != "$device" return
+			$iif_guard return
 			meta mark $ROUTING_MARK return
 			ether saddr @bypass_src return
 		NFT
@@ -218,14 +237,19 @@ case "$1" in
 	up)
 		load_config
 		validate_config || { logger -t meow "gateway: invalid configuration"; exit 1; }
-		network_get_device device "$interface"
-		[ -n "$device" ] || {
-			logger -t meow "gateway: no device for interface '$interface'"
-			exit 1
-		}
-		case "$device" in *[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
+		devices=''
+		for iface in $interfaces; do
+			network_get_device dev "$iface"
+			if [ -z "$dev" ]; then
+				logger -t meow "gateway: no device for interface '$iface'; skipping"
+				continue
+			fi
+			case "$dev" in *[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
+			devices="${devices:+$devices }$dev"
+		done
+		[ -n "$devices" ] || { logger -t meow "gateway: no devices"; exit 1; }
 		mkdir -p "${RULES%/*}"
-		gen_rules "$device" > "$RULES"
+		gen_rules "$devices" > "$RULES"
         if ! nft -c -f "$RULES"; then
             logger -t meow 'gateway: invalid rules or missing kernel support; install kmod-nft-tproxy (opkg install, or apk add on newer OpenWrt)'
             exit 1
@@ -237,10 +261,10 @@ case "$1" in
 			exit 1
 		fi
 		if [ "$mode" = redirect ]; then
-			logger -t meow "gateway: redirect $device tcp -> :$tproxy_port"
+			logger -t meow "gateway: redirect $devices tcp -> :$tproxy_port"
 		else
 			route_up || { "$0" down; logger -t meow "gateway: policy routing failed"; exit 1; }
-			logger -t meow "gateway: tproxy $device tcp(redirect)+udp -> :$tproxy_port"
+			logger -t meow "gateway: tproxy $devices tcp(redirect)+udp -> :$tproxy_port"
 		fi
 		;;
 	down)
