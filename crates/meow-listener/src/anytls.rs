@@ -773,7 +773,7 @@ const TLS_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
 const TLS_BULK_READ_AHEAD: usize = 68 * 1024;
 const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
 const TLS_RECORD_OVERHEAD_CAP: usize = 256;
-const TLS_MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
+const TLS_MAX_WRITE_BATCH: usize = 5 * TLS_RECORD_PLAINTEXT_CAP;
 
 #[derive(Debug)]
 struct BufferedTcpIo<S> {
