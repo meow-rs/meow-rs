@@ -62,11 +62,13 @@ const QUEUED_FRAMES: usize = 16;
 const WIRE_SLAB_MIN_CAP: usize = MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
 const WIRE_SLAB_MAX_CAP: usize = 2 * WIRE_SLAB_MIN_CAP;
 const WRITE_BUF_POOL_CAP: usize = QUEUED_FRAMES;
+const IDLE_WRITE_BUF_POOL_CAP: usize = 2;
 const DIRECT_WIRE_THRESHOLD: usize = 32 * 1024;
 const SCRATCH_RETAIN_CAP: usize = 4 * WIRE_SLAB_MIN_CAP;
-const RECV_MIN_WINDOW: usize = 32 * 1024 + HEADER_OVERHEAD_SIZE;
-const RECV_SLAB_CAP: usize = 2 * RECV_MIN_WINDOW;
-const RECV_SPARE_SLABS: usize = 8;
+const RECV_TLS_RECORD_CAP: usize = 16 * 1024;
+const RECV_SLAB_CAP: usize = 5 * RECV_TLS_RECORD_CAP;
+const RECV_SPARE_SLABS: usize = 4;
+const IDLE_SLAB_TRIM_DELAY: Duration = Duration::from_millis(250);
 const STREAM_RX_BUDGET_BYTES: usize = 256 * 1024;
 const SESSION_RX_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STREAM_PENDING_FRAMES: usize = 1024;
@@ -735,7 +737,7 @@ impl StreamWriterState {
         let mut wire = self
             .stream
             .take_write_buf(HEADER_OVERHEAD_SIZE + n)
-            .unwrap_or_else(|| BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + n));
+            .unwrap_or_else(|| BytesMut::with_capacity(WIRE_SLAB_MIN_CAP));
         wire.put_u8(Command::Push as u8);
         wire.put_u32(self.stream.id);
         wire.put_u16(n as u16);
@@ -1380,6 +1382,56 @@ impl Session {
         }
     }
 
+    pub(crate) fn trim_write_pool_to(&self, max_keep: usize) {
+        let excess = {
+            let mut pool = self
+                .slab_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if max_keep == 0 {
+                std::mem::take(&mut *pool)
+            } else if pool.len() > max_keep {
+                pool.split_off(max_keep)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(excess);
+        if !self.has_initial_buf.load(Ordering::Acquire) {
+            let mut init = self
+                .initial_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if init.is_empty() {
+                init.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn trim_idle_pool_return(&self) {
+        self.trim_write_pool_to(IDLE_WRITE_BUF_POOL_CAP);
+    }
+
+    pub(crate) fn trim_idle_buffers(&self) {
+        self.trim_write_pool_to(0);
+    }
+
+    fn has_pooled_write_slabs(&self) -> bool {
+        !self
+            .slab_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_write_slab_count(&self) -> usize {
+        self.slab_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Publish session closure synchronously and notify the pool / waiters.
     /// Returns `true` on the winning `false -> true` transition.
     pub(crate) fn mark_closed_sync(&self) -> bool {
@@ -1388,6 +1440,7 @@ impl Session {
         self.rx_gate.closed.store(true, Ordering::Release);
         self.rx_gate.notify.notify_waiters();
         self.syn_watchdog.disarm();
+        self.trim_idle_buffers();
         self.closed_notify.notify_waiters();
         self.fire_pool_close_notify();
         let tasks = {
@@ -1835,38 +1888,87 @@ impl Session {
         }
     }
 
-    async fn write_batch_padded(
+    /// Pad only the leading prefix covering `sizes` (`pad_budget` bytes) in `scratch` and
+    /// stream any unpadded bulk tail directly via `write_unpadded_batch`, keeping wire
+    /// record splits byte-identical without coalescing `16 x 64 KiB` batches into `scratch`.
+    async fn write_padded_batch(
         &self,
         writer: &mut (dyn AsyncWrite + Send + Unpin),
-        buffer: &mut BytesMut,
+        init_prefix: &[u8],
+        items: &[LiveWrite],
+        scratch: &mut BytesMut,
         control_deadline: bool,
     ) -> Result<()> {
-        if !self.send_padding || self.pkt_counter.load(Ordering::Relaxed) >= self.padding.stop() {
-            Self::write_all_raw(writer, buffer, control_deadline).await?;
-            buffer.clear();
-            Self::flush_raw(writer, control_deadline).await?;
-            return Ok(());
-        }
-
         let factory = self.padding.load();
+        let stop = factory.stop();
         let pkt = self.pkt_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        if pkt >= factory.stop() {
-            Self::write_all_raw(writer, buffer, control_deadline).await?;
-            buffer.clear();
-            Self::flush_raw(writer, control_deadline).await?;
-            return Ok(());
+        if pkt >= stop {
+            let res = Self::write_unpadded_batch(
+                writer,
+                init_prefix,
+                items,
+                scratch,
+                control_deadline,
+                true,
+            )
+            .await;
+            *scratch = BytesMut::new();
+            return res;
         }
         let sizes = factory.generate_record_payload_sizes(pkt);
         if sizes.is_empty() {
-            Self::write_all_raw(writer, buffer, control_deadline).await?;
-            buffer.clear();
-            Self::flush_raw(writer, control_deadline).await?;
-            return Ok(());
+            let res = Self::write_unpadded_batch(
+                writer,
+                init_prefix,
+                items,
+                scratch,
+                control_deadline,
+                true,
+            )
+            .await;
+            if pkt + 1 >= stop {
+                *scratch = BytesMut::new();
+            }
+            return res;
+        }
+
+        let pad_budget: usize = sizes
+            .iter()
+            .copied()
+            .filter(|&s| s > 0)
+            .map(|s| s as usize)
+            .sum();
+        let mut prefix_len = init_prefix.len();
+        let mut split_idx = 0usize;
+        while prefix_len <= pad_budget && split_idx < items.len() {
+            prefix_len += match &items[split_idx] {
+                LiveWrite::Wire(wire) => wire.len(),
+                LiveWrite::Frame(frame) => HEADER_OVERHEAD_SIZE + frame.data.len(),
+            };
+            split_idx += 1;
+        }
+
+        scratch.clear();
+        if scratch.capacity() < prefix_len {
+            *scratch = BytesMut::new();
+            scratch.reserve(prefix_len);
+        }
+        scratch.extend_from_slice(init_prefix);
+        for item in &items[..split_idx] {
+            match item {
+                LiveWrite::Wire(wire) => scratch.extend_from_slice(wire),
+                LiveWrite::Frame(frame) => {
+                    scratch.put_u8(frame.cmd as u8);
+                    scratch.put_u32(frame.stream_id);
+                    scratch.put_u16(frame.data.len() as u16);
+                    scratch.extend_from_slice(&frame.data);
+                }
+            }
         }
 
         let mut pos = 0usize;
         for size in sizes {
-            let rem = buffer.len() - pos;
+            let rem = scratch.len() - pos;
             if size == CHECK_MARK {
                 if rem == 0 {
                     break;
@@ -1875,36 +1977,52 @@ impl Session {
             }
             let size = size as usize;
             if rem > size {
-                Self::write_all_raw(writer, &buffer[pos..pos + size], control_deadline).await?;
+                Self::write_all_raw(writer, &scratch[pos..pos + size], control_deadline).await?;
                 pos += size;
             } else if rem > 0 {
                 let pad_len = size.saturating_sub(rem + HEADER_OVERHEAD_SIZE);
                 if pad_len > 0 {
-                    buffer.reserve(HEADER_OVERHEAD_SIZE + pad_len);
-                    buffer.put_u8(Command::Waste as u8);
-                    buffer.put_u32(0);
-                    buffer.put_u16(pad_len as u16);
-                    buffer.put_bytes(0, pad_len);
+                    scratch.reserve(HEADER_OVERHEAD_SIZE + pad_len);
+                    scratch.put_u8(Command::Waste as u8);
+                    scratch.put_u32(0);
+                    scratch.put_u16(pad_len as u16);
+                    scratch.put_bytes(0, pad_len);
                 }
-                Self::write_all_raw(writer, &buffer[pos..], control_deadline).await?;
-                pos = buffer.len();
+                Self::write_all_raw(writer, &scratch[pos..], control_deadline).await?;
+                pos = scratch.len();
             } else {
-                buffer.clear();
+                scratch.clear();
                 pos = 0;
-                buffer.reserve(HEADER_OVERHEAD_SIZE + size);
-                buffer.put_u8(Command::Waste as u8);
-                buffer.put_u32(0);
-                buffer.put_u16(size as u16);
-                buffer.put_bytes(0, size);
-                Self::write_all_raw(writer, buffer, control_deadline).await?;
-                buffer.clear();
+                scratch.reserve(HEADER_OVERHEAD_SIZE + size);
+                scratch.put_u8(Command::Waste as u8);
+                scratch.put_u32(0);
+                scratch.put_u16(size as u16);
+                scratch.put_bytes(0, size);
+                Self::write_all_raw(writer, scratch, control_deadline).await?;
+                scratch.clear();
             }
         }
-        if pos < buffer.len() {
-            Self::write_all_raw(writer, &buffer[pos..], control_deadline).await?;
+        if pos < scratch.len() {
+            Self::write_all_raw(writer, &scratch[pos..], control_deadline).await?;
         }
-        buffer.clear();
-        Self::flush_raw(writer, control_deadline).await?;
+        scratch.clear();
+
+        if split_idx < items.len() {
+            Self::write_unpadded_batch(
+                writer,
+                &[],
+                &items[split_idx..],
+                scratch,
+                control_deadline,
+                true,
+            )
+            .await?;
+        } else {
+            Self::flush_raw(writer, control_deadline).await?;
+        }
+        if pkt + 1 >= stop || scratch.capacity() > SCRATCH_RETAIN_CAP {
+            *scratch = BytesMut::new();
+        }
         Ok(())
     }
 
@@ -1926,6 +2044,9 @@ impl Session {
                 return Ok(());
             }
         } else {
+            if scratch.capacity() == 0 {
+                scratch.reserve(WIRE_SLAB_MIN_CAP.max(init_prefix.len()));
+            }
             scratch.extend_from_slice(init_prefix);
         }
 
@@ -1943,6 +2064,9 @@ impl Session {
                         Self::write_all_raw(writer, scratch, control_deadline).await?;
                         scratch.clear();
                     }
+                    if scratch.capacity() == 0 {
+                        scratch.reserve(WIRE_SLAB_MIN_CAP);
+                    }
                     scratch.extend_from_slice(wire);
                 }
                 LiveWrite::Frame(frame) => {
@@ -1951,7 +2075,11 @@ impl Session {
                         Self::write_all_raw(writer, scratch, control_deadline).await?;
                         scratch.clear();
                     }
-                    scratch.reserve(frame_len);
+                    if scratch.capacity() == 0 {
+                        scratch.reserve(WIRE_SLAB_MIN_CAP.max(frame_len));
+                    } else {
+                        scratch.reserve(frame_len);
+                    }
                     scratch.put_u8(frame.cmd as u8);
                     scratch.put_u32(frame.stream_id);
                     scratch.put_u16(frame.data.len() as u16);
@@ -1964,7 +2092,7 @@ impl Session {
             scratch.clear();
         }
         if scratch.capacity() > SCRATCH_RETAIN_CAP {
-            *scratch = BytesMut::with_capacity(RECV_SLAB_CAP);
+            *scratch = BytesMut::new();
         }
         if should_flush {
             Self::flush_raw(writer, control_deadline).await?;
@@ -1997,15 +2125,27 @@ impl Session {
         let mut batch = Vec::with_capacity(32);
         let mut live_items: Vec<LiveWrite> = Vec::with_capacity(32);
         let mut permits: Vec<OwnedSemaphorePermit> = Vec::with_capacity(32);
-        let mut scratch = BytesMut::with_capacity(RECV_SLAB_CAP);
+        let mut scratch = BytesMut::new();
         let mut init_prefix: Vec<u8> = Vec::new();
         let mut dirty_flush = false;
+        let mut idle_timer = IdleSlabTimer::new();
 
         loop {
             let first = tokio::select! {
                 biased;
                 () = self.wait_closed() => return Ok(()),
-                item = rx.recv() => match item {
+                item = std::future::poll_fn(|cx| {
+                    if let Poll::Ready(item) = rx.poll_recv(cx) {
+                        idle_timer.note_activity();
+                        return Poll::Ready(item);
+                    }
+                    let scratch_has_cap = scratch.capacity() > 0;
+                    if idle_timer.poll_expired(cx, || scratch_has_cap || self.has_pooled_write_slabs()) {
+                        scratch = BytesMut::new();
+                        self.trim_idle_buffers();
+                    }
+                    Poll::Pending
+                }) => match item {
                     Some(i) => i,
                     None => break,
                 },
@@ -2107,28 +2247,15 @@ impl Session {
                     return Err(AnyTlsError::SessionClosed);
                 };
                 if use_padding {
-                    scratch.clear();
-                    scratch.extend_from_slice(&init_prefix);
-                    for item in &live_items {
-                        match item {
-                            LiveWrite::Wire(wire) => scratch.extend_from_slice(wire),
-                            LiveWrite::Frame(frame) => {
-                                scratch.reserve(HEADER_OVERHEAD_SIZE + frame.data.len());
-                                scratch.put_u8(frame.cmd as u8);
-                                scratch.put_u32(frame.stream_id);
-                                scratch.put_u16(frame.data.len() as u16);
-                                scratch.extend_from_slice(&frame.data);
-                            }
-                        }
-                    }
                     dirty_flush = false;
-                    let res = self
-                        .write_batch_padded(&mut **writer, &mut scratch, has_control)
-                        .await;
-                    if scratch.capacity() > SCRATCH_RETAIN_CAP {
-                        scratch = BytesMut::with_capacity(RECV_SLAB_CAP);
-                    }
-                    res
+                    self.write_padded_batch(
+                        &mut **writer,
+                        &init_prefix,
+                        &live_items,
+                        &mut scratch,
+                        has_control,
+                    )
+                    .await
                 } else {
                     let should_flush = must_flush || queue_empty;
                     let res = Self::write_unpadded_batch(
@@ -2213,6 +2340,7 @@ impl Session {
         let mut spare_slabs: Vec<BytesMut> = Vec::with_capacity(RECV_SPARE_SLABS);
         let mut last_push: Option<(u32, Arc<Stream>)> = None;
         let mut deferred_wake: Option<Arc<Stream>> = None;
+        let mut idle_timer = IdleSlabTimer::new();
 
         loop {
             while read_buf.len() >= HEADER_OVERHEAD_SIZE {
@@ -2302,10 +2430,25 @@ impl Session {
 
             prepare_recv_buf(&mut read_buf, &mut spare_slabs);
             debug_assert!(read_buf.capacity() > read_buf.len());
-            let n = tokio::select! {
-                biased;
-                () = self.wait_closed() => break,
-                res = reader.read_buf(&mut read_buf) => res?,
+            let n = {
+                let read_fut = reader.read_buf(&mut read_buf);
+                tokio::pin!(read_fut);
+                tokio::select! {
+                    biased;
+                    () = self.wait_closed() => break,
+                    res = std::future::poll_fn(|cx| {
+                        if let Poll::Ready(res) = read_fut.as_mut().poll(cx) {
+                            idle_timer.note_activity();
+                            return Poll::Ready(res);
+                        }
+                        let has_spares = !spare_slabs.is_empty();
+                        if idle_timer.poll_expired(cx, || has_spares) {
+                            spare_slabs.clear();
+                            spare_slabs.shrink_to_fit();
+                        }
+                        Poll::Pending
+                    }) => res?,
+                }
             };
             if n == 0 {
                 break;
@@ -2625,6 +2768,73 @@ impl Session {
     }
 }
 
+/// Reusable lazy-sliding idle timer so microsecond inter-frame `Poll::Pending`
+/// gaps during bulk relay never allocate a `Sleep` or churn Tokio's timer wheel.
+struct IdleSlabTimer {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
+    saw_activity: bool,
+    last_active: Option<Instant>,
+}
+
+impl IdleSlabTimer {
+    const fn new() -> Self {
+        Self {
+            sleep: None,
+            armed: false,
+            saw_activity: false,
+            last_active: None,
+        }
+    }
+
+    #[inline]
+    fn note_activity(&mut self) {
+        if self.armed {
+            self.saw_activity = true;
+        }
+    }
+
+    fn poll_expired(&mut self, cx: &mut Context<'_>, mut has_cache: impl FnMut() -> bool) -> bool {
+        if !self.armed {
+            if !has_cache() {
+                return false;
+            }
+            let now = Instant::now();
+            self.last_active = Some(now);
+            self.saw_activity = false;
+            self.armed = true;
+            let deadline = now + IDLE_SLAB_TRIM_DELAY;
+            match self.sleep.as_mut() {
+                Some(s) => s.as_mut().reset(deadline),
+                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+        } else if self.saw_activity {
+            self.last_active = Some(Instant::now());
+            self.saw_activity = false;
+        }
+
+        let sleep = self.sleep.as_mut().expect("armed initializes sleep");
+        loop {
+            if sleep.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            if !has_cache() {
+                self.armed = false;
+                return false;
+            }
+            let now = Instant::now();
+            let deadline = self
+                .last_active
+                .map_or(now, |last| last + IDLE_SLAB_TRIM_DELAY);
+            if now >= deadline {
+                self.armed = false;
+                return true;
+            }
+            sleep.as_mut().reset(deadline);
+        }
+    }
+}
+
 fn park_recv_slab(spare: &mut Vec<BytesMut>, slab: BytesMut) {
     if slab.capacity() == 0 {
         return;
@@ -2640,7 +2850,7 @@ fn park_recv_slab(spare: &mut Vec<BytesMut>, slab: BytesMut) {
 fn prepare_recv_buf(buf: &mut BytesMut, spare: &mut Vec<BytesMut>) {
     let len = buf.len();
     if len == 0 {
-        if buf.try_reclaim(RECV_SLAB_CAP) || buf.capacity() >= RECV_MIN_WINDOW {
+        if buf.try_reclaim(RECV_SLAB_CAP) || buf.capacity() >= WIRE_SLAB_MIN_CAP {
             return;
         }
         for slot in spare.iter_mut() {
@@ -2657,14 +2867,18 @@ fn prepare_recv_buf(buf: &mut BytesMut, spare: &mut Vec<BytesMut>) {
     let required_total = if len >= HEADER_OVERHEAD_SIZE {
         (HEADER_OVERHEAD_SIZE + u16::from_be_bytes([buf[5], buf[6]]) as usize).max(len + 1)
     } else {
-        RECV_MIN_WINDOW
+        len + WIRE_SLAB_MIN_CAP
     };
-    if buf.capacity() >= required_total
-        || (buf.try_reclaim(required_total.max(RECV_SLAB_CAP)) && buf.capacity() >= required_total)
+    // Keep at least one full 16 KiB TLS record of spare space so BoringSSL bulk reads
+    // never issue 14-byte runt `SSL_read`s after decoding 32 KiB peer frames.
+    let min_read_cap = (len + RECV_TLS_RECORD_CAP).min(RECV_SLAB_CAP);
+    let target_cap = required_total.max(min_read_cap);
+    if buf.capacity() >= target_cap
+        || (buf.try_reclaim(target_cap.max(RECV_SLAB_CAP)) && buf.capacity() >= target_cap)
     {
         return;
     }
-    if required_total <= RECV_SLAB_CAP {
+    if target_cap <= RECV_SLAB_CAP {
         for slot in spare.iter_mut() {
             if slot.try_reclaim(RECV_SLAB_CAP) {
                 debug_assert!(slot.is_empty());
@@ -2681,7 +2895,7 @@ fn prepare_recv_buf(buf: &mut BytesMut, spare: &mut Vec<BytesMut>) {
         park_recv_slab(spare, old);
         return;
     }
-    buf.reserve(required_total - len);
+    buf.reserve(target_cap - len);
 }
 
 impl Drop for Session {
@@ -3590,6 +3804,254 @@ mod tests {
         })
         .await
         .expect("all pending rx bytes must return to zero after stream drops");
+        sess.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn poll_write_data_sub_64k_warms_and_reuses_wire_slab_pool() {
+        let (sess_io, mut peer) = tokio::io::duplex(256 * 1024);
+        let (r, w) = tokio::io::split(sess_io);
+        let sess = Arc::new(Session::new_server(r, w, PaddingFactory::default()));
+        let writer = Arc::clone(&sess);
+        tokio::spawn(async move {
+            let _ = writer.process_stream_data().await;
+        });
+
+        let (stream, _) = sess.open_stream().await.unwrap();
+        let _ = read_raw_frame(&mut peer).await;
+        let mut io = StreamIo::new(Arc::clone(&stream));
+
+        let payload = vec![0x5Cu8; 16 * 1024];
+        let n = std::future::poll_fn(|cx| io.poll_write_data(cx, &payload))
+            .await
+            .unwrap();
+        assert_eq!(n, payload.len());
+        std::future::poll_fn(|cx| io.poll_flush_data(cx))
+            .await
+            .unwrap();
+        let (cmd, sid, got) = read_raw_frame(&mut peer).await;
+        assert_eq!((cmd, sid), (Command::Push, stream.id()));
+        assert_eq!(got, payload);
+        assert!(
+            io.take_write_buf(WIRE_SLAB_MIN_CAP).is_some(),
+            "sub-64 KiB poll_write_data must allocate WIRE_SLAB_MIN_CAP so recycle_live_slabs warms slab_pool"
+        );
+        sess.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn padded_client_batch_matches_reference_wire_and_bounds_scratch_capacity() {
+        struct RecordWriter(Vec<Vec<u8>>);
+        impl AsyncWrite for RecordWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let scheme = b"stop=3\n1=200-200\n2=120-120,c,300-300";
+        let pad = Arc::new(PaddingFactory::new(scheme).unwrap()).into_shared();
+        let (a, _b) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(a);
+        let sess = Session::new_client(r, w, pad, None);
+
+        // Packet 1: 55 B init_prefix + 16 x 64 KiB Wire slabs (~1 MiB burst).
+        let init_prefix = vec![0xAAu8; 55];
+        let mut items = Vec::with_capacity(16);
+        let mut expected = init_prefix.clone();
+        for i in 0..16u8 {
+            let mut slab = BytesMut::with_capacity(WIRE_SLAB_MIN_CAP);
+            slab.put_u8(Command::Push as u8);
+            slab.put_u32(1);
+            slab.put_u16(MAX_FRAME_PAYLOAD as u16);
+            slab.put_bytes(i.wrapping_add(1), MAX_FRAME_PAYLOAD);
+            expected.extend_from_slice(&slab);
+            items.push(LiveWrite::Wire(slab));
+        }
+
+        let mut rec1 = RecordWriter(Vec::new());
+        let mut scratch = BytesMut::new();
+        sess.write_padded_batch(&mut rec1, &init_prefix, &items, &mut scratch, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec1.0[0].len(),
+            200,
+            "leading padded record must keep exact scheme size"
+        );
+        assert!(
+            scratch.capacity() <= WIRE_SLAB_MIN_CAP + init_prefix.len(),
+            "padded scratch must never coalesce 1 MiB multi-slab batch: cap={}",
+            scratch.capacity()
+        );
+        let flat1: Vec<u8> = rec1.0.into_iter().flatten().collect();
+        assert_eq!(flat1, expected);
+
+        // Packet 2: short control frame (< 120 B) with CHECK_MARK (`c`) stops after Waste pad.
+        let short_items = vec![LiveWrite::Frame(Frame::with_data(
+            Command::Push,
+            1,
+            Bytes::from_static(b"hello"),
+        ))];
+        let mut rec2 = RecordWriter(Vec::new());
+        sess.write_padded_batch(&mut rec2, &[], &short_items, &mut scratch, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec2.0.len(),
+            1,
+            "CHECK_MARK must stop after first padded record when rem == 0"
+        );
+        assert_eq!(rec2.0[0].len(), 120);
+        assert_eq!(
+            scratch.capacity(),
+            0,
+            "scratch must release once pkt + 1 >= stop"
+        );
+    }
+
+    #[test]
+    fn prepare_recv_buf_eliminates_runt_reads_on_32k_mihomo_frames() {
+        const MIHOMO_PAYLOAD: usize = 32 * 1024;
+        const MIHOMO_WIRE: usize = HEADER_OVERHEAD_SIZE + MIHOMO_PAYLOAD;
+        const TLS_BULK_FILL: usize = 4 * RECV_TLS_RECORD_CAP;
+
+        let mut wire = Vec::with_capacity(32 * MIHOMO_WIRE);
+        for i in 0..32u8 {
+            wire.push(Command::Push as u8);
+            wire.extend_from_slice(&1u32.to_be_bytes());
+            wire.extend_from_slice(&(MIHOMO_PAYLOAD as u16).to_be_bytes());
+            wire.extend(std::iter::repeat_n(i, MIHOMO_PAYLOAD));
+        }
+
+        let mut read_buf = BytesMut::with_capacity(RECV_SLAB_CAP);
+        let mut spare = Vec::with_capacity(RECV_SPARE_SLABS);
+        let mut in_flight: VecDeque<Bytes> = VecDeque::new();
+        let mut cursor = 0usize;
+        let mut decoded = 0usize;
+        let mut fills = 0usize;
+
+        while cursor < wire.len() {
+            prepare_recv_buf(&mut read_buf, &mut spare);
+            let avail_room = read_buf.capacity() - read_buf.len();
+            assert!(
+                avail_room >= RECV_TLS_RECORD_CAP,
+                "prepare_recv_buf left a <16 KiB runt TLS read window ({avail_room} B)"
+            );
+            assert!(spare.len() <= RECV_SPARE_SLABS);
+            let take = avail_room.min(TLS_BULK_FILL).min(wire.len() - cursor);
+            read_buf.extend_from_slice(&wire[cursor..cursor + take]);
+            cursor += take;
+            fills += 1;
+
+            while read_buf.len() >= HEADER_OVERHEAD_SIZE {
+                let dlen = u16::from_be_bytes([read_buf[5], read_buf[6]]) as usize;
+                if read_buf.len() < HEADER_OVERHEAD_SIZE + dlen {
+                    break;
+                }
+                read_buf.advance(HEADER_OVERHEAD_SIZE);
+                let chunk = read_buf.split_to(dlen).freeze();
+                assert_eq!(chunk.len(), MIHOMO_PAYLOAD);
+                assert!(chunk.iter().all(|&b| b == decoded as u8));
+                in_flight.push_back(chunk);
+                decoded += 1;
+                if in_flight.len() > 4 {
+                    in_flight.pop_front();
+                }
+            }
+        }
+        assert_eq!(decoded, 32);
+        // 32 x 32,775 B = 1,048,800 B (~16.003 x 64 KiB fills); without 16 KiB record headroom,
+        // 14-byte runt reads double the read loop to >= 32 iterations.
+        assert!(
+            fills <= 18,
+            "expected ~17 bulk fills for 32 x 32 KiB frames, got {fills}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cooldown_trims_tx_slab_pool_and_rx_spare_slabs() {
+        let (sess, mut peer, _slots, mut rx) = spawn_inbound_session(512 * 1024, 4);
+        send_v2_settings(&mut peer).await;
+        write_raw_frame(&mut peer, Command::Syn, 1, &[]).await;
+        let (s1, _p1) = rx.recv().await.unwrap();
+        let mut io = StreamIo::new(Arc::clone(&s1));
+
+        // Warm TX `slab_pool` via a 64 KiB headroom write.
+        let mut slab = BytesMut::with_capacity(WIRE_SLAB_MIN_CAP);
+        slab.put_bytes(0, HEADER_OVERHEAD_SIZE);
+        slab.extend_from_slice(&[0x31u8; 4096]);
+        let mut slot = Some(slab);
+        std::future::poll_fn(|cx| io.poll_write_bytes_data(cx, &mut slot))
+            .await
+            .unwrap();
+        std::future::poll_fn(|cx| io.poll_flush_data(cx))
+            .await
+            .unwrap();
+        let _ = read_raw_frame(&mut peer).await;
+        assert_eq!(sess.pooled_write_slab_count(), 1);
+
+        // Queue 4 x 48 KiB inbound Push frames before reading so `recv_loop` populates `spare_slabs`.
+        let rx_chunk = vec![0x62u8; 48 * 1024];
+        for _ in 0..4 {
+            write_raw_frame(&mut peer, Command::Push, 1, &rx_chunk).await;
+        }
+        let mut sink = vec![0u8; 4 * rx_chunk.len()];
+        io.read_exact(&mut sink).await.unwrap();
+        assert!(sink.iter().all(|&b| b == 0x62));
+
+        // Still warm at 150ms (< 250ms IDLE_SLAB_TRIM_DELAY); activity at t=150ms slides the window.
+        tokio::time::advance(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sess.pooled_write_slab_count(), 1);
+
+        let mut mid = io
+            .take_write_buf(WIRE_SLAB_MIN_CAP)
+            .expect("warm slab at 150ms");
+        mid.put_bytes(0, HEADER_OVERHEAD_SIZE);
+        mid.extend_from_slice(&[0x44u8; 1024]);
+        let mut mid_slot = Some(mid);
+        std::future::poll_fn(|cx| io.poll_write_bytes_data(cx, &mut mid_slot))
+            .await
+            .unwrap();
+        std::future::poll_fn(|cx| io.poll_flush_data(cx))
+            .await
+            .unwrap();
+        let _ = read_raw_frame(&mut peer).await;
+        assert_eq!(sess.pooled_write_slab_count(), 1);
+
+        // At t=300ms (150ms since t=150ms activity, past original 250ms), timer must NOT trim early.
+        tokio::time::advance(Duration::from_millis(150)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sess.pooled_write_slab_count(),
+            1,
+            "intermediate activity must slide idle trim deadline without premature eviction"
+        );
+
+        // At t=420ms (270ms since t=150ms activity), pooled slabs trim to 0 cleanly.
+        tokio::time::advance(Duration::from_millis(120)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sess.pooled_write_slab_count(),
+            0,
+            "idle session must release pooled TX slabs 250ms after last activity"
+        );
+
+        write_raw_frame(&mut peer, Command::Push, 1, b"post-trim").await;
+        let mut post = [0u8; 9];
+        io.read_exact(&mut post).await.unwrap();
+        assert_eq!(&post, b"post-trim");
         sess.close().await.unwrap();
     }
 }

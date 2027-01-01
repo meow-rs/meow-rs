@@ -685,7 +685,7 @@ impl PoolInner {
         checkout_id: u64,
         session: &Arc<Session>,
     ) {
-        let (to_close, notify) = {
+        let (to_close, parked_idle, notify) = {
             let mut st = self
                 .state
                 .lock()
@@ -715,7 +715,7 @@ impl PoolInner {
                 let was_closing = st.live.get(&session_id).is_some_and(|e| {
                     matches!(e.state, LiveState::CheckedOut { closing: true, .. })
                 });
-                (st.take_live(session_id), was_closing)
+                (st.take_live(session_id), false, was_closing)
             } else {
                 let seq = st.next_seq;
                 st.next_seq = st.next_seq.wrapping_add(1);
@@ -744,9 +744,12 @@ impl PoolInner {
                     None
                 };
                 self.ensure_cleanup_locked(&mut st, session);
-                (evicted, true)
+                (evicted, true, true)
             }
         };
+        if parked_idle {
+            session.trim_idle_pool_return();
+        }
         if notify {
             self.return_notify.notify_waiters();
         }
@@ -1750,5 +1753,69 @@ mod tests {
         unpooled_sess.close().await.unwrap();
         s2.close().await;
         client.stop_session_pool_cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn return_checkout_trims_surplus_write_slabs_and_close_clears_all() {
+        use crate::anytls::session::StreamIo;
+        use bytes::BytesMut;
+
+        let pool = PoolInner::new(SessionPoolConfig {
+            check_interval: Duration::ZERO,
+            ..Default::default()
+        });
+        let (sess_io, mut peer) = tokio::io::duplex(512 * 1024);
+        let (r, w) = tokio::io::split(sess_io);
+        let sess = Arc::new(Session::new_server(r, w, PaddingFactory::default()));
+        let writer = Arc::clone(&sess);
+        tokio::spawn(async move {
+            let _ = writer.process_stream_data().await;
+        });
+        tokio::spawn(async move {
+            let mut sink = [0u8; 16 * 1024];
+            while let Ok(n) = peer.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let mut checkout = pool.register_checked_out(&sess, 1).unwrap();
+        let (stream, _) = sess.open_stream().await.unwrap();
+        let mut io = StreamIo::new(Arc::clone(&stream));
+        let slabs: Vec<BytesMut> = (0..6)
+            .map(|_| {
+                let mut b = BytesMut::with_capacity(64 * 1024);
+                b.resize(7 + 1024, 0);
+                b[7..].fill(0x44);
+                b
+            })
+            .collect();
+        for slab in slabs {
+            let mut slot = Some(slab);
+            std::future::poll_fn(|cx| io.poll_write_bytes_data(cx, &mut slot))
+                .await
+                .unwrap();
+        }
+        std::future::poll_fn(|cx| io.poll_flush_data(cx))
+            .await
+            .unwrap();
+        assert_eq!(sess.pooled_write_slab_count(), 6);
+
+        let (gen, sid, cid) = (
+            checkout.generation,
+            checkout.session_id,
+            checkout.checkout_id,
+        );
+        checkout.disarm();
+        pool.return_checkout(gen, sid, cid, &sess);
+        assert_eq!(
+            sess.pooled_write_slab_count(),
+            2,
+            "returning a session to idle must immediately cap retained TX slabs to 2"
+        );
+
+        sess.close().await.unwrap();
+        assert_eq!(sess.pooled_write_slab_count(), 0);
     }
 }

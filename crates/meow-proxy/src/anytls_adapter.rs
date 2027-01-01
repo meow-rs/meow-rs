@@ -906,6 +906,14 @@ impl TlsConnect for MeowTlsConnect {
 
 struct DefaultTcpDialer;
 
+impl DefaultTcpDialer {
+    async fn connect_nodelay(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+        let tcp = meow_common::connect_tcp_host(host, port).await?;
+        let _ = tcp.set_nodelay(true);
+        Ok(tcp)
+    }
+}
+
 impl meow_transport::anytls::TransportDialer for DefaultTcpDialer {
     fn dial<'a>(
         &'a self,
@@ -913,7 +921,7 @@ impl meow_transport::anytls::TransportDialer for DefaultTcpDialer {
         port: u16,
     ) -> meow_transport::anytls::TransportDialFuture<'a> {
         Box::pin(async move {
-            let tcp = meow_common::connect_tcp_host(host, port).await?;
+            let tcp = Self::connect_nodelay(host, port).await?;
             Ok(Box::new(tcp) as Box<dyn meow_transport::Stream>)
         })
     }
@@ -1953,5 +1961,21 @@ mod tests {
                 .await
                 .expect("owned session must close once both split halves drop");
         }
+    }
+
+    #[tokio::test]
+    async fn default_tcp_dialer_enables_tcp_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let tcp = DefaultTcpDialer::connect_nodelay("127.0.0.1", port)
+            .await
+            .unwrap();
+        assert!(
+            tcp.nodelay().unwrap(),
+            "outbound AnyTLS TCP transport must disable Nagle via TCP_NODELAY"
+        );
+        let (_accepted, _) = accept_task.await.unwrap();
     }
 }
