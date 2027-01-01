@@ -8,17 +8,23 @@ use std::{
 };
 
 #[cfg(test)]
-use aes_gcm::Tag;
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
-    Aes256Gcm, Nonce,
+    Aes256Gcm, Nonce, Tag,
 };
 use boring::aead::{AeadCtx, Algorithm};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroizing;
+
+pub(crate) use crate::crypto::x25519_public_from_private;
+pub(crate) use crate::tls_record::{
+    put_u16, put_u24, read_u24, take, take_u16, take_u24, take_u8, TlsRecord,
+};
 
 // Secret-erasure contract: every caller-owned buffer that carries handshake
 // secrets — private keys, ECDH/KEM shared secrets, AuthKey, the HKDF chain,
@@ -1375,46 +1381,29 @@ pub(crate) fn build_reality_client_hello(
     reality_plain[4..8].copy_from_slice(&unix.to_be_bytes());
     reality_plain[8..16].copy_from_slice(&reality.short_id);
 
-    let cipher = Aes256Gcm::new_from_slice(&*aead_key)
-        .map_err(|e| TransportError::Tls(format!("Reality AES-GCM key: {e}")))?;
-    let nonce = Nonce::from_slice(&random[20..32]);
-    let mut session_id = Zeroizing::new(reality_plain.to_vec());
+    let cipher = crate::crypto::AeadKey::aes_256_gcm(&*aead_key);
+    let nonce: &[u8; 12] = random[20..32].try_into().expect("12-byte reality nonce");
+    let mut session_id = Zeroizing::new([0u8; 32]);
+    session_id[..16].copy_from_slice(&*reality_plain);
     let tag = cipher
-        .encrypt_in_place_detached(nonce, &hello, &mut session_id)
+        .seal_detached(nonce, &hello, &mut session_id[..16])
         .map_err(|e| TransportError::Tls(format!("Reality session_id seal: {e}")))?;
-    session_id.extend_from_slice(&tag);
-    if session_id.len() != 32 {
-        return Err(TransportError::Tls(
-            "Reality session_id must be exactly 32 bytes".into(),
-        ));
-    }
-    hello[39..71].copy_from_slice(&session_id);
+    session_id[16..].copy_from_slice(&tag);
+    hello[39..71].copy_from_slice(&*session_id);
     Ok((hello, aead_key))
-}
-
-fn wrap_plain_record_version(typ: u8, payload: &[u8], version: [u8; 2]) -> Result<Vec<u8>> {
-    if payload.len() > u16::MAX as usize {
-        return Err(TransportError::Tls("TLS record payload too large".into()));
-    }
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.push(typ);
-    out.extend_from_slice(&version);
-    put_u16(payload.len() as u16, &mut out);
-    out.extend_from_slice(payload);
-    Ok(out)
 }
 
 /// TLS 1.3 permits 0x0301 on the first ClientHello record for middlebox
 /// compatibility, so the client-side writer keeps that legacy shape.
 pub(crate) fn wrap_plain_record(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    wrap_plain_record_version(typ, payload, [0x03, 0x01])
+    crate::tls_record::wrap_plain_record_version(typ, payload, [0x03, 0x01], u16::MAX as usize)
 }
 
 /// Server responses use the TLS 1.3 record version. uTLS clients reject a
 /// ServerHello flight wrapped as 0x0301 even though they accept that version
 /// on an inbound ClientHello.
 pub(crate) fn wrap_plain_record_tls13(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    wrap_plain_record_version(typ, payload, [0x03, 0x03])
+    crate::tls_record::wrap_plain_record_version(typ, payload, [0x03, 0x03], u16::MAX as usize)
 }
 
 async fn read_plain_handshake<R: AsyncRead + Unpin>(r: &mut R, expected: u8) -> Result<Vec<u8>> {
@@ -1530,30 +1519,8 @@ async fn fill_decrypted_handshake<R: AsyncRead + Unpin>(
     }
 }
 
-pub(crate) struct TlsRecord {
-    pub(crate) header: [u8; 5],
-    pub(crate) typ: u8,
-    pub(crate) payload: Vec<u8>,
-}
-
 pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<TlsRecord>> {
-    let mut header = [0u8; 5];
-    match r.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-    if len > 18 * 1024 {
-        return Err(TransportError::Tls(format!("TLS record too large: {len}")));
-    }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload).await?;
-    Ok(Some(TlsRecord {
-        header,
-        typ: header[0],
-        payload,
-    }))
+    crate::tls_record::read_record_bounded(r, 18 * 1024).await
 }
 
 /// All fields borrow the raw ServerHello: parsing allocates nothing.
@@ -2463,57 +2430,9 @@ pub(crate) fn clamp_x25519_private(private: &mut [u8; 32]) {
     private[31] |= 64;
 }
 
-pub(crate) fn x25519_public_from_private(private: &[u8; 32]) -> [u8; 32] {
-    x25519_dalek::x25519(*private, x25519_dalek::X25519_BASEPOINT_BYTES)
-}
-
 pub(crate) fn x25519(private: &[u8; 32], peer_public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
-    let out = Zeroizing::new(x25519_dalek::x25519(*private, *peer_public));
-    // An all-zero shared secret means the peer sent a low-order point; BoringSSL's
-    // `X25519` reports that as a failure and RFC 7748 §6.1 requires rejecting it.
-    if bool::from(out.ct_eq(&[0u8; 32])) {
-        return Err(TransportError::Tls("X25519 ECDH failed".into()));
-    }
-    Ok(out)
-}
-
-pub(crate) fn take<'a>(input: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = pos
-        .checked_add(len)
-        .ok_or_else(|| TransportError::Tls("TLS parser offset overflow".into()))?;
-    let out = input
-        .get(*pos..end)
-        .ok_or_else(|| TransportError::Tls("TLS parser truncated input".into()))?;
-    *pos = end;
-    Ok(out)
-}
-
-pub(crate) fn take_u8(input: &[u8], pos: &mut usize) -> Result<u8> {
-    Ok(take(input, pos, 1)?[0])
-}
-
-pub(crate) fn take_u16(input: &[u8], pos: &mut usize) -> Result<u16> {
-    let b = take(input, pos, 2)?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-pub(crate) fn take_u24(input: &[u8], pos: &mut usize) -> Result<usize> {
-    let b = take(input, pos, 3)?;
-    Ok(read_u24(b))
-}
-
-pub(crate) fn read_u24(b: &[u8]) -> usize {
-    ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize
-}
-
-pub(crate) fn put_u16(value: u16, out: &mut Vec<u8>) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-pub(crate) fn put_u24(value: usize, out: &mut Vec<u8>) {
-    out.push(((value >> 16) & 0xff) as u8);
-    out.push(((value >> 8) & 0xff) as u8);
-    out.push((value & 0xff) as u8);
+    crate::crypto::x25519_dh(private, peer_public)
+        .ok_or_else(|| TransportError::Tls("X25519 ECDH failed".into()))
 }
 
 #[cfg(test)]

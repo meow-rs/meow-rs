@@ -70,11 +70,10 @@ The workspace has 20 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored fork of `anytls-rs` (lib name `anytls_rs`); MIT-licensed, in-tree to provide `Stream::close()` (see [#262](https://github.com/meow-rs/meow-rs/issues/262)). Pulled in by `meow-proxy`'s opt-in `anytls` feature and `meow-listener`'s `listener-anytls` |
 | `meow-lwip` | Vendored fork of `lwip` (madeye/lwip); MIT/Apache-2.0 bindings over BSD-3 lwIP C sources, in-tree because crates.io forbids `git` deps. Lib name `lwip`; pulled in only by `meow-listener`'s `listener-tun` feature |
-| `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
+| `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` over BoringSSL AEAD (`boring`) + RustCrypto BLAKE2s/X25519 — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meow-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
-| `meow-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade, XHTTP) — protocol-agnostic, no dep on other meow-rs crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
+| `meow-transport` | Composable stream-transport layers & BoringSSL crypto primitives (TLS, REALITY, stream-only AnyTLS framing/session pool, WebSocket, gRPC, HTTP/2, HTTP Upgrade, XHTTP) — protocol-agnostic, no dep on other meow-rs crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
 | `meow-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject, Rematch, DNS), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
 | `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, Tailscale, process, logic composition) |
 | `meow-module` | Surge module and script declaration parser |
@@ -88,6 +87,7 @@ The workspace has 20 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API → health checks → subscription refresh |
 | `meow-cli` | `meow-cli` binary: controls a running meow over its REST API (plain HTTP client; of the engine crates it links only `meow-common`, for `controller_file`, the 0600 file meow writes once its `external-controller` is bound and meow-cli reads to find it with no options); ships its agent skill at `skills/meow-cli/SKILL.md`, which the desktop release archives carry as `skills/meow-cli/` (`desktop: true` in `build.yml`). Unpublished: the crates.io name belongs to an unrelated crate |
 | `meow-bench` | Standalone benchmark binary (throughput, latency, connection-rate, DNS, memory, binary-size, config-reload, idle/steady footprint, proxied-outbound via sing-box) |
+| `meow-testkit` | Dev-only (`publish = false`) loopback AnyTLS server (`LoopbackAnytlsServer`) and `rustls` certificate fixtures |
 
 ### Startup Flow
 
@@ -167,9 +167,11 @@ cargo clippy -p meow-common --all-targets -- -D warnings
 cargo test -p meow-common --lib -- logbook traffic_ledger
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test -p meow-listener --all-features --lib udp_port_53
-# The `anytls` feature is opt-in in meow-proxy — the adapter's uot/desync
-# tests never compile under its default features.
-cargo test -p meow-proxy --features anytls --lib
+# The `anytls` feature is opt-in in meow-transport and meow-proxy — session/pool
+# framing tests and the adapter's uot/desync + loopback suites never compile under
+# default features.
+cargo test -p meow-transport --features anytls --lib anytls
+cargo test -p meow-proxy --features anytls --lib --test anytls_integration --test anytls_leak
 # DNS over QUIC / DoH3 are behind `dns-quic`; the peer is an in-process quiche
 # server, so this suite needs no network.
 cargo test -p meow-dns --features quic-dns --test quic_dns_integration
@@ -437,7 +439,7 @@ See [docs/benchmarks/index.md](docs/benchmarks/index.md) for a collated table of
 
 - **Async runtime**: tokio (multi-threaded)
 - **Proxy protocols**: `shadowsocks` crate for SS; TLS for Trojan/VLESS/VMess/HTTP/SOCKS5 goes through `meow_transport::tls::TlsLayer`
-- **TLS/crypto backend**: BoringSSL is the single crypto library. `meow-transport`'s `tls` feature *is* BoringSSL (`boring`/`tokio-boring`; `boring-tls` is a no-op alias); health probes, the internal HTTP fetcher (`meow-config/src/internal_http.rs`, which replaced `reqwest`), DoT/DoH, and the vendored anytls client (via its `TlsConnect` hook) all reuse the same `TlsLayer`. Hysteria2's QUIC uses `quiche` with the `boringssl-boring-crate` feature, so it links the SAME vendored BoringSSL — no rustls, no second crypto lib. **`boring`, `tokio-boring` and `boring-sys` are bumped together** (workspace table, currently 5.2): quiche 0.30+ accepts `boring >=4.19,<6` and detects the major via `DEP_BORINGSSL_VERSION_MAJOR`, so a single `links = "boringssl"` copy is shared; a stale `boring-sys` pin is a second `links` package and cargo refuses to resolve. rustls survives only as a dev-dependency for the loopback TLS test servers. `boring-sys` needs cmake + a C++ compiler on every build
+- **TLS/crypto backend**: BoringSSL is the single crypto library. `meow-transport`'s `tls` feature *is* BoringSSL (`boring`/`tokio-boring`; `boring-tls` is a no-op alias); health probes, the internal HTTP fetcher (`meow-config/src/internal_http.rs`, which replaced `reqwest`), DoT/DoH, and the AnyTLS client (`meow_transport::anytls`, via its `TlsConnect` hook) all reuse the same `TlsLayer`. Hysteria2's QUIC uses `quiche` with the `boringssl-boring-crate` feature, so it links the SAME vendored BoringSSL — no rustls, no second crypto lib. **`boring`, `tokio-boring` and `boring-sys` are bumped together** (workspace table, currently 5.2): quiche 0.30+ accepts `boring >=4.19,<6` and detects the major via `DEP_BORINGSSL_VERSION_MAJOR`, so a single `links = "boringssl"` copy is shared; a stale `boring-sys` pin is a second `links` package and cargo refuses to resolve. rustls survives only as a dev-dependency for the loopback TLS test servers. `boring-sys` needs cmake + a C++ compiler on every build
 - **DNS**: `hickory-proto` (in-tree client, caching resolver, FakeIP, and UDP/TCP server)
 - **Web framework**: axum + tower
 - **GeoIP**: `maxminddb`

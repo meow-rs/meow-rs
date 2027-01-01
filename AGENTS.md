@@ -157,11 +157,10 @@ The workspace has 20 crates:
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored `anytls-rs` fork (lib name `anytls_rs`) for `Stream::close()`, gated behind `anytls` (`meow-proxy`) and `listener-anytls` (`meow-listener`) |
 | `meow-lwip` | Vendored `lwip` fork (lib name `lwip`) for TUN TCP/UDP stack, gated behind `listener-tun` |
-| `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
+| `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over BoringSSL AEAD + RustCrypto BLAKE2s/X25519 |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
-| `meow-transport` | Composable stream transports — BoringSSL TLS/ECH/uTLS, REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
+| `meow-transport` | Composable stream transports & BoringSSL crypto primitives — BoringSSL TLS/ECH/uTLS, REALITY, AnyTLS stream framing/session pool, WebSocket, gRPC, HTTP/2, HTTP Upgrade, XHTTP |
 | `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, Tailscale, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
 | `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, Tailscale, process, logic composition) |
 | `meow-module` | Surge module and script declaration parser |
@@ -175,6 +174,7 @@ The workspace has 20 crates:
 | `meow-app` | Daemon entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |
 | `meow-bench` | Standalone benchmark harness (`publish = false`) |
 | `meow-cli` | Companion CLI for controlling a running `meow` daemon over its REST API (`publish = false`) |
+| `meow-testkit` | Shared loopback AnyTLS server (`LoopbackAnytlsServer`) and `rustls` certificate fixtures (`publish = false`) |
 
 ### Startup Flow
 

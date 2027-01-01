@@ -1,14 +1,9 @@
 //! AnyTLS outbound (issue #75).
 //!
-//! Thin wrapper over the `anytls-rs` crate's `Client`. The protocol itself
-//! — TLS handshake, password auth, session multiplexing, padding scheme —
-//! lives upstream; this file only translates between meow-rs's `ProxyAdapter`
-//! trait and `anytls_rs`'s `Client::create_proxy_stream` / `Session` API,
-//! plus the sing-box udp-over-tcp v2 framing that carries UDP (see the `uot`
-//! section below).
-//!
-//! `tests/anytls_integration.rs` covers TCP and UDP end to end against an
-//! in-process `anytls_rs::server::Server`; no external anytls server needed.
+//! Adapter over `meow_transport::anytls::client::Client` (`create_proxy_stream`
+//! / `Session`), plus sing-box udp-over-tcp v2 framing for UDP (see the `uot`
+//! section below). `tests/anytls_integration.rs` covers TCP and UDP end to end
+//! against `meow_testkit::LoopbackAnytlsServer`.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -16,20 +11,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-pub use anytls_rs::client::SessionPoolConfig as AnytlsPoolOptions;
-use anytls_rs::client::{Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR};
-use anytls_rs::padding::PaddingFactory;
-use anytls_rs::session::{
-    Session, Stream as AnytlsStream, StreamIo, StreamReadHalf, StreamWriteHalf,
-};
-use anytls_rs::{AsyncStream, SyncStream, TlsConnect, TlsConnectFuture};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+pub use meow_transport::anytls::client::SessionPoolConfig as AnytlsPoolOptions;
+use meow_transport::anytls::client::{
+    Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR,
+};
+use meow_transport::anytls::padding::PaddingFactory;
+use meow_transport::anytls::session::{
+    Session, Stream as AnytlsStream, StreamIo, StreamReadHalf, StreamWriteHalf, MAX_FRAME_PAYLOAD,
+};
+use meow_transport::anytls::{AnyTlsError, TlsConnect, TlsConnectFuture};
 use meow_transport::tls::{TlsConfig, TlsLayer};
 use meow_transport::Transport as _;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
 use meow_common::{
     AdapterType, ConnWriteHalf, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
@@ -198,20 +194,11 @@ impl AnytlsAdapter {
         pool: AnytlsPoolOptions,
         udp: bool,
     ) -> std::result::Result<Self, String> {
-        // Bridge meow_common's outbound-socket hooks (resolver-aware TCP
-        // dialer + Android `SocketProtector`) into anytls-rs's separate
-        // registries exactly once — see `install_anytls_bridges`.
-        install_anytls_bridges();
-
         let server_addr = match server.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
             Err(_) => format!("{server}:{port}"),
         };
 
-        // Same BoringSSL TlsLayer every other TLS outbound uses; the
-        // SSL_CTX is shared across proxies with the same shaping key.
-        // `Arc`-shared with `MeowTlsConnect` so `connect_over` can run the
-        // identical handshake on a relay-supplied stream.
         let tls_layer = Arc::new(
             TlsLayer::new(tls_config).map_err(|e| format!("anytls[{name}]: tls config: {e}"))?,
         );
@@ -221,8 +208,9 @@ impl AnytlsAdapter {
 
         let padding = PaddingFactory::default();
 
-        let client =
+        let mut client =
             AnytlsClient::with_pool_config(password, server_addr.clone(), tls, padding, pool);
+        client.set_transport_dialer(Arc::new(DefaultTcpDialer));
 
         Ok(Self {
             name: name.to_string(),
@@ -240,7 +228,7 @@ impl AnytlsAdapter {
     /// The config layer attaches this only for a real chain
     /// (`dialer.is_proxy()`); the no-op `DirectDialer` keeps the client's
     /// own `connect_tcp_host` path. The dialer returns the raw chained
-    /// stream — the vendored client then runs its usual TLS handshake
+    /// stream — the client then runs its usual TLS handshake
     /// (`connect_stream`), auth and session setup on top, and the session
     /// pools like a direct one (the client holds one transport class, so
     /// pooled sessions can never be mixed across paths). `udp: true`
@@ -298,7 +286,7 @@ impl ProxyAdapter for AnytlsAdapter {
     /// Run TLS + the AnyTLS session handshake over an existing stream
     /// (relay chain).
     ///
-    /// The vendored client's pool path dials its own transport, so the
+    /// The client's pool path dials its own transport, so the
     /// adapter runs its shared `TlsLayer` itself and hands the handshaken
     /// stream to `create_proxy_stream_on_tls`. The session that comes
     /// back is **not** pooled — pooling it would let a later `dial_tcp`
@@ -389,9 +377,9 @@ impl ProxyAdapter for AnytlsAdapter {
 /// An `AnyTlsError::Io` carries the real io error — `raw_os_error` survives
 /// for `DialFailureTracker`'s local-resource classification (issue #668);
 /// stringifying it would dead-mark the member for EMFILE & friends.
-fn anytls_err(context: &str, e: anytls_rs::AnyTlsError) -> MeowError {
+fn anytls_err(context: &str, e: AnyTlsError) -> MeowError {
     match e {
-        anytls_rs::AnyTlsError::Io(e) => MeowError::Io(e),
+        AnyTlsError::Io(e) => MeowError::Io(e),
         other => MeowError::Proxy(format!("anytls {context}: {other}")),
     }
 }
@@ -739,7 +727,7 @@ impl ConnWriteHalf for AnytlsWriteHalf {
 /// header must fit in 64 KiB. The largest possible IPv6 header is
 /// ATYP(1) + addr(16) + port(2) + length(2) = 21 bytes, which still leaves
 /// room for a maximum-size (65507-byte) UDP payload.
-const MAX_UOT_FRAME: usize = anytls_rs::session::writer::MAX_FRAME_PAYLOAD;
+const MAX_UOT_FRAME: usize = MAX_FRAME_PAYLOAD;
 
 /// The one-shot UoT bind request shared with the TUIC `udp-over-stream`
 /// adapter (see [`encode_uot_bind_request`]).
@@ -899,136 +887,56 @@ fn normalize_name(value: &str, field: &str) -> std::result::Result<String, Strin
     Ok(normalized.to_string())
 }
 
-/// Bridges `meow_transport::tls::TlsLayer` into anytls-rs's [`TlsConnect`]
-/// hook so the vendored client links no TLS library of its own.
 struct MeowTlsConnect {
     layer: Arc<TlsLayer>,
 }
 
 impl TlsConnect for MeowTlsConnect {
-    fn connect(&self, tcp: TcpStream) -> TlsConnectFuture<'_> {
+    fn connect_stream(&self, stream: Box<dyn meow_transport::Stream>) -> TlsConnectFuture<'_> {
         Box::pin(async move {
-            let mut stream = self.layer.connect(Box::new(tcp)).await.map_err(|e| {
-                // Keep the socket io error verbatim — `anytls_err` maps
-                // `Io` back to `MeowError::Io`, so errno survives to the
-                // group dead-mark classifiers (issue #668); same arm the
-                // `connect_over` path takes.
-                match e {
-                    meow_transport::TransportError::Io(e) => anytls_rs::AnyTlsError::Io(e),
-                    other => anytls_rs::AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
-                }
+            let mut tls_stream = self.layer.connect(stream).await.map_err(|e| match e {
+                meow_transport::TransportError::Io(e) => AnyTlsError::Io(e),
+                other => AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
             })?;
-            meow_transport::enable_bulk_read(&mut *stream);
-            Ok(Box::new(stream) as Box<dyn AsyncStream>)
-        })
-    }
-
-    /// The `dialer-proxy` leg of the same hook: the client's transport
-    /// dialer already connected the stream (through the front proxy), so
-    /// the identical `TlsLayer` handshake runs over it — the exact path
-    /// `connect_over` proves on a relay-supplied stream.
-    fn connect_stream(&self, stream: Box<dyn SyncStream>) -> TlsConnectFuture<'_> {
-        Box::pin(async move {
-            let mut stream = self
-                .layer
-                .connect(Box::new(stream))
-                .await
-                .map_err(|e| match e {
-                    meow_transport::TransportError::Io(e) => anytls_rs::AnyTlsError::Io(e),
-                    other => anytls_rs::AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
-                })?;
-            meow_transport::enable_bulk_read(&mut *stream);
-            Ok(Box::new(stream) as Box<dyn AsyncStream>)
+            meow_transport::enable_bulk_read(&mut *tls_stream);
+            Ok(tls_stream)
         })
     }
 }
 
-/// Bridges the injected `dialer-proxy`
-/// [`TcpDialer`](crate::dialer::TcpDialer) into the vendored client's
-/// per-client `TransportDialer` hook: its `dial` already returns
-/// `Box<dyn meow_transport::Stream>`, which satisfies `SyncStream` (that
-/// stream contract requires `Send + Sync + Unpin`), so the bridge is a
-/// pure repackage — no wrapper stream to frame or downcast through.
-///
-/// `internal` stays `false`: an AnyTLS session is the outbound's shared
-/// long-lived transport — it multiplexes whichever streams the pool hands
-/// it, so its establishment is user-traffic plumbing, not housekeeping
-/// (the front group's usage accounting treats it as the outbound's own).
+struct DefaultTcpDialer;
+
+impl meow_transport::anytls::TransportDialer for DefaultTcpDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> meow_transport::anytls::TransportDialFuture<'a> {
+        Box::pin(async move {
+            let tcp = meow_common::connect_tcp_host(host, port).await?;
+            Ok(Box::new(tcp) as Box<dyn meow_transport::Stream>)
+        })
+    }
+}
+
 struct ChainedTransportDialer(Arc<dyn crate::dialer::TcpDialer>);
 
-impl anytls_rs::TransportDialer for ChainedTransportDialer {
-    fn dial<'a>(&'a self, host: &'a str, port: u16) -> anytls_rs::TransportDialFuture<'a> {
-        Box::pin(async move {
-            let stream = self.0.dial(host, port, false).await?;
-            Ok(Box::new(stream) as Box<dyn SyncStream>)
-        })
+impl meow_transport::anytls::TransportDialer for ChainedTransportDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> meow_transport::anytls::TransportDialFuture<'a> {
+        Box::pin(async move { self.0.dial(host, port, false).await })
     }
 }
 
-// ─── meow_common ⇄ anytls_rs protector bridge ────────────────────────────────
-//
-// `anytls_rs` can't depend on `meow_common` (or vice-versa), so each ships
-// its own outbound-socket hook registries. These bridges — installed exactly
-// once via the `Once` guard reached from `AnytlsAdapter::build` — re-publish
-// meow_common's hooks into the `anytls-rs` registries:
-//
-// - `TcpDialer` (all targets): routes the client-side session dial through
-//   `meow_common::connect_tcp_host`, i.e. the installed `HostResolver` +
-//   `SocketProtector` stack. Without it `anytls-rs` resolves the server
-//   hostname with `tokio::net::lookup_host` (the system resolver), which
-//   inside a meow VPN is the in-process fake-IP DNS — the protected socket
-//   then dials an unroutable fake IP and times out (the loop-routing
-//   failure mode described in `meow_common::socket_protect`).
-//
-// - `SocketProtector` (Android): covers the remaining direct socket sites
-//   in `anytls-rs` (the per-stream UDP relay's `bind_udp`), which don't go
-//   through the dialer.
-fn install_anytls_bridges() {
-    use std::sync::Once;
-
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        struct DialBridge;
-        impl anytls_rs::TcpDialer for DialBridge {
-            fn dial<'a>(
-                &'a self,
-                host: &'a str,
-                port: u16,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>
-                        + Send
-                        + 'a,
-                >,
-            > {
-                Box::pin(meow_common::connect_tcp_host(host, port))
-            }
-        }
-        anytls_rs::set_tcp_dialer(Arc::new(DialBridge));
-
-        #[cfg(any(target_os = "android", target_env = "ohos"))]
-        {
-            struct Bridge;
-            impl anytls_rs::SocketProtector for Bridge {
-                fn protect(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
-                    match meow_common::socket_protector() {
-                        Some(p) => p.protect(fd),
-                        // No protector installed on the meow_common side —
-                        // match the off-Android no-protector behaviour.
-                        None => Ok(()),
-                    }
-                }
-            }
-            anytls_rs::set_socket_protector(Arc::new(Bridge));
-        }
-    });
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::uot::{SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4, SOCKS5_ATYP_IPV6, UOT_ATYP_IPV4};
-    use anytls_rs::protocol::{Command, HEADER_OVERHEAD_SIZE};
     use meow_common::Network;
+    use meow_transport::anytls::protocol::{Command, HEADER_OVERHEAD_SIZE};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -1277,21 +1185,17 @@ mod tests {
     struct PacketPlainTls;
 
     impl TlsConnect for PacketPlainTls {
-        fn connect(&self, _tcp: TcpStream) -> TlsConnectFuture<'_> {
-            Box::pin(async {
-                Err(anytls_rs::AnyTlsError::Protocol(
-                    "PlainTls: TcpStream path must not be reached".into(),
-                ))
-            })
-        }
-
-        fn connect_stream(&self, stream: Box<dyn SyncStream>) -> TlsConnectFuture<'_> {
-            Box::pin(async move { Ok(Box::new(stream) as Box<dyn AsyncStream>) })
+        fn connect_stream(&self, stream: Box<dyn meow_transport::Stream>) -> TlsConnectFuture<'_> {
+            Box::pin(async move { Ok(stream) })
         }
     }
 
-    impl anytls_rs::TransportDialer for PacketPoolDialer {
-        fn dial<'a>(&'a self, host: &'a str, port: u16) -> anytls_rs::TransportDialFuture<'a> {
+    impl meow_transport::anytls::TransportDialer for PacketPoolDialer {
+        fn dial<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> meow_transport::anytls::TransportDialFuture<'a> {
             Box::pin(async move {
                 assert_eq!((host, port), ("anytls.test", 443));
                 self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1307,7 +1211,7 @@ mod tests {
                         }
                     }
                 });
-                Ok(Box::new(client_half) as Box<dyn SyncStream>)
+                Ok(Box::new(client_half) as Box<dyn meow_transport::Stream>)
             })
         }
     }
@@ -1836,7 +1740,7 @@ mod tests {
 
         let (io, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
         let (reader, writer) = tokio::io::split(io);
-        let session = Arc::new(anytls_rs::session::Session::new_client(
+        let session = Arc::new(Session::new_client(
             reader,
             writer,
             PaddingFactory::default().into_shared(),
@@ -1921,7 +1825,7 @@ mod tests {
         use std::future::poll_fn;
         let (io, mut peer) = tokio::io::duplex(8 * 1024);
         let (reader, writer) = tokio::io::split(io);
-        let session = Arc::new(anytls_rs::session::Session::new_client(
+        let session = Arc::new(Session::new_client(
             reader,
             Box::new(NonVectored(writer)) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
             PaddingFactory::default().into_shared(),

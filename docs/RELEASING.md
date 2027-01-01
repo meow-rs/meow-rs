@@ -26,10 +26,10 @@ dependencies — including **dev-dependencies**, which crates.io validates at pu
 time (e.g. `meow-tunnel` dev-depends on `meow-config`, so config goes first):
 
 ```
-meow-common  meow-trie  meow-anytls  meow-lwip  meow-wireguard  meow-transport  meow-module  meow-quickjs   (leaves)
+meow-common  meow-trie  meow-lwip  meow-wireguard  meow-transport  meow-module  meow-quickjs   (leaves)
 meow-rules   meow-dns   meow-wgstack           (→ common, trie)
 meow-http                                    (→ common, module, transport, quickjs on Linux)
-meow-proxy                                   (→ common, dns, transport, anytls, wireguard, wgstack)
+meow-proxy                                   (→ common, dns, transport, wireguard, wgstack)
 meow-config                                  (→ common, trie, dns, rules, proxy, module, http)
 meow-tunnel                                  (→ …, + dev-dep on config)
 meow-listener  meow-api                      (→ tunnel, config)
@@ -55,8 +55,7 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    the minor while we are on 0.x, anything else the patch — or enter `X.Y.Z`.
    [`scripts/release/prepare.sh`](../scripts/release/prepare.sh) then:
    - bumps `[workspace.package] version` and every internal
-     `version = "…"` pin (root `[workspace.dependencies]`, `lwip`, and the
-     vendored `crates/meow-anytls`, which spells its version out);
+     `version = "…"` pin (root `[workspace.dependencies]` and `lwip`);
    - runs `cargo update -w` to move the workspace members in `Cargo.lock`;
    - opens `## [X.Y.Z] - YYYY-MM-DD` directly under `## [Unreleased]`, which
      stays as an empty heading.
@@ -198,7 +197,6 @@ anything can depend on it:
 | Fork | Route | Notes |
 |------|-------|-------|
 | QuickJS-NG | Vendored in [`crates/meow-quickjs`](../crates/meow-quickjs/README.md) with its MIT license | Publish the wrapper before `meow-http`. Verify the packaged sources with `cargo package -p meow-quickjs`. |
-| `anytls-rs` | Vendored as `crates/meow-anytls` (lib name `anytls_rs`), published with the workspace | Upstream lacks `Stream::close()`. Opt-in via `meow-proxy`'s `anytls` feature. |
 | `lwip` | Vendored as `crates/meow-lwip` (lib name `lwip`), published with the workspace at the shared version | Upstream `lwip` is **not** a substitute: the fork rewrites the Rust layer (single-owner core) and carries the `poll_next` UAF, `poll_flush` deadlock, FIN_WAIT_2 leak and livelock fixes. Required by `listener-tun`, which is in `meow-app`'s default `full` bundle. Only the files build.rs consumes are vendored (`old-src/`, `src/api/err.c`, `rust/`) — re-check that list when syncing a newer fork commit. `meow-lwip 0.3.15`, published once from the fork repo before vendoring, is superseded by the workspace-versioned releases. |
 
 If you need a newer fork change, publish it to crates.io first, then bump the
@@ -209,7 +207,7 @@ version here — never point `[workspace.dependencies]` at a git rev.
 If the publish workflow is unavailable, publish locally (logged in via `cargo login`):
 
 ```bash
-for c in meow-common meow-trie meow-anytls meow-lwip meow-wireguard \
+for c in meow-common meow-trie meow-lwip meow-wireguard \
          meow-wgstack meow-transport meow-rules meow-module meow-quickjs \
          meow-http meow-dns meow-proxy \
          meow-config meow-tunnel meow-listener meow-api \

@@ -10,16 +10,18 @@
 //! `sp.v2.udp-over-tcp.arpa:0` opens a UoT v2 association whose packets
 //! route through the tunnel's UDP machinery (`pre_handle_metadata` →
 //! `resolve_udp_dst` → `dial_udp`) — never a direct dial.
-//!
-//! The rustls-based `meow_anytls::server` fixture is deliberately NOT
-//! used: production TLS is BoringSSL and routing goes through the
-//! tunnel, not `TcpProxyHandler`.
 
-use anytls_rs::padding::PaddingFactory;
-use anytls_rs::session::{Session, StreamIo};
-use anytls_rs::uot;
-use anytls_rs::util::{authenticate_user, AnyTlsError, UserMap};
-use meow_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
+use bytes::BytesMut;
+use meow_common::{
+    ConnType, ConnWriteHalf, Metadata, Network, ProxyConn, SplitConn, TcpKeepaliveConfig,
+    WriteBytes,
+};
+use meow_transport::anytls::padding::PaddingFactory;
+use meow_transport::anytls::session::{
+    Session, Stream as AnytlsStream, StreamIo, StreamReadHalf, StreamWriteHalf,
+};
+use meow_transport::anytls::uot;
+use meow_transport::anytls::util::{authenticate_user, AnyTlsError, UserMap};
 use meow_tunnel::{route_inbound_tcp_conn, Tunnel};
 use smol_str::SmolStr;
 use std::net::SocketAddr;
@@ -426,11 +428,153 @@ pub(crate) struct FlowCtx {
 /// the death arm winning, or an outer abort dropping this future — runs
 /// `Stream::close` exactly once via the guard; it never depends on
 /// reaching a trailing statement (F04).
-struct StreamOwner(Arc<anytls_rs::session::Stream>);
+struct StreamOwner(Arc<AnytlsStream>);
 
 impl Drop for StreamOwner {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+struct InboundAnytlsConn(StreamIo);
+
+impl tokio::io::AsyncRead for InboundAnytlsConn {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for InboundAnytlsConn {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut().0.poll_write_data(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().0.poll_flush_data(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().0.poll_shutdown_data(cx)
+    }
+}
+
+impl WriteBytes for InboundAnytlsConn {
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().0.poll_write_bytes_data(cx, bytes)
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.0.want_write_headroom()
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.0.take_write_buf(min_cap)
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
+}
+
+struct InboundAnytlsReadHalf(StreamReadHalf);
+
+impl tokio::io::AsyncRead for InboundAnytlsReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+struct InboundAnytlsWriteHalf(StreamWriteHalf);
+
+impl tokio::io::AsyncWrite for InboundAnytlsWriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+impl WriteBytes for InboundAnytlsWriteHalf {
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_write_bytes(cx, bytes)
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.0.want_write_headroom()
+    }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.0.take_write_buf(min_cap)
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
+}
+
+impl ConnWriteHalf for InboundAnytlsWriteHalf {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
+}
+
+impl ProxyConn for InboundAnytlsConn {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let (r, w) = self.0.into_split();
+        Some((
+            Box::new(InboundAnytlsReadHalf(r)),
+            Box::new(InboundAnytlsWriteHalf(w)),
+        ))
     }
 }
 
@@ -441,7 +585,7 @@ impl Drop for StreamOwner {
 /// generation can neither wire a stale FIN nor evict a recycled SID
 /// (F04/F05).
 async fn handle_stream(
-    stream: Arc<anytls_rs::session::Stream>,
+    stream: Arc<AnytlsStream>,
     session: Arc<Session>,
     inner: Arc<meow_tunnel::TunnelInner>,
     ctx: Arc<FlowCtx>,
@@ -477,7 +621,7 @@ async fn handle_stream(
 /// closes the stream itself; the umbrella owns that so a mid-flight
 /// cancellation cannot skip or double the FIN.
 async fn handle_stream_inner(
-    stream: Arc<anytls_rs::session::Stream>,
+    stream: Arc<AnytlsStream>,
     session: Arc<Session>,
     inner: Arc<meow_tunnel::TunnelInner>,
     ctx: Arc<FlowCtx>,
@@ -572,7 +716,7 @@ async fn handle_stream_inner(
             );
             // `Box<dyn ProxyConn>`: exposes both `WriteBytes` zero-copy framing
             // and lock-free split for Phase-2 dual-task relay.
-            let conn: Box<dyn meow_common::ProxyConn> = Box::new(io);
+            let conn: Box<dyn meow_common::ProxyConn> = Box::new(InboundAnytlsConn(io));
             route_inbound_tcp_conn(&inner, conn, metadata, &[]).await;
         }
         StreamTarget::Uot => {
@@ -1012,8 +1156,8 @@ mod tests {
     //! frames → JoinSet dispatch → `route_inbound_tcp` onto a recording
     //! proxy. The wire peer is a raw `TcpStream` speaking frames.
     use super::*;
-    use anytls_rs::hash_password;
-    use anytls_rs::padding::{PaddingFactory, DEFAULT_PADDING_SCHEME};
+    use meow_transport::anytls::hash_password;
+    use meow_transport::anytls::padding::{PaddingFactory, DEFAULT_PADDING_SCHEME};
     use sha2::{Digest, Sha256};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1428,13 +1572,7 @@ mod tests {
             // Refused stream: legacy UoT marker → bare FIN, never ACKed,
             // never dialed.
             write_frame(&mut client, 1, 8, &[]).await;
-            write_frame(
-                &mut client,
-                2,
-                8,
-                &socks_domain(anytls_rs::uot::UOT_LEGACY_DOMAIN, 0),
-            )
-            .await;
+            write_frame(&mut client, 2, 8, &socks_domain(uot::UOT_LEGACY_DOMAIN, 0)).await;
             let (cmd, sid, _) = read_frame(&mut client).await;
             assert_eq!(
                 (cmd, sid),

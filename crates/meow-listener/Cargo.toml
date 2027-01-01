@@ -72,7 +72,8 @@ listener-wireguard = [
 # UoT v2). Opt-in; `full` carries it, `minimal` does not.
 listener-anytls = [
     "dep:meow-tunnel",
-    "dep:meow-anytls",
+    "dep:meow-transport",
+    "meow-transport/anytls",
     "dep:tokio-boring",
     "dep:boring",
     "dep:meow-config",
@@ -149,9 +150,6 @@ shadowsocks = { workspace = true, optional = true }
 boring = { workspace = true, optional = true }
 # listener-anytls: BoringSSL's tokio accept driver.
 tokio-boring = { workspace = true, optional = true }
-# listener-anytls: the vendored AnyTLS session/padding/UoT codec (its
-# `server` feature stays off — that fixture is rustls-based).
-meow-anytls = { workspace = true, optional = true }
 # listener-anytls/listener-vless: `resolve_home_contained` for
 # `certificate`/`private-key` path resolution (same contract the API TLS
 # endpoint keeps).

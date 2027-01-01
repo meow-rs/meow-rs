@@ -1,6 +1,6 @@
 //! AnyTLS `padding-scheme` syntax validation, shared between the config
-//! parser (which must not link the whole AnyTLS crate just to check a
-//! string) and `anytls_rs::PaddingFactory`, whose `new` runs this same
+//! parser (which must not link the transport layer just to check a
+//! string) and `meow_transport::anytls::PaddingFactory`, whose `new` runs this same
 //! contract before building its size table. MD5 stays out of scope —
 //! the factory computes it over the raw bytes itself.
 //!
@@ -29,7 +29,7 @@ const MAX_SCHEME_BYTES: usize = u16::MAX as usize;
 /// Validate `raw_scheme` and return its effective `stop` packet threshold.
 ///
 /// Shared by `meow-config` (`validate_scheme`) and
-/// `anytls_rs::PaddingFactory::new` so validation and runtime construction
+/// `meow_transport::anytls::PaddingFactory::new` so validation and runtime construction
 /// cannot disagree on duplicate or whitespace-padded `stop` keys.
 pub fn parse_and_validate_scheme(raw_scheme: &[u8]) -> Result<u32, String> {
     if raw_scheme.len() > MAX_SCHEME_BYTES {
@@ -95,7 +95,7 @@ pub fn parse_and_validate_scheme(raw_scheme: &[u8]) -> Result<u32, String> {
     Ok(stop)
 }
 
-/// Validate `raw_scheme` exactly as `anytls_rs::PaddingFactory::new`
+/// Validate `raw_scheme` exactly as `meow_transport::anytls::PaddingFactory::new`
 /// accepts it. Returns `Err` with a human-readable message on any
 /// malformed `stop`, bad range endpoint, a packet whose total potential
 /// padding exceeds the protocol bound, or a scheme too long to ever

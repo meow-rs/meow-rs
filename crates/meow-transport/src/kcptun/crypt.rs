@@ -25,7 +25,7 @@ pub(crate) const MTU_LIMIT: usize = 1500;
 
 fn session_key(key: &[u8]) -> [u8; 32] {
     let mut pass = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(key, KDF_SALT, KDF_ROUNDS, &mut pass);
+    crate::crypto::pbkdf2_hmac_sha1(key, KDF_SALT, KDF_ROUNDS, &mut pass);
     pass
 }
 
@@ -46,6 +46,24 @@ where
     }
     fn encrypt_block(&self, block: &mut [u8]) {
         self.0.encrypt_block(block.try_into().expect("block size"));
+    }
+}
+
+impl BlockCipher for crate::crypto::AesEcb {
+    fn block_size(&self) -> usize {
+        16
+    }
+    fn encrypt_block(&self, block: &mut [u8]) {
+        Self::encrypt_block(self, block.try_into().expect("16-byte AES block"));
+    }
+}
+
+impl BlockCipher for crate::crypto::TdesEde3 {
+    fn block_size(&self) -> usize {
+        8
+    }
+    fn encrypt_block(&self, block: &mut [u8]) {
+        Self::encrypt_block(self, block.try_into().expect("8-byte 3DES block"));
     }
 }
 
@@ -197,7 +215,7 @@ pub(crate) enum Crypt {
     Salsa20(Box<cipher::Key<salsa20::Salsa20>>),
     Cfb(Box<dyn BlockCipher>),
     /// `nonce(12) || AES-128-GCM(payload)` (GCM tag replaces CRC32).
-    AesGcm(Box<aes_gcm11::Aes128Gcm>),
+    AesGcm(crate::crypto::AeadKey),
 }
 
 impl Crypt {
@@ -209,16 +227,12 @@ impl Crypt {
             "xor" => {
                 // Re-derive XOR table from the session key (not raw key) per upstream.
                 let mut tbl = vec![0u8; MTU_LIMIT];
-                pbkdf2::pbkdf2_hmac::<sha1::Sha1>(&pass, SALT_XOR, 32, &mut tbl);
+                crate::crypto::pbkdf2_hmac_sha1(&pass, SALT_XOR, 32, &mut tbl);
                 Self::Xor(tbl)
             }
             "none" => Self::None,
-            "aes-128" => Self::Cfb(Box::new(Blk(
-                aes::Aes128::new_from_slice(&pass[..16]).expect("aes-128 key")
-            ))),
-            "aes-192" => Self::Cfb(Box::new(Blk(
-                aes::Aes192::new_from_slice(&pass[..24]).expect("aes-192 key")
-            ))),
+            "aes-128" => Self::Cfb(Box::new(crate::crypto::AesEcb::new(&pass[..16]))),
+            "aes-192" => Self::Cfb(Box::new(crate::crypto::AesEcb::new(&pass[..24]))),
             "blowfish" => Self::Cfb(Box::new(Blk(
                 blowfish::Blowfish::<byteorder::BigEndian>::new_from_slice(&pass)
                     .expect("blowfish accepts 32B keys"),
@@ -229,14 +243,12 @@ impl Crypt {
             "cast5" => Self::Cfb(Box::new(Blk(
                 cast5::Cast5::new_from_slice(&pass[..16]).expect("cast5 accepts 16B keys")
             ))),
-            "3des" => Self::Cfb(Box::new(Blk(
-                des::TdesEde3::new_from_slice(&pass[..24]).expect("3des accepts 24B keys")
+            "3des" => Self::Cfb(Box::new(crate::crypto::TdesEde3::new(
+                pass[..24].try_into().expect("24B 3des key"),
             ))),
             "xtea" => Self::Cfb(Box::new(Xtea::new(pass[..16].try_into().unwrap()))),
             "salsa20" => Self::Salsa20(Box::new(Array::from(pass))),
-            "aes-128-gcm" => Self::AesGcm(Box::new(
-                aes_gcm11::Aes128Gcm::new_from_slice(&pass[..16]).expect("aes-128-gcm key"),
-            )),
+            "aes-128-gcm" => Self::AesGcm(crate::crypto::AeadKey::aes_128_gcm(&pass[..16])),
             // Refuse `sm4` rather than silently falling back to AES-256.
             "sm4" => {
                 return Err(io::Error::new(
@@ -245,9 +257,7 @@ impl Crypt {
                 ));
             }
             // Upstream maps unknown crypt names to AES-256-CFB.
-            _ => Self::Cfb(Box::new(Blk(
-                aes::Aes256::new_from_slice(&pass).expect("aes-256 key")
-            ))),
+            _ => Self::Cfb(Box::new(crate::crypto::AesEcb::new(&pass))),
         })
     }
 
@@ -272,7 +282,6 @@ impl Crypt {
         match self {
             Self::Null => {}
             Self::AesGcm(aead) => {
-                use aes_gcm11::aead::AeadInOut;
                 use rand::RngCore;
 
                 debug_assert!(buf.len() >= GCM_NONCE_SIZE);
@@ -280,13 +289,9 @@ impl Crypt {
                 rand::rng().fill_bytes(&mut nonce);
                 buf[..GCM_NONCE_SIZE].copy_from_slice(&nonce);
                 let tag = aead
-                    .encrypt_inout_detached(
-                        (&nonce[..]).try_into().expect("96-bit gcm nonce"),
-                        &[],
-                        (&mut buf[GCM_NONCE_SIZE..]).into(),
-                    )
+                    .seal_detached(&nonce, &[], &mut buf[GCM_NONCE_SIZE..])
                     .expect("gcm seal is infallible");
-                buf.extend_from_slice(tag.as_slice());
+                buf.extend_from_slice(&tag);
             }
             _ => {
                 use rand::RngCore;
@@ -302,8 +307,6 @@ impl Crypt {
         match self {
             Self::Null => Ok(0..buf.len()),
             Self::AesGcm(aead) => {
-                use aes_gcm11::aead::AeadInOut;
-
                 if buf.len() < GCM_NONCE_SIZE + 16 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -311,20 +314,11 @@ impl Crypt {
                     ));
                 }
                 let ct_end = buf.len() - 16;
-                let mut nonce_bytes = [0u8; GCM_NONCE_SIZE];
-                nonce_bytes.copy_from_slice(&buf[..GCM_NONCE_SIZE]);
-                let mut tag_bytes = [0u8; 16];
-                tag_bytes.copy_from_slice(&buf[ct_end..]);
-                let nonce: &aes_gcm11::Nonce<aes_gcm11::aead::consts::U12> =
-                    (&nonce_bytes[..]).try_into().expect("96-bit gcm nonce");
-                let tag = aes_gcm11::Tag::from(tag_bytes);
-                aead.decrypt_inout_detached(
-                    nonce,
-                    &[],
-                    (&mut buf[GCM_NONCE_SIZE..ct_end]).into(),
-                    &tag,
-                )
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "kcp: gcm open"))?;
+                let nonce: [u8; GCM_NONCE_SIZE] = buf[..GCM_NONCE_SIZE].try_into().unwrap();
+                let mut tag = [0u8; 16];
+                tag.copy_from_slice(&buf[ct_end..]);
+                aead.open_detached(&nonce, &[], &mut buf[GCM_NONCE_SIZE..ct_end], &tag)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "kcp: gcm open"))?;
                 Ok(GCM_NONCE_SIZE..ct_end)
             }
             _ => {

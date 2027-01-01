@@ -3,7 +3,7 @@ name = "meow-wireguard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Vendored boringtun 0.7.1 WireGuard Noise implementation with ring replaced by RustCrypto, for the meow-rs proxy kernel."
+description = "Vendored boringtun 0.7.1 WireGuard Noise implementation with ring replaced by BoringSSL AEAD, for the meow-rs proxy kernel."
 license = "BSD-3-Clause"
 repository = "https://github.com/meow-rs/meow-rs"
 homepage = "https://meow-rs.github.io/meow-rs/"
@@ -13,24 +13,12 @@ readme = "README.md"
 name = "meow_wireguard"
 
 [dependencies]
-# WireGuard Noise protocol crypto — ring removed, replaced by crypto.rs facade.
-# `aead` and `rand_core` keep boringtun's original pins: rand_core 0.6 now
-# serves only the rate limiter's cookie-key randomness — x25519-dalek 3 key
-# generation no longer consumes it, using its own getrandom-backed `random()`
-# constructors — and chacha20poly1305 0.10 already pulls aead 0.5. Both
-# resolve to versions already in the workspace lockfile.
-aead          = "0.5"
 rand_core     = { version = "0.6", features = ["getrandom"] }
-subtle        = { workspace = true } # ConstantTimeEq for crypto::constant_time_eq — vetted
-                      # primitive instead of an optimizable XOR fold
+subtle        = { workspace = true }
 x25519-dalek  = { workspace = true }
 blake2        = { workspace = true }
 hmac          = { workspace = true }
-chacha20poly1305 = { workspace = true }
-# `wireguard-boring`: BoringSSL AEAD for the session data path — the same
-# `boring` crate (and single vendored BoringSSL, `links = "boringssl"`)
-# every other meow-rs crypto path links, pulled in only by that feature.
-boring        = { workspace = true, optional = true }
+boring        = { workspace = true }
 
 # Boringtun non-crypto deps (kept verbatim, versions aligned to workspace)
 parking_lot   = { workspace = true }
@@ -41,15 +29,9 @@ zeroize       = { workspace = true }
 
 [features]
 default = []
-# Session data-path AEAD via BoringSSL (`boring::aead::AeadCtx`): the key
-# schedule is built once per Session instead of per packet, and the
-# primitive itself is BoringSSL's platform assembly (aarch64 NEON) which
-# is ~5x the RustCrypto software path under the workspace's
-# opt-level = "z" release profile. Handshake-path AEAD stays on
-# RustCrypto — it runs a handful of times per session, not per packet.
-# meow-proxy's `wireguard` feature turns this on; without it the crate
-# keeps the exact RustCrypto fallback.
-wireguard-boring = ["dep:boring"]
+# Kept as a no-op compatibility alias for downstream manifests that still
+# enable `meow-wireguard/wireguard-boring`; BoringSSL AEAD is now unconditional.
+wireguard-boring = []
 # Kept for upstream test compatibility; NOT used in production. The feature is
 # deliberately empty: when enabled it swaps sleepyinstant for the in-crate mock
 # clock in src/mock_instant.rs, so no external mock_instant crate is needed.

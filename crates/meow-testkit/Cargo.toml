@@ -1,0 +1,22 @@
+[package]
+name = "meow-testkit"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "Shared loopback test harnesses and fixtures for meow-rs workspace crates"
+
+[dependencies]
+bytes = { workspace = true }
+meow-transport = { workspace = true, features = ["anytls"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

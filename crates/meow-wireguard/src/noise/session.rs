@@ -3,37 +3,15 @@
 
 use super::PacketData;
 use crate::noise::errors::WireGuardError;
-#[cfg(not(feature = "wireguard-boring"))]
-use chacha20poly1305::{aead::KeyInit, ChaCha20Poly1305};
 use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-// PATCH(4): ring::aead::LessSafeKey fields replaced by raw key bytes; the
-// AEAD cipher is constructed per operation in the crate::crypto facade (the
-// same construct-per-call pattern upstream used in handshake.rs).
-// PATCH(16): under `wireguard-boring` the key bytes become cached
-// BoringSSL `SessionAead` contexts — key schedule runs once here instead
-// of per packet.
-// PATCH(18): everything a data-plane worker needs moved into
-// `SessionCrypto`, held by `Arc` — the RustCrypto fallback caches a
-// built `ChaCha20Poly1305` per direction the same way (the per-packet
-// `new_from_slice` key schedule is gone from this path too). The ring
-// keeps owning `Session`; a `SessionHandle` is an `Arc` clone of the
-// same crypto, so a packet whose session rotated out of the ring
-// mid-batch still decrypts, and the replay-window mutex is shared —
-// never copied.
 pub(crate) struct SessionCrypto {
     pub(crate) receiving_index: u32,
     sending_index: u32,
-    #[cfg(feature = "wireguard-boring")]
-    receiver_ctx: crate::crypto::boring_ctx::SessionAead,
-    #[cfg(feature = "wireguard-boring")]
-    sender_ctx: crate::crypto::boring_ctx::SessionAead,
-    #[cfg(not(feature = "wireguard-boring"))]
-    receiver_cipher: ChaCha20Poly1305,
-    #[cfg(not(feature = "wireguard-boring"))]
-    sender_cipher: ChaCha20Poly1305,
+    receiver_ctx: crate::crypto::SessionAead,
+    sender_ctx: crate::crypto::SessionAead,
     sending_key_counter: AtomicU64,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
 }
@@ -125,14 +103,11 @@ impl ReceivingKeyCounterValidator {
             return Err(WireGuardError::InvalidCounter);
         }
         if counter >= self.next {
-            // As long as the counter is growing no replay took place for sure
             return Ok(());
         }
         if self.next.saturating_sub(N_BITS) > counter {
-            // Drop if too far back (overflow-free: avoids `counter + N_BITS`)
             return Err(WireGuardError::InvalidCounter);
         }
-        // PATCH(lint): if_not_else — arms swapped, same behavior
         if self.check_bit(counter) {
             Err(WireGuardError::DuplicateCounter)
         } else {
@@ -148,42 +123,33 @@ impl ReceivingKeyCounterValidator {
             return Err(WireGuardError::InvalidCounter);
         }
         if self.next.saturating_sub(N_BITS) > counter {
-            // Drop if too far back
             return Err(WireGuardError::InvalidCounter);
         }
         if counter == self.next {
-            // Usually the packets arrive in order, in that case we simply mark the bit and
-            // increment the counter
             self.set_bit(counter);
             self.next += 1;
             return Ok(());
         }
         if counter < self.next {
-            // A packet arrived out of order, check if it is valid, and mark
             if self.check_bit(counter) {
                 return Err(WireGuardError::InvalidCounter);
             }
             self.set_bit(counter);
             return Ok(());
         }
-        // Packets where dropped, or maybe reordered, skip them and mark unused
         if counter - self.next >= N_BITS {
-            // Too far ahead, clear all the bits
             self.bitmap.fill(0);
         } else {
             let mut i = self.next;
             while !i.is_multiple_of(WORD_SIZE) && i < counter {
-                // Clear until i aligned to word size
                 self.clear_bit(i);
                 i += 1;
             }
             while counter - i > WORD_SIZE {
-                // Clear whole word at a time
                 self.clear_word(i);
                 i = (i + WORD_SIZE) & 0u64.wrapping_sub(WORD_SIZE);
             }
             while i < counter {
-                // Clear any remaining bits
                 self.clear_bit(i);
                 i += 1;
             }
@@ -206,20 +172,8 @@ impl Session {
             crypto: Arc::new(SessionCrypto {
                 receiving_index: local_index,
                 sending_index: peer_index,
-                #[cfg(feature = "wireguard-boring")]
-                receiver_ctx: crate::crypto::boring_ctx::SessionAead::new(&receiving_key),
-                #[cfg(feature = "wireguard-boring")]
-                sender_ctx: crate::crypto::boring_ctx::SessionAead::new(&sending_key),
-                // PATCH(18): the fallback builds each direction's cipher
-                // once at handshake time, matching the boring build's
-                // cached-ctx shape — the data path never re-runs the key
-                // schedule (and a worker pass never runs it concurrently).
-                #[cfg(not(feature = "wireguard-boring"))]
-                receiver_cipher: ChaCha20Poly1305::new_from_slice(&receiving_key)
-                    .expect("ChaCha20-Poly1305 key is always 32 bytes"),
-                #[cfg(not(feature = "wireguard-boring"))]
-                sender_cipher: ChaCha20Poly1305::new_from_slice(&sending_key)
-                    .expect("ChaCha20-Poly1305 key is always 32 bytes"),
+                receiver_ctx: crate::crypto::SessionAead::new(&receiving_key),
+                sender_ctx: crate::crypto::SessionAead::new(&sending_key),
                 sending_key_counter: AtomicU64::new(0),
                 receiving_key_counter: Mutex::new(Default::default()),
             }),
@@ -271,8 +225,6 @@ impl Session {
         self.crypto.receive_packet_data(packet, dst)
     }
 
-    /// PATCH(17): in-place twin of `receive_packet_data` — see
-    /// [`SessionCrypto::receive_packet_data_in_place`].
     pub(super) fn receive_packet_data_in_place(
         &self,
         receiver_idx: u32,
@@ -290,13 +242,11 @@ impl Session {
 }
 
 impl SessionCrypto {
-    /// Returns true if receiving counter is good to use
     fn receiving_counter_quick_check(&self, counter: u64) -> Result<(), WireGuardError> {
         let counter_validator = self.receiving_key_counter.lock();
         counter_validator.will_accept(counter)
     }
 
-    /// Returns true if receiving counter is good to use, and marks it as used {
     fn receiving_counter_mark(&self, counter: u64) -> Result<(), WireGuardError> {
         let mut counter_validator = self.receiving_key_counter.lock();
         let ret = counter_validator.mark_did_receive(counter);
@@ -310,10 +260,9 @@ impl SessionCrypto {
         self.sending_key_counter.load(Ordering::Relaxed)
     }
 
-    /// PATCH(19)/PATCH(23): block-reserve `n` sending counters, returning
-    /// `Some(base)` while the reservation stays below `REJECT_AFTER_MESSAGES`,
-    /// or `None` if reserving `n` would reach/exceed the §6.2 message cap.
-    /// `Relaxed` suffices because nonces require disjointness only.
+    /// Block-reserve `n` sending counters, returning `Some(base)` while the
+    /// reservation stays below `REJECT_AFTER_MESSAGES`, or `None` if reserving
+    /// `n` would reach/exceed the §6.2 message cap.
     pub(crate) fn reserve_tx_counters(&self, n: usize) -> Option<u64> {
         let count = n as u64;
         let mut cur = self.sending_key_counter.load(Ordering::Relaxed);
@@ -334,16 +283,11 @@ impl SessionCrypto {
         }
     }
 
-    /// src - an IP packet from the interface
-    /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
-    /// returns the formatted packet slice, or `Err` on undersized `dst` or exhausted counter
     fn format_packet_data<'a>(
         &self,
         src: &[u8],
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        // Check `dst` size ahead of counter reservation so a short buffer
-        // never burns a nonce.
         if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
@@ -354,10 +298,6 @@ impl SessionCrypto {
         Ok(&mut dst[..n])
     }
 
-    /// PATCH(19)/PATCH(23): `format_packet_data`'s body with the counter
-    /// supplied by the caller. Returns `Err(DestinationBufferTooSmall)` or
-    /// `Err(InvalidCounter)` instead of panicking on undersized buffers or
-    /// counters >= `REJECT_AFTER_MESSAGES`.
     pub(crate) fn format_packet_data_at(
         &self,
         src: &[u8],
@@ -379,24 +319,12 @@ impl SessionCrypto {
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter_field.copy_from_slice(&counter.to_le_bytes());
 
-        // TODO: spec requires padding to 16 bytes, but actually works fine without it
         let n = {
             let mut nonce = [0u8; 12];
             nonce[4..12].copy_from_slice(&counter.to_le_bytes());
             data[..src.len()].copy_from_slice(src);
-            // PATCH(4): seal in place via the facade, then append the tag.
-            // PATCH(16): the boring build seals through the cached ctx;
-            // PATCH(18): the fallback seals through the cached cipher.
-            #[cfg(feature = "wireguard-boring")]
             let tag = crate::crypto::session_seal_in_place(
                 &self.sender_ctx,
-                nonce,
-                &[],
-                &mut data[..src.len()],
-            );
-            #[cfg(not(feature = "wireguard-boring"))]
-            let tag = crate::crypto::session_seal_in_place(
-                &self.sender_cipher,
                 nonce,
                 &[],
                 &mut data[..src.len()],
@@ -408,10 +336,6 @@ impl SessionCrypto {
         Ok(DATA_OFFSET + n)
     }
 
-    /// packet - a data packet we received from the network
-    /// dst - pre-allocated space to hold the encapsulated IP packet, to send to the interface
-    ///       dst will always take less space than src
-    /// return the encapsulated packet slice on success
     fn receive_packet_data<'a>(
         &self,
         packet: PacketData,
@@ -427,49 +351,25 @@ impl SessionCrypto {
         if dst.len() < pt_len {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
-        // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;
 
         let ret = {
             let mut nonce = [0u8; 12];
             nonce[4..12].copy_from_slice(&packet.counter.to_le_bytes());
-            // PATCH(4): open in place via the facade — copies the ciphertext
-            // into dst and strips the tag internally. PATCH(16): the
-            // boring build opens through the cached ctx; PATCH(18): the
-            // fallback opens through the cached cipher.
-            #[cfg(feature = "wireguard-boring")]
-            let opened = crate::crypto::session_open_in_place(
+            crate::crypto::session_open_in_place(
                 &self.receiver_ctx,
                 nonce,
                 &[],
                 dst,
                 packet.encrypted_encapsulated_packet,
-            );
-            #[cfg(not(feature = "wireguard-boring"))]
-            let opened = crate::crypto::session_open_in_place(
-                &self.receiver_cipher,
-                nonce,
-                &[],
-                dst,
-                packet.encrypted_encapsulated_packet,
-            );
-            opened.map_err(|_| WireGuardError::InvalidAeadTag)?
+            )
+            .map_err(|_| WireGuardError::InvalidAeadTag)?
         };
 
-        // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(packet.counter)?;
         Ok(ret)
     }
 
-    /// PATCH(17): in-place twin of `receive_packet_data` — `ct_and_tag`
-    /// is the ciphertext‖tag payload region of the wire datagram itself
-    /// (the receive buffer's `buf[DATA_PAYLOAD_OFF..]`), and the
-    /// plaintext replaces the ciphertext where it stood instead of
-    /// being copied into a caller `dst`. The buffer's own length bounds
-    /// the input, so the upstream undersize-`dst` panic has no analogue
-    /// here; the `WrongIndex`/counter-check/open/mark ordering is
-    /// identical. Returns the plaintext length
-    /// (`ct_and_tag.len() - AEAD_SIZE`) on success.
     pub(crate) fn receive_packet_data_in_place(
         &self,
         receiver_idx: u32,
@@ -477,24 +377,14 @@ impl SessionCrypto {
         ct_and_tag: &mut [u8],
     ) -> Result<usize, WireGuardError> {
         let pt_len = self.open_packet_data_in_place(receiver_idx, counter, ct_and_tag)?;
-        // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(counter)?;
         Ok(pt_len)
     }
 
-    /// PATCH(18): `receive_packet_data_in_place`'s worker half —
-    /// everything through the AEAD open but *without* the replay mark.
-    /// The crypto pool runs this on its workers, where completion order
-    /// is a scheduling artifact: a worker parked behind another pass's
-    /// chunk (the pool shares RX opens and TX seals) would otherwise
-    /// mark a contiguous counter span thousands of positions behind the
-    /// watermark the racing siblings advanced, and `mark_did_receive`
-    /// would reject every one of those still-legitimate packets as
-    /// replays. The ordered post-pass calls [`mark_rx`](Self::mark_rx)
-    /// in wire order instead, so the replay window advances exactly as
-    /// the serial path's fused decapsulate advances it — duplicates and
-    /// genuinely reordered-past-window datagrams still fail there, but
-    /// worker-completion jitter can no longer counterfeit them.
+    /// Worker half of `receive_packet_data_in_place` — runs AEAD open without
+    /// advancing the replay window so out-of-order worker completion cannot
+    /// counterfeit duplicate/past-window rejections; callers invoke `mark_rx`
+    /// in wire order during the post-pass.
     pub(crate) fn open_packet_data_in_place(
         &self,
         receiver_idx: u32,
@@ -504,41 +394,18 @@ impl SessionCrypto {
         if receiver_idx != self.receiving_index {
             return Err(WireGuardError::WrongIndex);
         }
-        // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(counter)?;
 
-        let pt_len = {
-            let mut nonce = [0u8; 12];
-            nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-            // PATCH(17): open inside the datagram — no ciphertext copy,
-            // no `dst` at all. PATCH(16): the boring build opens through
-            // the cached ctx; PATCH(18): the fallback through the cached
-            // cipher.
-            #[cfg(feature = "wireguard-boring")]
-            let opened =
-                crate::crypto::session_decrypt_in_place(&self.receiver_ctx, nonce, &[], ct_and_tag);
-            #[cfg(not(feature = "wireguard-boring"))]
-            let opened = crate::crypto::session_decrypt_in_place(
-                &self.receiver_cipher,
-                nonce,
-                &[],
-                ct_and_tag,
-            );
-            opened.map_err(|_| WireGuardError::InvalidAeadTag)?
-        };
-
-        Ok(pt_len)
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        crate::crypto::session_decrypt_in_place(&self.receiver_ctx, nonce, &[], ct_and_tag)
+            .map_err(|_| WireGuardError::InvalidAeadTag)
     }
 
-    /// PATCH(18): the replay mark [`open_packet_data_in_place`] omits —
-    /// invoked by the caller's ordered post-pass in wire order, never
-    /// on a worker. Same verdict source as the fused path's inline
-    /// mark: `mark_did_receive`.
     pub(crate) fn mark_rx(&self, counter: u64) -> Result<(), WireGuardError> {
         self.receiving_counter_mark(counter)
     }
 
-    /// Returns the estimated downstream packet loss for this session
     fn current_packet_cnt(&self) -> (u64, u64) {
         let counter_validator = self.receiving_key_counter.lock();
         (counter_validator.next, counter_validator.receive_cnt)
@@ -599,15 +466,8 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
     }
 
-    /// PATCH(18): the RustCrypto fallback's cached-cipher path —
-    /// `Session::new` builds each direction's `ChaCha20Poly1305` once
-    /// and `format_packet_data`/`receive_packet_data_in_place` use it
-    /// on every packet. 100 seal→open round-trips pin both directions
-    /// of that path end to end (plus the replay bit on a duplicate).
-    #[cfg(not(feature = "wireguard-boring"))]
     #[test]
-    fn rustcrypto_cached_cipher_round_trip() {
-        // a seals under key [7] toward b; b opens under the same key.
+    fn session_cached_ctx_round_trip() {
         let a = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
         let b = Session::new(11, 1, [7u8; 32], [9u8; 32], false);
         let mut first = None;
@@ -624,11 +484,9 @@ mod tests {
             assert_eq!(counter, i);
             let pt_len = b
                 .receive_packet_data_in_place(r_idx, counter, &mut dst[DATA_OFFSET..wire_len])
-                .expect("cached cipher opens");
+                .expect("cached ctx opens");
             assert_eq!(&dst[DATA_OFFSET..DATA_OFFSET + pt_len], &src[..]);
         }
-        // A replayed datagram fails the counter check — the mark side
-        // of the shared validator already saw it.
         let mut dup = first.expect("kept the first datagram");
         let wire_len = dup.len();
         let r_idx = u32::from_le_bytes(dup[4..8].try_into().unwrap());
@@ -638,9 +496,6 @@ mod tests {
             .is_err());
     }
 
-    /// PATCH(19): `reserve_tx_counters` hands out disjoint, internally
-    /// contiguous ranges — one `fetch_add` per call no matter how the
-    /// callers interleave on the shared crypto.
     #[test]
     fn tx_reserve_counters_disjoint() {
         let s = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
@@ -656,17 +511,9 @@ mod tests {
         });
         let mut bases = bases.into_inner();
         bases.sort_unstable();
-        // Four threads × 16 counters: the only disjoint contiguous
-        // partition of [0, 64).
         assert_eq!(bases, [0, 16, 32, 48]);
     }
 
-    /// PATCH(19): `format_packet_data_at` reproduces
-    /// `format_packet_data` byte-for-byte at the same counter — two
-    /// identically-built sessions, one sealing through the fetching
-    /// form, one through the caller-supplied form, must emit the same
-    /// datagram (header and AEAD tag are keyed to the counter alone).
-    /// Runs under both backends — the seal path is shared.
     #[test]
     fn format_packet_data_at_equivalence() {
         let a_fetch = Session::new(1, 11, [9u8; 32], [7u8; 32], true);
@@ -685,12 +532,6 @@ mod tests {
         }
     }
 
-    /// PATCH(19): 100 caller-counter seal→open round-trips, opened in a
-    /// non-monotone order — `(step * 37 + 13) % 100` is a full-period
-    /// permutation — pinning both the worker-side seal and the replay
-    /// window's out-of-order acceptance at the far end. No cfg gate:
-    /// `format_packet_data_at` is the pool's seal path under both
-    /// backends.
     #[test]
     fn format_packet_data_at_round_trip() {
         let a = Session::new(1, 11, [9u8; 32], [7u8; 32], true);

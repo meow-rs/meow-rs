@@ -34,7 +34,16 @@ pub use error::TransportError;
 /// so config parsers can name the bound locally.
 pub const MAX_EXTRA_HEADERS: usize = 64;
 
+#[cfg(feature = "crypto")]
+pub(crate) mod crypto;
+
 mod error;
+
+#[cfg(any(feature = "reality", feature = "restls", feature = "jls"))]
+pub(crate) mod tls_record;
+
+#[cfg(feature = "anytls")]
+pub mod anytls;
 
 #[cfg(feature = "tls")]
 pub mod tls;

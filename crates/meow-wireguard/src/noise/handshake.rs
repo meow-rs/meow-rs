@@ -8,10 +8,8 @@ use crate::noise::timers::REKEY_TIMEOUT;
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use crate::x25519;
-use aead::AeadInPlace;
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
-use chacha20poly1305::{Tag, XChaCha20Poly1305};
 use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
 
@@ -751,11 +749,20 @@ impl Handshake {
         // msg.encrypted_cookie = XAEAD(HASH(LABEL_COOKIE || responder.static_public), msg.nonce, cookie, last_received_msg.mac1)
         let mut cookie = Zeroizing::new([0u8; 16]);
         cookie.copy_from_slice(&packet.encrypted_cookie[..16]);
-        let tag = Tag::from_slice(&packet.encrypted_cookie[16..32]);
-        XChaCha20Poly1305::new_from_slice(&self.params.sending_cookie_key)
-            .expect("cookie key is always 32 bytes")
-            .decrypt_in_place_detached(packet.nonce.into(), &mac1[0..16], &mut *cookie, tag)
-            .map_err(|_| WireGuardError::InvalidAeadTag)?;
+        let nonce: &[u8; 24] = packet.nonce[..24]
+            .try_into()
+            .map_err(|_| WireGuardError::InvalidPacket)?;
+        let tag: &[u8; 16] = packet.encrypted_cookie[16..32]
+            .try_into()
+            .map_err(|_| WireGuardError::InvalidPacket)?;
+        crate::crypto::xchacha20_open_in_place(
+            &self.params.sending_cookie_key,
+            nonce,
+            &mac1[0..16],
+            &mut *cookie,
+            tag,
+        )
+        .map_err(|_| WireGuardError::InvalidAeadTag)?;
 
         // Consume `last_mac1` once a cookie reply is accepted so a replayed
         // or forged reply for the same initiation cannot overwrite it later.

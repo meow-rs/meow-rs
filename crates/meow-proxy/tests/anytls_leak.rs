@@ -11,22 +11,20 @@
 //! the process's open-fd count stays bounded.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
-use anytls_rs::padding::PaddingFactory;
-use anytls_rs::server::Server as AnytlsServer;
 use meow_common::{Metadata, Network, ProxyAdapter};
 use meow_proxy::AnytlsAdapter;
+use meow_testkit::tls::{
+    build_tls_acceptor, install_crypto_provider, self_signed_cert as testkit_self_signed_cert,
+};
+use meow_testkit::LoopbackAnytlsServer as AnytlsServer;
+use meow_transport::anytls::padding::PaddingFactory;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{timeout, Duration};
 
 const PASSWORD: &str = "test-anytls-password";
 const T: Duration = Duration::from_secs(15);
-
-fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 
 /// Count this process's currently-open file descriptors. Works on Linux
 /// (`/proc/self/fd`) and macOS (`/dev/fd`). Returns `None` on platforms where
@@ -44,12 +42,7 @@ fn self_signed_cert() -> (
     rustls::pki_types::CertificateDer<'static>,
     rustls::pki_types::PrivateKeyDer<'static>,
 ) {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_der = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
-    );
-    (cert_der, key_der)
+    testkit_self_signed_cert(&["localhost"])
 }
 
 async fn start_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -78,31 +71,15 @@ async fn start_anytls_server(
     cert_der: rustls::pki_types::CertificateDer<'static>,
     key_der: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
-    let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)));
-
+    let acceptor = build_tls_acceptor(vec![cert_der], key_der);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
-
     let padding = PaddingFactory::default();
     let server = AnytlsServer::new(PASSWORD, acceptor, padding, None);
-    let listen_addr = format!("127.0.0.1:{}", addr.port());
     let h = tokio::spawn(async move {
-        let _ = server.listen(&listen_addr).await;
+        let _ = server.serve(listener).await;
     });
-    // Poll until the accept loop has actually re-bound — a fixed sleep
-    // races the bind on a loaded runner and flakes the first dial.
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return (addr, h);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("anytls test server did not rebind within 5s");
+    (addr, h)
 }
 
 async fn one_round_trip(adapter: &AnytlsAdapter, echo_addr: SocketAddr) {

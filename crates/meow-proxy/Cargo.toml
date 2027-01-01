@@ -56,10 +56,8 @@ vless-encryption = [
 # (CommandConnectV2). v6's PSK-derived traffic-shaping profile is seeded
 # with BLAKE2b.
 snell = ["dep:argon2", "dep:boring", "dep:blake2", "meow-transport/simple-obfs"]
-# Opt-in anytls outbound (uses the vendored `meow-anytls` crate, lib name
-# `anytls_rs`). The client's TLS is supplied by meow-transport's BoringSSL
-# TlsLayer through anytls-rs's `TlsConnect` hook, so no second TLS stack.
-anytls = ["dep:meow-anytls", "dep:hex"]
+# Opt-in anytls outbound backed by `meow-transport::anytls` over BoringSSL.
+anytls = ["meow-transport/anytls", "dep:hex"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
 # `meow-transport/datagram` provides `SocketIo` — the injected
@@ -173,7 +171,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }
 h2 = { workspace = true, optional = true }
-meow-anytls = { workspace = true, optional = true }
 # Vendored boringtun 0.7.1 noise module with ring replaced by RustCrypto
 # (`meow-wireguard`), and the smoltcp userspace stack it encrypts for —
 # both pulled in only by the `wireguard` feature.
@@ -237,8 +234,7 @@ psl = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["test-util"] }
 # The logbook tests record into a real logbook.
 meow-common = { workspace = true, features = ["logbook"] }
-# Loopback anytls *server* for the integration tests (rustls-based, test-only).
-meow-anytls = { workspace = true, features = ["server"] }
+meow-testkit = { workspace = true }
 meow-dns = { workspace = true, features = ["encrypted", "doh-h2"] }
 meow-trie = { workspace = true }
 # `reality`: the REALITY leg of `xray_server_docker_integration`.

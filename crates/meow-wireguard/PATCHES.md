@@ -604,14 +604,23 @@ PATCH(24) — CryptoPool adaptive parallel threshold & public serial entry point
     `std::sync::mpsc` `futex` thread wakeups or chunk Vec allocations;
     expose `CryptoPool::run_serial` / `CryptoPool::run_tx_serial` for
     small-byte-volume batches.
+
+PATCH(25) — Unconditional BoringSSL AEAD consolidation (handshake, session & XChaCha20 cookies)
+  * Cargo.toml: make `boring` and `boring-sys` unconditional dependencies;
+    remove `chacha20poly1305` and `aead = "0.5"`; keep `wireguard-boring = []`
+    as a no-op feature alias for downstream feature compatibility.
+  * crypto.rs: consolidate all ChaCha20-Poly1305 (Noise handshake + session
+    data plane via `boring::aead::AeadCtx`) and XChaCha20-Poly1305 (cookie
+    reply seal/open via `boring_sys::EVP_aead_xchacha20_poly1305` +
+    `draft-irtf-cfrg-xchacha-03` §A.3.1 KAT) onto BoringSSL.
+  * noise/session.rs, noise/handshake.rs, noise/rate_limiter.rs: drop the
+    `#[cfg(not(feature = "wireguard-boring"))]` RustCrypto fallback arms
+    and replace `XChaCha20Poly1305` / `aead::Aead` cookie calls with
+    `crate::crypto::XChaCha20Aead`.
 ```
 
 Notes on what did NOT need patching
 
-* `receive_cookie_reply` (handshake.rs) already uses
-  `chacha20poly1305::XChaCha20Poly1305` + `aead::{Aead, Payload}` — no ring —
-  so it is byte-verbatim. The `aead` dep is kept for exactly these imports
-  (here and rate_limiter.rs's `aead::generic_array::GenericArray`).
 * `b2s_hmac`/`b2s_hmac2` use `hmac::SimpleHmac<Blake2s256>` (RFC-2401 HMAC);
   `b2s_keyed_mac_16*` use `Blake2sMac` (keyed BLAKE2s). Neither touches ring;
   do not "simplify" them into each other.

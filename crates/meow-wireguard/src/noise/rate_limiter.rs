@@ -1,4 +1,5 @@
 use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
+use crate::crypto::XChaCha20Aead;
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
 
@@ -10,9 +11,6 @@ use std::net::IpAddr;
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 
-use aead::generic_array::GenericArray;
-use aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{Key, XChaCha20Poly1305};
 use parking_lot::Mutex;
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
@@ -44,7 +42,7 @@ pub struct RateLimiter {
     /// A single 64 bit counter (should suffice for many years)
     nonce_ctr: AtomicU64,
     mac1_key: [u8; 32],
-    cookie_cipher: XChaCha20Poly1305,
+    cookie_cipher: XChaCha20Aead,
     limit: u64,
     /// The counter since last reset
     count: AtomicU64,
@@ -56,14 +54,14 @@ impl RateLimiter {
     pub fn new(public_key: &crate::x25519::PublicKey, limit: u64) -> Self {
         let mut secret_key = Zeroizing::new([0u8; 16]);
         OsRng.fill_bytes(&mut *secret_key);
-        let cookie_key: Key = b2s_hash(LABEL_COOKIE, public_key.as_bytes()).into();
+        let cookie_key = b2s_hash(LABEL_COOKIE, public_key.as_bytes());
         RateLimiter {
             nonce_key: Zeroizing::new(Self::rand_bytes()),
             secret_key,
             start_time: Instant::now(),
             nonce_ctr: AtomicU64::new(0),
             mac1_key: b2s_hash(LABEL_MAC1, public_key.as_bytes()),
-            cookie_cipher: XChaCha20Poly1305::new(&cookie_key),
+            cookie_cipher: XChaCha20Aead::new(&cookie_key),
             limit,
             count: AtomicU64::new(0),
             last_reset: Mutex::new(Instant::now()),
@@ -143,14 +141,13 @@ impl RateLimiter {
         message_type.copy_from_slice(&super::COOKIE_REPLY.to_le_bytes());
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&idx.to_le_bytes());
-        nonce.copy_from_slice(&self.nonce()[..]);
-
-        let iv = GenericArray::from_slice(nonce);
+        let iv = self.nonce();
+        nonce.copy_from_slice(&iv);
 
         encrypted_cookie[..16].copy_from_slice(&cookie);
         let tag = self
             .cookie_cipher
-            .encrypt_in_place_detached(iv, mac1, &mut encrypted_cookie[..16])
+            .seal_in_place(&iv, mac1, &mut encrypted_cookie[..16])
             .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
 
         encrypted_cookie[16..].copy_from_slice(&tag);
@@ -175,13 +172,10 @@ impl RateLimiter {
             let (mac1, mac2) = macs.split_at(16);
 
             let computed_mac1 = b2s_keyed_mac_16(&self.mac1_key, msg);
-            // PATCH(5): ring::constant_time::verify_slices_are_equal ->
-            // crate::crypto::constant_time_eq (both callsites in this fn)
             crate::crypto::constant_time_eq(&computed_mac1[..16], mac1)
                 .map_err(|_| TunnResult::Err(WireGuardError::InvalidMac))?;
 
             if self.is_under_load() {
-                // PATCH(lint): manual_let_else — mechanical rewrite, same behavior
                 let Some(addr) = src_addr else {
                     return Err(TunnResult::Err(WireGuardError::UnderLoad));
                 };

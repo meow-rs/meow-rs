@@ -491,11 +491,11 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <tbody>
         <tr><td>meow-common</td><td>Core traits &amp; types — ProxyAdapter, Rule, Metadata, ProxyHealth</td></tr>
         <tr><td>meow-trie</td><td>Domain trie for fast pattern matching</td></tr>
-        <tr><td>meow-anytls</td><td>Vendored <code>anytls-rs</code> fork with <code>Stream::close()</code> support</td></tr>
         <tr><td>meow-lwip</td><td>Vendored lwIP stack bindings for TUN TCP/UDP handling</td></tr>
-        <tr><td>meow-wireguard</td><td>Vendored <code>boringtun</code> Noise handshake and WireGuard framing</td></tr>
+        <tr><td>meow-wireguard</td><td>Vendored <code>boringtun</code> Noise handshake and WireGuard framing over BoringSSL AEAD</td></tr>
         <tr><td>meow-wgstack</td><td>Shared smoltcp/Tokio plumbing for WireGuard outbound &amp; inbound</td></tr>
-        <tr><td>meow-transport</td><td>BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
+        <tr><td>meow-transport</td><td>BoringSSL TLS (ECH + uTLS), REALITY, AnyTLS, WebSocket, gRPC, H2, HTTPUpgrade, XHTTP</td></tr>
+        <tr><td>meow-http</td><td>Host-scoped HTTPS MITM, header rewrites, script hooks &amp; HTTP capture</td></tr>
         <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS, VMess, Hysteria2, TUIC, Snell, AnyTLS, WG, MASQUE, TrustTunnel …) &amp; groups</td></tr>
         <tr><td>meow-rules</td><td>Rule matching engine &amp; parser with logic composition</td></tr>
         <tr><td>meow-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, DoH/DoT/DoQ, UDP/TCP server</td></tr>
