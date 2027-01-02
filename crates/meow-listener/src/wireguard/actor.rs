@@ -44,9 +44,9 @@ use meow_common::{ConnType, Metadata, Network};
 use meow_tunnel::TunnelInner;
 use meow_wgstack::{
     alloc_tcp_buffers, enlarge_recv_buffer, enlarge_send_buffer, reset_scratch, BridgedEndpoint,
-    ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, POLL_BURST,
-    POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET,
-    WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    ChannelDevice, HighResTimer, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, TcpTxPacer,
+    TcpTxPacerConfig, WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF,
+    TCP_WRITE_QUEUE, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use meow_wireguard::{
     CryptoJob, CryptoPool, SessionHandle, TunnResult, TxCryptoJob, DATA_OVERHEAD_SZ,
@@ -82,6 +82,11 @@ const RST_HINT_CAP: usize = 4096;
 /// items needed, and a `TCP_READ_QUEUE` of them covers the 4 MiB rx
 /// window without one socket monopolising a service pass.
 const TCP_READ_CHUNK: usize = 65536;
+
+/// Bounded `st.out` staging depth under `TcpTxPacer` (`4 * 64 KiB = 256 KiB`),
+/// keeping `write_rx` channel backpressure coupled to the relay task instead
+/// of hoarding `TCP_WRITE_QUEUE` slabs inside the actor.
+const TCP_PACED_OUT_PREFETCH: usize = 4;
 
 /// Once a socket's owning route task is gone on both channel halves the
 /// flow has no consumer left. `conn_gone` can never enqueue `Close`
@@ -210,6 +215,7 @@ struct TcpFlow {
     write_rx: mpsc::Receiver<TcpIo>,
     out: VecDeque<TcpIo>,
     pending_read: VecDeque<StreamEvent>,
+    tx_pacer: TcpTxPacer,
     eof_sent: bool,
     graceful_close: bool,
     spawned: bool,
@@ -492,10 +498,11 @@ impl WgActor {
             self.table.peers().len(),
             self.inner_mtu
         );
+        let mut timer = HighResTimer::new();
         loop {
             self.service();
 
-            let delay = self.next_delay();
+            let (delay, use_high_res) = self.next_delay_with_mode();
             tokio::select! {
                 biased;
                 _ = self.shutdown_rx.recv() => break,
@@ -530,7 +537,15 @@ impl WgActor {
                     // None ⇒ all flow tasks gone — keep looping.
                 }
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(delay) => {}
+                _ = async {
+                    if delay.is_zero() {
+                        tokio::task::yield_now().await;
+                    } else if use_high_res {
+                        timer.sleep(delay).await;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                } => {}
             }
         }
         debug!("wireguard listener '{}': actor stopped", self.name);
@@ -580,21 +595,28 @@ impl WgActor {
         }
     }
 
-    /// One service pass: drain → service → poll → register → emit →
-    /// timers → flush.
+    /// One service pass: pre-poll RX drain → wire drain → poll (applying
+    /// cumulative ACKs & accepting SYNs) → paced TCP service → follow-up poll
+    /// (packetizing newly injected TX in the same pass) → seal → timers → flush.
     fn service(&mut self) {
         self.dump_stats();
         // Reclaim dead UDP flows BEFORE wire drain so expired flows never
         // falsely trip `at_capacity()` on incoming SYNs or new UDP flows.
         self.sweep_udp_flows();
+        self.drain_tcp_rx();
         self.drain_wire_flood();
         self.drain_inject();
-        self.service_tcp();
-        self.drain_wire_flood();
         self.poll_stack();
-        // Post-poll `service_tcp` delivers freshly accepted/received data
-        // immediately instead of waiting up to `IDLE_SLEEP` (50 ms).
-        self.service_tcp();
+        let smoltcp_dirty = self.service_tcp();
+        self.drain_wire_flood();
+        if smoltcp_dirty
+            || !self.device.rx_queue.is_empty()
+            || !self.device.rx_hold.is_empty()
+            || self.iface.poll_delay(SmolInstant::now(), &self.sockets)
+                == Some(smoltcp::time::Duration::ZERO)
+        {
+            self.poll_stack();
+        }
         self.drain_device_tx();
         if self.last_timer.elapsed() >= WG_TIMER_INTERVAL {
             self.last_timer = Instant::now();
@@ -712,18 +734,11 @@ impl WgActor {
     }
 
     /// The next sleep bound — the pump's `sleep_duration` shape:
-    /// smoltcp's own poll delay wins, capped by the WG tick so the
-    /// timer pass never runs late.
-    fn next_delay(&mut self) -> Duration {
-        // A `tx_queue` residue is the [`TX_DRAIN_BUDGET`] cap's leftover:
-        // the next pass must admit it immediately, not after a timer —
-        // the counterpart of the pump's `pass_bytes` progress guard.
-        // `rx_hold` likewise: staged inner packets are one `fill_rx_queue`
-        // away from the stack — sleeping would strand them on a timer.
-        // `outbox` depth is deliberately *not* a wake reason: a
-        // `WouldBlock`-deferred outbox tail has no new work to do, and
-        // spinning on it would busy-loop exactly like the pre-budget
-        // flush did.
+    /// smoltcp's own poll delay, `TcpTxPacer`'s next microburst refill
+    /// deadline, and the WG tick combine into `(delay, use_high_res)`.
+    /// `use_high_res` is `true` only when `TcpTxPacer` has an active sub-`2 ms`
+    /// pacing wait so idle/request-response flows avoid extra timer syscalls.
+    fn next_delay_with_mode(&mut self) -> (Duration, bool) {
         // Wake immediately if `rx_queue` (populated by `flush_outbox`'s
         // trailing `rx_heartbeat`), `rx_hold`, `dead_dying`, or drainable
         // `tx_queue` still has work pending — otherwise they wait up to 50 ms.
@@ -737,19 +752,79 @@ impl WgActor {
                 || !self.dead_dying.is_empty()
                 || self.outbox.len() < OUTBOX_DATA_CAP
             {
-                return Duration::ZERO;
+                return (Duration::ZERO, false);
             }
-            return Duration::from_millis(1);
+            return (Duration::from_millis(1), false);
+        }
+        if self.has_ready_tcp_rx() {
+            return (Duration::ZERO, false);
         }
         let smol_delay = self
             .iface
             .poll_delay(SmolInstant::now(), &self.sockets)
             .map_or(IDLE_SLEEP, |d| Duration::from_millis(d.total_millis()));
-        smol_delay.min(
+        let base = smol_delay.min(
             WG_TIMER_INTERVAL
                 .checked_sub(self.last_timer.elapsed())
                 .unwrap_or(Duration::ZERO),
-        )
+        );
+        if !self.outbox.is_empty() {
+            return (base.min(Duration::from_millis(1)), false);
+        }
+        if let Some(pd) = self.paced_tx_delay(Instant::now()) {
+            let delay = base.min(pd);
+            let use_high_res = !delay.is_zero() && pd < Duration::from_millis(2);
+            return (delay, use_high_res);
+        }
+        (base, false)
+    }
+
+    #[cfg(test)]
+    fn next_delay(&mut self) -> Duration {
+        self.next_delay_with_mode().0
+    }
+
+    fn paced_tx_delay(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for (&handle, st) in &self.tcp {
+            if matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
+                || !st.write_rx.is_empty()
+            {
+                let sock = self.sockets.get::<tcp::Socket>(handle);
+                if (!st.spawned || sock.may_send()) && sock.can_send() {
+                    if let Some(d) = st.tx_pacer.next_inject_delay(sock.send_queue(), now) {
+                        if d.is_zero() {
+                            return Some(Duration::ZERO);
+                        }
+                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
+    fn has_ready_tcp_rx(&self) -> bool {
+        for (&handle, st) in &self.tcp {
+            if !st.spawned {
+                continue;
+            }
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if st.read_tx.is_closed() {
+                if !st.pending_read.is_empty() || sock.can_recv() {
+                    return true;
+                }
+                continue;
+            }
+            if st.read_tx.capacity() > 0
+                && (!st.pending_read.is_empty()
+                    || sock.can_recv()
+                    || (!st.eof_sent && !sock.may_recv()))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // ── wire ingress ─────────────────────────────────────────────────
@@ -1701,10 +1776,16 @@ impl WgActor {
         local: IpEndpoint,
         remote: IpEndpoint,
     ) {
+        let tx_cap = self
+            .sockets
+            .get::<tcp::Socket>(handle)
+            .send_capacity()
+            .max(1280);
         let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
         let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
         let client = SocketAddr::new(remote.addr.into(), remote.port);
         let target = SocketAddr::new(local.addr.into(), local.port);
+        let now = Instant::now();
         debug!(
             "wireguard {}: TCP flow {client} -> {target} accepted (peer '{}')",
             self.name,
@@ -1725,10 +1806,11 @@ impl WgActor {
                 write_rx,
                 out: VecDeque::new(),
                 pending_read: VecDeque::new(),
+                tx_pacer: TcpTxPacer::new(TcpTxPacerConfig::direct_udp(tx_cap), now),
                 eof_sent: false,
                 graceful_close: false,
                 spawned: false,
-                created: Instant::now(),
+                created: now,
                 dead_since: None,
             },
         );
@@ -1736,7 +1818,31 @@ impl WgActor {
 
     // ── TCP plumbing (the pump's service_sockets, inbound shape) ──────
 
-    fn service_tcp(&mut self) {
+    /// Pre-poll RX drain on established TCP sockets so `poll_stack` advertises
+    /// an up-to-date receive window when processing newly arrived segments.
+    fn drain_tcp_rx(&mut self) {
+        if self.tcp.is_empty() {
+            return;
+        }
+        let mut order = std::mem::take(&mut self.tcp_order);
+        order.clear();
+        order.extend(self.tcp.keys().copied());
+        for &handle in &order {
+            self.rx_heartbeat();
+            let Some(st) = self.tcp.get_mut(&handle) else {
+                continue;
+            };
+            if !st.spawned {
+                continue;
+            }
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            let _ = pump_inbound_tcp_rx(st, socket);
+        }
+        self.tcp_order = order;
+    }
+
+    fn service_tcp(&mut self) -> bool {
+        let mut smoltcp_dirty = false;
         let mut dead: Vec<smoltcp::iface::SocketHandle> = Vec::new();
         // Spawns are collected, not run inline: `spawn_route_task`
         // borrows `&self`, which can't happen while the socket borrow
@@ -1766,6 +1872,7 @@ impl WgActor {
                     self.name
                 );
                 socket.abort();
+                smoltcp_dirty = true;
                 dead.push(handle);
                 continue;
             }
@@ -1800,22 +1907,31 @@ impl WgActor {
                 to_spawn.push((stream, local, remote));
             }
 
-            while st.out.len() < TCP_WRITE_QUEUE {
-                match st.write_rx.try_recv() {
-                    Ok(io) => st.out.push_back(io),
-                    Err(_) => break,
-                }
-            }
-            let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
-            if conn_gone
-                && !st.graceful_close
-                && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
-            {
-                st.out.push_back(TcpIo::Close);
-            }
+            let now = Instant::now();
+            let mut pacer_budget = st.tx_pacer.begin_pass(socket.send_queue(), now);
+            let mut injected = 0usize;
+            let mut close_handled = !socket.is_open();
 
-            // Ordered writes into the socket.
-            while let Some(front) = st.out.front_mut() {
+            // Ordered writes into the socket under ACK-clocked microburst pacing.
+            loop {
+                while st.out.len() < TCP_PACED_OUT_PREFETCH {
+                    match st.write_rx.try_recv() {
+                        Ok(io) => st.out.push_back(io),
+                        Err(_) => break,
+                    }
+                }
+                if !close_handled
+                    && st.write_rx.is_closed()
+                    && st.write_rx.is_empty()
+                    && !st.graceful_close
+                    && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
+                {
+                    st.out.push_back(TcpIo::Close);
+                    close_handled = true;
+                }
+                let Some(front) = st.out.front_mut() else {
+                    break;
+                };
                 match front {
                     TcpIo::Data(b) => {
                         if b.is_empty() {
@@ -1826,12 +1942,16 @@ impl WgActor {
                             st.out.pop_front();
                             continue;
                         }
-                        if !socket.can_send() {
+                        if !socket.can_send() || pacer_budget == 0 {
                             break;
                         }
-                        match socket.send_slice(b) {
+                        let cap = b.len().min(pacer_budget);
+                        match socket.send_slice(&b[..cap]) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
+                                injected += n;
+                                pacer_budget -= n;
+                                smoltcp_dirty = true;
                                 b.advance(n);
                                 if b.is_empty() {
                                     st.out.pop_front();
@@ -1844,68 +1964,25 @@ impl WgActor {
                     TcpIo::Shutdown => {
                         socket.close();
                         st.graceful_close = true;
+                        smoltcp_dirty = true;
                         st.out.pop_front();
                     }
                     TcpIo::Close => {
                         if !st.graceful_close {
                             socket.abort();
+                            smoltcp_dirty = true;
                         }
+                        close_handled = true;
                         st.out.pop_front();
                     }
                 }
             }
+            st.tx_pacer.finish_pass(socket.send_queue(), injected, now);
 
-            // socket→conn reads.
-            while let Some(ev) = st.pending_read.pop_front() {
-                match st.read_tx.try_send(ev) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(ev)) => {
-                        st.pending_read.push_front(ev);
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        discard_socket_rx(st, socket);
-                        break;
-                    }
-                }
-            }
-            if st.read_tx.is_closed() {
-                discard_socket_rx(st, socket);
-            }
-            while socket.can_recv() && st.pending_read.is_empty() {
-                let chunk = socket.recv(|data| {
-                    let n = data.len().min(TCP_READ_CHUNK);
-                    (n, StreamEvent::Data(Bytes::copy_from_slice(&data[..n])))
-                });
-                match chunk {
-                    Ok(ev) => match st.read_tx.try_send(ev) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(ev)) => {
-                            st.pending_read.push_back(ev);
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            discard_socket_rx(st, socket);
-                            break;
-                        }
-                    },
-                    Err(_) => break,
-                }
+            if pump_inbound_tcp_rx(st, socket) {
+                smoltcp_dirty = true;
             }
 
-            // EOF + teardown: gate on `st.pending_read.is_empty()` so
-            // `StreamEvent::Closed` can never overtake buffered tail data.
-            if !st.eof_sent
-                && st.spawned
-                && st.pending_read.is_empty()
-                && !socket.can_recv()
-                && !socket.may_recv()
-            {
-                match st.read_tx.try_send(StreamEvent::Closed) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => st.eof_sent = true,
-                    Err(mpsc::error::TrySendError::Full(_)) => {}
-                }
-            }
             if st.write_rx.is_closed() && st.read_tx.is_closed() {
                 match st.dead_since {
                     None => st.dead_since = Some(Instant::now()),
@@ -1916,6 +1993,7 @@ impl WgActor {
                             socket.state()
                         );
                         socket.abort();
+                        smoltcp_dirty = true;
                     }
                     _ => {}
                 }
@@ -1940,6 +2018,7 @@ impl WgActor {
         for (stream, local, remote) in to_spawn {
             self.spawn_route_task(stream, local, remote);
         }
+        smoltcp_dirty
     }
 
     /// Spawn the routing task on the main runtime: the TUN path's
@@ -2336,13 +2415,73 @@ impl WgActor {
 /// With the buffer emptied the next ACK advertises a live window, the
 /// peer flushes its backlog, its queued abort runs, and both sockets
 /// reach `Closed` — a memmove-free drain since `recv` only consumes.
-fn discard_socket_rx(st: &mut TcpFlow, socket: &mut tcp::Socket<'_>) {
+fn discard_socket_rx(st: &mut TcpFlow, socket: &mut tcp::Socket<'_>) -> bool {
+    let mut drained = false;
     st.pending_read.clear();
     while socket.can_recv() {
-        if socket.recv(|data| (data.len(), ())).is_err() {
-            break;
+        match socket.recv(|data| (data.len(), !data.is_empty())) {
+            Ok(did_read) => drained |= did_read,
+            Err(_) => break,
         }
     }
+    drained
+}
+
+/// Forward buffered inbound TCP payload and EOF from `socket` into `st.read_tx`,
+/// returning `true` if `socket`'s receive ring advanced.
+fn pump_inbound_tcp_rx(st: &mut TcpFlow, socket: &mut tcp::Socket<'_>) -> bool {
+    let mut smoltcp_dirty = false;
+    while let Some(ev) = st.pending_read.pop_front() {
+        match st.read_tx.try_send(ev) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(ev)) => {
+                st.pending_read.push_front(ev);
+                break;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                smoltcp_dirty |= discard_socket_rx(st, socket);
+                break;
+            }
+        }
+    }
+    if st.read_tx.is_closed() {
+        smoltcp_dirty |= discard_socket_rx(st, socket);
+    }
+    while socket.can_recv() && st.pending_read.is_empty() {
+        let chunk = socket.recv(|data| {
+            let n = data.len().min(TCP_READ_CHUNK);
+            (n, StreamEvent::Data(Bytes::copy_from_slice(&data[..n])))
+        });
+        match chunk {
+            Ok(ev) => {
+                smoltcp_dirty = true;
+                match st.read_tx.try_send(ev) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_back(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let _ = discard_socket_rx(st, socket);
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !st.eof_sent
+        && st.spawned
+        && st.pending_read.is_empty()
+        && !socket.can_recv()
+        && !socket.may_recv()
+    {
+        match st.read_tx.try_send(StreamEvent::Closed) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => st.eof_sent = true,
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+        }
+    }
+    smoltcp_dirty
 }
 
 // ── inner packet parsing ──────────────────────────────────────────────
@@ -4616,6 +4755,211 @@ mod tests {
             actor.next_delay(),
             Duration::ZERO,
             "queued rx packets must wake immediately instead of sleeping IDLE_SLEEP"
+        );
+    }
+
+    fn syn_v4_wscale(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, shift: u8) -> Vec<u8> {
+        // TCP options: MSS 1360 (02 04 05 50) + NOP (01) + Window Scale (03 03 <shift>) = 8 B
+        let opts = [0x02, 0x04, 0x05, 0x50, 0x01, 0x03, 0x03, shift];
+        let mut p = vec![0u8; 40 + opts.len()];
+        let total_len = p.len() as u16;
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&total_len.to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        let ip_sum = !inner_udp::checksum_fold(&p[..20]);
+        p[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&100u32.to_be_bytes());
+        p[32] = 0x70; // data offset 7 (28-byte TCP header)
+        p[33] = 0x02; // SYN
+        p[34..36].copy_from_slice(&0xffffu16.to_be_bytes());
+        p[40..].copy_from_slice(&opts);
+        let mut pseudo = Vec::with_capacity(32 + opts.len());
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&(28u16).to_be_bytes());
+        pseudo.extend_from_slice(&p[20..]);
+        let tcp_sum = !inner_udp::checksum_fold(&pseudo);
+        p[36..38].copy_from_slice(&tcp_sum.to_be_bytes());
+        p
+    }
+
+    #[tokio::test]
+    async fn inbound_tcp_tx_pacer_bounds_burst_selects_high_res_timer_and_refills_same_pass() {
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock.set_nonblocking(true).unwrap();
+        let peer_ep = peer_sock.local_addr().unwrap();
+        let mut actor = test_actor_established_peers(&[Some(peer_ep)]);
+
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        let key: InnerTuple = (client.into(), 48100, target.into(), 443);
+
+        feed_tcp(&mut actor, 0, &syn_v4_wscale(client, target, 48100, 443, 7));
+        poll_once(&mut actor);
+        let handle = actor.tcp_by_tuple[&key];
+        let syn_ack = actor
+            .device
+            .tx_queue
+            .back()
+            .expect("the accept emitted a SYN-ACK");
+        let server_isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+        actor.device.tx_queue.clear();
+
+        let ack = seg_v4(
+            client,
+            target,
+            48100,
+            443,
+            101,
+            server_isn.wrapping_add(1),
+            0x10,
+        );
+        feed_tcp(&mut actor, 0, &ack);
+        poll_once(&mut actor);
+        assert_eq!(
+            actor.sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Established
+        );
+
+        // Claim the channel halves directly so `service_tcp` drives the paced
+        // TX path without spawning an external tunnel route task.
+        let (_read_rx, write_tx) = {
+            let st = actor.tcp.get_mut(&handle).unwrap();
+            st.spawned = true;
+            (st.read_rx.take().unwrap(), st.write_tx.take().unwrap())
+        };
+        for _ in 0..8 {
+            write_tx
+                .try_send(TcpIo::Data(Bytes::from(vec![0xCD; 64 * 1024])))
+                .unwrap();
+        }
+
+        // Pass 1: single pass caps injection at `max_pass_inject` (64 KiB) and
+        // bounds `st.out` staging to `TCP_PACED_OUT_PREFETCH` (4).
+        assert!(actor.service_tcp());
+        assert_eq!(
+            actor.sockets.get::<tcp::Socket>(handle).send_queue(),
+            64 * 1024,
+            "first paced pass must cap injection at max_pass_inject (64 KiB)"
+        );
+        assert!(
+            actor.tcp[&handle].out.len() <= TCP_PACED_OUT_PREFETCH,
+            "st.out staging must stay bounded by TCP_PACED_OUT_PREFETCH"
+        );
+        actor.poll_stack();
+        let last_seg = actor
+            .device
+            .tx_queue
+            .back()
+            .expect("first paced pass emitted TCP segments");
+        let seg_seq = u32::from_be_bytes(last_seg[24..28].try_into().unwrap());
+        let tcp_hdr_len = usize::from(last_seg[32] >> 4) * 4;
+        let payload_len = u32::try_from(last_seg.len() - 20 - tcp_hdr_len).unwrap();
+        let first_burst_end_seq = seg_seq.wrapping_add(payload_len);
+        actor.device.tx_queue.clear();
+
+        // Pass 2: pacer bounds flight within 96..=128 KiB without an ACK.
+        assert!(actor.service_tcp());
+        let sq = actor.sockets.get::<tcp::Socket>(handle).send_queue();
+        assert!(
+            (96 * 1024..=128 * 1024).contains(&sq),
+            "second paced pass must bound flight within 96..=128 KiB, got {sq}"
+        );
+        actor.poll_stack();
+        actor.device.tx_queue.clear();
+
+        if sq < 128 * 1024 {
+            let paced = actor
+                .paced_tx_delay(Instant::now())
+                .expect("initial_cwnd (128 KiB) still open below 128 KiB");
+            assert!(
+                paced < Duration::from_millis(1),
+                "paced_tx_delay must schedule a sub-millisecond refill, got {paced:?}"
+            );
+            let (sleep_dur, use_high_res) = actor.next_delay_with_mode();
+            assert!(
+                sleep_dur <= paced,
+                "next_delay_with_mode must honor TcpTxPacer's sub-millisecond deadline"
+            );
+            if !sleep_dur.is_zero() {
+                assert!(
+                    use_high_res,
+                    "sub-2ms TcpTxPacer deadline ({sleep_dur:?}) must select HighResTimer"
+                );
+            }
+            actor.last_timer = Instant::now()
+                - WG_TIMER_INTERVAL
+                    .checked_sub(Duration::from_micros(20))
+                    .unwrap();
+            let (clamped_dur, clamped_hr) = actor.next_delay_with_mode();
+            if !clamped_dur.is_zero() {
+                assert!(
+                    clamped_dur <= paced && clamped_hr,
+                    "earlier base timer ({clamped_dur:?}) under active pacer ({paced:?}) must still use HighResTimer"
+                );
+            }
+            actor.last_timer = Instant::now();
+        }
+
+        // Fill up to `initial_cwnd` (128 KiB) without ACKs; once filled, the
+        // actor must park (`paced_tx_delay == None`) until wire ACKs arrive.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_micros(100)).await;
+            let _ = actor.service_tcp();
+            actor.poll_stack();
+            actor.device.tx_queue.clear();
+            if actor.sockets.get::<tcp::Socket>(handle).send_queue() >= 128 * 1024 {
+                break;
+            }
+        }
+        assert_eq!(
+            actor.sockets.get::<tcp::Socket>(handle).send_queue(),
+            128 * 1024,
+            "unacked flight must stop at initial_cwnd (128 KiB)"
+        );
+        assert!(
+            actor.paced_tx_delay(Instant::now()).is_none(),
+            "filled initial_cwnd must park until cumulative ACKs arrive"
+        );
+
+        // Drain any prior packets on `peer_sock`, then feed a cumulative ACK
+        // for the first wire burst and run `actor.service()` once: the single
+        // pass must apply the ACK (`poll_stack`), inject the ACK-clocked refill
+        // (`service_tcp`), and packetize + seal those segments onto the wire.
+        let peer_sock = tokio::net::UdpSocket::from_std(peer_sock).unwrap();
+        let mut wire_buf = [0u8; 2048];
+        while peer_sock.try_recv_from(&mut wire_buf).is_ok() {}
+
+        let cum_ack = seg_v4(client, target, 48100, 443, 101, first_burst_end_seq, 0x10);
+        feed_tcp(&mut actor, 0, &cum_ack);
+        actor.service();
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            peer_sock.recv_from(&mut wire_buf),
+        )
+        .await
+        .expect("timed out waiting for same-pass sealed refill datagram")
+        .expect("recv sealed refill datagram");
+        let mut sealed_pkts = 1usize;
+        while peer_sock.try_recv_from(&mut wire_buf).is_ok() {
+            sealed_pkts += 1;
+        }
+        let post_ack_sq = actor.sockets.get::<tcp::Socket>(handle).send_queue();
+        assert!(
+            sealed_pkts >= 20,
+            "single service() pass must apply ACK and emit sealed refill packets, got {sealed_pkts}"
+        );
+        assert!(
+            (128 * 1024..=192 * 1024).contains(&post_ack_sq),
+            "post-ACK send_queue must refill cleanly within local flight cap, got {post_ack_sq}"
         );
     }
 }
