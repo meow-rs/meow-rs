@@ -71,12 +71,18 @@ function inSubnets(ip, subnets) {
 	});
 }
 
-// IPv4 subnets of the interface transparent proxying listens on (tproxy.interface).
+// IPv4 subnets of the interfaces transparent proxying listens on (tproxy.interface).
 function lanSubnets() {
-	var iface = uci.get('meow', 'tproxy', 'interface') || 'lan';
-	return L.resolveDefault(network.getNetwork(iface), null).then(function(net) {
-		return net ? net.getIPAddrs() : [];
-	}).catch(function() { return []; });
+	var ifaces = uci.get('meow', 'tproxy', 'interface') || 'lan';
+	if (!Array.isArray(ifaces))
+		ifaces = [ ifaces ];
+	return Promise.all(ifaces.map(function(iface) {
+		return L.resolveDefault(network.getNetwork(iface), null).then(function(net) {
+			return net ? net.getIPAddrs() : [];
+		}).catch(function() { return []; });
+	})).then(function(lists) {
+		return lists.reduce(function(all, list) { return all.concat(list); }, []);
+	});
 }
 
 return view.extend({

@@ -115,8 +115,8 @@ msgstr "DHCP"
 msgid "DNS port"
 msgstr "Cổng DNS"
 
-msgid "Devices connected through this interface are proxied."
-msgstr "Thiết bị kết nối qua giao diện này sẽ đi qua proxy."
+msgid "Devices connected through the selected interfaces are proxied. Select one or more."
+msgstr "Thiết bị kết nối qua các giao diện đã chọn sẽ đi qua proxy. Chọn một hoặc nhiều giao diện."
 
 msgid "Direct"
 msgstr "Trực tiếp"
@@ -193,8 +193,8 @@ msgstr "Cấu hình không hợp lệ, chưa lưu"
 msgid "Invalid port: %s"
 msgstr "Cổng không hợp lệ: %s"
 
-msgid "LAN interface"
-msgstr "Giao diện LAN"
+msgid "Inbound interfaces"
+msgstr "Giao diện đầu vào"
 
 msgid "Listener port"
 msgstr "Cổng lắng nghe"

@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Multiple inbound interfaces for transparent proxying in OpenWrt** — The LuCI transparent-proxy settings now allow selecting multiple LAN interfaces, and `gateway.sh` installs its nftables rules for every selected interface. The Clients page aggregates the IPv4 subnets of all selected interfaces, and single-interface configurations remain compatible.
+
 ## [0.34.2] - 2026-12-31
 
 ### Added

@@ -126,13 +126,16 @@ return view.extend({
 		o.value('redirect', _('TCP only (for kernels without TPROXY support)'));
 		o.default = 'tproxy';
 
-		o = s.taboption('basic', form.ListValue, 'interface', _('LAN interface'),
-			_('Devices connected through this interface are proxied.'));
+		o = s.taboption('basic', form.MultiValue, 'interface', _('Inbound interfaces'),
+			_('Devices connected through the selected interfaces are proxied. Select one or more.'));
 		uci.sections('network', 'interface', function(sec) {
 			if (sec['.name'] !== 'loopback')
 				o.value(sec['.name']);
 		});
-		o.default = 'lan';
+		o.multiple = true;
+		o.display_size = 5;
+		o.rmempty = false;
+		o.default = [ 'lan' ];
 
 		o = s.taboption('basic', form.Flag, 'dns_hijack', _('Handle LAN DNS'),
 			_('Answer every DNS query from LAN devices with meow. Required for fake-ip mode.'));
