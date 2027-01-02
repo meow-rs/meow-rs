@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use meow_common::{
     AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
+use smol_str::SmolStr;
 use std::net::SocketAddr;
 
 pub struct RejectAdapter {
+    name: SmolStr,
     drop: bool,
     adapter_type: AdapterType,
     health: ProxyHealth,
@@ -12,7 +14,17 @@ pub struct RejectAdapter {
 
 impl RejectAdapter {
     pub fn new(drop: bool) -> Self {
+        let name = if drop {
+            SmolStr::new_static("REJECT-DROP")
+        } else {
+            SmolStr::new_static("REJECT")
+        };
+        Self::named(name, drop)
+    }
+
+    pub fn named(name: impl Into<SmolStr>, drop: bool) -> Self {
         Self {
+            name: name.into(),
             drop,
             adapter_type: if drop {
                 AdapterType::RejectDrop
@@ -38,7 +50,13 @@ impl RejectAdapter {
     }
 
     fn typed(adapter_type: AdapterType) -> Self {
+        let name = match adapter_type {
+            AdapterType::Pass => SmolStr::new_static("PASS"),
+            AdapterType::PassRule => SmolStr::new_static("PASS-RULE"),
+            _ => SmolStr::new_static("REJECT"),
+        };
         Self {
+            name,
             drop: false,
             adapter_type,
             health: ProxyHealth::new(),
@@ -109,12 +127,7 @@ impl ProxyPacketConn for RejectPacketConn {
 #[async_trait]
 impl ProxyAdapter for RejectAdapter {
     fn name(&self) -> &str {
-        match self.adapter_type {
-            AdapterType::Pass => "PASS",
-            AdapterType::PassRule => "PASS-RULE",
-            AdapterType::RejectDrop => "REJECT-DROP",
-            _ => "REJECT",
-        }
+        &self.name
     }
 
     fn adapter_type(&self) -> AdapterType {
@@ -176,6 +189,17 @@ mod tests {
             RejectAdapter::new(true).adapter_type(),
             AdapterType::RejectDrop
         );
+    }
+
+    #[test]
+    fn named_reject_preserves_custom_name() {
+        let reject = RejectAdapter::named("⛔️ 禁止·拒绝连接", false);
+        assert_eq!(reject.name(), "⛔️ 禁止·拒绝连接");
+        assert_eq!(reject.adapter_type(), AdapterType::Reject);
+
+        let drop = RejectAdapter::named("blackhole", true);
+        assert_eq!(drop.name(), "blackhole");
+        assert_eq!(drop.adapter_type(), AdapterType::RejectDrop);
     }
 
     #[test]

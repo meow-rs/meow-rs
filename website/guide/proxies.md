@@ -648,6 +648,24 @@ and transport keys are ignored with warnings. See
 
 ---
 
+## Reject — `reject` / `reject-drop`
+
+Custom-named reject leaves keep their configured `name` for use in `proxy-groups` and `rules`
+(the built-in `REJECT` and `REJECT-DROP` names remain reserved). `type: reject` matches upstream
+mihomo (`adapter/parser.go`); `type: reject-drop` is a meow-rs extension (upstream accepts only
+`type: reject`). Neither opens sockets: `dialer-proxy` and transport keys (`routing-mark`,
+`interface-name`, `ip-version`, `tfo`, `mptcp`) are ignored with warnings, unknown endpoint keys
+warn, and empty `name` values are rejected. Works in both `proxies:` and `proxy-providers:`.
+
+```yaml
+- name: block-ads
+  type: reject
+- name: drop-quietly
+  type: reject-drop
+```
+
+---
+
 ## TLS & privacy features
 
 Across the TLS-capable protocols meow-rs supports:

@@ -578,6 +578,8 @@ pub(crate) fn static_placeholder_adapter_type(
         "tailscale" => AdapterType::Tailscale,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
+        "reject" => AdapterType::Reject,
+        "reject-drop" => AdapterType::RejectDrop,
         // Unknown and failed direct nodes use Unavailable so relay will not treat a dead hop as transparent.
         _ => AdapterType::Unavailable,
     }
@@ -709,6 +711,21 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     if proxy_type == "dns" {
         reject_unthreaded_dialer(name, "dns", dialer)?;
         let adapter = parse_dns_node(name, config, dns_cell)?;
+        return Ok(Arc::new(WrappedProxy::new(Box::new(adapter))));
+    }
+    // Dispatch before parse_node_dialer_opts: reject / reject-drop open no sockets.
+    if matches!(proxy_type, "reject" | "reject-drop") {
+        if name.is_empty() {
+            return Err(format!("{proxy_type} node requires a `name`").into());
+        }
+        reject_unthreaded_dialer(name, proxy_type, dialer)?;
+        warn_ignored_transport_keys(
+            name,
+            proxy_type,
+            "the leaf opens no sockets and owns no transport",
+            config,
+        );
+        let adapter = meow_proxy::RejectAdapter::named(name, proxy_type == "reject-drop");
         return Ok(Arc::new(WrappedProxy::new(Box::new(adapter))));
     }
     let node_opts = parse_node_dialer_opts(config, name)?;
@@ -1173,13 +1190,12 @@ pub fn check_dns_node(
         .ok_or_else(|| "dns node requires a `name`".to_string())
 }
 
-// None dns_cell leaves the leaf unbound (SERVFAIL) rather than falling back to an upstream.
-fn parse_dns_node(
+fn warn_ignored_transport_keys(
     name: &str,
+    proxy_type: &str,
+    reason: &str,
     config: &HashMap<String, serde_json::Value>,
-    dns_cell: Option<&meow_dns::DnsOutboundCell>,
-) -> std::result::Result<meow_proxy::DnsAdapter, String> {
-    check_dns_node(config)?;
+) {
     for key in [
         "dialer-proxy",
         "routing-mark",
@@ -1189,12 +1205,24 @@ fn parse_dns_node(
         "mptcp",
     ] {
         if config.get(key).is_some_and(|v| !v.is_null()) {
-            tracing::warn!(
-                "proxy '{name}': `{key}` is ignored on type: dns — the leaf \
-                 answers locally and owns no transport"
-            );
+            tracing::warn!("proxy '{name}': `{key}` is ignored on type: {proxy_type} — {reason}");
         }
     }
+}
+
+// None dns_cell leaves the leaf unbound (SERVFAIL) rather than falling back to an upstream.
+fn parse_dns_node(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<meow_proxy::DnsAdapter, String> {
+    check_dns_node(config)?;
+    warn_ignored_transport_keys(
+        name,
+        "dns",
+        "the leaf answers locally and owns no transport",
+        config,
+    );
     let cell = dns_cell
         .cloned()
         .unwrap_or_else(meow_dns::new_dns_outbound_cell);

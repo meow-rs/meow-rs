@@ -5068,6 +5068,94 @@ rules:
         );
     }
 
+    #[test]
+    fn auto_global_never_primes_a_reject_or_reject_drop_leaf() {
+        let yaml = r#"
+proxies:
+  - { name: blk, type: reject }
+  - { name: drop-it, type: reject-drop }
+  - { name: node, type: socks5, server: 127.0.0.1, port: 1 }
+rules:
+  - "MATCH,blk"
+"#;
+        let RebuildResult { proxies, .. } =
+            rebuild_from_raw(&raw_config(yaml)).expect("reject leaves beside a transport build");
+        let members = proxies["GLOBAL"]
+            .member_proxies()
+            .expect("a select group exposes members");
+        let names: Vec<&str> = members.iter().map(|p| p.name()).collect();
+        assert_eq!(
+            names,
+            vec!["DIRECT", "REJECT", "blk", "node"],
+            "custom reject stays in GLOBAL.all while reject-drop is excluded like REJECT-DROP"
+        );
+        assert_eq!(
+            proxies["GLOBAL"].current().as_deref(),
+            Some("node"),
+            "the default pick skips custom reject leaves even when MATCH names one"
+        );
+
+        let yaml_drop = r#"
+proxies:
+  - { name: drop-it, type: reject-drop }
+  - { name: node, type: socks5, server: 127.0.0.1, port: 1 }
+rules:
+  - "MATCH,drop-it"
+"#;
+        let RebuildResult { proxies, .. } = rebuild_from_raw(&raw_config(yaml_drop))
+            .expect("reject-drop leaf beside a transport builds");
+        assert_eq!(
+            proxies["GLOBAL"].current().as_deref(),
+            Some("node"),
+            "the default pick skips custom reject-drop leaves even when MATCH names one"
+        );
+    }
+
+    #[test]
+    fn reject_nodes_with_dialer_proxy_never_wrap_in_dialer_adapter() {
+        for (strict, malformed) in [("true", false), ("false", true)] {
+            let extra = if malformed {
+                "\n  - { name: bad-blk, type: reject, dialer-proxy: [a, b] }"
+            } else {
+                ""
+            };
+            let yaml = format!(
+                r#"
+strict: {strict}
+proxies:
+  - {{ name: front, type: socks5, server: 127.0.0.1, port: 1 }}
+  - {{ name: blk, type: reject, dialer-proxy: front }}
+  - {{ name: drop-it, type: reject-drop, dialer-proxy: front }}{extra}
+rules:
+  - "MATCH,DIRECT"
+"#
+            );
+            let RebuildResult { proxies, .. } = rebuild_from_raw(&raw_config(&yaml))
+                .expect("dialer-proxy on reject/reject-drop is ignored, not wired or rejected");
+            for (name, expected) in [
+                ("blk", AdapterType::Reject),
+                ("drop-it", AdapterType::RejectDrop),
+            ] {
+                let p = &proxies[name];
+                assert_eq!(p.adapter_type(), expected, "strict={strict}, node={name}");
+                assert!(
+                    !p.as_any()
+                        .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
+                    "strict={strict}: {name} must not be wrapped in DialerProxyAdapter"
+                );
+            }
+            if malformed {
+                let p = &proxies["bad-blk"];
+                assert_eq!(p.adapter_type(), AdapterType::Reject);
+                assert!(
+                    !p.as_any()
+                        .is_some_and(<dyn std::any::Any>::is::<meow_proxy::DialerProxyAdapter>),
+                    "malformed dialer-proxy on reject must not bind a sentinel wrapper"
+                );
+            }
+        }
+    }
+
     /// A blank `dialer-proxy` on a `type: rematch` node is unset, not a
     /// malformed edge — `check_rematch_node` treats blank-or-null as
     /// absent, and binding the fail-at-dial sentinel would wrap the leaf

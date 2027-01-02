@@ -297,6 +297,11 @@ const REMATCH_NODE_KEYS: &[&str] = &["target-rematch-name", "target-sub-rule"];
 /// family all read as ignored unknown keys.
 const DNS_NODE_KEYS: &[&str] = &[];
 
+/// `type: reject` / `type: reject-drop` — no-transport leaves with no
+/// endpoint keys of their own: `server`/`port`/`udp` and the transport
+/// family all read as ignored unknown keys.
+const REJECT_NODE_KEYS: &[&str] = &[];
+
 const TRUSTTUNNEL_NODE_KEYS: &[&str] = &[
     "server",
     "port",
@@ -550,6 +555,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "direct" => DIRECT_NODE_KEYS,
         "rematch" => REMATCH_NODE_KEYS,
         "dns" => DNS_NODE_KEYS,
+        "reject" | "reject-drop" => REJECT_NODE_KEYS,
         "trusttunnel" => TRUSTTUNNEL_NODE_KEYS,
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
@@ -860,6 +866,27 @@ mod masque_validation_tests {
             assert!(
                 keys.contains(&expected),
                 "TUIC_NODE_KEYS missing '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn known_node_keys_covers_reject_and_reject_drop() {
+        assert_eq!(known_node_keys("reject"), Some(&[][..]));
+        assert_eq!(known_node_keys("reject-drop"), Some(&[][..]));
+
+        crate::test_support::install_global_discard_subscriber();
+        let node: HashMap<String, serde_json::Value> = serde_saphyr::from_str(
+            "name: blk\ntype: reject\nserver: 1.2.3.4\nport: 443\nudp: false\n",
+        )
+        .unwrap();
+        let cap = crate::test_support::WarnCapture::start();
+        warn_unknown_node_keys(&node, None);
+        let warns = cap.take();
+        for key in ["server", "port", "udp"] {
+            assert!(
+                warns.contains(key),
+                "expected unknown-key warning for '{key}', got: {warns}"
             );
         }
     }
