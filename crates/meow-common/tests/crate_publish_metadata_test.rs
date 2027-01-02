@@ -15,7 +15,6 @@ const EXPECTED_HOMEPAGE: &str = "https://meow-rs.github.io/meow-rs/";
 const PUBLISHABLE: &[&str] = &[
     "meow-common",
     "meow-trie",
-    "meow-anytls",
     "meow-lwip",
     "meow-wireguard",
     "meow-wgstack",
@@ -33,7 +32,7 @@ const PUBLISHABLE: &[&str] = &[
     "meow-app",
 ];
 
-const UNPUBLISHED: &[&str] = &["meow-bench", "meow-cli"];
+const UNPUBLISHED: &[&str] = &["meow-bench", "meow-cli", "meow-testkit"];
 
 fn workspace_root() -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -264,6 +263,18 @@ fn workspace_crates_release_in_lockstep() {
                 continue;
             }
             let req = dep["req"].as_str().expect("dependency req");
+            if UNPUBLISHED.contains(&dep_name) && can_publish(pkg) {
+                assert_eq!(
+                    dep["kind"].as_str(),
+                    Some("dev"),
+                    "publishable crate {name} must not depend on unpublished {dep_name} outside [dev-dependencies]"
+                );
+                assert_eq!(
+                    req, "*",
+                    "publishable crate {name} dev-depends on unpublished {dep_name} with `{req}`; omit `version` so Cargo strips path-only dev-dependencies on publish"
+                );
+                continue;
+            }
             if req == "*" && !can_publish(pkg) {
                 continue;
             }

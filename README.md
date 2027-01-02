@@ -424,11 +424,10 @@ flowchart TD
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`), logbook, traffic ledger |
 | `meow-trie` | Sealed flat-arena domain trie for pattern matching |
-| `meow-anytls` | Vendored `anytls-rs` fork with `Stream::close()` support |
 | `meow-lwip` | Vendored lwIP stack bindings for TUN TCP/UDP handling |
-| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing over RustCrypto (handshake) and BoringSSL (data-path AEAD, ring-free) |
+| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing over BoringSSL AEAD + RustCrypto BLAKE2s/X25519 (ring-free) |
 | `meow-wgstack` | Shared `smoltcp`/Tokio userspace TCP/IP plumbing (`WgStream`, TX pacer, timer) for WireGuard, Tailscale, and MASQUE |
-| `meow-transport` | Composable stream and obfs transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade, XHTTP, and built-in SIP003/obfs layers |
+| `meow-transport` | Composable stream and obfs transports — BoringSSL TLS (ECH + uTLS), REALITY, AnyTLS stream framing/session pool, WebSocket, gRPC, H2, HTTPUpgrade, XHTTP, and built-in SIP003/obfs layers |
 | `meow-proxy` | Proxy protocol implementations, multiplexing (`Mux.Cool` / `sing-mux`), groups, and health probing |
 | `meow-rules` | Rule matching engine and parser (37 rule types, `IpRangeSet`, `.mrs` streaming loaders) |
 | `meow-module` | Surge module and script declaration parser |
@@ -442,6 +441,7 @@ flowchart TD
 | `meow-app` | Daemon CLI entry point (`meow`) |
 | `meow-bench` | Standalone benchmark harness against Go mihomo |
 | `meow-cli` | Companion CLI (`meow-cli`) controlling a running meow over its REST API |
+| `meow-testkit` | Shared loopback test fixtures (`publish = false`) |
 
 ## Quick Start
 

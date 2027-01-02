@@ -83,9 +83,9 @@ jobs:
 
           # Dependency-safe order (includes dev-dependency edges, e.g. meow-tunnel
           # dev-depends on meow-config, so config precedes tunnel).
-          # meow-bench and meow-cli are workspace-only.
+          # meow-bench, meow-cli, and meow-testkit are workspace-only.
           crates=(
-            meow-common meow-trie meow-anytls meow-lwip meow-wireguard
+            meow-common meow-trie meow-lwip meow-wireguard
             meow-wgstack meow-transport meow-rules meow-module meow-quickjs meow-http meow-dns meow-proxy
             meow-config meow-tunnel meow-listener meow-api
             meow-app

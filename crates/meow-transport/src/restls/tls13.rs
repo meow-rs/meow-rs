@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 
+use crate::crypto::AeadKey;
 use crate::restls::conn::{CoverCipher, RestlsUpgraded};
 use crate::restls::wire;
+pub(crate) use crate::tls_record::{
+    put_u16, put_u24, read_u24, take, take_u16, take_u24, take_u8, TlsRecord,
+};
 use crate::{Result, Stream, TransportError};
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384};
 use zeroize::Zeroizing;
@@ -37,17 +39,13 @@ fn x25519_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     private[0] &= 248;
     private[31] &= 127;
     private[31] |= 64;
-    let public = x25519_dalek::x25519(*private, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let public = crate::crypto::x25519_public_from_private(&private);
     (private, public)
 }
 
 fn x25519_shared(private: &[u8; 32], peer: [u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
-    use subtle::ConstantTimeEq;
-    let out = Zeroizing::new(x25519_dalek::x25519(*private, peer));
-    if bool::from(out.ct_eq(&[0u8; 32])) {
-        return Err(TransportError::Tls("tls13: X25519 low-order".into()));
-    }
-    Ok(out)
+    crate::crypto::x25519_dh(private, &peer)
+        .ok_or_else(|| TransportError::Tls("tls13: X25519 low-order".into()))
 }
 
 fn tls13_group_name(group: u16) -> &'static str {
@@ -485,45 +483,11 @@ pub(crate) fn push_ext(out: &mut Vec<u8>, typ: u16, data: &[u8]) {
 }
 
 fn wrap_plain_record(typ: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.len() > wire::MAX_PLAINTEXT {
-        return Err(TransportError::Tls(
-            "tls13: record payload too large".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.push(typ);
-    out.extend_from_slice(&[0x03, 0x01]);
-    put_u16(payload.len() as u16, &mut out);
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-pub(crate) struct TlsRecord {
-    pub(crate) header: [u8; 5],
-    pub(crate) typ: u8,
-    pub(crate) payload: Vec<u8>,
+    crate::tls_record::wrap_plain_record_version(typ, payload, [0x03, 0x01], wire::MAX_PLAINTEXT)
 }
 
 pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<TlsRecord>> {
-    let mut header = [0u8; 5];
-    match r.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-    if len > wire::MAX_RECORD {
-        return Err(TransportError::Tls(format!(
-            "tls13: record too large {len}"
-        )));
-    }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload).await?;
-    Ok(Some(TlsRecord {
-        header,
-        typ: header[0],
-        payload,
-    }))
+    crate::tls_record::read_record_bounded(r, wire::MAX_RECORD).await
 }
 
 async fn read_plain_handshake<R: AsyncRead + Unpin>(
@@ -1178,25 +1142,11 @@ impl CipherSuite {
     }
 }
 
-enum CachedAead {
-    Aes128(Box<Aes128Gcm>),
-    Aes256(Box<Aes256Gcm>),
-    ChaCha20(Box<chacha20poly1305::ChaCha20Poly1305>),
-}
-
-impl CachedAead {
-    fn new(cipher: CipherSuite, key: &[u8]) -> Self {
-        match cipher {
-            CipherSuite::Aes128GcmSha256 => Self::Aes128(Box::new(
-                Aes128Gcm::new_from_slice(key).expect("aes128 key"),
-            )),
-            CipherSuite::Aes256GcmSha384 => Self::Aes256(Box::new(
-                Aes256Gcm::new_from_slice(key).expect("aes256 key"),
-            )),
-            CipherSuite::ChaCha20Poly1305Sha256 => Self::ChaCha20(Box::new(
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).expect("chacha20 key"),
-            )),
-        }
+fn build_aead(cipher: CipherSuite, key: &[u8]) -> AeadKey {
+    match cipher {
+        CipherSuite::Aes128GcmSha256 => AeadKey::aes_128_gcm(key),
+        CipherSuite::Aes256GcmSha384 => AeadKey::aes_256_gcm(key),
+        CipherSuite::ChaCha20Poly1305Sha256 => AeadKey::chacha20_poly1305(key),
     }
 }
 
@@ -1204,7 +1154,7 @@ impl CachedAead {
 pub(crate) struct RecordKey {
     cipher: CipherSuite,
     secret: Zeroizing<Vec<u8>>,
-    aead: CachedAead,
+    aead: AeadKey,
     iv: Zeroizing<[u8; 12]>,
     seq: u64,
 }
@@ -1219,7 +1169,7 @@ impl RecordKey {
         let iv_vec = Zeroizing::new(cipher.hash().expand_label(secret, b"iv", &[], 12));
         let mut iv = Zeroizing::new([0u8; 12]);
         iv.copy_from_slice(&iv_vec);
-        let aead = CachedAead::new(cipher, &key);
+        let aead = build_aead(cipher, &key);
         Self {
             cipher,
             secret: Zeroizing::new(secret.to_vec()),
@@ -1248,7 +1198,7 @@ impl RecordKey {
                 .expand_label(&self.secret, b"iv", &[], 12),
         );
         self.iv.copy_from_slice(&iv_vec);
-        self.aead = CachedAead::new(self.cipher, &key);
+        self.aead = build_aead(self.cipher, &key);
         self.seq = 0;
     }
 
@@ -1316,20 +1266,9 @@ impl RecordKey {
     }
 
     fn encrypt_detached(&self, nonce: &[u8; 12], aad: &[u8], body: &mut [u8]) -> Result<[u8; 16]> {
-        match &self.aead {
-            CachedAead::Aes128(c) => c
-                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
-                .map(Into::into)
-                .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
-            CachedAead::Aes256(c) => c
-                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
-                .map(Into::into)
-                .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
-            CachedAead::ChaCha20(c) => c
-                .encrypt_in_place_detached(chacha20poly1305::Nonce::from_slice(nonce), aad, body)
-                .map(Into::into)
-                .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}"))),
-        }
+        self.aead
+            .seal_detached(nonce, aad, body)
+            .map_err(|e| TransportError::Tls(format!("tls13: seal: {e}")))
     }
 
     fn decrypt_detached(
@@ -1339,23 +1278,9 @@ impl RecordKey {
         body: &mut [u8],
         tag: &[u8],
     ) -> Result<()> {
-        let tag = Tag::from_slice(tag);
-        match &self.aead {
-            CachedAead::Aes128(c) => c
-                .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
-                .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
-            CachedAead::Aes256(c) => c
-                .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
-                .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
-            CachedAead::ChaCha20(c) => c
-                .decrypt_in_place_detached(
-                    chacha20poly1305::Nonce::from_slice(nonce),
-                    aad,
-                    body,
-                    chacha20poly1305::Tag::from_slice(tag),
-                )
-                .map_err(|e| TransportError::Tls(format!("tls13: open: {e}"))),
-        }
+        self.aead
+            .open_detached(nonce, aad, body, tag)
+            .map_err(|e| TransportError::Tls(format!("tls13: open: {e}")))
     }
 }
 
@@ -1472,42 +1397,6 @@ fn finished_verify_data(cipher: CipherSuite, secret: &[u8], transcript: &[u8]) -
     cipher
         .hash()
         .hmac(&finished_key, &cipher.hash().digest(transcript))
-}
-
-pub(crate) fn take<'a>(input: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = pos
-        .checked_add(len)
-        .ok_or_else(|| TransportError::Tls("tls13: parser overflow".into()))?;
-    let out = input
-        .get(*pos..end)
-        .ok_or_else(|| TransportError::Tls("tls13: truncated input".into()))?;
-    *pos = end;
-    Ok(out)
-}
-
-pub(crate) fn take_u8(input: &[u8], pos: &mut usize) -> Result<u8> {
-    Ok(take(input, pos, 1)?[0])
-}
-
-pub(crate) fn take_u16(input: &[u8], pos: &mut usize) -> Result<u16> {
-    let b = take(input, pos, 2)?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-pub(crate) fn take_u24(input: &[u8], pos: &mut usize) -> Result<usize> {
-    Ok(read_u24(take(input, pos, 3)?))
-}
-
-pub(crate) fn read_u24(b: &[u8]) -> usize {
-    ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | b[2] as usize
-}
-
-pub(crate) fn put_u16(value: u16, out: &mut Vec<u8>) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-pub(crate) fn put_u24(value: usize, out: &mut Vec<u8>) {
-    out.extend_from_slice(&[(value >> 16) as u8, (value >> 8) as u8, value as u8]);
 }
 
 pub(crate) struct Tls13Outcome<S> {

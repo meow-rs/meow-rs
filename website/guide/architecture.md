@@ -46,11 +46,11 @@ the backbone:
 | --- | --- |
 | `meow-common` | Core traits & types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored `anytls-rs` fork with `Stream::close()` support |
 | `meow-lwip` | Vendored lwIP stack bindings for TUN TCP/UDP handling |
-| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing |
+| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing over BoringSSL AEAD |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound |
-| `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
+| `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, AnyTLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade, XHTTP |
+| `meow-http` | Host-scoped HTTPS MITM, header rewrites, script hooks, and HTTP capture |
 | `meow-proxy` | Proxy protocols and groups; health probing |
 | `meow-rules` | Rule matching engine and parser |
 | `meow-dns` | Resolver, cache, snooping (IP→domain), FakeIP, DoH/DoT/DoQ, UDP/TCP server |

@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/meow-common",
     "crates/meow-trie",
-    "crates/meow-anytls",
     "crates/meow-lwip",
     "crates/meow-wireguard",
     "crates/meow-wgstack",
@@ -21,6 +20,7 @@ members = [
     "crates/meow-app",
     "crates/meow-bench",
     "crates/meow-cli",
+    "crates/meow-testkit",
 ]
 
 [profile.release]
@@ -122,11 +122,6 @@ serde-saphyr = { version = "=2.0.0", default-features = false, features = ["seri
 indexmap = { version = "2.14", features = ["serde"] }
 
 # Networking
-# anytls is vendored in-tree as `crates/meow-anytls` (lib name `anytls_rs`).
-# crates.io `anytls-rs@0.5.4` is jxo-me's upstream and lacks `Stream::close()`,
-# which meow's adapter requires (madeye/anytls-rs#1, #201 item 4); vendoring the
-# madeye fork removes the registry/git dependency entirely. See #262 and
-# crates/meow-anytls/README.md.
 shadowsocks = { version = "1.21", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "stream-cipher"] }
 # rustls is no longer a TLS backend or QUIC crypto in meow-rs. BoringSSL is the
 # single crypto library: meow-transport's `tls` layer and quiche's QUIC (under
@@ -359,9 +354,7 @@ proptest = "1"
 # which optional protocols/listeners are compiled (M2.E feature-flag infra).
 meow-common = { path = "crates/meow-common", version = "0.34.2" }
 meow-trie = { path = "crates/meow-trie", version = "0.34.2" }
-# Vendored anytls fork (lib name `anytls_rs`); optional, pulled in only by
-# meow-proxy's `anytls` feature.
-meow-anytls = { path = "crates/meow-anytls", version = "0.34.2" }
+meow-testkit = { path = "crates/meow-testkit" }
 # Vendored boringtun 0.7.1 noise module (ring replaced by RustCrypto);
 # optional, pulled in only by meow-proxy's `wireguard` feature (#899).
 meow-wireguard = { path = "crates/meow-wireguard", version = "0.34.2" }

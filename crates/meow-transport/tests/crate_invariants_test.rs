@@ -561,33 +561,6 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "the external-controller-tls listener's dual-stack [::] bind",
     ),
-    // Vendored anytls: its own protect helper and its server side.
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "Socket::new(",
-        1,
-        "anytls protect helper (Android); session dials go through meow's \
-         DialBridge (meow-proxy anytls_adapter.rs install_anytls_bridges)",
-    ),
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "TcpStream::connect(",
-        1,
-        "fallback only when no TcpDialer is installed; meow installs \
-         DialBridge -> meow_common::connect_tcp_host before any dial",
-    ),
-    (
-        "crates/meow-anytls/src/server/handler.rs",
-        "TcpStream::connect(",
-        1,
-        "anytls server side; meow only runs it in tests",
-    ),
-    (
-        "crates/meow-anytls/src/server/udp_proxy.rs",
-        "UdpSocket::bind(",
-        1,
-        "anytls server side; meow only runs it in tests",
-    ),
     // Not outbound: inbound listeners and client-facing reply sockets.
     (
         "crates/meow-dns/src/client.rs",
@@ -687,6 +660,19 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "TcpStream::connect(",
         1,
         "meow-cli dialing meow's external-controller, as any API client does",
+    ),
+    // Dev-only loopback AnyTLS test server (`publish = false`, never linked into shipped binaries).
+    (
+        "crates/meow-testkit/src/anytls.rs",
+        "TcpStream::connect(",
+        1,
+        "LoopbackAnytlsServer target TCP dial in integration tests",
+    ),
+    (
+        "crates/meow-testkit/src/anytls.rs",
+        "UdpSocket::bind(",
+        1,
+        "LoopbackAnytlsServer UoT v2 egress UDP socket in integration tests",
     ),
 ];
 

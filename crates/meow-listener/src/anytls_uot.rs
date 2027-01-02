@@ -2,7 +2,7 @@
 //! udp-over-tcp carried on a normal AnyTLS logical stream whose SOCKS
 //! destination is exactly `sp.v2.udp-over-tcp.arpa:0`.
 //!
-//! Wire contract (`meow_anytls::uot` owns the codec): once per stream,
+//! Wire contract (`meow_transport::anytls::uot` owns the codec): once per stream,
 //! `isConnect u8 | <socks addr>`; then per packet —
 //! Connect: `len u16be | payload`, one fixed destination;
 //! Bind: `<uot addr> | len u16be | payload`, a destination per packet
@@ -17,11 +17,11 @@
 //! the association's whole lifetime scope; when it dies every session
 //! is torn down with it.
 
-use anytls_rs::session::StreamIo;
-use anytls_rs::uot::{self, UotAddr};
 use bytes::Bytes;
 use meow_common::atomic::AtomicU;
 use meow_common::Metadata;
+use meow_transport::anytls::session::StreamIo;
+use meow_transport::anytls::uot::{self, UotAddr};
 use meow_tunnel::TunnelInner;
 use smol_str::SmolStr;
 use std::collections::HashMap;

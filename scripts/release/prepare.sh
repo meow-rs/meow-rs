@@ -132,9 +132,8 @@ awk -v heading="## [$new] - $date" '
 ' CHANGELOG.md >CHANGELOG.md.tmp
 mv CHANGELOG.md.tmp CHANGELOG.md
 
-# --- Versions. Every crate inherits `version.workspace = true` except the
-# vendored meow-anytls, which spells it out; internal path deps repeat the
-# version because crates.io requires one.
+# --- Versions. Every publishable crate inherits `version.workspace = true`
+# (or repeats the version on internal path deps as crates.io requires).
 cur_re=${cur//./\\.}
 sed_inplace "/^\[workspace\.package\]/,/^\[/ s/^version = \"$cur_re\"/version = \"$new\"/" Cargo.toml
 for manifest in Cargo.toml crates/*/Cargo.toml; do

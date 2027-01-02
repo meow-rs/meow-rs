@@ -1,25 +1,27 @@
 #![cfg(feature = "anytls")]
-//! Integration tests for the AnyTLS adapter against the upstream
-//! `anytls-rs` server.
+//! Integration tests for the AnyTLS adapter against the in-process
+//! `meow_testkit::LoopbackAnytlsServer`.
 //!
-//! No external binaries: the test spawns a real `anytls_rs::server::Server`
-//! (its default `TcpProxyHandler` proxies streams to whatever destination
-//! the client supplies in the first SOCKS5-style frame) and our adapter
-//! dials through it to a local TCP echo server.
+//! No external binaries: each test spawns a loopback AnyTLS server
+//! (forwarding TCP streams and UoT v2 UDP flows to whatever destination the
+//! client supplies in the first SOCKS5-style frame) and dials through it.
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use anytls_rs::client::UDP_OVER_TCP_MAGIC_ADDR;
-use anytls_rs::padding::PaddingFactory;
-use anytls_rs::protocol::Command;
-use anytls_rs::server::Server as AnytlsServer;
 use bytes::BufMut;
 use meow_common::{Metadata, Network, ProxyAdapter, ProxyConn};
 use meow_proxy::dialer::TcpDialer;
 use meow_proxy::{AnytlsAdapter, AnytlsPoolOptions, AnytlsTlsOptions};
+use meow_testkit::tls::{
+    build_tls_acceptor, install_crypto_provider, self_signed_cert as testkit_self_signed_cert,
+};
+use meow_testkit::LoopbackAnytlsServer as AnytlsServer;
+use meow_transport::anytls::client::UDP_OVER_TCP_MAGIC_ADDR;
+use meow_transport::anytls::padding::PaddingFactory;
+use meow_transport::anytls::protocol::Command;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -28,20 +30,11 @@ use tokio::time::{timeout, Duration};
 const PASSWORD: &str = "test-anytls-password";
 const T: Duration = Duration::from_secs(15);
 
-fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 fn self_signed_cert() -> (
     rustls::pki_types::CertificateDer<'static>,
     rustls::pki_types::PrivateKeyDer<'static>,
 ) {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_der = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
-    );
-    (cert_der, key_der)
+    testkit_self_signed_cert(&["localhost"])
 }
 
 /// Local TCP echo server. Returns its bound `127.0.0.1:port`.
@@ -67,7 +60,7 @@ async fn start_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, h)
 }
 
-/// Start an upstream `anytls_rs::server::Server` on a free `127.0.0.1` port
+/// Start an in-process `LoopbackAnytlsServer` on a free `127.0.0.1` port
 /// using the supplied self-signed cert and the same password the adapter
 /// will authenticate with. Returns the bound socket addr.
 async fn start_anytls_server(
@@ -81,33 +74,15 @@ async fn start_anytls_server_chain(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key_der: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key_der)
-        .unwrap();
-    let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)));
-
-    // Bind first so we can hand the bound port back before spawning the
-    // server's accept loop.
+    let acceptor = build_tls_acceptor(chain, key_der);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener); // re-bound by Server::listen below
-
     let padding = PaddingFactory::default();
     let server = AnytlsServer::new(PASSWORD, acceptor, padding, None);
-    let listen_addr = format!("127.0.0.1:{}", addr.port());
     let h = tokio::spawn(async move {
-        let _ = server.listen(&listen_addr).await;
+        let _ = server.serve(listener).await;
     });
-    // Poll until the accept loop has actually re-bound — a fixed sleep
-    // races the bind on a loaded runner and flakes the first dial.
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return (addr, h);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("anytls test server did not rebind within 5s");
+    (addr, h)
 }
 
 #[tokio::test]
@@ -752,15 +727,11 @@ async fn anytls_udp_is_refused_when_not_enabled() {
 
 // ─── Regression: auth record must fit in one TLS record (#469 / #470) ───────
 //
-// The owner (madeye) asked for a regression test for the single-TLS-record
-// auth fix. The unit test added in `meow-anytls/src/util/auth.rs`
-// (`send_authentication_writes_whole_record_in_one_call`) pins the property
-// on `send_authentication` directly, but it lives inside the *vendored*
-// crate — a future re-vendor of `meow-anytls` would wipe it out and
-// silently reintroduce the 3-write bug. This integration test lives in
-// `meow-proxy` (a consumer of the vendored crate), so it survives
-// re-vendoring, and it exercises the real `AnytlsAdapter` end to end
-// through a real TLS stack.
+// Exercises the real `AnytlsAdapter` end to end through a record-granular
+// TLS server to assert that the entire auth header (`SHA256(password)` +
+// `u16be` padding length + padding) arrives inside the first TLS application
+// record, alongside `send_authentication_writes_whole_record_in_one_call` in
+// `meow_transport::anytls`.
 
 /// Drive a raw `rustls` server over a tokio `TcpStream`, feeding it
 /// ciphertext **one TLS record at a time**, and return the plaintext of the
@@ -879,13 +850,10 @@ async fn capture_first_appdata_plaintext(
 
 /// Regression for #469: the AnyTLS auth record must arrive in a *single* TLS
 /// record, because the reference anytls server authenticates with one read
-/// off the TLS connection. The `anytls_rs::server::Server`-based tests above
-/// use `read_exact` (incremental) auth and so never caught the multi-write
-/// bug; this test drives a record-granular TLS server (see
+/// off the TLS connection. `LoopbackAnytlsServer` uses `read_exact`
+/// (incremental) auth; this test drives a record-granular TLS server (see
 /// [`capture_first_appdata_plaintext`]) and asserts the first application
-/// record carries the *entire* auth header. It lives in `meow-proxy`, not
-/// the vendored `meow-anytls` crate, so a future re-vendor cannot silently
-/// drop it.
+/// record carries the *entire* auth header.
 #[tokio::test]
 async fn anytls_auth_record_arrives_in_single_tls_record() {
     install_crypto_provider();
@@ -962,7 +930,7 @@ async fn anytls_auth_record_arrives_in_single_tls_record() {
         record.len(),
     );
 
-    let expected_hash = anytls_rs::hash_password(PASSWORD);
+    let expected_hash = meow_transport::anytls::hash_password(PASSWORD);
     assert_eq!(
         &record[..32],
         expected_hash.as_slice(),
@@ -992,9 +960,9 @@ async fn anytls_auth_record_arrives_in_single_tls_record() {
 // longer waits for SYNACK, so that ordering can no longer deadlock — but
 // the request still goes out with the first flush, a latency measure where
 // upstream sends it lazily with the first datagram (`uot.NewLazyConn`).
-// The vendored `anytls_rs::server::Server` SYNACKs unconditionally right
-// after the destination (handler.rs), so the tests above cannot pin this
-// ordering. The fake below speaks just enough AnyTLS — TLS, auth, the
+// `LoopbackAnytlsServer` SYNACKs right after parsing the destination, so
+// the tests above cannot pin sing-box's withheld-SYNACK ordering. The fake
+// below speaks just enough AnyTLS — TLS, auth, the
 // frame layer — to reproduce sing-box's ordering: it withholds SYNACK
 // until the UoT request has been consumed, then echoes datagrams back.
 
