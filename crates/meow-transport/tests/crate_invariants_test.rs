@@ -572,9 +572,15 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-dns/src/server.rs",
         "UdpSocket::bind(",
-        2,
-        "inbound DNS listener — :0 retries alternate which protocol picks \
-         the port (Windows per-protocol exclusions can partition it)",
+        1,
+        "non-Linux inbound DNS listener helper (Linux uses udp_reply::bind_udp)",
+    ),
+    (
+        "crates/meow-dns/src/udp_reply.rs",
+        "libc::socket(",
+        3,
+        "Linux dual-stack inbound DNS UDP/TCP listener sockets and transparent \
+         client-facing TPROXY reply socket; never dials upstream",
     ),
     (
         "crates/meow-listener/src/socks5_udp.rs",

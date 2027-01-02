@@ -18,10 +18,31 @@ mod udp_reply;
 #[cfg(not(target_os = "linux"))]
 mod udp_reply {
     use std::{io, net::SocketAddr};
-    use tokio::net::UdpSocket;
+    use tokio::net::{TcpListener, UdpSocket};
+    pub(super) struct RecvContext;
     pub(super) struct Reply(SocketAddr);
 
-    pub(super) async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Reply)> {
+    pub(super) async fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+        UdpSocket::bind(addr).await
+    }
+
+    pub(super) async fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        TcpListener::bind(addr).await
+    }
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches the fallible Linux udp_reply::enable signature"
+    )]
+    pub(super) fn enable(_socket: &UdpSocket) -> io::Result<RecvContext> {
+        Ok(RecvContext)
+    }
+
+    pub(super) async fn recv(
+        socket: &UdpSocket,
+        _ctx: &RecvContext,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, Reply)> {
         socket
             .recv_from(buf)
             .await
@@ -209,13 +230,13 @@ impl DnsServer {
         let mut last_err = None;
         for attempt in 0..BIND_ATTEMPTS {
             let pair = if attempt % 2 == 0 {
-                let socket = Arc::new(UdpSocket::bind(self.listen_addr).await?);
-                TcpListener::bind(socket.local_addr()?)
+                let socket = Arc::new(udp_reply::bind_udp(self.listen_addr).await?);
+                udp_reply::bind_tcp(socket.local_addr()?)
                     .await
                     .map(|tcp| (socket, tcp))
             } else {
-                let tcp = TcpListener::bind(self.listen_addr).await?;
-                UdpSocket::bind(tcp.local_addr()?)
+                let tcp = udp_reply::bind_tcp(self.listen_addr).await?;
+                udp_reply::bind_udp(tcp.local_addr()?)
                     .await
                     .map(|udp| (Arc::new(udp), tcp))
             };
@@ -1510,14 +1531,13 @@ impl BoundDnsServer {
         };
         // A persistent recv failure must not spin the loop or flood the log;
         // a transient one must not be delayed meaningfully.
-        #[cfg(target_os = "linux")]
-        udp_reply::enable(&socket)?;
+        let recv_ctx = udp_reply::enable(&socket)?;
         let mut recv_backoff = meow_common::ErrorBackoff::new();
         loop {
             let (len, reply) = tokio::select! {
                 biased;
                 _ = wait_for_dns_shutdown(&mut shutdown) => break,
-                recv = udp_reply::recv(&socket, &mut buf) => match recv {
+                recv = udp_reply::recv(&socket, &recv_ctx, &mut buf) => match recv {
                     Ok(v) => {
                         recv_backoff.succeeded();
                         v
@@ -2212,6 +2232,11 @@ fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
 /// the saturation drops so `dropped_queries` stays a truthful
 /// "no response was sent" signal. Called from the serve loop or from a
 /// `spawn_blocking` worker carrying a deferred answer hook.
+///
+/// Tradeoff: in Linux TPROXY mode, `try_send` creates, binds, connects, and
+/// sends on a short-lived transparent reply socket inline here to avoid
+/// spawning a task on the local fast path; a `WouldBlock` drops the reply
+/// and lets the stub resolver retry rather than awaiting writability.
 fn send_local_answer(
     socket: &UdpSocket,
     response: &[u8],
