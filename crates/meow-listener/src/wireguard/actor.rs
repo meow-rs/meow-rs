@@ -739,38 +739,33 @@ impl WgActor {
     /// `use_high_res` is `true` only when `TcpTxPacer` has an active sub-`2 ms`
     /// pacing wait so idle/request-response flows avoid extra timer syscalls.
     fn next_delay_with_mode(&mut self) -> (Duration, bool) {
-        // Wake immediately if `rx_queue` (populated by `flush_outbox`'s
-        // trailing `rx_heartbeat`), `rx_hold`, `dead_dying`, or drainable
-        // `tx_queue` still has work pending — otherwise they wait up to 50 ms.
-        if !self.device.rx_queue.is_empty()
-            || !self.device.rx_hold.is_empty()
+        // Wake immediately only for work that can advance locally without
+        // waiting on a `WouldBlock`-stalled `outbox`:
+        // - `rx_queue` / `rx_hold`, while `tx_queue` stays below `ChannelDevice`'s
+        //   `paired_tx_cap` (`TX_QUEUE_CAP + RX_INGRESS_CAP`) so `receive()` admits;
+        // - `tx_queue`, while `outbox` is empty (avoiding 0-delay sealing into a
+        //   stalled `outbox` up to `OUTBOX_DATA_CAP`);
+        // - deferred `dead_dying` / `pending_close` cleanup or ready inbound TCP RX.
+        let can_drain_rx = (!self.device.rx_queue.is_empty() || !self.device.rx_hold.is_empty())
+            && self.device.tx_queue.len()
+                < meow_wgstack::TX_QUEUE_CAP + meow_wgstack::RX_INGRESS_CAP;
+        let can_drain_tx = !self.device.tx_queue.is_empty() && self.outbox.is_empty();
+        if can_drain_rx
+            || can_drain_tx
             || !self.dead_dying.is_empty()
-            || !self.device.tx_queue.is_empty()
+            || !self.pending_close.is_empty()
+            || self.has_ready_tcp_rx()
         {
-            if !self.device.rx_queue.is_empty()
-                || !self.device.rx_hold.is_empty()
-                || !self.dead_dying.is_empty()
-                || self.outbox.len() < OUTBOX_DATA_CAP
-            {
-                return (Duration::ZERO, false);
-            }
-            return (Duration::from_millis(1), false);
-        }
-        if self.has_ready_tcp_rx() {
             return (Duration::ZERO, false);
+        }
+        if !self.outbox.is_empty() {
+            return (Duration::from_millis(1), false);
         }
         let smol_delay = self
             .iface
             .poll_delay(SmolInstant::now(), &self.sockets)
-            .map_or(IDLE_SLEEP, |d| Duration::from_millis(d.total_millis()));
-        let base = smol_delay.min(
-            WG_TIMER_INTERVAL
-                .checked_sub(self.last_timer.elapsed())
-                .unwrap_or(Duration::ZERO),
-        );
-        if !self.outbox.is_empty() {
-            return (base.min(Duration::from_millis(1)), false);
-        }
+            .map_or(IDLE_SLEEP, Duration::from);
+        let base = smol_delay.min(WG_TIMER_INTERVAL.saturating_sub(self.last_timer.elapsed()));
         if let Some(pd) = self.paced_tx_delay(Instant::now()) {
             let delay = base.min(pd);
             let use_high_res = !delay.is_zero() && pd < Duration::from_millis(2);
@@ -1781,8 +1776,9 @@ impl WgActor {
             .get::<tcp::Socket>(handle)
             .send_capacity()
             .max(1280);
+        let write_q = (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE);
         let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
-        let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        let (write_tx, write_rx) = mpsc::channel(write_q);
         let client = SocketAddr::new(remote.addr.into(), remote.port);
         let target = SocketAddr::new(local.addr.into(), local.port);
         let now = Instant::now();
@@ -4595,6 +4591,11 @@ mod tests {
     #[tokio::test]
     async fn tcp_buf_budget_caps_inbound_burst_and_reclaims() {
         let mut actor = test_actor();
+        actor.tcp_buf_budget = TcpBufBudget::with_budget(
+            meow_wgstack::DEFAULT_TCP_BUF_BUDGET,
+            TCP_SOCKET_BUF,
+            meow_wgstack::TCP_SOCKET_BUF_MIN,
+        );
         actor.max_connections = 64;
         let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
         let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
@@ -4609,6 +4610,23 @@ mod tests {
             peak < 32 * 2 * TCP_SOCKET_BUF,
             "32 inbound flows should taper below naive 256 MiB, got {peak}"
         );
+        for (&h, st) in &actor.tcp {
+            let tx_cap = actor.sockets.get::<tcp::Socket>(h).send_capacity();
+            let expected_q = (tx_cap / TCP_READ_CHUNK).clamp(16, TCP_WRITE_QUEUE);
+            assert_eq!(
+                st.write_tx.as_ref().unwrap().max_capacity(),
+                expected_q,
+                "write_tx capacity must taper alongside tx_cap ({tx_cap})"
+            );
+        }
+        assert!(actor
+            .tcp
+            .values()
+            .any(|st| st.write_tx.as_ref().unwrap().max_capacity() == TCP_WRITE_QUEUE));
+        assert!(actor
+            .tcp
+            .values()
+            .any(|st| st.write_tx.as_ref().unwrap().max_capacity() == 16));
 
         let handles: Vec<_> = actor.tcp.keys().copied().collect();
         for h in handles {
@@ -4960,6 +4978,308 @@ mod tests {
         assert!(
             (128 * 1024..=192 * 1024).contains(&post_ack_sq),
             "post-ACK send_queue must refill cleanly within local flight cap, got {post_ack_sq}"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_delay_preserves_sub_millisecond_ack_delay_and_pacer_high_res() {
+        let mut actor = test_actor();
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // Flow 1: establish an inbound TCP connection inheriting the production
+        // 1 ms delayed-ACK timer configured by `ensure_listener_n`.
+        let key1: InnerTuple = (client.into(), 48200, target.into(), 443);
+        feed_tcp(&mut actor, 0, &syn_v4_wscale(client, target, 48200, 443, 7));
+        poll_once(&mut actor);
+        let h1 = actor.tcp_by_tuple[&key1];
+        let syn_ack1 = actor.device.tx_queue.back().unwrap();
+        let isn1 = u32::from_be_bytes(syn_ack1[24..28].try_into().unwrap());
+        actor.device.tx_queue.clear();
+        feed_tcp(
+            &mut actor,
+            0,
+            &seg_v4(client, target, 48200, 443, 101, isn1.wrapping_add(1), 0x10),
+        );
+        poll_once(&mut actor);
+        actor.device.tx_queue.clear();
+        let (mut read_rx1, _write_tx1) = {
+            let st = actor.tcp.get_mut(&h1).unwrap();
+            st.spawned = true;
+            (st.read_rx.take().unwrap(), st.write_tx.take().unwrap())
+        };
+
+        // Feed a single payload segment backdated by 300 us so smoltcp's 1 ms
+        // delayed-ACK timer has ~700 us (< 1 ms) remaining without sleeping.
+        let mut next_client_seq = 101u32;
+        let mut verified_ack_only = false;
+        for _ in 0..8 {
+            let t0 = SmolInstant::now() - smoltcp::time::Duration::from_micros(300);
+            let data = seg_v4_data(
+                client,
+                target,
+                48200,
+                443,
+                next_client_seq,
+                isn1.wrapping_add(1),
+                0x18,
+                b"x",
+            );
+            next_client_seq = next_client_seq.wrapping_add(1);
+            feed_tcp(&mut actor, 0, &data);
+            actor.device.fill_rx_queue();
+            let _ = actor.iface.poll(t0, &mut actor.device, &mut actor.sockets);
+            let _ = actor.service_tcp();
+            while read_rx1.try_recv().is_ok() {}
+            actor.drain_tcp_rx();
+            while read_rx1.try_recv().is_ok() {}
+            actor.device.tx_queue.clear();
+
+            actor.last_timer = Instant::now();
+            let (delay, use_high_res) = actor.next_delay_with_mode();
+            if SmolInstant::now() < t0 + smoltcp::time::Duration::from_millis(1) {
+                assert!(
+                    delay > Duration::ZERO && delay < Duration::from_millis(1),
+                    "sub-ms smoltcp poll_delay must not truncate to zero, got {delay:?}"
+                );
+                assert!(
+                    !use_high_res,
+                    "smoltcp delayed-ACK alone must use standard sleep without HighResTimer"
+                );
+                verified_ack_only = true;
+                break;
+            }
+            // Host preempted past 1 ms; flush the expired ACK and retry.
+            let _ = actor
+                .iface
+                .poll(SmolInstant::now(), &mut actor.device, &mut actor.sockets);
+            actor.device.tx_queue.clear();
+        }
+        assert!(
+            verified_ack_only,
+            "failed to sample unpreempted sub-ms delayed-ACK window across 8 attempts"
+        );
+        let _ = actor.iface.poll(
+            SmolInstant::now() + smoltcp::time::Duration::from_millis(2),
+            &mut actor.device,
+            &mut actor.sockets,
+        );
+        actor.device.tx_queue.clear();
+
+        // Flow 2: add a concurrent paced TX flow whose sub-2ms refill deadline
+        // `pd` (~1.2 ms) exceeds Flow 1's ~700 us delayed-ACK remainder; the
+        // clamped non-zero sub-ms `delay` must keep `use_high_res == true`.
+        let key2: InnerTuple = (client.into(), 48201, target.into(), 443);
+        feed_tcp(&mut actor, 0, &syn_v4_wscale(client, target, 48201, 443, 7));
+        poll_once(&mut actor);
+        let h2 = actor.tcp_by_tuple[&key2];
+        let syn_ack2 = actor.device.tx_queue.back().unwrap();
+        let isn2 = u32::from_be_bytes(syn_ack2[24..28].try_into().unwrap());
+        actor.device.tx_queue.clear();
+        feed_tcp(
+            &mut actor,
+            0,
+            &seg_v4(client, target, 48201, 443, 101, isn2.wrapping_add(1), 0x10),
+        );
+        poll_once(&mut actor);
+        actor.device.tx_queue.clear();
+        let (_read_rx2, write_tx2) = {
+            let st = actor.tcp.get_mut(&h2).unwrap();
+            st.spawned = true;
+            (st.read_rx.take().unwrap(), st.write_tx.take().unwrap())
+        };
+        for _ in 0..4 {
+            write_tx2
+                .try_send(TcpIo::Data(Bytes::from(vec![0xEF; 64 * 1024])))
+                .unwrap();
+        }
+        assert!(actor.service_tcp());
+        actor.poll_stack();
+        actor.device.tx_queue.clear();
+
+        let mut verified_duplex = false;
+        for _ in 0..8 {
+            // Calibrate Flow 2's pacer to ~36 ns/byte (~1.18 ms refill < 2 ms)
+            // with 64 KiB in flight and 64 KiB open below 128 KiB cwnd.
+            let base_now = Instant::now();
+            let sq2 = actor.sockets.get::<tcp::Socket>(h2).send_queue();
+            assert_eq!(sq2, 64 * 1024);
+            {
+                let pacer = &mut actor.tcp.get_mut(&h2).unwrap().tx_pacer;
+                let t_start = base_now - Duration::from_micros(1200);
+                let mut calibrated = TcpTxPacer::new(
+                    TcpTxPacerConfig {
+                        initial_cwnd: 128 * 1024,
+                        max_cwnd: 128 * 1024,
+                        max_pass_inject: 64 * 1024,
+                        max_unpaced_burst: 64 * 1024,
+                    },
+                    t_start,
+                );
+                let _ = calibrated.begin_pass(0, t_start);
+                calibrated.finish_pass(64 * 1024, 64 * 1024, t_start);
+                let _ = calibrated.begin_pass(32 * 1024, base_now);
+                calibrated.finish_pass(64 * 1024, 64 * 1024, base_now);
+                *pacer = calibrated;
+            }
+
+            let t0 = SmolInstant::now() - smoltcp::time::Duration::from_micros(400);
+            let data = seg_v4_data(
+                client,
+                target,
+                48200,
+                443,
+                next_client_seq,
+                isn1.wrapping_add(1),
+                0x18,
+                b"y",
+            );
+            next_client_seq = next_client_seq.wrapping_add(1);
+            feed_tcp(&mut actor, 0, &data);
+            actor.device.fill_rx_queue();
+            let _ = actor.iface.poll(t0, &mut actor.device, &mut actor.sockets);
+            while let Ok(n) = actor
+                .sockets
+                .get_mut::<tcp::Socket>(h1)
+                .recv(|buf| (buf.len(), buf.len()))
+            {
+                if n == 0 {
+                    break;
+                }
+            }
+            actor.device.tx_queue.clear();
+
+            actor.last_timer = Instant::now();
+            let pd = actor
+                .paced_tx_delay(Instant::now())
+                .expect("Flow 2 pacer must have active sub-2ms refill deadline");
+            let (delay, use_high_res) = actor.next_delay_with_mode();
+            if SmolInstant::now() < t0 + smoltcp::time::Duration::from_millis(1)
+                && pd > Duration::from_micros(700)
+                && pd < Duration::from_millis(2)
+            {
+                assert!(
+                    delay > Duration::ZERO && delay < pd,
+                    "duplex sub-ms delayed-ACK ({delay:?}) must stay non-zero below pd ({pd:?})"
+                );
+                assert!(
+                    use_high_res,
+                    "clamped non-zero delay ({delay:?}) under sub-2ms pacer ({pd:?}) must keep HighResTimer"
+                );
+                verified_duplex = true;
+                break;
+            }
+            let _ = actor
+                .iface
+                .poll(SmolInstant::now(), &mut actor.device, &mut actor.sockets);
+            actor.device.tx_queue.clear();
+        }
+        assert!(
+            verified_duplex,
+            "failed to sample unpreempted duplex sub-ms window across 8 attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_delay_backs_off_when_outbox_stalls_tx_and_paired_rx() {
+        let mut actor = test_actor();
+        let ep: SocketAddr = "127.0.0.1:51999".parse().unwrap();
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // Establish a flow and queue unsent TCP payload so `iface.poll_delay`
+        // becomes `Some(ZERO)` whenever `tx_queue` hits `TX_QUEUE_CAP`.
+        let key: InnerTuple = (client.into(), 48300, target.into(), 443);
+        feed_tcp(&mut actor, 0, &syn_v4_wscale(client, target, 48300, 443, 7));
+        poll_once(&mut actor);
+        let handle = actor.tcp_by_tuple[&key];
+        let syn_ack = actor.device.tx_queue.back().unwrap();
+        let isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+        actor.device.tx_queue.clear();
+        feed_tcp(
+            &mut actor,
+            0,
+            &seg_v4(client, target, 48300, 443, 101, isn.wrapping_add(1), 0x10),
+        );
+        poll_once(&mut actor);
+        actor.device.tx_queue.clear();
+
+        // (a) Non-empty `outbox` (WouldBlock residue) + non-empty `tx_queue`:
+        // must back off 1 ms instead of spinning at 0 delay to seal into a
+        // blocked outbox.
+        actor.outbox.push_back((ep, vec![0u8; 64]));
+        actor.device.tx_queue.push_back(vec![0u8; 40]);
+        assert_eq!(
+            actor.next_delay_with_mode(),
+            (Duration::from_millis(1), false),
+            "stalled outbox must suppress 0-delay tx_queue sealing spin"
+        );
+
+        // (b) `tx_queue` saturated at `TX_QUEUE_CAP` with unsent socket TX
+        // (`iface.poll_delay() == Some(ZERO)` from `EgressError::Exhausted`):
+        // stalled outbox must still back off 1 ms.
+        actor.device.tx_queue.clear();
+        for _ in 0..meow_wgstack::TX_QUEUE_CAP {
+            actor.device.tx_queue.push_back(vec![0u8; 40]);
+        }
+        actor
+            .sockets
+            .get_mut::<tcp::Socket>(handle)
+            .send_slice(&[0xAB; 4096])
+            .unwrap();
+        let _ = actor
+            .iface
+            .poll(SmolInstant::now(), &mut actor.device, &mut actor.sockets);
+        assert_eq!(
+            actor.iface.poll_delay(SmolInstant::now(), &actor.sockets),
+            Some(smoltcp::time::Duration::ZERO)
+        );
+        assert_eq!(
+            actor.next_delay_with_mode(),
+            (Duration::from_millis(1), false),
+            "stalled outbox with saturated tx_queue must back off 1 ms instead of spinning on poll_delay==0"
+        );
+
+        // Below `paired_tx_cap` (`TX_QUEUE_CAP + RX_INGRESS_CAP`), queued RX
+        // can still be admitted by `ChannelDevice::receive()` (e.g. ACKs),
+        // so `next_delay_with_mode` wakes immediately.
+        actor
+            .device
+            .rx_queue
+            .push_back(Bytes::from(syn_v4(client, target, 48301, 443)));
+        assert_eq!(
+            actor.next_delay_with_mode(),
+            (Duration::ZERO, false),
+            "rx_queue below paired_tx_cap must still wake immediately"
+        );
+
+        // (c) Once `tx_queue` reaches `paired_tx_cap`, `ChannelDevice::receive()`
+        // refuses ingress too, so stalled `outbox` must back off 1 ms even with
+        // `rx_queue` / `rx_hold` non-empty.
+        for _ in 0..meow_wgstack::RX_INGRESS_CAP {
+            actor.device.tx_queue.push_back(vec![0u8; 40]);
+        }
+        actor
+            .device
+            .rx_hold
+            .push_back(Bytes::from(syn_v4(client, target, 48302, 443)));
+        assert_eq!(
+            actor.next_delay_with_mode(),
+            (Duration::from_millis(1), false),
+            "paired_tx_cap saturation + stalled outbox must back off 1 ms"
+        );
+
+        // Deferred `pending_close` cleanup can advance locally without wire TX
+        // and must wake immediately; once `outbox` clears, `tx_queue` wakes too.
+        actor.pending_close.push(handle);
+        assert_eq!(actor.next_delay_with_mode(), (Duration::ZERO, false));
+        actor.pending_close.clear();
+
+        actor.outbox.clear();
+        assert_eq!(
+            actor.next_delay_with_mode(),
+            (Duration::ZERO, false),
+            "clearing outbox must immediately re-enable 0-delay tx_queue drain"
         );
     }
 }
