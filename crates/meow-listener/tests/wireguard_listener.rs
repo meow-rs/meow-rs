@@ -1550,6 +1550,313 @@ async fn wireguard_listener_over_208_kib_udp_bottleneck_downloads_without_drops_
     let _ = timeout(OP_TIMEOUT, guard.wait()).await;
 }
 
+/// Multi-flow same-peer regression pin: 16 concurrent TCP downloads sharing one
+/// WireGuard peer over a `208 KiB` (`212,992 B` wire-byte + `425,984 B` Linux
+/// `sk_rcvbuf` at `2,304 B` `skb->truesize`/datagram) UDP bottleneck must be
+/// bounded by `PeerState.tx_pacer` and round-robin scheduled across flows
+/// without stacking 16 independent bursts into tail drops or `>= 1,000 ms`
+/// `smoltcp` RTO stalls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wireguard_listener_concurrent_16_flows_over_208_kib_udp_bottleneck_download_without_drops_or_rto_stalls(
+) {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    const STOCK_LINUX_RMEM_MAX: usize = 212_992;
+    const STOCK_LINUX_SK_RCVBUF: usize = 2 * STOCK_LINUX_RMEM_MAX;
+    const LINUX_SKB_TRUESIZE: usize = 2_304;
+    const CONCURRENCY: usize = 16;
+    const STREAM_BYTES: usize = 512 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    let (srv_priv, srv_pub) = server_keypair();
+    let (client_priv, client_pub) = keypair(0xC5);
+
+    let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let src_addr = src_listener.local_addr().unwrap();
+    let src_task = tokio::spawn(async move {
+        let mut workers = Vec::with_capacity(CONCURRENCY);
+        for _ in 0..CONCURRENCY {
+            let (mut sock, _) = src_listener.accept().await.unwrap();
+            workers.push(tokio::spawn(async move {
+                let mut go = [0u8; 3];
+                sock.read_exact(&mut go).await.unwrap();
+                assert_eq!(&go[..2], b"GO");
+                let seed = usize::from(go[2]);
+                let mut chunk = vec![0u8; CHUNK_SIZE];
+                let mut sent = 0usize;
+                while sent < STREAM_BYTES {
+                    let take = (STREAM_BYTES - sent).min(CHUNK_SIZE);
+                    for (i, b) in chunk[..take].iter_mut().enumerate() {
+                        let idx = sent + i;
+                        *b = ((idx.wrapping_mul(137)).wrapping_add(29 + seed) & 0xff) as u8;
+                    }
+                    sock.write_all(&chunk[..take]).await.unwrap();
+                    sent += take;
+                }
+                let mut done = [0u8; 2];
+                sock.read_exact(&mut done).await.unwrap();
+                assert_eq!(&done, b"OK");
+            }));
+        }
+        for w in workers {
+            w.await.unwrap();
+        }
+    });
+
+    let (guard, srv_wg_addr) = spawn_listener(
+        direct_tunnel(),
+        srv_priv,
+        vec![peer_spec(client_pub, &["10.0.0.0/8"])],
+        64,
+        None,
+    );
+
+    let cli_facing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let srv_facing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_facing
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    srv_facing
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let proxy_addr = cli_facing.local_addr().unwrap();
+    let client_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let fwd_s2c = Arc::new(AtomicU64::new(0));
+    let drop_s2c = Arc::new(AtomicU64::new(0));
+    let peak_bytes_s2c = Arc::new(AtomicUsize::new(0));
+    let peak_truesize_s2c = Arc::new(AtomicUsize::new(0));
+
+    struct Queue {
+        pkts: VecDeque<Vec<u8>>,
+        bytes: usize,
+        truesize: usize,
+        closed: bool,
+    }
+    let qp = Arc::new((
+        Mutex::new(Queue {
+            pkts: VecDeque::with_capacity(256),
+            bytes: 0,
+            truesize: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let t_c2s = {
+        let rx = cli_facing.try_clone().unwrap();
+        let tx = srv_facing.try_clone().unwrap();
+        let peer_slot = Arc::clone(&client_peer);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                let (n, src) = match rx.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                *peer_slot.lock().unwrap() = Some(src);
+                let _ = tx.send_to(&buf[..n], srv_wg_addr);
+            }
+        })
+    };
+
+    let t_s2c_rx = {
+        let rx = srv_facing.try_clone().unwrap();
+        let stop = Arc::clone(&stop);
+        let fwd = Arc::clone(&fwd_s2c);
+        let dropped = Arc::clone(&drop_s2c);
+        let peak_b = Arc::clone(&peak_bytes_s2c);
+        let peak_ts = Arc::clone(&peak_truesize_s2c);
+        let qp = Arc::clone(&qp);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                let (n, _) = match rx.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                fwd.fetch_add(1, Ordering::Relaxed);
+                let pkt_truesize = LINUX_SKB_TRUESIZE.max(n + 512);
+                let (lock, cvar) = &*qp;
+                let mut g = lock.lock().unwrap();
+                if g.bytes + n > STOCK_LINUX_RMEM_MAX
+                    || g.truesize + pkt_truesize > STOCK_LINUX_SK_RCVBUF
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    g.bytes += n;
+                    g.truesize += pkt_truesize;
+                    peak_b.fetch_max(g.bytes, Ordering::Relaxed);
+                    peak_ts.fetch_max(g.truesize, Ordering::Relaxed);
+                    g.pkts.push_back(buf[..n].to_vec());
+                    cvar.notify_one();
+                }
+            }
+            let (lock, cvar) = &*qp;
+            lock.lock().unwrap().closed = true;
+            cvar.notify_all();
+        })
+    };
+
+    let t_s2c_tx = {
+        let tx = cli_facing.try_clone().unwrap();
+        let peer_slot = Arc::clone(&client_peer);
+        let qp = Arc::clone(&qp);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*qp;
+            let mut batch = VecDeque::with_capacity(256);
+            loop {
+                {
+                    let mut g = lock.lock().unwrap();
+                    while g.pkts.is_empty() && !g.closed {
+                        g = cvar.wait(g).unwrap();
+                    }
+                    if g.pkts.is_empty() {
+                        break;
+                    }
+                    std::mem::swap(&mut batch, &mut g.pkts);
+                    g.bytes = 0;
+                    g.truesize = 0;
+                }
+                let dst = *peer_slot.lock().unwrap();
+                while let Some(pkt) = batch.pop_front() {
+                    if let Some(dst) = dst {
+                        let _ = tx.send_to(&pkt, dst);
+                    }
+                }
+            }
+        })
+    };
+
+    let client = Arc::new(client_adapter(
+        "wg-208k-16flow-cli",
+        client_priv,
+        srv_pub,
+        proxy_addr,
+        Some(CLIENT_V4),
+        None,
+    ));
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENCY));
+    let t0 = Instant::now();
+    let last_any_progress_ns = Arc::new(AtomicU64::new(0));
+    let max_agg_gap_ns = Arc::new(AtomicU64::new(0));
+
+    let mut readers = Vec::with_capacity(CONCURRENCY);
+    for flow_id in 0..CONCURRENCY {
+        let client = Arc::clone(&client);
+        let barrier = Arc::clone(&barrier);
+        let last_any = Arc::clone(&last_any_progress_ns);
+        let max_gap = Arc::clone(&max_agg_gap_ns);
+        readers.push(tokio::spawn(async move {
+            let mut stream = timeout(OP_TIMEOUT, client.dial_tcp(&tcp_meta(src_addr)))
+                .await
+                .unwrap()
+                .expect("dial concurrent flow over 208 KiB download-policed UDP pipe");
+            barrier.wait().await;
+            let go = [b'G', b'O', u8::try_from(flow_id).unwrap()];
+            timeout(OP_TIMEOUT, stream.write_all(&go))
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let mut total = 0usize;
+            while total < STREAM_BYTES {
+                let n = timeout(OP_TIMEOUT, stream.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    n > 0,
+                    "flow {flow_id} unexpected EOF at {total}/{STREAM_BYTES}"
+                );
+                let now_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap();
+                let prev_ns = last_any.swap(now_ns, Ordering::AcqRel);
+                if prev_ns > 0 && now_ns > prev_ns {
+                    max_gap.fetch_max(now_ns - prev_ns, Ordering::Relaxed);
+                }
+                for (i, &b) in buf[..n].iter().enumerate() {
+                    let idx = total + i;
+                    let expected =
+                        ((idx.wrapping_mul(137)).wrapping_add(29 + flow_id) & 0xff) as u8;
+                    assert_eq!(b, expected, "flow {flow_id} payload corruption at {idx}");
+                }
+                total += n;
+            }
+            timeout(OP_TIMEOUT, stream.write_all(b"OK"))
+                .await
+                .unwrap()
+                .unwrap();
+            stream
+        }));
+    }
+
+    let mut live_streams = Vec::with_capacity(CONCURRENCY);
+    for r in readers {
+        live_streams.push(timeout(OP_TIMEOUT * 2, r).await.unwrap().unwrap());
+    }
+    timeout(OP_TIMEOUT, src_task).await.unwrap().unwrap();
+    drop(live_streams);
+
+    let got_drops = drop_s2c.load(Ordering::Relaxed);
+    let got_peak_b = peak_bytes_s2c.load(Ordering::Relaxed);
+    let got_peak_ts = peak_truesize_s2c.load(Ordering::Relaxed);
+    let got_fwd = fwd_s2c.load(Ordering::Relaxed);
+    let max_gap = Duration::from_nanos(max_agg_gap_ns.load(Ordering::Relaxed));
+
+    assert!(
+        got_fwd > 5000,
+        "expected >5000 WireGuard packets forwarded, got {got_fwd}"
+    );
+    assert_eq!(
+        got_drops, 0,
+        "16 concurrent flows overflowed 208 KiB UDP bottleneck ({got_drops} drops, peak_bytes={got_peak_b} B, peak_truesize={got_peak_ts} B)"
+    );
+    assert!(
+        max_gap < Duration::from_millis(750),
+        "16-flow download hit RTO-like progress stall gap {max_gap:?} >= 750ms"
+    );
+
+    client.reset_sessions();
+    stop.store(true, Ordering::Relaxed);
+    if let Ok(waker) = std::net::UdpSocket::bind("127.0.0.1:0") {
+        let _ = waker.send_to(&[0], proxy_addr);
+        let _ = waker.send_to(&[0], srv_facing.local_addr().unwrap());
+    }
+    let _ = t_c2s.join();
+    let _ = t_s2c_rx.join();
+    let _ = t_s2c_tx.join();
+    guard.shutdown();
+    let _ = timeout(OP_TIMEOUT, guard.wait()).await;
+}
+
 /// Keep `IpAddr`/`TunnResult` referenced on rust-analyzer-only paths —
 /// the types above use them through the fully qualified form already.
 #[allow(dead_code)]

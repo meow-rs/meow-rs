@@ -4,7 +4,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 
+use meow_wgstack::{TcpTxPacer, TcpTxPacerConfig, DEFAULT_TCP_BUF_BUDGET};
 use meow_wireguard::noise::rate_limiter::RateLimiter;
 use meow_wireguard::x25519;
 use meow_wireguard::Tunn;
@@ -38,6 +40,9 @@ pub(super) struct PeerState {
     /// `info!` line a once-per-session event rather than a per-packet
     /// one. Cleared when the session expires so a re-handshake logs.
     pub session_logged: bool,
+    /// Shared per-peer TCP TX pacer bounding aggregate bursts across
+    /// concurrent inner TCP flows destined to this peer's UDP socket.
+    pub tx_pacer: TcpTxPacer,
 }
 
 impl PeerState {
@@ -77,6 +82,10 @@ impl PeerState {
             allowed_ips: cfg.allowed_ips.clone().into(),
             reserved: cfg.reserved,
             session_logged: false,
+            tx_pacer: TcpTxPacer::new(
+                TcpTxPacerConfig::direct_udp(DEFAULT_TCP_BUF_BUDGET / 2),
+                Instant::now(),
+            ),
         }
     }
 

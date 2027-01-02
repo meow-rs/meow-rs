@@ -88,6 +88,53 @@ const TCP_READ_CHUNK: usize = 65536;
 /// of hoarding `TCP_WRITE_QUEUE` slabs inside the actor.
 const TCP_PACED_OUT_PREFETCH: usize = 4;
 
+/// Per-flow round-robin turn quantum (`32 KiB`, ~24 inner TCP segments = one
+/// `<= 32`-segment Linux `UDP_SEGMENT` GSO super-datagram) when multiple flows
+/// on the same WireGuard peer compete for its shared TX pacing budget.
+const PEER_RR_QUANTUM: usize = 32 * 1024;
+/// Minimum leftover peer budget required before splitting a pass across an
+/// additional flow (`8 KiB`), avoiding 1-2 segment tail crumbs.
+const PEER_RR_MIN_REMAINDER: usize = 8 * 1024;
+/// Per-flow `SO_RCVBUF` headroom reserved on a shared peer pacer when `>= 2`
+/// flows are concurrently active on that peer (`2 KiB/flow`, capped at `32 KiB`),
+/// bounding `< 2.5 ms` multi-flow standing flight to `160 KiB` (`5 * 32 KiB`
+/// GSO trains) so concurrent ACKs and tail segments stay well inside stock
+/// `208 KiB` (`sk_rcvbuf = 425,984 B`) peer UDP receive queues.
+const PEER_MULTI_FLOW_RESERVE_STEP: usize = 2048;
+const PEER_MULTI_FLOW_RESERVE_MAX: usize = 32 * 1024;
+
+#[inline]
+const fn peer_multi_flow_reserve(active_flows: usize) -> usize {
+    if active_flows <= 1 {
+        0
+    } else {
+        let raw = active_flows.saturating_mul(PEER_MULTI_FLOW_RESERVE_STEP);
+        if raw > PEER_MULTI_FLOW_RESERVE_MAX {
+            PEER_MULTI_FLOW_RESERVE_MAX
+        } else {
+            raw
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PeerTxScratch {
+    send_queue: usize,
+    active_flows: usize,
+    wants_tx: usize,
+    budget: usize,
+    injected: usize,
+    aborted_mid_pass: usize,
+    has_demoted: bool,
+}
+
+#[inline]
+fn flow_wants_tx_data(st: &TcpFlow, sock: &tcp::Socket<'_>) -> bool {
+    (matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty()) || !st.write_rx.is_empty())
+        && (!st.spawned || sock.may_send())
+        && sock.can_send()
+}
+
 /// Once a socket's owning route task is gone on both channel halves the
 /// flow has no consumer left. `conn_gone` can never enqueue `Close`
 /// once `graceful_close` holds — the FIN is already out and
@@ -216,9 +263,13 @@ struct TcpFlow {
     out: VecDeque<TcpIo>,
     pending_read: VecDeque<StreamEvent>,
     tx_pacer: TcpTxPacer,
+    /// Bytes of `socket.send_queue()` currently accounted in the owning peer's
+    /// shared `PeerState.tx_pacer` (discounted if the socket aborts/resets).
+    peer_accounted_sq: usize,
     eof_sent: bool,
     graceful_close: bool,
     spawned: bool,
+    rr_demote: bool,
     /// When this accepted `SynReceived` flow was registered — bounds how long
     /// an incomplete 3-way handshake may occupy `max_connections` and buffer
     /// budget (`TCP_HANDSHAKE_TIMEOUT`).
@@ -280,8 +331,13 @@ pub(super) struct WgActor {
     outbox: VecDeque<(SocketAddr, Vec<u8>)>,
     /// Reusable batch staging queue for `flush_outbox` (eliminates per-pass alloc).
     staged: VecDeque<(SocketAddr, Vec<u8>)>,
-    /// Reusable handle iteration scratch for `service_tcp`.
+    /// Reusable handle iteration scratch for `service_tcp` / `drain_tcp_rx`.
     tcp_order: Vec<smoltcp::iface::SocketHandle>,
+    /// Persistent round-robin ring of live TCP handles so concurrent flows on
+    /// the same peer share `PeerState.tx_pacer` budget without starvation.
+    tcp_rr: VecDeque<smoltcp::iface::SocketHandle>,
+    /// Reusable per-peer TX pacing tally scratch (indexed by peer slot).
+    peer_tx_scratch: Vec<PeerTxScratch>,
 
     tcp: HashMap<smoltcp::iface::SocketHandle, TcpFlow>,
     tcp_buf_budget: TcpBufBudget,
@@ -439,6 +495,7 @@ impl WgActor {
         let wake = Arc::new(tokio::sync::Notify::new());
         let (inject_tx, inject_rx) = mpsc::channel(INJECT_QUEUE);
 
+        let num_peers = table.peers().len();
         Ok(Self {
             bound_port,
             table,
@@ -454,6 +511,8 @@ impl WgActor {
             outbox: VecDeque::new(),
             staged: VecDeque::new(),
             tcp_order: Vec::new(),
+            tcp_rr: VecDeque::new(),
+            peer_tx_scratch: vec![PeerTxScratch::default(); num_peers],
             tcp: HashMap::new(),
             tcp_buf_budget: TcpBufBudget::new(TCP_SOCKET_BUF),
             tcp_bufs: HashMap::new(),
@@ -779,22 +838,52 @@ impl WgActor {
         self.next_delay_with_mode().0
     }
 
-    fn paced_tx_delay(&self, now: Instant) -> Option<Duration> {
-        let mut earliest: Option<Duration> = None;
+    fn paced_tx_delay(&mut self, now: Instant) -> Option<Duration> {
+        if self.tcp.is_empty() {
+            return None;
+        }
+        let num_peers = self.table.peers().len();
+        self.peer_tx_scratch.clear();
+        self.peer_tx_scratch
+            .resize(num_peers, PeerTxScratch::default());
         for (&handle, st) in &self.tcp {
-            if matches!(st.out.front(), Some(TcpIo::Data(b)) if !b.is_empty())
-                || !st.write_rx.is_empty()
-            {
-                let sock = self.sockets.get::<tcp::Socket>(handle);
-                if (!st.spawned || sock.may_send()) && sock.can_send() {
-                    if let Some(d) = st.tx_pacer.next_inject_delay(sock.send_queue(), now) {
-                        if d.is_zero() {
-                            return Some(Duration::ZERO);
-                        }
-                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
-                    }
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if sock.state() == tcp::State::Closed {
+                continue;
+            }
+            let sq = sock.send_queue();
+            let wants = flow_wants_tx_data(st, sock);
+            if let Some(ps) = self.peer_tx_scratch.get_mut(st.slot) {
+                ps.send_queue += sq;
+                if sq > 0 || wants {
+                    ps.active_flows += 1;
                 }
             }
+        }
+        let peers = self.table.peers();
+        let mut earliest: Option<Duration> = None;
+        for (&handle, st) in &self.tcp {
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if !flow_wants_tx_data(st, sock) {
+                continue;
+            }
+            let Some(flow_d) = st.tx_pacer.next_inject_delay(sock.send_queue(), now) else {
+                continue;
+            };
+            let ps = &self.peer_tx_scratch[st.slot];
+            let reserve = peer_multi_flow_reserve(ps.active_flows);
+            let Some(peer_d) =
+                peers[st.slot]
+                    .tx_pacer
+                    .next_inject_delay_with_reserve(ps.send_queue, reserve, now)
+            else {
+                continue;
+            };
+            let d = flow_d.max(peer_d);
+            if d.is_zero() {
+                return Some(Duration::ZERO);
+            }
+            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
         }
         earliest
     }
@@ -1803,13 +1892,16 @@ impl WgActor {
                 out: VecDeque::new(),
                 pending_read: VecDeque::new(),
                 tx_pacer: TcpTxPacer::new(TcpTxPacerConfig::direct_udp(tx_cap), now),
+                peer_accounted_sq: 0,
                 eof_sent: false,
                 graceful_close: false,
                 spawned: false,
+                rr_demote: false,
                 created: now,
                 dead_since: None,
             },
         );
+        self.tcp_rr.push_back(handle);
     }
 
     // ── TCP plumbing (the pump's service_sockets, inbound shape) ──────
@@ -1822,7 +1914,7 @@ impl WgActor {
         }
         let mut order = std::mem::take(&mut self.tcp_order);
         order.clear();
-        order.extend(self.tcp.keys().copied());
+        order.extend(self.tcp_rr.iter().copied());
         for &handle in &order {
             self.rx_heartbeat();
             let Some(st) = self.tcp.get_mut(&handle) else {
@@ -1845,10 +1937,53 @@ impl WgActor {
         // below is live.
         let mut to_spawn: Vec<(WgStream, IpEndpoint, IpEndpoint)> = Vec::new();
         let wake = Arc::clone(&self.wake);
-        // Reuse `self.tcp_order` to avoid per-pass Vec allocations.
+        let now = Instant::now();
+
+        // Reuse `self.tcp_order` and `self.peer_tx_scratch` without per-pass heap churn.
         let mut order = std::mem::take(&mut self.tcp_order);
         order.clear();
-        order.extend(self.tcp.keys().copied());
+        order.extend(self.tcp_rr.iter().copied());
+
+        let num_peers = self.table.peers().len();
+        self.peer_tx_scratch.clear();
+        self.peer_tx_scratch
+            .resize(num_peers, PeerTxScratch::default());
+        for &handle in &order {
+            let Some(st) = self.tcp.get_mut(&handle) else {
+                continue;
+            };
+            st.rr_demote = false;
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if sock.state() == tcp::State::Closed {
+                if st.peer_accounted_sq > 0 {
+                    if let Some(peer) = self.table.peers_mut().get_mut(st.slot) {
+                        peer.tx_pacer.discount_aborted(st.peer_accounted_sq);
+                    }
+                    st.peer_accounted_sq = 0;
+                }
+                continue;
+            }
+            let sq = sock.send_queue();
+            st.peer_accounted_sq = sq;
+            let wants = flow_wants_tx_data(st, sock);
+            if let Some(ps) = self.peer_tx_scratch.get_mut(st.slot) {
+                ps.send_queue += sq;
+                if sq > 0 || wants {
+                    ps.active_flows += 1;
+                }
+                if wants {
+                    ps.wants_tx += 1;
+                }
+            }
+        }
+        for (slot, ps) in self.peer_tx_scratch.iter_mut().enumerate() {
+            let reserve = peer_multi_flow_reserve(ps.active_flows);
+            ps.budget = self.table.peers_mut()[slot]
+                .tx_pacer
+                .begin_pass_with_reserve(ps.send_queue, reserve, now);
+        }
+
+        let mut any_demoted = false;
         for &handle in &order {
             self.rx_heartbeat();
             let Some(st) = self.tcp.get_mut(&handle) else {
@@ -1867,6 +2002,10 @@ impl WgActor {
                     "wireguard {}: TCP {handle:?} SynReceived handshake timed out → abort",
                     self.name
                 );
+                if st.peer_accounted_sq > 0 {
+                    self.peer_tx_scratch[st.slot].aborted_mid_pass += st.peer_accounted_sq;
+                    st.peer_accounted_sq = 0;
+                }
                 socket.abort();
                 smoltcp_dirty = true;
                 dead.push(handle);
@@ -1903,12 +2042,28 @@ impl WgActor {
                 to_spawn.push((stream, local, remote));
             }
 
-            let now = Instant::now();
-            let mut pacer_budget = st.tx_pacer.begin_pass(socket.send_queue(), now);
+            let slot = st.slot;
+            let sq_before = st.peer_accounted_sq;
+            let was_wanting = flow_wants_tx_data(st, socket);
+            let flow_budget = st.tx_pacer.begin_pass(socket.send_queue(), now);
+            let peer_rem_budget = self.peer_tx_scratch[slot].budget;
+            let peer_rem_wants = self.peer_tx_scratch[slot].wants_tx;
+            if was_wanting {
+                self.peer_tx_scratch[slot].wants_tx = peer_rem_wants.saturating_sub(1);
+            }
+            let peer_turn_budget = if peer_rem_wants > 1
+                && peer_rem_budget > PEER_RR_QUANTUM + PEER_RR_MIN_REMAINDER
+            {
+                PEER_RR_QUANTUM
+            } else {
+                peer_rem_budget
+            };
+            let mut pacer_budget = flow_budget.min(peer_turn_budget);
+            let mut flow_rem_budget = flow_budget;
             let mut injected = 0usize;
             let mut close_handled = !socket.is_open();
 
-            // Ordered writes into the socket under ACK-clocked microburst pacing.
+            // Ordered writes into the socket under per-flow + shared per-peer pacing.
             loop {
                 while st.out.len() < TCP_PACED_OUT_PREFETCH {
                     match st.write_rx.try_recv() {
@@ -1947,6 +2102,7 @@ impl WgActor {
                             Ok(n) => {
                                 injected += n;
                                 pacer_budget -= n;
+                                flow_rem_budget -= n;
                                 smoltcp_dirty = true;
                                 b.advance(n);
                                 if b.is_empty() {
@@ -1974,6 +2130,20 @@ impl WgActor {
                 }
             }
             st.tx_pacer.finish_pass(socket.send_queue(), injected, now);
+            self.peer_tx_scratch[slot].budget = peer_rem_budget.saturating_sub(injected);
+            self.peer_tx_scratch[slot].injected += injected;
+            if injected > 0 {
+                let cut_short_after_peer_turn = injected < PEER_RR_QUANTUM
+                    && self.peer_tx_scratch[slot].has_demoted
+                    && self.peer_tx_scratch[slot].budget == 0
+                    && flow_rem_budget > 0
+                    && flow_wants_tx_data(st, socket);
+                if !cut_short_after_peer_turn {
+                    st.rr_demote = true;
+                    self.peer_tx_scratch[slot].has_demoted = true;
+                    any_demoted = true;
+                }
+            }
 
             if pump_inbound_tcp_rx(st, socket) {
                 smoltcp_dirty = true;
@@ -1994,6 +2164,17 @@ impl WgActor {
                     _ => {}
                 }
             }
+            if socket.state() == tcp::State::Closed {
+                if injected > 0 {
+                    self.peer_tx_scratch[slot].injected -= injected;
+                }
+                if sq_before > 0 {
+                    self.peer_tx_scratch[slot].aborted_mid_pass += sq_before;
+                }
+                st.peer_accounted_sq = 0;
+            } else {
+                st.peer_accounted_sq = socket.send_queue();
+            }
             // Do not drop undelivered `pending_read` on `TimeWait` while the
             // reader is still alive (bounded by `TCP_ORPHAN_GRACE`).
             if !socket.is_open() {
@@ -2007,9 +2188,48 @@ impl WgActor {
                 }
             }
         }
-        self.tcp_order = order;
+        for (slot, ps) in self.peer_tx_scratch.iter().enumerate() {
+            let peer = &mut self.table.peers_mut()[slot];
+            if ps.aborted_mid_pass > 0 {
+                peer.tx_pacer.discount_aborted(ps.aborted_mid_pass);
+            }
+            let new_peer_sq = ps
+                .send_queue
+                .saturating_sub(ps.aborted_mid_pass)
+                .saturating_add(ps.injected);
+            peer.tx_pacer.finish_pass(new_peer_sq, ps.injected, now);
+        }
         for handle in dead {
             self.remove_tcp_flow(handle);
+        }
+        if any_demoted && self.tcp.len() > 1 {
+            self.tcp_rr.clear();
+            for &h in &order {
+                if self.tcp.get(&h).is_some_and(|st| !st.rr_demote) {
+                    self.tcp_rr.push_back(h);
+                }
+            }
+            for &h in &order {
+                if self.tcp.get(&h).is_some_and(|st| st.rr_demote) {
+                    self.tcp_rr.push_back(h);
+                }
+            }
+        }
+        debug_assert_eq!(self.tcp_rr.len(), self.tcp.len());
+        self.tcp_order = order;
+        #[cfg(debug_assertions)]
+        for (slot, peer) in self.table.peers().iter().enumerate() {
+            let live_sum: usize = self
+                .tcp
+                .values()
+                .filter(|st| st.slot == slot)
+                .map(|st| st.peer_accounted_sq)
+                .sum();
+            debug_assert_eq!(
+                peer.tx_pacer.accounted_send_queue(),
+                live_sum,
+                "peer {slot} accounted_send_queue drifted from live flow sum"
+            );
         }
         for (stream, local, remote) in to_spawn {
             self.spawn_route_task(stream, local, remote);
@@ -2083,7 +2303,13 @@ impl WgActor {
     /// tuple entry survives in `tcp_dying` so the emitted RST still
     /// routes to the owning peer, then both die with the socket.
     fn remove_tcp_flow(&mut self, handle: smoltcp::iface::SocketHandle) {
+        self.tcp_rr.retain(|&h| h != handle);
         if let Some(st) = self.tcp.remove(&handle) {
+            if st.peer_accounted_sq > 0 {
+                if let Some(peer) = self.table.peers_mut().get_mut(st.slot) {
+                    peer.tx_pacer.discount_aborted(st.peer_accounted_sq);
+                }
+            }
             self.tcp_dying.insert(handle, (st.slot, st.key));
             drop(st); // Dropping `write_rx` closes the writer's channel.
             self.pending_close.push(handle);
@@ -5281,5 +5507,227 @@ mod tests {
             (Duration::ZERO, false),
             "clearing outbox must immediately re-enable 0-delay tx_queue drain"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_peer_flows_share_burst_budget_rotate_fairly_and_discount_aborts() {
+        let ep0: SocketAddr = "127.0.0.1:52000".parse().unwrap();
+        let ep1: SocketAddr = "127.0.0.1:52001".parse().unwrap();
+        let mut actor = test_actor_established_peers(&[Some(ep0), Some(ep1)]);
+        actor.max_connections = 64;
+
+        let client0: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let client1: Ipv4Addr = "10.0.0.3".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // Establish 16 concurrent flows on Peer 0 plus 1 independent flow on Peer 1.
+        let mut handles0 = Vec::with_capacity(16);
+        let mut isns0 = Vec::with_capacity(16);
+        let mut writers0 = Vec::with_capacity(16);
+        for i in 0..16u16 {
+            let sport = 49000 + i;
+            let key: InnerTuple = (client0.into(), sport, target.into(), 443);
+            feed_tcp(
+                &mut actor,
+                0,
+                &syn_v4_wscale(client0, target, sport, 443, 7),
+            );
+            poll_once(&mut actor);
+            let h = actor.tcp_by_tuple[&key];
+            let syn_ack = actor.device.tx_queue.back().unwrap();
+            let isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+            actor.device.tx_queue.clear();
+            feed_tcp(
+                &mut actor,
+                0,
+                &seg_v4(client0, target, sport, 443, 101, isn.wrapping_add(1), 0x10),
+            );
+            poll_once(&mut actor);
+            actor.device.tx_queue.clear();
+            let write_tx = {
+                let st = actor.tcp.get_mut(&h).unwrap();
+                st.spawned = true;
+                let _ = st.read_rx.take().unwrap();
+                st.write_tx.take().unwrap()
+            };
+            for _ in 0..4 {
+                write_tx
+                    .try_send(TcpIo::Data(Bytes::from(vec![0xAA; 64 * 1024])))
+                    .unwrap();
+            }
+            handles0.push(h);
+            isns0.push((sport, isn));
+            writers0.push(write_tx);
+        }
+
+        let key_p1: InnerTuple = (client1.into(), 49500, target.into(), 443);
+        feed_tcp(
+            &mut actor,
+            1,
+            &syn_v4_wscale(client1, target, 49500, 443, 7),
+        );
+        poll_once(&mut actor);
+        let h_p1 = actor.tcp_by_tuple[&key_p1];
+        let syn_ack_p1 = actor.device.tx_queue.back().unwrap();
+        let isn_p1 = u32::from_be_bytes(syn_ack_p1[24..28].try_into().unwrap());
+        actor.device.tx_queue.clear();
+        feed_tcp(
+            &mut actor,
+            1,
+            &seg_v4(
+                client1,
+                target,
+                49500,
+                443,
+                101,
+                isn_p1.wrapping_add(1),
+                0x10,
+            ),
+        );
+        poll_once(&mut actor);
+        actor.device.tx_queue.clear();
+        let _write_p1 = {
+            let st = actor.tcp.get_mut(&h_p1).unwrap();
+            st.spawned = true;
+            let _ = st.read_rx.take().unwrap();
+            let w = st.write_tx.take().unwrap();
+            w.try_send(TcpIo::Data(Bytes::from(vec![0xBB; 64 * 1024])))
+                .unwrap();
+            w
+        };
+
+        // Pass 1: Peer 0's 16 flows share a single 64 KiB pass budget (split in
+        // 32 KiB turns across 2 flows instead of stacking 16 * 64 KiB = 1 MiB),
+        // while Peer 1 independently receives its full 64 KiB.
+        assert!(actor.service_tcp());
+        let sq_peer0_p1: usize = handles0
+            .iter()
+            .map(|&h| actor.sockets.get::<tcp::Socket>(h).send_queue())
+            .sum();
+        let non_zero_p1 = handles0
+            .iter()
+            .filter(|&&h| actor.sockets.get::<tcp::Socket>(h).send_queue() > 0)
+            .count();
+        assert_eq!(
+            sq_peer0_p1,
+            64 * 1024,
+            "16 concurrent same-peer flows must cap aggregate pass-1 injection at 64 KiB"
+        );
+        assert_eq!(
+            non_zero_p1, 2,
+            "64 KiB pass budget must serve two 32 KiB GSO-sized flow turns"
+        );
+        assert_eq!(
+            actor.sockets.get::<tcp::Socket>(h_p1).send_queue(),
+            64 * 1024,
+            "Peer 1's independent pacer must not be throttled by Peer 0"
+        );
+        actor.poll_stack();
+        actor.device.tx_queue.clear();
+
+        // Pass 2 without ACKs: Peer 0 rotates to the next unserved flow and
+        // stops at `initial_cwnd - 32 KiB reserve = 96 KiB`, then parks (`None`)
+        // even though each individual flow holds `<= 32 KiB << 128 KiB`.
+        assert!(actor.service_tcp());
+        let sq_peer0_p2: usize = handles0
+            .iter()
+            .map(|&h| actor.sockets.get::<tcp::Socket>(h).send_queue())
+            .sum();
+        let non_zero_p2 = handles0
+            .iter()
+            .filter(|&&h| actor.sockets.get::<tcp::Socket>(h).send_queue() > 0)
+            .count();
+        assert_eq!(sq_peer0_p2, 96 * 1024);
+        assert_eq!(
+            non_zero_p2, 3,
+            "round-robin must advance to a 3rd distinct flow"
+        );
+        actor.poll_stack();
+        actor.device.tx_queue.clear();
+        assert_eq!(
+            actor.paced_tx_delay(Instant::now()),
+            None,
+            "Peer 0 shared window (96 KiB + 32 KiB reserve) must park until wire ACKs arrive"
+        );
+
+        // Aborting one of the 3 in-flight flows via an incoming peer RST must
+        // discount its 32 KiB from Peer 0's shared pacer without crediting cwnd,
+        // opening room for the 4th flow in round-robin order.
+        let aborted_idx = handles0
+            .iter()
+            .position(|&h| actor.sockets.get::<tcp::Socket>(h).send_queue() == 32 * 1024)
+            .unwrap();
+        let (aborted_sport, aborted_isn) = isns0[aborted_idx];
+        let rst = seg_v4(
+            client0,
+            target,
+            aborted_sport,
+            443,
+            101,
+            aborted_isn.wrapping_add(1),
+            0x04,
+        );
+        feed_tcp(&mut actor, 0, &rst);
+        poll_once(&mut actor);
+        actor.device.tx_queue.clear();
+
+        assert!(actor.service_tcp());
+        assert_eq!(
+            actor.table.peers()[0].tx_pacer.cwnd(),
+            128 * 1024,
+            "peer RST abort must not inflate shared peer cwnd as a phantom ACK"
+        );
+        assert_eq!(
+            actor.table.peers()[0].tx_pacer.accounted_send_queue(),
+            128 * 1024 - peer_multi_flow_reserve(15),
+            "replacement 4th flow must refill up to 15-flow reserved ceiling (98 KiB)"
+        );
+
+        // As cumulative ACKs drain each active burst, round-robin rotation must
+        // serve every single remaining live flow without starvation.
+        let mut ever_served = std::collections::HashSet::new();
+        let mut acked_so_far = [0usize; 16];
+        for (i, &h) in handles0.iter().enumerate() {
+            if i != aborted_idx && actor.sockets.get::<tcp::Socket>(h).send_queue() > 0 {
+                ever_served.insert(i);
+            }
+        }
+        for _ in 0..16 {
+            for (i, &h) in handles0.iter().enumerate() {
+                if i == aborted_idx {
+                    continue;
+                }
+                let sq = actor.sockets.get::<tcp::Socket>(h).send_queue();
+                if sq > 0 {
+                    ever_served.insert(i);
+                    acked_so_far[i] += sq;
+                    let (sport, isn) = isns0[i];
+                    let ack_no = isn
+                        .wrapping_add(1)
+                        .wrapping_add(u32::try_from(acked_so_far[i]).unwrap());
+                    feed_tcp(
+                        &mut actor,
+                        0,
+                        &seg_v4(client0, target, sport, 443, 101, ack_no, 0x10),
+                    );
+                }
+            }
+            poll_once(&mut actor);
+            actor.device.tx_queue.clear();
+            let _ = actor.service_tcp();
+            actor.poll_stack();
+            actor.device.tx_queue.clear();
+            for (i, &h) in handles0.iter().enumerate() {
+                if i != aborted_idx && actor.sockets.get::<tcp::Socket>(h).send_queue() > 0 {
+                    ever_served.insert(i);
+                }
+            }
+        }
+        assert_eq!(
+            ever_served.len(),
+            15,
+            "all 15 surviving flows on Peer 0 must receive round-robin TX service"
+        );
+        drop(writers0);
     }
 }
