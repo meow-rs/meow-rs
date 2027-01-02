@@ -1410,7 +1410,21 @@ impl TcpTxPacer {
 
     /// Observe cumulative ACK progress since the previous pass and return the
     /// maximum number of new bytes `pump_tcp_tx` may inject in this pass.
+    #[inline]
     pub fn begin_pass(&mut self, current_send_queue: usize, now: StdInstant) -> usize {
+        self.begin_pass_with_reserve(current_send_queue, 0, now)
+    }
+
+    /// Like [`Self::begin_pass`], reserving `window_reserve` bytes of effective
+    /// flight headroom (used by shared per-peer pacing to leave `SO_RCVBUF`
+    /// room for concurrent per-flow control/tail packets without distorting
+    /// `prev_send_queue` ACK accounting).
+    pub fn begin_pass_with_reserve(
+        &mut self,
+        current_send_queue: usize,
+        window_reserve: usize,
+        now: StdInstant,
+    ) -> usize {
         self.replenish_time(now);
         if current_send_queue < self.unacked_burst_bytes {
             self.unacked_burst_bytes = current_send_queue;
@@ -1514,7 +1528,9 @@ impl TcpTxPacer {
             }
         }
         self.prev_send_queue = current_send_queue;
-        let win_avail = self.effective_cwnd().saturating_sub(current_send_queue);
+        let win_avail = self
+            .effective_cwnd()
+            .saturating_sub(current_send_queue.saturating_add(window_reserve));
         let ack_guard_avail = self
             .max_unacked_without_ack()
             .saturating_sub(self.sent_since_ack);
@@ -1556,6 +1572,27 @@ impl TcpTxPacer {
         self.prev_send_queue = new_send_queue;
     }
 
+    /// Remove `aborted_bytes` that left an aggregate send queue due to socket
+    /// reset/abort rather than a peer ACK so the next [`Self::begin_pass`] does
+    /// not misinterpret aborted TX buffer bytes as delivered wire ACKs.
+    #[inline]
+    pub fn discount_aborted(&mut self, aborted_bytes: usize) {
+        if aborted_bytes == 0 {
+            return;
+        }
+        self.prev_send_queue = self.prev_send_queue.saturating_sub(aborted_bytes);
+        self.unacked_burst_bytes = self.unacked_burst_bytes.saturating_sub(aborted_bytes);
+        self.rtt_probe_remaining = self.rtt_probe_remaining.saturating_sub(aborted_bytes);
+    }
+
+    /// Bytes of `send_queue` recorded at the latest [`Self::begin_pass`] /
+    /// [`Self::finish_pass`] (after any [`Self::discount_aborted`] adjustments).
+    #[inline]
+    #[must_use]
+    pub const fn accounted_send_queue(&self) -> usize {
+        self.prev_send_queue
+    }
+
     /// When queued application data is ready to send, returns:
     /// - `None` if `current_send_queue >= effective_cwnd` or `2 * max_unpaced_burst`
     ///   has already been injected without an incoming ACK (park at 0% CPU until
@@ -1564,16 +1601,35 @@ impl TcpTxPacer {
     ///   immediate injection right now,
     /// - `Some(delay)` if `cwnd` has open room and microburst tokens require a
     ///   sub-millisecond pacing pause.
+    #[inline]
     #[must_use]
     pub fn next_inject_delay(
         &self,
         current_send_queue: usize,
         now: StdInstant,
     ) -> Option<Duration> {
-        let win_avail = self.effective_cwnd().saturating_sub(current_send_queue);
+        self.next_inject_delay_with_reserve(current_send_queue, 0, now)
+    }
+
+    /// Like [`Self::next_inject_delay`], reserving `window_reserve` bytes of
+    /// effective flight headroom.
+    #[must_use]
+    pub fn next_inject_delay_with_reserve(
+        &self,
+        current_send_queue: usize,
+        window_reserve: usize,
+        now: StdInstant,
+    ) -> Option<Duration> {
+        let win_avail = self
+            .effective_cwnd()
+            .saturating_sub(current_send_queue.saturating_add(window_reserve));
+        let pending_acked = self.prev_send_queue.saturating_sub(current_send_queue);
+        let effective_sent = self
+            .sent_since_ack
+            .saturating_sub(pending_acked.saturating_mul(2));
         let ack_guard_avail = self
             .max_unacked_without_ack()
-            .saturating_sub(self.sent_since_ack);
+            .saturating_sub(effective_sent);
         if win_avail == 0 || ack_guard_avail == 0 {
             return None;
         }
@@ -2633,5 +2689,59 @@ mod tests {
         let b_stall = pacer.begin_pass(96 * 1024 + b5, t_stall);
         assert_eq!(pacer.cwnd(), 128 * 1024);
         assert_eq!(b_stall, 0);
+    }
+
+    #[test]
+    fn tcp_tx_pacer_reserve_discount_aborted_and_post_pass_ack_wakeup() {
+        let t0 = StdInstant::now();
+        let cfg = TcpTxPacerConfig::direct_udp(32 * 1024 * 1024);
+        let mut pacer = TcpTxPacer::new(cfg, t0);
+
+        // With a 32 KiB multi-flow reserve, cold initial_cwnd (128 KiB) admits
+        // 64 KiB on pass 1 and 32 KiB on pass 2 (96 KiB total), then parks.
+        assert_eq!(pacer.begin_pass_with_reserve(0, 32 * 1024, t0), 64 * 1024);
+        pacer.finish_pass(64 * 1024, 64 * 1024, t0);
+        assert_eq!(
+            pacer.begin_pass_with_reserve(64 * 1024, 32 * 1024, t0),
+            32 * 1024
+        );
+        pacer.finish_pass(96 * 1024, 32 * 1024, t0);
+        assert_eq!(
+            pacer.next_inject_delay_with_reserve(96 * 1024, 32 * 1024, t0),
+            None,
+            "96 KiB flight + 32 KiB reserve fills 128 KiB initial_cwnd and must park"
+        );
+
+        // Aborting a flow holding 32 KiB of unacked bytes must shrink
+        // `accounted_send_queue` without crediting `cwnd` as an ACK.
+        pacer.discount_aborted(32 * 1024);
+        assert_eq!(pacer.accounted_send_queue(), 64 * 1024);
+        let post_abort_budget =
+            pacer.begin_pass_with_reserve(64 * 1024, 32 * 1024, t0 + Duration::from_micros(5));
+        assert_eq!(
+            pacer.cwnd(),
+            128 * 1024,
+            "aborted bytes must not inflate cwnd as phantom ACKs"
+        );
+        assert_eq!(post_abort_budget, 32 * 1024);
+        pacer.finish_pass(96 * 1024, 32 * 1024, t0 + Duration::from_micros(5));
+
+        // Fill `sent_since_ack` to `2 * max_unpaced_burst` (192 KiB) so the
+        // unacked guard parks when `current_send_queue` stays un-ACKed, then
+        // verify a post-pass ACK (`current_send_queue` shrinking before the
+        // next `begin_pass`) immediately unblocks `next_inject_delay`.
+        let t1 = t0 + Duration::from_micros(250);
+        let _ = pacer.begin_pass(0, t1);
+        assert!(pacer.cwnd() >= 224 * 1024);
+        pacer.finish_pass(96 * 1024, 96 * 1024, t1);
+        let t2 = t1 + Duration::from_micros(250);
+        let _ = pacer.begin_pass(96 * 1024, t2);
+        pacer.finish_pass(192 * 1024, 96 * 1024, t2);
+        assert_eq!(pacer.next_inject_delay(192 * 1024, t2), None);
+        assert_eq!(
+            pacer.next_inject_delay(128 * 1024, t2 + Duration::from_micros(250)),
+            Some(Duration::ZERO),
+            "post-finish_pass cumulative ACK must unblock next_inject_delay immediately"
+        );
     }
 }
